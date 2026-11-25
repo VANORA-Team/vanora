@@ -5,29 +5,41 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
-use vanora_protocol::computer_use::{Access, Delivery, Grant, Reply, Request, Scope};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use vanora_protocol::computer_use::{
+    Access, ActResult, Action, ActionOutcome, Button, Crop, Delivery, ErrorCode, Frame, Grant,
+    Reply, Request, Scope,
+};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{
+            Dwm::DwmFlush,
+            Gdi::{
+                BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, PAINTSTRUCT, UpdateWindow,
+            },
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::SetFocus,
             WindowsAndMessaging::{
                 BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW,
-                HMENU, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetForegroundWindow,
-                TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                HMENU, IsIconic, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_MINIMIZE,
+                SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+                SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
+                WINDOW_STYLE, WM_COMMAND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW,
+                WS_POPUP, WS_VISIBLE,
             },
         },
     },
     core::{HSTRING, PCWSTR, w},
 };
 
-use super::{Input, PhysicalPixels, TargetKind, connect, from_wide};
+use super::{Input, PhysicalPixels, TargetKind, connect, from_wide, monitor_info};
 use crate::{DesktopSession, Point};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
@@ -154,6 +166,353 @@ fn captures_and_types_into_a_native_window() {
 
     drop(stop);
     window_thread.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "requires an unlocked, dedicated Windows test desktop and moves and clicks its fixture windows"]
+fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
+    let _dpi = PhysicalPixels::enter()?;
+    let title = format!("Vanora coordinate fixture {}", std::process::id());
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopped) = mpsc::channel();
+    let (pointer_messages, pointer_events) = mpsc::channel();
+    let window_thread = thread::spawn({
+        let title = title.clone();
+        move || run_marker_fixture(&title, ready, stopped, pointer_messages)
+    });
+    let (window, other, origin) = startup.recv_timeout(Duration::from_secs(3))?;
+    let window = HWND(window as _);
+    let other = HWND(other as _);
+    focus_fixture(window)?;
+
+    let desktop_session_id = "windows-coordinate-fixture".to_owned();
+    let cancelled = AtomicBool::new(false);
+    let mut backend = connect()?;
+    let target = backend
+        .targets()?
+        .into_iter()
+        .find(|target| target.kind == TargetKind::Window && target.title == title)
+        .context("native coordinate fixture was not enumerated")?;
+    let grant = Grant {
+        desktop_session_id: desktop_session_id.clone(),
+        access: Access::Control,
+        scope: Scope::TestDesktop,
+        max_image_width: 160,
+        max_image_height: 120,
+    };
+    backend.authorize(&grant, &cancelled)?;
+    let (mut desktop, _) = DesktopSession::open(backend, grant)?;
+    let selected = desktop.execute(
+        Request::Select {
+            desktop_session_id: desktop_session_id.clone(),
+            target_id: target.id,
+        },
+        &cancelled,
+    );
+    let Reply::Session {
+        frame: Some(full), ..
+    } = selected
+    else {
+        bail!("expected a frame of the native coordinate fixture, got {selected:?}");
+    };
+
+    let observe = |desktop: &mut DesktopSession, crop| {
+        desktop.execute(
+            Request::Observe {
+                desktop_session_id: desktop_session_id.clone(),
+                crop,
+            },
+            &cancelled,
+        )
+    };
+    let click = |desktop: &mut DesktopSession, frame: &Frame, x, y| -> Result<ActResult> {
+        let reply = desktop.execute(
+            Request::Act {
+                desktop_session_id: desktop_session_id.clone(),
+                frame_id: frame.frame_id.clone(),
+                actions: vec![Action::Click {
+                    x,
+                    y,
+                    button: Button::Left,
+                    count: 1,
+                }],
+                observe_after: false,
+            },
+            &cancelled,
+        );
+        let Reply::Act { result } = reply else {
+            bail!("expected an input result, got {reply:?}");
+        };
+        Ok(result)
+    };
+    let expect_click = |result: ActResult, expected_at| -> Result<()> {
+        assert_eq!(result.outcome, ActionOutcome::Completed, "{result:?}");
+        assert_eq!(result.delivery, Delivery::Sent);
+        assert_eq!(
+            pointer_events.recv_timeout(Duration::from_secs(2))?,
+            PointerEvent::Press(expected_at)
+        );
+        assert_eq!(
+            pointer_events.recv_timeout(Duration::from_secs(2))?,
+            PointerEvent::Release(expected_at)
+        );
+        Ok(())
+    };
+    let expect_rejection = |result: ActResult, code| -> Result<()> {
+        assert_eq!(result.outcome, ActionOutcome::Failed, "{result:?}");
+        assert_eq!(result.delivery, Delivery::NotSent);
+        assert_eq!(
+            result
+                .error
+                .context("expected a native input rejection")?
+                .code,
+            code
+        );
+        assert_eq!(
+            pointer_events.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        Ok(())
+    };
+
+    assert_eq!((full.width, full.height), (160, 120));
+    assert_frame_pixel(&full, 40, 32, [0xd8, 0x29, 0x23])?;
+    assert_frame_pixel(&full, 116, 83, [0x22, 0x48, 0xd4])?;
+    expect_click(
+        click(&mut desktop, &full, 40, 32)?,
+        (origin.x + 81, origin.y + 65),
+    )?;
+    let full = observation_frame(observe(&mut desktop, None))?;
+    let crop = observation_frame(observe(
+        &mut desktop,
+        Some(Crop {
+            frame_id: full.frame_id,
+            x: 100,
+            y: 65,
+            width: 40,
+            height: 40,
+        }),
+    ))?;
+    assert_eq!((crop.width, crop.height), (120, 120));
+    assert_frame_pixel(&crop, 49, 55, [0x22, 0x48, 0xd4])?;
+    expect_click(
+        click(&mut desktop, &crop, 49, 55)?,
+        (origin.x + 233, origin.y + 167),
+    )?;
+
+    let old = observation_frame(observe(&mut desktop, None))?;
+    let moved = POINT {
+        x: origin.x + 24,
+        y: origin.y + 16,
+    };
+    unsafe {
+        SetWindowPos(
+            window,
+            None,
+            moved.x,
+            moved.y,
+            384,
+            256,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        DwmFlush()?;
+    }
+    expect_rejection(click(&mut desktop, &old, 40, 32)?, ErrorCode::FrameStale)?;
+    let resized = observation_frame(observe(&mut desktop, None))?;
+    assert_eq!((resized.width, resized.height), (160, 106));
+    assert_frame_pixel(&resized, 33, 26, [0xd8, 0x29, 0x23])?;
+    expect_click(
+        click(&mut desktop, &resized, 33, 26)?,
+        (moved.x + 80, moved.y + 64),
+    )?;
+
+    let old = observation_frame(observe(&mut desktop, None))?;
+    let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+    assert!(
+        unsafe { IsIconic(window).as_bool() },
+        "fixture did not minimize"
+    );
+    expect_rejection(click(&mut desktop, &old, 33, 26)?, ErrorCode::TargetChanged)?;
+    assert!(
+        matches!(observe(&mut desktop, None), Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable)
+    );
+    let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+    focus_fixture(window)?;
+    let visible = observation_frame(observe(&mut desktop, None))?;
+    let _ = unsafe { ShowWindow(other, SW_SHOW) };
+    focus_fixture(other)?;
+    expect_rejection(
+        click(&mut desktop, &visible, 33, 26)?,
+        ErrorCode::TargetUnsafe,
+    )?;
+    focus_fixture(window)?;
+
+    let visible = observation_frame(observe(&mut desktop, None))?;
+    expect_click(
+        click(&mut desktop, &visible, 33, 26)?,
+        (moved.x + 80, moved.y + 64),
+    )?;
+
+    desktop.close()?;
+    drop(stop);
+    window_thread.join().unwrap()?;
+    Ok(())
+}
+
+fn observation_frame(reply: Reply) -> Result<Frame> {
+    let Reply::Observation { frame } = reply else {
+        bail!("expected a fresh frame of the native coordinate fixture, got {reply:?}");
+    };
+    Ok(frame)
+}
+
+fn assert_frame_pixel(frame: &Frame, x: u32, y: u32, expected: [u8; 3]) -> Result<()> {
+    assert_eq!(frame.mime_type, "image/png");
+    let image = image::load_from_memory(&STANDARD.decode(&frame.data)?)?.to_rgb8();
+    assert_eq!(image.dimensions(), (frame.width, frame.height));
+    let actual = image.get_pixel(x, y).0;
+    assert!(
+        actual
+            .into_iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 5),
+        "marker at ({x}, {y}) was {actual:?}, expected {expected:?}"
+    );
+    Ok(())
+}
+
+fn focus_fixture(window: HWND) -> Result<()> {
+    let _ = unsafe { SetForegroundWindow(window) };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { GetForegroundWindow() } != window {
+        ensure!(
+            Instant::now() < deadline,
+            "native fixture did not become foreground"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn run_marker_fixture(
+    title: &str,
+    ready: mpsc::SyncSender<(usize, usize, POINT)>,
+    stopped: mpsc::Receiver<()>,
+    pointer_messages: mpsc::Sender<PointerEvent>,
+) -> Result<()> {
+    let _dpi = PhysicalPixels::enter()?;
+    let main = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let work = monitor_info(main)?.monitorInfo.rcWork;
+    ensure!(
+        work.right - work.left >= 608 && work.bottom - work.top >= 320,
+        "native coordinate fixture needs a primary work area of at least 608×320 pixels"
+    );
+    let origin = POINT {
+        x: work.left + 32,
+        y: work.top + 32,
+    };
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+    let class = w!("VanoraCoordinateFixtureWindow");
+    let window_class = WNDCLASSW {
+        hInstance: instance,
+        lpszClassName: class,
+        lpfnWndProc: Some(marker_window_proc),
+        ..Default::default()
+    };
+    ensure!(
+        unsafe { RegisterClassW(&window_class) } != 0,
+        "register coordinate fixture class"
+    );
+    let title = HSTRING::from(title);
+    let window = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            &title,
+            WS_POPUP | WS_VISIBLE,
+            origin.x,
+            origin.y,
+            320,
+            240,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }?;
+    let other = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("Vanora foreground fixture"),
+            WS_POPUP,
+            origin.x + 430,
+            origin.y,
+            120,
+            100,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }?;
+    let _ = unsafe { SetForegroundWindow(window) };
+    let _ = unsafe { UpdateWindow(window) };
+    unsafe { DwmFlush()? };
+    if ready
+        .send((window.0 as usize, other.0 as usize, origin))
+        .is_ok()
+    {
+        pump_messages(window, stopped, Some(&pointer_messages));
+    }
+    unsafe {
+        DestroyWindow(other)?;
+        DestroyWindow(window)?;
+    }
+    unsafe { UnregisterClassW(class, Some(instance)) }.context("unregister the coordinate fixture")
+}
+
+unsafe extern "system" fn marker_window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message != WM_PAINT {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    }
+    let mut paint = PAINTSTRUCT::default();
+    let dc = unsafe { BeginPaint(window, &mut paint) };
+    let mut bounds = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut bounds) };
+    for (rect, color) in [
+        (bounds, COLORREF(0x00f0f0f0)),
+        (
+            RECT {
+                left: 68,
+                top: 53,
+                right: 94,
+                bottom: 77,
+            },
+            COLORREF(0x002329d8),
+        ),
+        (
+            RECT {
+                left: 220,
+                top: 154,
+                right: 246,
+                bottom: 180,
+            },
+            COLORREF(0x00d44822),
+        ),
+    ] {
+        let brush = unsafe { CreateSolidBrush(color) };
+        let _ = unsafe { FillRect(dc, &rect, brush) };
+        let _ = unsafe { DeleteObject(brush.into()) };
+    }
+    let _ = unsafe { EndPaint(window, &paint) };
+    LRESULT(0)
 }
 
 #[test]

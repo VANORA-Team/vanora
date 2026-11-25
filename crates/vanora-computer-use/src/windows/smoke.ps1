@@ -154,11 +154,13 @@ try {
 
     foreach ($case in @(
         'captures_and_types_into_a_native_window',
+        'maps_scaled_and_cropped_frames_to_real_windows_pointer_input',
         'reads_only_visible_labels_from_the_authorized_window',
         'invokes_a_native_button_once_from_its_scoped_snapshot'
     )) {
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter "windows::native_tests::$case" -ExpectedTests 1 -Exact
     }
+    Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
 } finally {
     Set-SmokeEnvironment $previousEnvironment
     Pop-Location
