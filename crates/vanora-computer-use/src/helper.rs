@@ -13,8 +13,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
-    ErrorCode, Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
-    LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
+    ACCESSIBILITY_PROTOCOL_VERSION, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
+    HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, Reply, Request,
     framing::{FramedReader, FramedWriter},
 };
 
@@ -58,8 +59,12 @@ fn run_connection(
     let mut writer = FramedWriter::new(output);
     for work in receive {
         let (reply, processed) = match work.command {
-            WorkCommand::Dispatch { command, cancelled } => {
-                let reply = worker.dispatch(command, &cancelled);
+            WorkCommand::Dispatch {
+                command,
+                cancelled,
+                version,
+            } => {
+                let reply = worker.dispatch(command, &cancelled, version);
                 (reply, true)
             }
             WorkCommand::Reply(reply) => (reply, false),
@@ -134,6 +139,7 @@ enum WorkCommand {
     Dispatch {
         command: HelperCommand,
         cancelled: Arc<AtomicBool>,
+        version: u32,
     },
     Reply(HelperReply),
 }
@@ -157,6 +163,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     if negotiated.is_none()
                         && [
                             PROTOCOL_VERSION,
+                            ACCESSIBILITY_PROTOCOL_VERSION,
                             OPERATION_ID_PROTOCOL_VERSION,
                             LEGACY_PROTOCOL_VERSION,
                         ]
@@ -177,13 +184,18 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     ErrorCode::InvalidRequest,
                     "Negotiate the desktop helper protocol first.",
                 )),
-                HelperCommand::Execute {
-                    request: Request::Accessibility { .. },
-                    ..
-                } if negotiated != Some(PROTOCOL_VERSION) => WorkCommand::Reply(error(
-                    ErrorCode::CapabilityUnavailable,
-                    "Accessibility observations require desktop helper protocol version 3.",
-                )),
+                HelperCommand::Execute { ref request, .. }
+                    if negotiated
+                        .is_some_and(|version| version < request.minimum_protocol_version()) =>
+                {
+                    WorkCommand::Reply(error(
+                        ErrorCode::CapabilityUnavailable,
+                        format!(
+                            "This request requires desktop helper protocol version {}.",
+                            request.minimum_protocol_version()
+                        ),
+                    ))
+                }
                 HelperCommand::Execute {
                     ref request,
                     operation_id,
@@ -191,7 +203,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     || operation_id.is_some()
                         != (negotiated
                             .is_some_and(|version| version >= OPERATION_ID_PROTOCOL_VERSION)
-                            && matches!(request, Request::Act { .. })) =>
+                            && request.sends_input()) =>
                 {
                     WorkCommand::Reply(error(
                         ErrorCode::InvalidRequest,
@@ -214,6 +226,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     WorkCommand::Dispatch {
                         command,
                         cancelled: signals.register(id, desktop_session_id),
+                        version: negotiated.expect("negotiated desktop helper version"),
                     }
                 }
             }
@@ -263,15 +276,23 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
             .is_some_and(|session| !session.is_closed())
     }
 
-    fn dispatch(&mut self, command: HelperCommand, cancelled: &AtomicBool) -> HelperReply {
+    fn dispatch(
+        &mut self,
+        command: HelperCommand,
+        cancelled: &AtomicBool,
+        version: u32,
+    ) -> HelperReply {
         match command {
-            HelperCommand::Cancel { desktop_session_id } => {
-                self.execute(Request::Close { desktop_session_id }, None, cancelled)
-            }
+            HelperCommand::Cancel { desktop_session_id } => self.execute(
+                Request::Close { desktop_session_id },
+                None,
+                cancelled,
+                version,
+            ),
             HelperCommand::Execute {
                 request,
                 operation_id,
-            } => self.execute(request, operation_id, cancelled),
+            } => self.execute(request, operation_id, cancelled, version),
             _ if cancelled.load(Ordering::Acquire) => cancelled_reply(),
             HelperCommand::Open { grant } => self.open(grant, cancelled),
             HelperCommand::AvailableTargets => self.available_targets(),
@@ -338,6 +359,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         request: Request,
         operation_id: Option<u64>,
         cancelled: &AtomicBool,
+        version: u32,
     ) -> HelperReply {
         let Some(desktop_session_id) = request.desktop_session_id() else {
             return error(
@@ -372,7 +394,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 Err(error) => Reply::Error { error },
             }
         } else if let Some(id) = operation_id {
-            let result = session.execute(request.clone(), cancelled);
+            let result = session.execute_with_protocol_version(request.clone(), cancelled, version);
             self.last_operation = Some(RecordedOperation {
                 id,
                 request,
@@ -380,7 +402,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
             });
             result
         } else {
-            session.execute(request, cancelled)
+            session.execute_with_protocol_version(request, cancelled, version)
         };
 
         if !closing && cancelled.load(Ordering::Acquire) {

@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,9 +16,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, ImageEncoder, RgbaImage, codecs::png::PngEncoder, imageops};
 use uuid::Uuid;
 use vanora_protocol::computer_use::{
-    Access, ActResult, Action, ActionOutcome, Capabilities, Crop, Delivery, ErrorCode, Failure,
-    Frame, Grant, MAX_ACTIONS, MAX_BATCH_MS, MAX_DRAG_POINTS, MAX_TEXT_BYTES, Observation, Point,
-    Reply, Request, Scope, SessionInfo, SessionState, Target, TargetKind, TypeMethod,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, Access, ActResult, Action, ActionOutcome, Capabilities,
+    Crop, Delivery, ErrorCode, Failure, Frame, Grant, InvokableElement, MAX_ACTIONS, MAX_BATCH_MS,
+    MAX_DRAG_POINTS, MAX_TEXT_BYTES, Observation, PROTOCOL_VERSION, Point, Reply, Request, Scope,
+    SessionInfo, SessionState, Target, TargetKind, TypeMethod,
 };
 
 use crate::{Backend, Capture, Geometry, Input};
@@ -27,6 +29,8 @@ const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 8192;
 const MAX_SCROLL_STEPS: u32 = 32;
 const CANCEL_POLL: Duration = Duration::from_millis(10);
+const ACCESSIBILITY_SNAPSHOT_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_INVOKABLE_NODES: usize = 128;
 
 /// Backends use this when they know whether a failed operation sent input.
 #[derive(Debug)]
@@ -50,6 +54,14 @@ pub struct DesktopSession {
     state: SessionState,
     target: Option<Target>,
     captured: Option<ObservedCapture>,
+    accessibility_snapshot: Option<InteractiveSnapshot>,
+}
+
+struct InteractiveSnapshot {
+    id: String,
+    target_id: String,
+    observed_at: Instant,
+    invokable: Vec<InvokableElement>,
 }
 
 impl DesktopSession {
@@ -71,6 +83,7 @@ impl DesktopSession {
             state: SessionState::Active,
             target: None,
             captured: None,
+            accessibility_snapshot: None,
         };
         desktop.validate_grant()?;
         if desktop.grant.access == Access::Control {
@@ -117,7 +130,16 @@ impl DesktopSession {
 
     /// Checks the scope and session identity again at the point of use.
     pub fn execute(&mut self, request: Request, cancelled: &AtomicBool) -> Reply {
-        self.execute_request(request, cancelled)
+        self.execute_with_protocol_version(request, cancelled, PROTOCOL_VERSION)
+    }
+
+    pub(crate) fn execute_with_protocol_version(
+        &mut self,
+        request: Request,
+        cancelled: &AtomicBool,
+        protocol_version: u32,
+    ) -> Reply {
+        self.execute_request(request, cancelled, protocol_version)
             .unwrap_or_else(|error| Reply::Error { error })
     }
 
@@ -125,6 +147,7 @@ impl DesktopSession {
         &mut self,
         request: Request,
         cancelled: &AtomicBool,
+        protocol_version: u32,
     ) -> Result<Reply, Failure> {
         let desktop_session_id = request
             .desktop_session_id()
@@ -161,23 +184,31 @@ impl DesktopSession {
             ));
         }
 
-        let is_batch = matches!(request, Request::Act { .. });
+        if protocol_version < request.minimum_protocol_version() {
+            return Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "This desktop helper protocol version does not support the requested action.",
+            ));
+        }
+
+        let may_send_input = request.sends_input();
         let reply = match request {
             Request::Targets { .. } => Ok(Reply::Targets {
                 targets: self.targets()?,
             }),
             Request::Select { target_id, .. } => {
-                self.target = Some(
-                    self.targets()?
-                        .into_iter()
-                        .find(|target| target.id == target_id)
-                        .ok_or_else(|| {
-                            Failure::new(
-                                ErrorCode::TargetChanged,
-                                "Target is unavailable in the authorized desktop scope.",
-                            )
-                        })?,
-                );
+                let target = self
+                    .targets()?
+                    .into_iter()
+                    .find(|target| target.id == target_id)
+                    .ok_or_else(|| {
+                        Failure::new(
+                            ErrorCode::TargetChanged,
+                            "Target is unavailable in the authorized desktop scope.",
+                        )
+                    })?;
+                self.invalidate_accessibility_snapshot();
+                self.target = Some(target);
                 let frame = self.observe(None)?;
                 Ok(Reply::Session {
                     session: self.session_info(),
@@ -187,20 +218,7 @@ impl DesktopSession {
             Request::Observe { crop, .. } => Ok(Reply::Observation {
                 frame: self.observe(crop.as_ref())?,
             }),
-            Request::Accessibility { .. } => {
-                let target = self.target.as_ref().ok_or_else(|| {
-                    Failure::new(
-                        ErrorCode::TargetChanged,
-                        "Select a desktop target before reading its accessibility tree.",
-                    )
-                })?;
-                self.backend
-                    .accessibility(target, cancelled)
-                    .map(|tree| Reply::Accessibility {
-                        snapshot_id: Uuid::new_v4().to_string(),
-                        tree,
-                    })
-            }
+            Request::Accessibility { .. } => self.accessibility(cancelled, protocol_version),
             Request::Act {
                 frame_id,
                 actions,
@@ -209,9 +227,17 @@ impl DesktopSession {
             } => Ok(Reply::Act {
                 result: self.act(&frame_id, actions, observe_after, cancelled),
             }),
+            Request::Invoke {
+                snapshot_id,
+                element_id,
+                observe_after,
+                ..
+            } => Ok(Reply::Act {
+                result: self.invoke(&snapshot_id, &element_id, observe_after, cancelled),
+            }),
             Request::Open { .. } | Request::Status { .. } | Request::Close { .. } => unreachable!(),
         };
-        if !is_batch && cancelled.load(Ordering::Acquire) {
+        if !may_send_input && cancelled.load(Ordering::Acquire) {
             self.close()?;
             return Err(cancelled_failure());
         }
@@ -229,6 +255,15 @@ impl DesktopSession {
             }
             return Err(Failure::new(ErrorCode::SessionClosed, message));
         }
+        if self
+            .accessibility_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| {
+                snapshot.observed_at.elapsed() >= ACCESSIBILITY_SNAPSHOT_LIFETIME
+            })
+        {
+            self.invalidate_accessibility_snapshot();
+        }
         Ok(())
     }
 
@@ -239,6 +274,7 @@ impl DesktopSession {
         }
         self.state = SessionState::Closed;
         self.captured = None;
+        self.invalidate_accessibility_snapshot();
         self.target = None;
         self.backend.close().map_err(|_| {
             Failure::new(
@@ -268,6 +304,76 @@ impl DesktopSession {
             capabilities = Capabilities::default();
         }
         capabilities
+    }
+
+    fn accessibility(
+        &mut self,
+        cancelled: &AtomicBool,
+        protocol_version: u32,
+    ) -> Result<Reply, Failure> {
+        self.invalidate_accessibility_snapshot();
+        let target = self.target.as_ref().ok_or_else(|| {
+            Failure::new(
+                ErrorCode::TargetChanged,
+                "Select a desktop target before reading its accessibility tree.",
+            )
+        })?;
+        let snapshot_id = Uuid::new_v4().to_string();
+        if protocol_version < ACCESSIBILITY_ACTION_PROTOCOL_VERSION
+            || !self.can_invoke_accessibility()
+        {
+            return self
+                .backend
+                .accessibility(target, cancelled)
+                .map(|tree| Reply::Accessibility { snapshot_id, tree });
+        }
+
+        let observed = self
+            .backend
+            .accessibility_snapshot(target, cancelled)
+            .inspect_err(|_| {
+                self.backend.discard_accessibility_snapshot();
+            })?;
+        let mut seen = HashSet::new();
+        let invokable: Vec<_> = observed
+            .invokable_nodes
+            .into_iter()
+            .filter(|index| *index < observed.tree.nodes.len() && seen.insert(*index))
+            .take(MAX_INVOKABLE_NODES)
+            .map(|node_index| InvokableElement {
+                node_index,
+                element_id: Uuid::new_v4().to_string(),
+            })
+            .collect();
+        let tree = observed.tree;
+        if invokable.is_empty() {
+            self.backend.discard_accessibility_snapshot();
+            return Ok(Reply::Accessibility { snapshot_id, tree });
+        }
+        self.accessibility_snapshot = Some(InteractiveSnapshot {
+            id: snapshot_id.clone(),
+            target_id: target.id.clone(),
+            observed_at: Instant::now(),
+            invokable: invokable.clone(),
+        });
+        Ok(Reply::AccessibilityInteractive {
+            snapshot_id,
+            tree,
+            invokable,
+        })
+    }
+
+    fn can_invoke_accessibility(&self) -> bool {
+        self.grant.access == Access::Control
+            && self.state == SessionState::Active
+            && (!matches!(self.grant.scope, Scope::Target { .. })
+                || self.capabilities().window_control)
+    }
+
+    fn invalidate_accessibility_snapshot(&mut self) {
+        if self.accessibility_snapshot.take().is_some() {
+            self.backend.discard_accessibility_snapshot();
+        }
     }
 
     fn targets(&mut self) -> Result<Vec<Target>, Failure> {
@@ -355,25 +461,16 @@ impl DesktopSession {
     ) -> ActResult {
         let (target, geometry, actions) = match self.prepare_actions(frame_id, actions) {
             Ok(prepared) => prepared,
-            Err(error) => {
-                return ActResult {
-                    outcome: ActionOutcome::Failed,
-                    completed_actions: 0,
-                    delivery: Delivery::NotSent,
-                    observation: Observation::Skipped,
-                    frame: None,
-                    failed_action_index: None,
-                    error: Some(error),
-                };
-            }
+            Err(error) => return action_not_sent(error),
         };
 
         // A frame used for input may no longer represent the UI, even if the backend
         // loses its reply after delivering an event.
         self.captured = None;
+        self.invalidate_accessibility_snapshot();
         let deadline = Instant::now() + Duration::from_millis(u64::from(MAX_BATCH_MS));
         let batch_cancelled = AtomicBool::new(cancelled.load(Ordering::Acquire));
-        let mut result = thread::scope(|scope| {
+        let result = thread::scope(|scope| {
             let (done, finished) = mpsc::channel::<()>();
             let batch_cancelled = &batch_cancelled;
             scope.spawn(move || {
@@ -395,7 +492,83 @@ impl DesktopSession {
             drop(done);
             result
         });
+        self.finish_action(result, observe_after, cancelled)
+    }
 
+    fn invoke(
+        &mut self,
+        snapshot_id: &str,
+        element_id: &str,
+        observe_after: bool,
+        cancelled: &AtomicBool,
+    ) -> ActResult {
+        if self.grant.access != Access::Control {
+            return action_not_sent(Failure::new(
+                ErrorCode::PermissionDenied,
+                "This is an observation-only desktop session.",
+            ));
+        }
+        if !self.can_invoke_accessibility() {
+            return action_not_sent(snapshot_stale());
+        }
+        let Some(target) = &self.target else {
+            return action_not_sent(snapshot_stale());
+        };
+        let Some(snapshot) = self
+            .accessibility_snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.id == snapshot_id && snapshot.target_id == target.id)
+        else {
+            return action_not_sent(snapshot_stale());
+        };
+        let Some(element) = snapshot
+            .invokable
+            .iter()
+            .find(|entry| entry.element_id == element_id)
+        else {
+            return action_not_sent(snapshot_stale());
+        };
+        let node_index = element.node_index;
+        if cancelled.load(Ordering::Acquire) {
+            let _ = self.close();
+            return action_not_sent(cancelled_failure());
+        }
+
+        // Consume the model's reference before dispatch while keeping the backend's native handle
+        // alive for this call. Both must be discarded even if dispatch is uncertain.
+        self.accessibility_snapshot = None;
+        self.captured = None;
+        let dispatch = self
+            .backend
+            .invoke_accessibility(target, node_index, cancelled);
+        self.backend.discard_accessibility_snapshot();
+        let result = match dispatch {
+            Ok(()) => ActResult {
+                outcome: ActionOutcome::Completed,
+                completed_actions: 1,
+                delivery: Delivery::Sent,
+                observation: Observation::Skipped,
+                frame: None,
+                failed_action_index: None,
+                error: None,
+            },
+            Err(failure) => {
+                self.state = SessionState::Paused;
+                let mut result = action_not_sent(failure.error);
+                result.delivery = failure.delivery;
+                result.failed_action_index = Some(0);
+                result
+            }
+        };
+        self.finish_action(result, observe_after, cancelled)
+    }
+
+    fn finish_action(
+        &mut self,
+        mut result: ActResult,
+        observe_after: bool,
+        cancelled: &AtomicBool,
+    ) -> ActResult {
         if cancelled.load(Ordering::Acquire) {
             let _ = self.close();
         } else if let Err(error) = self.validate_grant() {
@@ -534,6 +707,25 @@ impl Drop for DesktopSession {
     fn drop(&mut self) {
         let _ = self.close();
     }
+}
+
+fn action_not_sent(error: Failure) -> ActResult {
+    ActResult {
+        outcome: ActionOutcome::Failed,
+        completed_actions: 0,
+        delivery: Delivery::NotSent,
+        observation: Observation::Skipped,
+        frame: None,
+        failed_action_index: None,
+        error: Some(error),
+    }
+}
+
+fn snapshot_stale() -> Failure {
+    Failure::new(
+        ErrorCode::SnapshotStale,
+        "The accessibility element is no longer available. Read a new accessibility snapshot before trying again.",
+    )
 }
 
 enum PreparedAction {
@@ -872,15 +1064,18 @@ fn fit_image(size: (u32, u32), limits: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};
-    use vanora_protocol::computer_use::{AccessibilityNode, AccessibilityTree};
+    use vanora_protocol::computer_use::{
+        ACCESSIBILITY_PROTOCOL_VERSION, AccessibilityNode, AccessibilityTree,
+    };
 
     use super::*;
-    use crate::Button;
+    use crate::{AccessibilitySnapshot, Button};
 
     #[derive(Default)]
     struct Calls {
         inputs: Vec<Point>,
         accessibility_reads: Vec<String>,
+        accessibility_invocations: Vec<(String, usize)>,
         captures: usize,
         releases: usize,
         fail: Option<(usize, Delivery)>,
@@ -948,6 +1143,31 @@ mod tests {
                 }],
                 truncated: false,
             })
+        }
+
+        fn accessibility_snapshot(
+            &mut self,
+            target: &Target,
+            cancelled: &AtomicBool,
+        ) -> Result<AccessibilitySnapshot, Failure> {
+            self.accessibility(target, cancelled)
+                .map(|tree| AccessibilitySnapshot {
+                    tree,
+                    invokable_nodes: vec![0, 0, 1],
+                })
+        }
+
+        fn invoke_accessibility(
+            &mut self,
+            target: &Target,
+            node_index: usize,
+            _: &AtomicBool,
+        ) -> Result<(), BackendInputFailure> {
+            self.calls
+                .borrow_mut()
+                .accessibility_invocations
+                .push((target.id.clone(), node_index));
+            Ok(())
         }
 
         fn perform(
@@ -1053,6 +1273,116 @@ mod tests {
         assert_eq!(calls.accessibility_reads, ["window"]);
         assert_eq!(calls.captures, 1);
         assert!(calls.inputs.is_empty());
+    }
+
+    #[test]
+    fn legacy_clients_and_observation_grants_receive_read_only_accessibility() {
+        let cancelled = AtomicBool::new(false);
+        let (mut observer, calls, _) = open(Scope::TestDesktop, Access::Observe);
+        let (mut licensed, _, _) = open(Scope::TestDesktop, Access::Control);
+        let read = || Request::Accessibility {
+            desktop_session_id: "desktop".into(),
+        };
+        let invoke = || Request::Invoke {
+            desktop_session_id: "desktop".into(),
+            snapshot_id: "made-up".into(),
+            element_id: "made-up".into(),
+            observe_after: false,
+        };
+        assert!(matches!(
+            observer.execute(read(), &cancelled),
+            Reply::Accessibility { .. }
+        ));
+        let denied = completed(observer.execute(invoke(), &cancelled));
+        assert_eq!(denied.delivery, Delivery::NotSent);
+        assert_eq!(denied.error.unwrap().code, ErrorCode::PermissionDenied);
+        assert!(calls.borrow().accessibility_invocations.is_empty());
+        assert!(matches!(
+            licensed.execute_with_protocol_version(
+                read(),
+                &cancelled,
+                ACCESSIBILITY_PROTOCOL_VERSION
+            ),
+            Reply::Accessibility { .. }
+        ));
+        assert!(
+            matches!(licensed.execute_with_protocol_version(invoke(), &cancelled, ACCESSIBILITY_PROTOCOL_VERSION), Reply::Error { error } if error.code == ErrorCode::CapabilityUnavailable)
+        );
+    }
+
+    #[test]
+    fn accessibility_elements_require_the_current_unexpired_snapshot_and_dispatch_once() {
+        let cancelled = AtomicBool::new(false);
+        let (mut desktop, calls, _) = open(Scope::TestDesktop, Access::Control);
+        let read = |desktop: &mut DesktopSession| {
+            let Reply::AccessibilityInteractive {
+                snapshot_id,
+                invokable,
+                ..
+            } = desktop.execute(
+                Request::Accessibility {
+                    desktop_session_id: "desktop".into(),
+                },
+                &cancelled,
+            )
+            else {
+                panic!("expected an interactive snapshot");
+            };
+            let [element] = invokable.as_slice() else {
+                panic!("expected only the valid and unique node index");
+            };
+            assert_eq!(element.node_index, 0);
+            Request::Invoke {
+                desktop_session_id: "desktop".into(),
+                snapshot_id,
+                element_id: element.element_id.clone(),
+                observe_after: true,
+            }
+        };
+        let assert_stale = |desktop: &mut DesktopSession, request| {
+            let result = completed(desktop.execute(request, &cancelled));
+            assert_eq!(result.delivery, Delivery::NotSent);
+            assert_eq!(result.error.unwrap().code, ErrorCode::SnapshotStale);
+        };
+
+        let replaced = read(&mut desktop);
+        let expired = read(&mut desktop);
+        assert_stale(&mut desktop, replaced);
+        desktop.accessibility_snapshot.as_mut().unwrap().observed_at =
+            Instant::now() - ACCESSIBILITY_SNAPSHOT_LIFETIME;
+        assert_stale(&mut desktop, expired);
+
+        let other_target = read(&mut desktop);
+        let Reply::Session {
+            frame: Some(frame), ..
+        } = desktop.execute(
+            Request::Select {
+                desktop_session_id: "desktop".into(),
+                target_id: "window".into(),
+            },
+            &cancelled,
+        )
+        else {
+            panic!("expected selected window frame");
+        };
+        assert_stale(&mut desktop, other_target);
+
+        let before_click = read(&mut desktop);
+        let click_result =
+            completed(desktop.execute(act(&frame, vec![click(5, 5)], true), &cancelled));
+        assert_eq!(click_result.delivery, Delivery::Sent);
+        assert_stale(&mut desktop, before_click);
+
+        let current = read(&mut desktop);
+        let result = completed(desktop.execute(current.clone(), &cancelled));
+        assert_eq!(result.completed_actions, 1);
+        assert_eq!(result.delivery, Delivery::Sent);
+        assert_eq!(result.observation, Observation::Fresh);
+        assert_stale(&mut desktop, current);
+        assert_eq!(
+            calls.borrow().accessibility_invocations,
+            [("window".into(), 0)]
+        );
     }
 
     fn act(frame: &Frame, actions: Vec<Action>, observe_after: bool) -> Request {

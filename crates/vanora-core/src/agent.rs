@@ -2254,11 +2254,11 @@ async fn run_prompt_inner(
                         },
                     };
                     match call.input["action"].as_str() {
-                        Some("open" | "close" | "select") => {
+                        Some("open" | "close" | "select" | "act" | "invoke") => {
                             desktop_frame = None;
                             desktop_accessibility = None;
                         }
-                        Some("act" | "accessibility") => desktop_accessibility = None,
+                        Some("accessibility") => desktop_accessibility = None,
                         _ => {}
                     }
                     let (details, observation, is_error) = crate::computer_use::split_reply(reply)?;

@@ -17,7 +17,7 @@ use anyhow::Result;
 pub use helper::run_helper;
 use image::RgbaImage;
 pub use session::{BackendInputFailure, DesktopSession};
-use vanora_protocol::computer_use::{AccessibilityTree, ErrorCode, Failure};
+use vanora_protocol::computer_use::{AccessibilityTree, Delivery, ErrorCode, Failure};
 pub use vanora_protocol::computer_use::{
     Button, Capabilities, Modifier, Point, Target, TargetKind,
 };
@@ -35,6 +35,12 @@ pub struct Geometry {
 pub struct Capture {
     pub image: RgbaImage,
     pub geometry: Geometry,
+}
+
+/// A scoped tree and the indices of nodes the backend can invoke.
+pub struct AccessibilitySnapshot {
+    pub tree: AccessibilityTree,
+    pub invokable_nodes: Vec<usize>,
 }
 
 pub enum Input {
@@ -96,6 +102,39 @@ pub trait Backend {
             "This desktop backend does not provide accessibility observations.",
         ))
     }
+
+    /// Read the tree and retain the native identities of any invokable nodes.
+    fn accessibility_snapshot(
+        &mut self,
+        target: &Target,
+        cancelled: &AtomicBool,
+    ) -> Result<AccessibilitySnapshot, Failure> {
+        self.accessibility(target, cancelled)
+            .map(|tree| AccessibilitySnapshot {
+                tree,
+                invokable_nodes: Vec::new(),
+            })
+    }
+
+    /// Recheck the native identity and current input scope of the node before invoking it.
+    /// The index refers only to the backend's latest interactive snapshot.
+    fn invoke_accessibility(
+        &mut self,
+        _target: &Target,
+        _node_index: usize,
+        _cancelled: &AtomicBool,
+    ) -> Result<(), BackendInputFailure> {
+        Err(BackendInputFailure {
+            error: Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "This desktop backend cannot invoke accessibility elements.",
+            ),
+            delivery: Delivery::NotSent,
+        })
+    }
+
+    /// Release any native element identities retained for the latest interactive snapshot.
+    fn discard_accessibility_snapshot(&mut self) {}
 
     fn perform(
         &mut self,

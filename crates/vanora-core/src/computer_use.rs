@@ -19,8 +19,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora_protocol::computer_use::{
-    Access, ErrorCode, Failure, Grant, HelperCommand, HelperReply, Reply, Request, Scope,
-    SessionState, Source, TargetKind,
+    Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
+    InvokableElement, Reply, Request, Scope, SessionState, Source, TargetKind,
 };
 
 use crate::{
@@ -310,7 +310,7 @@ impl DesktopTool {
             }
             return failure(ErrorCode::SessionClosed, "The desktop session is closed.");
         };
-        let input_command = matches!(&request, Request::Act { .. });
+        let input_command = request.sends_input();
         let result = active.request(request, cancellation).await;
         let reply = match result {
             Ok(HelperReply::Result { result }) => result,
@@ -669,19 +669,20 @@ fn failure(code: ErrorCode, message: impl Into<String>) -> Reply {
 
 /// Tool history contains only response metadata. Desktop observations travel
 /// separately to the active model request.
-pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiInputContent>, bool)> {
-    if let Reply::Accessibility { snapshot_id, tree } = reply {
-        let summary = json!({
-            "type": "accessibility",
-            "nodeCount": tree.nodes.len(),
-            "truncated": tree.truncated,
-        });
-        let block = PiInputContent::Text(PiTextContent {
-            text: serde_json::to_string(&json!({"snapshotId": snapshot_id, "tree": tree}))?,
-            text_signature: None,
-        });
-        return Ok((summary, Some(block), false));
-    }
+pub(crate) fn split_reply(reply: Reply) -> Result<(Value, Option<PiInputContent>, bool)> {
+    let mut reply = match reply {
+        Reply::Accessibility { snapshot_id, tree } => {
+            return split_accessibility(snapshot_id, tree, &[]);
+        }
+        Reply::AccessibilityInteractive {
+            snapshot_id,
+            tree,
+            invokable,
+        } => {
+            return split_accessibility(snapshot_id, tree, &invokable);
+        }
+        reply => reply,
+    };
     let is_error = matches!(&reply, Reply::Error { .. })
         || matches!(&reply, Reply::Act { result } if result.error.is_some());
     let frame = match &mut reply {
@@ -705,6 +706,27 @@ pub(crate) fn split_reply(mut reply: Reply) -> Result<(Value, Option<PiInputCont
     Ok((metadata, frame, is_error))
 }
 
+fn split_accessibility(
+    snapshot_id: String,
+    tree: AccessibilityTree,
+    invokable: &[InvokableElement],
+) -> Result<(Value, Option<PiInputContent>, bool)> {
+    let summary = json!({
+        "type": "accessibility",
+        "nodeCount": tree.nodes.len(),
+        "truncated": tree.truncated,
+    });
+    let mut observation = json!({"snapshotId": snapshot_id, "tree": tree});
+    if !invokable.is_empty() {
+        observation["invokable"] = json!(invokable);
+    }
+    let block = PiInputContent::Text(PiTextContent {
+        text: serde_json::to_string(&observation)?,
+        text_signature: None,
+    });
+    Ok((summary, Some(block), false))
+}
+
 pub(crate) fn redact_input(input: &Value) -> Value {
     let action = input["action"].as_str().filter(|action| {
         [
@@ -715,6 +737,7 @@ pub(crate) fn redact_input(input: &Value) -> Value {
             "observe",
             "accessibility",
             "act",
+            "invoke",
             "close",
         ]
         .contains(action)
@@ -794,7 +817,7 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
     ]}});
     ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text on backends that support it. Actions run in order and return an updated screenshot by default. Close the desktop when finished.".to_owned(),
+        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
             action("open",json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}}),&["source","access","purpose"]),
             action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
@@ -803,6 +826,7 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
             action("observe",json!({"desktopSessionId":session,"crop":{"type":"object","properties":{"frameId":frame,"x":pixel,"y":pixel,"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}},"required":["frameId","x","y","width","height"],"additionalProperties":false}}),&["desktopSessionId"]),
             action("accessibility",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("act",json!({"desktopSessionId":session,"frameId":frame,"actions":inputs,"observeAfter":{"type":"boolean"}}),&["desktopSessionId","frameId","actions"]),
+            action("invoke",json!({"desktopSessionId":session,"snapshotId":{"type":"string"},"elementId":{"type":"string"},"observeAfter":{"type":"boolean"}}),&["desktopSessionId","snapshotId","elementId"]),
             action("close",json!({"desktopSessionId":session}),&["desktopSessionId"])
         ]}),
         constrained_sampling: None,
@@ -973,28 +997,62 @@ while IFS= read -r ignored; do :; done
 
     #[test]
     fn accessibility_labels_are_sent_only_as_a_live_observation() -> Result<()> {
-        use vanora_protocol::computer_use::{AccessibilityNode, AccessibilityTree};
+        use vanora_protocol::computer_use::AccessibilityNode;
 
-        let reply = Reply::Accessibility {
-            snapshot_id: "private-snapshot".into(),
-            tree: AccessibilityTree {
-                nodes: vec![AccessibilityNode {
-                    depth: 0,
-                    role: "AXStaticText".into(),
-                    label: Some("private-window-label".into()),
-                    text: Some("private-ui-text".into()),
-                }],
-                truncated: false,
-            },
+        let tree = AccessibilityTree {
+            nodes: vec![AccessibilityNode {
+                depth: 0,
+                role: "AXStaticText".into(),
+                label: Some("private-window-label".into()),
+                text: Some("private-ui-text".into()),
+            }],
+            truncated: false,
         };
-        let (metadata, observation, is_error) = split_reply(reply)?;
-        assert!(!is_error);
-        assert_eq!(
-            metadata,
-            json!({"type":"accessibility","nodeCount":1,"truncated":false})
-        );
-        assert!(matches!(observation, Some(PiInputContent::Text(text)) if
-            text.text.contains("private-window-label") && text.text.contains("private-ui-text") && text.text.contains("private-snapshot")));
+        for (reply, interactive) in [
+            (
+                Reply::Accessibility {
+                    snapshot_id: "private-snapshot".into(),
+                    tree: tree.clone(),
+                },
+                false,
+            ),
+            (
+                Reply::AccessibilityInteractive {
+                    snapshot_id: "private-snapshot".into(),
+                    tree,
+                    invokable: vec![InvokableElement {
+                        node_index: 0,
+                        element_id: "private-element".into(),
+                    }],
+                },
+                true,
+            ),
+        ] {
+            let (metadata, observation, is_error) = split_reply(reply)?;
+            assert!(!is_error);
+            assert_eq!(
+                metadata,
+                json!({"type":"accessibility","nodeCount":1,"truncated":false})
+            );
+            let Some(PiInputContent::Text(text)) = observation else {
+                bail!("expected live accessibility observation");
+            };
+            let observation: Value = serde_json::from_str(&text.text)?;
+            assert_eq!(
+                observation["tree"]["nodes"][0]["label"],
+                "private-window-label"
+            );
+            assert_eq!(observation["tree"]["nodes"][0]["text"], "private-ui-text");
+            assert_eq!(observation["snapshotId"], "private-snapshot");
+            if interactive {
+                assert_eq!(
+                    observation["invokable"][0],
+                    json!({"nodeIndex":0,"elementId":"private-element"})
+                );
+            } else {
+                assert!(observation.get("invokable").is_none());
+            }
+        }
         Ok(())
     }
 
@@ -1007,6 +1065,13 @@ while IFS= read -r ignored; do :; done
             "actions": [{"type": "type", "text": "private text"}]
         });
         assert_eq!(redact_input(&input), json!({"action": "act"}));
+        assert_eq!(
+            redact_input(&json!({
+                "action": "invoke", "desktopSessionId": "private-session",
+                "snapshotId": "private-snapshot", "elementId": "private-element"
+            })),
+            json!({"action": "invoke"})
+        );
         assert_eq!(
             redact_input(&json!({"action": "arbitrary text"})),
             json!({})

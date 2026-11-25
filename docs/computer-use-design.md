@@ -54,12 +54,13 @@ flowchart LR
 | `select` | `desktopSessionId`、`targetId` | 切到当前授权范围内的目标，返回新帧。目标超出范围时需要走新的 `open`。 |
 | `observe` | `desktopSessionId`，可选 `crop` | 返回当前画面。`crop` 引用一张全图的 `frameId` 和其中的像素矩形，从同一源帧生成放大图。 |
 | `accessibility` | `desktopSessionId` | 从当前授权目标读取结构化界面快照。返回 `snapshotId`、按层级排列的控件角色、标签、可读静态文本和截断状态。后端缺少可访问性观察能力时返回 `capability_unavailable`。 |
+| `invoke` | `desktopSessionId`、`snapshotId`、`elementId`，可选 `observeAfter` | 执行快照中列出的控件默认操作。需要控制授权。默认在执行后返回新的截图。 |
 | `act` | `desktopSessionId`、`frameId`、`actions`，可选 `observeAfter` | 按序执行动作。默认回传操作后的最新可用帧。 |
 | `close` | `desktopSessionId` | 停止当前控制、释放资源。对已关闭的同一会话重复调用时返回关闭状态。 |
 
 `actions` 中的每个动作由 `type` 区分。点坐标使用图片左上角为原点，`x` 向右、`y` 向下。`crop` 的结构为 `{frameId, x, y, width, height}`。
 
-平台后端把各自的无障碍 API 结果转换为通用快照。快照内容只随活动桌面授权进入模型上下文，工具记录保留节点数和截断状态。后续加入元素操作时，调用需同时携带快照和元素引用，由后端核对元素仍属于同一个授权目标。对外 MCP 接入可复用这些授权和失效规则。 [DSH Computer Use 参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/computer-use.md)
+平台后端把各自的无障碍 API 结果转换为通用快照。支持元素操作的后端在控制授权下可以通过 `invokable` 列出节点索引与临时元素引用。引用绑定当前授权和目标，最长有效 60 秒。新快照、目标切换、输入操作或授权结束会使旧引用失效。助手在分派前消费快照，后端重新核对窗口、元素身份及可用操作。操作 ID 仍用于去重，交付未知时应先重新观察。快照内容和引用只随活动桌面授权进入模型上下文，工具记录保留节点数和截断状态。助手协议 v3 保留只读快照，v4 增加元素操作。可选的对外 MCP 接入沿用同一套授权、引用和失效规则。 [DSH Computer Use 参考](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/computer-use.md)
 
 | `type` | 字段及语义 |
 | --- | --- |
@@ -122,6 +123,7 @@ flowchart LR
 | `backend_unavailable`、`capability_unavailable` | 提示缺少的后端、OS 能力或权限。尝试选择具有相应能力的环境。 |
 | `permission_denied`、`desktop_busy` | 停止本次执行。已有会话释放桌面后，可发起新的授权请求。 |
 | `frame_stale`、`target_changed`、`target_unsafe` | 停止余下动作。在可用的授权范围内观察新画面。 |
+| `snapshot_stale` | 重新读取当前授权目标的无障碍快照。 |
 | `capture_unavailable` | 保留可确认的动作结果。提示用户恢复可见窗口或解除锁屏，再取帧。 |
 | `delivery_unknown`、`cancelled` | 检查已知成功前缀。输入状态不明时先观察。 |
 

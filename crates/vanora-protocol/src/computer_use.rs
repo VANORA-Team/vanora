@@ -7,8 +7,12 @@ use serde::{Deserialize, Serialize};
 pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
-/// Version negotiated on the desktop helper connection before any requests.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Latest version offered when negotiating a desktop helper connection.
+pub const PROTOCOL_VERSION: u32 = ACCESSIBILITY_ACTION_PROTOCOL_VERSION;
+/// This version allows input through an element from a live accessibility snapshot.
+pub const ACCESSIBILITY_ACTION_PROTOCOL_VERSION: u32 = 4;
+/// This version adds read-only accessibility observations.
+pub const ACCESSIBILITY_PROTOCOL_VERSION: u32 = 3;
 /// This version adds independent input operation IDs.
 pub const OPERATION_ID_PROTOCOL_VERSION: u32 = 2;
 /// The initial version uses frame invalidation alone to prevent repeat input.
@@ -39,7 +43,7 @@ pub enum Source {
 }
 
 /// Tool calls received from the model. Authorization is carried separately.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "action",
     rename_all = "snake_case",
@@ -76,6 +80,13 @@ pub enum Request {
         #[serde(default = "observe_after_default")]
         observe_after: bool,
     },
+    Invoke {
+        desktop_session_id: String,
+        snapshot_id: String,
+        element_id: String,
+        #[serde(default = "observe_after_default")]
+        observe_after: bool,
+    },
     Close {
         desktop_session_id: String,
     },
@@ -101,7 +112,94 @@ impl Request {
             | Self::Act {
                 desktop_session_id, ..
             }
+            | Self::Invoke {
+                desktop_session_id, ..
+            }
             | Self::Close { desktop_session_id } => Some(desktop_session_id),
+        }
+    }
+
+    /// Oldest helper protocol that can receive this request.
+    pub const fn minimum_protocol_version(&self) -> u32 {
+        match self {
+            Self::Accessibility { .. } => ACCESSIBILITY_PROTOCOL_VERSION,
+            Self::Invoke { .. } => ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
+            _ => LEGACY_PROTOCOL_VERSION,
+        }
+    }
+
+    /// Whether dispatching the request can deliver input to the desktop.
+    pub const fn sends_input(&self) -> bool {
+        matches!(self, Self::Act { .. } | Self::Invoke { .. })
+    }
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open {
+                source,
+                access,
+                purpose,
+            } => formatter
+                .debug_struct("Open")
+                .field("source", source)
+                .field("access", access)
+                .field("purpose", purpose)
+                .finish(),
+            Self::Status { desktop_session_id } => formatter
+                .debug_struct("Status")
+                .field("desktop_session_id", desktop_session_id)
+                .finish(),
+            Self::Targets { desktop_session_id } => formatter
+                .debug_struct("Targets")
+                .field("desktop_session_id", desktop_session_id)
+                .finish(),
+            Self::Select {
+                desktop_session_id,
+                target_id,
+            } => formatter
+                .debug_struct("Select")
+                .field("desktop_session_id", desktop_session_id)
+                .field("target_id", target_id)
+                .finish(),
+            Self::Observe {
+                desktop_session_id,
+                crop,
+            } => formatter
+                .debug_struct("Observe")
+                .field("desktop_session_id", desktop_session_id)
+                .field("crop", crop)
+                .finish(),
+            Self::Accessibility { desktop_session_id } => formatter
+                .debug_struct("Accessibility")
+                .field("desktop_session_id", desktop_session_id)
+                .finish(),
+            Self::Act {
+                desktop_session_id,
+                frame_id,
+                actions,
+                observe_after,
+            } => formatter
+                .debug_struct("Act")
+                .field("desktop_session_id", desktop_session_id)
+                .field("frame_id", frame_id)
+                .field("actions", actions)
+                .field("observe_after", observe_after)
+                .finish(),
+            Self::Invoke {
+                desktop_session_id,
+                observe_after,
+                ..
+            } => formatter
+                .debug_struct("Invoke")
+                .field("desktop_session_id", desktop_session_id)
+                .field("observe_after", observe_after)
+                .finish_non_exhaustive(),
+            Self::Close { desktop_session_id } => formatter
+                .debug_struct("Close")
+                .field("desktop_session_id", desktop_session_id)
+                .finish(),
         }
     }
 }
@@ -307,6 +405,24 @@ pub struct AccessibilityNode {
     pub text: Option<String>,
 }
 
+/// An opaque element reference that may be invoked with its current snapshot.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InvokableElement {
+    /// Zero-based index into the snapshot's nodes in traversal order.
+    pub node_index: usize,
+    pub element_id: String,
+}
+
+impl fmt::Debug for InvokableElement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvokableElement")
+            .field("node_index", &self.node_index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Live image delivered only to a frontend authorized to view this desktop.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -350,6 +466,7 @@ pub enum ErrorCode {
     DesktopBusy,
     SessionClosed,
     FrameStale,
+    SnapshotStale,
     TargetChanged,
     TargetUnsafe,
     CaptureUnavailable,
@@ -396,7 +513,7 @@ pub struct ActResult {
     pub error: Option<Failure>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Session {
@@ -415,12 +532,57 @@ pub enum Reply {
         snapshot_id: String,
         tree: AccessibilityTree,
     },
+    AccessibilityInteractive {
+        #[serde(rename = "snapshotId")]
+        snapshot_id: String,
+        tree: AccessibilityTree,
+        invokable: Vec<InvokableElement>,
+    },
     Act {
         result: ActResult,
     },
     Error {
         error: Failure,
     },
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session { session, frame } => formatter
+                .debug_struct("Session")
+                .field("session", session)
+                .field("frame", frame)
+                .finish(),
+            Self::Targets { targets } => formatter
+                .debug_struct("Targets")
+                .field("targets", targets)
+                .finish(),
+            Self::Observation { frame } => formatter
+                .debug_struct("Observation")
+                .field("frame", frame)
+                .finish(),
+            Self::Accessibility { tree, .. } => formatter
+                .debug_struct("Accessibility")
+                .field("tree", tree)
+                .finish_non_exhaustive(),
+            Self::AccessibilityInteractive {
+                tree, invokable, ..
+            } => formatter
+                .debug_struct("AccessibilityInteractive")
+                .field("tree", tree)
+                .field("invokable_count", &invokable.len())
+                .finish_non_exhaustive(),
+            Self::Act { result } => formatter
+                .debug_struct("Act")
+                .field("result", result)
+                .finish(),
+            Self::Error { error } => formatter
+                .debug_struct("Error")
+                .field("error", error)
+                .finish(),
+        }
+    }
 }
 
 /// A request ID belongs to one live helper connection.
@@ -485,6 +647,11 @@ mod tests {
         let request = json!({"action":"accessibility","desktopSessionId":"fixture"});
         let decoded: Request = from_value(request.clone()).unwrap();
         assert_eq!(decoded.desktop_session_id(), Some("fixture"));
+        assert_eq!(
+            decoded.minimum_protocol_version(),
+            ACCESSIBILITY_PROTOCOL_VERSION
+        );
+        assert!(!decoded.sends_input());
         assert_eq!(to_value(&decoded).unwrap(), request);
         assert!(
             from_value::<Request>(json!({
@@ -504,8 +671,74 @@ mod tests {
         let decoded: Reply = from_value(reply.clone()).unwrap();
         assert!(!format!("{decoded:?}").contains("private desktop text"));
         assert_eq!(to_value(decoded).unwrap(), reply);
-        let mut injected = reply;
+        let mut injected = reply.clone();
         injected["tree"]["nodes"][0]["action"] = json!("press");
+        assert!(from_value::<Reply>(injected).is_err());
+        let mut injected = reply;
+        injected["invokable"] = json!([]);
+        assert!(from_value::<Reply>(injected).is_err());
+    }
+
+    #[test]
+    fn invocation_requires_snapshot_and_element_references() {
+        let request = json!({
+            "action": "invoke",
+            "desktopSessionId": "fixture",
+            "snapshotId": "private-snapshot-token",
+            "elementId": "private-element-token"
+        });
+        let decoded: Request = from_value(request.clone()).unwrap();
+        assert_eq!(decoded.desktop_session_id(), Some("fixture"));
+        assert_eq!(
+            decoded.minimum_protocol_version(),
+            ACCESSIBILITY_ACTION_PROTOCOL_VERSION
+        );
+        assert!(decoded.sends_input());
+        assert_eq!(to_value(&decoded).unwrap()["observeAfter"], true);
+        let debug = format!("{decoded:?}");
+        assert!(!debug.contains("private-snapshot-token"));
+        assert!(!debug.contains("private-element-token"));
+
+        for field in ["snapshotId", "elementId"] {
+            let mut malformed = request.clone();
+            malformed.as_object_mut().unwrap().remove(field);
+            assert!(from_value::<Request>(malformed).is_err());
+        }
+        for field in ["nodeIndex", "targetId", "nativeId", "operationId"] {
+            let mut malformed = request.clone();
+            malformed[field] = json!("host-owned");
+            assert!(from_value::<Request>(malformed).is_err());
+        }
+        assert_eq!(
+            to_value(ErrorCode::SnapshotStale).unwrap(),
+            "snapshot_stale"
+        );
+    }
+
+    #[test]
+    fn interactive_snapshot_has_strict_fields_and_redacts_live_data_in_debug() {
+        let reply = json!({
+            "type": "accessibility_interactive",
+            "snapshotId": "private-snapshot-token",
+            "tree": {
+                "nodes": [{"depth": 0, "role": "AXButton", "label": "private fixture label"}],
+                "truncated": false
+            },
+            "invokable": [{"nodeIndex": 0, "elementId": "private-element-token"}]
+        });
+        let decoded: Reply = from_value(reply.clone()).unwrap();
+        assert_eq!(to_value(&decoded).unwrap(), reply);
+        let debug = format!("{decoded:?}");
+        assert!(!debug.contains("private-snapshot-token"));
+        assert!(!debug.contains("private-element-token"));
+        assert!(!debug.contains("private fixture label"));
+
+        let Reply::AccessibilityInteractive { invokable, .. } = decoded else {
+            panic!("expected a v4 interactive accessibility snapshot");
+        };
+        assert!(!format!("{invokable:?}").contains("private-element-token"));
+        let mut injected = reply;
+        injected["invokable"][0]["nativeId"] = json!("native handle");
         assert!(from_value::<Reply>(injected).is_err());
     }
 
@@ -523,6 +756,8 @@ mod tests {
         });
         let request: Request = from_value(value).unwrap();
         assert_eq!(request.desktop_session_id(), Some("desktop"));
+        assert_eq!(request.minimum_protocol_version(), LEGACY_PROTOCOL_VERSION);
+        assert!(request.sends_input());
         assert_eq!(
             to_value(&request).unwrap(),
             json!({
