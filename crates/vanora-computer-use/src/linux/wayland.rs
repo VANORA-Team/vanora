@@ -20,7 +20,7 @@ use tokio::runtime::{Builder, Runtime};
 use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant, Scope};
 use zbus::Connection;
 
-use self::portal::{Notification, Session};
+use self::portal::{Notification, Session, Source};
 use super::x11::keyboard::{char_keysym, keysym};
 use crate::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Modifier, Point,
@@ -78,7 +78,7 @@ impl WaylandBackend {
     fn session(&self, target: &Target) -> Result<&Session> {
         self.session
             .as_ref()
-            .filter(|session| target == &candidate(session.kind))
+            .filter(|session| target == &candidate(session.source.kind))
             .context("Wayland target is outside the current portal session")
     }
 
@@ -97,6 +97,7 @@ impl WaylandBackend {
             .as_ref()
             .context("Wayland portal session is closed")?;
         let size = session
+            .source
             .logical_size
             .context("Wayland portal did not report input coordinates")?;
         let (x, y) = portal_coordinates(geometry, size, point)?;
@@ -260,7 +261,7 @@ impl WaylandBackend {
 impl Backend for WaylandBackend {
     fn targets(&mut self) -> Result<Vec<Target>> {
         if let Some(session) = &self.session {
-            return Ok(vec![candidate(session.kind)]);
+            return Ok(vec![candidate(session.source.kind)]);
         }
         let sources = self
             .runtime
@@ -284,10 +285,18 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
+    fn validate_grant(&mut self, _: &Grant) -> Result<()> {
+        let session = self
+            .session
+            .as_mut()
+            .context("Wayland portal session is closed")?;
+        self.runtime.block_on(session.validate(&self.connection))
+    }
+
     fn capture(&mut self, target: &Target) -> Result<Capture> {
         let session = self.session(target)?;
         let fd = self.runtime.block_on(session.stream_fd(&self.connection))?;
-        let image = pipewire_frame(fd, session)?;
+        let image = pipewire_frame(fd, &session.source)?;
         let (width, height) = image.dimensions();
         if self
             .frame
@@ -360,7 +369,9 @@ impl Backend for WaylandBackend {
     fn capabilities(&self) -> Capabilities {
         self.session
             .as_ref()
-            .map_or_else(Capabilities::default, Session::capabilities)
+            .map_or_else(Capabilities::default, |session| {
+                session.source.capabilities()
+            })
     }
 
     fn release(&mut self) -> Result<()> {
@@ -410,12 +421,12 @@ fn portal_coordinates(geometry: Geometry, logical: (u32, u32), point: Point) -> 
     ))
 }
 
-fn pipewire_frame(fd: OwnedFd, session: &Session) -> Result<RgbaImage> {
+fn pipewire_frame(fd: OwnedFd, source: &Source) -> Result<RgbaImage> {
     // Passing the authorized PipeWire socket as stdin keeps all other PipeWire
     // nodes outside the scope of the GStreamer process.
-    let node = match session.serial {
+    let node = match source.serial {
         Some(serial) => format!("target-object={serial}"),
-        None => format!("path={}", session.node),
+        None => format!("path={}", source.node),
     };
     let mut child = Command::new("gst-launch-1.0")
         .args([

@@ -8,12 +8,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zbus::{
     Connection, Proxy,
     export::serde::Serialize,
+    fdo::DBusProxy,
+    names::{BusName, OwnedUniqueName},
+    proxy::SignalStream,
     zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Str},
 };
 
@@ -36,6 +39,12 @@ type Properties = HashMap<String, OwnedValue>;
 
 pub(super) struct Session {
     path: OwnedObjectPath,
+    pub source: Source,
+    owner: OwnedUniqueName,
+    closed: SignalStream<'static>,
+}
+
+pub(super) struct Source {
     pub kind: TargetKind,
     pub node: u32,
     pub serial: Option<u64>,
@@ -91,6 +100,10 @@ impl Session {
                     .remove("session_handle")
                     .context("portal returned no desktop session handle")?,
             )?;
+            let owner = portal_owner(connection).await?;
+            let proxy_session = Proxy::new(connection, owner.as_ref(), &*path, SESSION).await?;
+            // A compositor can revoke the grant as soon as the chooser completes.
+            let closed = timeout(CALL_TIMEOUT, proxy_session.receive_signal("Closed")).await??;
 
             if control {
                 request(
@@ -124,7 +137,13 @@ impl Session {
                 (&path, "", options)
             })
             .await?;
-            Self::from_start(path.clone(), kind, control, started)
+            let source = Source::from_start(kind, control, started)?;
+            Ok(Self {
+                path: path.clone(),
+                source,
+                owner,
+                closed,
+            })
         }
         .await;
 
@@ -134,12 +153,72 @@ impl Session {
         result
     }
 
-    fn from_start(
-        path: OwnedObjectPath,
-        kind: TargetKind,
-        control: bool,
-        mut started: Properties,
-    ) -> Result<Self> {
+    pub(super) async fn validate(&mut self, connection: &Connection) -> Result<()> {
+        ensure!(
+            portal_owner(connection).await? == self.owner,
+            "Wayland portal restarted"
+        );
+        // The bus round trip above lets zbus receive earlier closure messages.
+        ensure!(
+            self.closed.next().now_or_never().is_none(),
+            "Wayland portal closed the session"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn stream_fd(&self, connection: &Connection) -> Result<OwnedFd> {
+        let proxy = desktop(connection, SCREENCAST).await?;
+        let fd: zbus::zvariant::OwnedFd =
+            call(&proxy, "OpenPipeWireRemote", &(&self.path, Options::new())).await?;
+        Ok(fd.into())
+    }
+
+    pub(super) async fn notify(&self, connection: &Connection, event: Notification) -> Result<()> {
+        let proxy = desktop(connection, REMOTE_DESKTOP).await?;
+        let options = Options::new();
+        match event {
+            Notification::Motion { x, y } => {
+                call(
+                    &proxy,
+                    "NotifyPointerMotionAbsolute",
+                    &(&self.path, options, self.source.node, x, y),
+                )
+                .await
+            }
+            Notification::Button { code, pressed } => {
+                call(
+                    &proxy,
+                    "NotifyPointerButton",
+                    &(&self.path, options, code, u32::from(pressed)),
+                )
+                .await
+            }
+            Notification::Scroll { axis, steps } => {
+                call(
+                    &proxy,
+                    "NotifyPointerAxisDiscrete",
+                    &(&self.path, options, axis, steps),
+                )
+                .await
+            }
+            Notification::Key { symbol, pressed } => {
+                call(
+                    &proxy,
+                    "NotifyKeyboardKeysym",
+                    &(&self.path, options, symbol, u32::from(pressed)),
+                )
+                .await
+            }
+        }
+    }
+
+    pub(super) async fn close(&self, connection: &Connection) -> Result<()> {
+        close(connection, SESSION, &self.path).await
+    }
+}
+
+impl Source {
+    fn from_start(kind: TargetKind, control: bool, mut started: Properties) -> Result<Self> {
         let devices = if control {
             started
                 .get("devices")
@@ -177,7 +256,6 @@ impl Session {
             })
             .filter(|(width, height)| *width != 0 && *height != 0);
         Ok(Self {
-            path,
             kind,
             node,
             serial,
@@ -195,56 +273,15 @@ impl Session {
             window_control: false,
         }
     }
+}
 
-    pub(super) async fn stream_fd(&self, connection: &Connection) -> Result<OwnedFd> {
-        let proxy = desktop(connection, SCREENCAST).await?;
-        let fd: zbus::zvariant::OwnedFd =
-            call(&proxy, "OpenPipeWireRemote", &(&self.path, Options::new())).await?;
-        Ok(fd.into())
-    }
-
-    pub(super) async fn notify(&self, connection: &Connection, event: Notification) -> Result<()> {
-        let proxy = desktop(connection, REMOTE_DESKTOP).await?;
-        let options = Options::new();
-        match event {
-            Notification::Motion { x, y } => {
-                call(
-                    &proxy,
-                    "NotifyPointerMotionAbsolute",
-                    &(&self.path, options, self.node, x, y),
-                )
-                .await
-            }
-            Notification::Button { code, pressed } => {
-                call(
-                    &proxy,
-                    "NotifyPointerButton",
-                    &(&self.path, options, code, u32::from(pressed)),
-                )
-                .await
-            }
-            Notification::Scroll { axis, steps } => {
-                call(
-                    &proxy,
-                    "NotifyPointerAxisDiscrete",
-                    &(&self.path, options, axis, steps),
-                )
-                .await
-            }
-            Notification::Key { symbol, pressed } => {
-                call(
-                    &proxy,
-                    "NotifyKeyboardKeysym",
-                    &(&self.path, options, symbol, u32::from(pressed)),
-                )
-                .await
-            }
-        }
-    }
-
-    pub(super) async fn close(&self, connection: &Connection) -> Result<()> {
-        close(connection, SESSION, &self.path).await
-    }
+async fn portal_owner(connection: &Connection) -> Result<OwnedUniqueName> {
+    let bus = DBusProxy::new(connection).await?;
+    Ok(timeout(
+        CALL_TIMEOUT,
+        bus.get_name_owner(BusName::try_from(DESTINATION)?),
+    )
+    .await??)
 }
 
 pub(super) fn source_bit(kind: TargetKind) -> u32 {
@@ -411,32 +448,27 @@ mod tests {
 
     #[test]
     fn only_the_single_approved_portal_source_is_usable() {
-        let path =
-            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/a").unwrap();
         let monitor = portal_response(vec![(7, properties(TargetKind::Display))]);
-        let session =
-            Session::from_start(path.clone(), TargetKind::Display, true, monitor).unwrap();
-        assert_eq!(session.node, 7);
-        assert_eq!(session.serial, Some(42));
-        assert_eq!(session.logical_size, Some((1280, 800)));
-        assert!(session.capabilities().pointer);
+        let source = Source::from_start(TargetKind::Display, true, monitor).unwrap();
+        assert_eq!(source.node, 7);
+        assert_eq!(source.serial, Some(42));
+        assert_eq!(source.logical_size, Some((1280, 800)));
+        assert!(source.capabilities().pointer);
 
         let windows = portal_response(vec![(7, properties(TargetKind::Window))]);
-        assert!(Session::from_start(path.clone(), TargetKind::Display, true, windows).is_err());
+        assert!(Source::from_start(TargetKind::Display, true, windows).is_err());
 
         let multiple = portal_response(vec![
             (7, properties(TargetKind::Display)),
             (8, properties(TargetKind::Display)),
         ]);
-        assert!(Session::from_start(path, TargetKind::Display, true, multiple).is_err());
+        assert!(Source::from_start(TargetKind::Display, true, multiple).is_err());
     }
 
     #[test]
     fn observe_mode_never_uses_device_bits_in_the_response() {
-        let path =
-            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/o").unwrap();
         let response = portal_response(vec![(7, properties(TargetKind::Window))]);
-        let session = Session::from_start(path, TargetKind::Window, false, response).unwrap();
-        assert_eq!(session.capabilities(), Capabilities::default());
+        let source = Source::from_start(TargetKind::Window, false, response).unwrap();
+        assert_eq!(source.capabilities(), Capabilities::default());
     }
 }
