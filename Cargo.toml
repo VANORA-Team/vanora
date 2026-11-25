@@ -53,6 +53,8 @@ globset = "=0.4.20"
 ignore = "=0.4.33"
 regex = "=1.13.1"
 rustix = { version = "=1.1.6", features = ["process"] }
+wayland-client = "=0.31.15"
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
 portable-pty = "=0.9.0"
 zstd = { version = "=0.13.3", default-features = false }
 fs2 = "=0.4.3"

@@ -19,6 +19,8 @@ serde_json.workspace = true
 x11rb = { version = "=0.13.2", features = ["composite", "res", "xtest"] }
 futures-util.workspace = true
 tokio.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]

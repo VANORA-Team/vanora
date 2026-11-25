@@ -57,6 +57,8 @@ Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to i
 
 On Wayland, Vanora applies PipeWire stream orientation metadata before displaying the frame and mapping pointer coordinates. Some KWin virtual outputs return upside-down images without reporting a transform. For a capture you have confirmed is affected, launch Vanora on the desktop host with `VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION=vert` to flip the frames vertically. The default `auto` uses the stream metadata.
 
+Wayland control also requires access to the compositor's public output metadata from the helper's graphical session. When an output is rotated, scaled, moved, added, or removed, Vanora ends the control grant. Open a new grant to obtain current pointer coordinates from the portal.
+
 KDE's RemoteDesktop portal can deliver wheel steps as smooth pointer-axis movement. A small scroll may produce no visible change in a control that waits for a whole wheel step. [KDE portal implementation](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.7.5/src/waylandintegration.cpp#L281-L292)
 
 On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions. With the bundled helper, `computer-use status` distinguishes an unavailable login session from missing Screen Recording access. Vanora checks idle helpers for revocation so the preview and any desktop-bound process sessions are cleared even while the model is waiting.

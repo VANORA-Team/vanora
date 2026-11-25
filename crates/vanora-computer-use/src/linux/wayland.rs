@@ -1,5 +1,6 @@
 //! Wayland capture and input through user-approved XDG Desktop Portal sessions.
 
+mod output;
 mod portal;
 
 use std::{
@@ -22,7 +23,10 @@ use tokio::runtime::{Builder, Runtime};
 use vanora_protocol::computer_use::{Access, Delivery, ErrorCode, Failure, Grant, Scope};
 use zbus::Connection;
 
-use self::portal::{Notification, Session, Source};
+use self::{
+    output::OutputGuard,
+    portal::{Notification, Session, Source},
+};
 use super::x11::keyboard::{char_keysym, keysym};
 use crate::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Modifier, Point,
@@ -39,6 +43,7 @@ pub(super) struct WaylandBackend {
     runtime: Runtime,
     connection: Connection,
     session: Option<Session>,
+    output_guard: Option<OutputGuard>,
     frame: Option<Geometry>,
     revision: u64,
     video_direction: &'static str,
@@ -60,6 +65,7 @@ impl WaylandBackend {
             runtime,
             connection,
             session: None,
+            output_guard: None,
             frame: None,
             revision: 0,
             video_direction,
@@ -95,6 +101,18 @@ impl WaylandBackend {
             .context("Wayland portal session is closed")?;
         self.runtime
             .block_on(session.notify(&self.connection, event))
+    }
+
+    fn verify_output(&mut self) -> Result<()> {
+        if let Some(guard) = &mut self.output_guard {
+            guard.verify(&self.runtime)?;
+        }
+        Ok(())
+    }
+
+    fn check_output_before_input(&mut self, delivery: Delivery) -> Result<()> {
+        self.verify_output()
+            .map_err(|error| input_error(ErrorCode::TargetChanged, delivery, &error.to_string()))
     }
 
     fn motion(&self, geometry: Geometry, point: Point) -> Result<()> {
@@ -167,6 +185,7 @@ impl WaylandBackend {
                 };
                 for _ in 0..*count {
                     check_cancelled(cancelled)?;
+                    self.check_output_before_input(Delivery::Unknown)?;
                     self.button(button, true)?;
                     self.button(button, false)?;
                 }
@@ -175,9 +194,11 @@ impl WaylandBackend {
             Input::Drag { path } => {
                 let (first, rest) = path.split_first().context("Wayland drag path is empty")?;
                 self.motion(geometry, *first)?;
+                self.check_output_before_input(Delivery::Unknown)?;
                 self.button(0x110, true)?;
                 for point in rest {
                     wait(Duration::from_millis(8), cancelled)?;
+                    self.check_output_before_input(Delivery::Unknown)?;
                     self.motion(geometry, *point)?;
                 }
                 self.button(0x110, false)
@@ -191,6 +212,7 @@ impl WaylandBackend {
                 for (axis, steps) in [(0, *delta_y), (1, *delta_x)] {
                     if steps != 0 {
                         check_cancelled(cancelled)?;
+                        self.check_output_before_input(Delivery::Unknown)?;
                         self.notify(Notification::Scroll { axis, steps })?;
                     }
                 }
@@ -281,12 +303,26 @@ impl Backend for WaylandBackend {
 
     fn authorize(&mut self, grant: &Grant, cancelled: &AtomicBool) -> Result<()> {
         let kind = Self::scope(grant)?;
-        let source = self.runtime.block_on(Session::start(
-            &self.connection,
-            kind,
-            grant.access == Access::Control,
-            cancelled,
-        ))?;
+        let control = grant.access == Access::Control;
+        let mut guard = if control {
+            Some(
+                OutputGuard::connect(&self.runtime)
+                    .context("track the Wayland output configuration for control")?,
+            )
+        } else {
+            None
+        };
+        let source =
+            self.runtime
+                .block_on(Session::start(&self.connection, kind, control, cancelled))?;
+        // The portal reports absolute input coordinates in the logical space at consent time.
+        if let Some(guard) = &mut guard
+            && let Err(error) = guard.verify(&self.runtime)
+        {
+            let _ = self.runtime.block_on(source.close(&self.connection));
+            return Err(error);
+        }
+        self.output_guard = guard;
         self.session = Some(source);
         Ok(())
     }
@@ -296,7 +332,8 @@ impl Backend for WaylandBackend {
             .session
             .as_mut()
             .context("Wayland portal session is closed")?;
-        self.runtime.block_on(session.validate(&self.connection))
+        self.runtime.block_on(session.validate(&self.connection))?;
+        self.verify_output()
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
@@ -358,6 +395,7 @@ impl Backend for WaylandBackend {
                 "Wayland input was cancelled",
             ));
         }
+        self.check_output_before_input(Delivery::NotSent)?;
         let result = self.send(geometry, input, cancelled);
         if result.is_err() {
             let _ = self.release_held();
@@ -401,6 +439,7 @@ impl Backend for WaylandBackend {
     fn close(&mut self) -> Result<()> {
         let released = self.release_held();
         self.frame = None;
+        self.output_guard = None;
         if let Some(session) = self.session.take() {
             let closed = self.runtime.block_on(session.close(&self.connection));
             self.held_buttons.clear();
