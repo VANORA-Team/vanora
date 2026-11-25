@@ -37,7 +37,8 @@ const DISPLAY: &str = "wayland-portal-display";
 const WINDOW: &str = "wayland-portal-window";
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
-const POINTER_SETTLE: Duration = Duration::from_millis(50);
+const INPUT_SETTLE: Duration = Duration::from_millis(50);
+const NO_KEYSYM: i32 = 0;
 const VIDEO_DIRECTION_ENV: &str = "VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION";
 
 pub(super) struct WaylandBackend {
@@ -49,6 +50,7 @@ pub(super) struct WaylandBackend {
     revision: u64,
     video_direction: &'static str,
     pointer_primed: bool,
+    keyboard_primed: bool,
     held_buttons: Vec<i32>,
     held_keys: Vec<i32>,
 }
@@ -72,6 +74,7 @@ impl WaylandBackend {
             revision: 0,
             video_direction,
             pointer_primed: false,
+            keyboard_primed: false,
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
         })
@@ -139,7 +142,7 @@ impl WaylandBackend {
     ) -> Result<()> {
         self.motion(geometry, point)?;
         // The portal replies before the compositor updates pointer focus for the moved position.
-        wait(POINTER_SETTLE, cancelled)?;
+        wait(INPUT_SETTLE, cancelled)?;
         if !self.pointer_primed {
             // On a seat without a mouse, the first motion can only establish a virtual pointer.
             self.check_output_before_input(Delivery::Unknown)?;
@@ -179,6 +182,18 @@ impl WaylandBackend {
         duration: Duration,
         cancelled: &AtomicBool,
     ) -> Result<()> {
+        if !self.keyboard_primed {
+            check_cancelled(cancelled)?;
+            // Some compositors create the virtual keyboard on the first press. XKB NoSymbol
+            // lets the seat announce that device before the first real keystroke.
+            self.notify(Notification::Key {
+                symbol: NO_KEYSYM,
+                pressed: true,
+            })?;
+            wait(INPUT_SETTLE, cancelled)?;
+            self.check_output_before_input(Delivery::NotSent)?;
+            self.keyboard_primed = true;
+        }
         let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
         for key in keys() {
             check_cancelled(cancelled)?;
@@ -465,6 +480,7 @@ impl Backend for WaylandBackend {
         self.frame = None;
         self.output_guard = None;
         self.pointer_primed = false;
+        self.keyboard_primed = false;
         if let Some(session) = self.session.take() {
             let closed = self.runtime.block_on(session.close(&self.connection));
             self.held_buttons.clear();
