@@ -1,5 +1,7 @@
 //! Foreground agent access to explicitly configured graphical test desktops.
 
+mod mcp;
+
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -38,6 +40,33 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const CONFIG_FILENAME: &str = "computer-use.json";
 const GRANT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const GRANT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Expose one configured test desktop to a local MCP client over private stdio.
+pub async fn serve_computer_use_mcp(
+    workspace: &Path,
+    environment: &str,
+    allow_control: bool,
+    input: impl tokio::io::AsyncBufRead + Unpin,
+    output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<()> {
+    let mut desktop = DesktopTool::for_workspace(workspace, ComputerUseControl::default())?
+        .context("No test desktop is configured for this workspace.")?;
+    let selected = desktop
+        .environments
+        .remove(environment)
+        .context("The requested test desktop is not configured for this workspace.")?;
+    ensure!(
+        !allow_control || selected.control,
+        "The selected test desktop only allows observation."
+    );
+    desktop.environments = BTreeMap::from([(environment.to_owned(), selected)]);
+    let maximum_access = if allow_control {
+        Access::Control
+    } else {
+        Access::Observe
+    };
+    mcp::run(desktop, maximum_access, input, output).await
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

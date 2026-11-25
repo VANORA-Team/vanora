@@ -4,8 +4,9 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +19,7 @@ use vanora_protocol::computer_use::{ErrorCode, Failure};
     about = "Inspect the desktop available to Vanora"
 )]
 struct Args {
+    /// X11 display for the status and helper commands.
     #[arg(long, global = true, value_name = "DISPLAY")]
     display: Option<String>,
     #[command(subcommand)]
@@ -31,17 +33,30 @@ enum DesktopCommand {
     /// Serve Vanora's desktop protocol on private inherited pipes.
     #[command(hide = true)]
     Helper,
+    /// Expose a configured test desktop to an MCP client on stdio.
+    Mcp {
+        /// Name of the configured test desktop.
+        #[arg(long)]
+        environment: String,
+        /// Workspace matched against the desktop configuration. Defaults to the current directory.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Allow the client to open a control grant for this test desktop.
+        #[arg(long)]
+        allow_control: bool,
+    },
 }
 
 pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let Args { display, command } = Args::parse_from(arguments);
-    let key = desktop_key(display.as_deref())?;
     match command {
         DesktopCommand::Status => {
+            desktop_key(display.as_deref())?;
             let backend = vanora_computer_use::connect(display.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&backend.capabilities())?);
         }
         DesktopCommand::Helper => {
+            let key = desktop_key(display.as_deref())?;
             let settings = vanora_core::user_settings_path()?;
             let config = settings
                 .parent()
@@ -53,6 +68,32 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
                 }
                 vanora_computer_use::connect(display.as_deref())
             })?;
+        }
+        DesktopCommand::Mcp {
+            environment,
+            workspace,
+            allow_control,
+        } => {
+            if display.is_some() {
+                bail!("The MCP desktop display comes from the test desktop configuration.");
+            }
+            let workspace = match workspace {
+                Some(workspace) => workspace,
+                None => env::current_dir().context("resolve the MCP workspace")?,
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let result = runtime.block_on(vanora_core::serve_computer_use_mcp(
+                &workspace,
+                &environment,
+                allow_control,
+                tokio::io::BufReader::new(tokio::io::stdin()),
+                tokio::io::stdout(),
+            ));
+            // A disconnected client can leave a blocking stdio worker behind.
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            result?;
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -129,6 +129,7 @@ pub use plan_quota::{
 };
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
+pub use computer_use::serve_computer_use_mcp;
 pub use computer_use_control::ComputerUseControl;
 pub use model::{ImageContent, RawImageContent};
 pub use model_catalog::{

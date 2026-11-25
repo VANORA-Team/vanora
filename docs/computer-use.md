@@ -30,6 +30,16 @@ If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBu
 
 A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
 
+## Expose a test desktop over MCP
+
+An MCP 2025-11-25 client can launch this command as a local stdio server.
+
+```sh
+vanora computer-use mcp --workspace /path/to/project --environment gui-tests
+```
+
+The command exposes the `computer_use` tool for that configured test desktop. The default grants observation. To allow input, start the server with `--allow-control` and enable `control` for the named environment. Use the same `open`, `select`, `observe`, and `accessibility` calls as in Vanora. The MCP response includes the image and any live accessibility data returned by the selected source. Closing the client connection ends the desktop grant. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+
 ## Share a local desktop source
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
