@@ -635,7 +635,8 @@ static NSDictionary *Handle(NSDictionary *request) {
     if ([op isEqualToString:@"probe"]) {
         BOOL screen = ScreenAuthorized();
         BOOL input = screen && InputAuthorized();
-        return Result(@{@"screen": @(screen), @"input": @(input)});
+        BOOL sessionActive = !desktopSessionEnded;
+        return Result(@{@"screen": @(screen), @"input": @(input), @"sessionActive": @(sessionActive)});
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);

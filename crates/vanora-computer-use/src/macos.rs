@@ -48,6 +48,10 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     let mut helper = Helper::spawn(&mut Command::new(path))?;
     let permissions: Permissions = helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
     ensure!(
+        permissions.session_active != Some(false),
+        "A logged-in, unlocked macOS desktop is required"
+    );
+    ensure!(
         permissions.screen,
         "Grant Screen Recording to the Vanora desktop helper and restart it"
     );
@@ -69,6 +73,8 @@ struct Permissions {
     screen: bool,
     #[serde(deserialize_with = "input_permission")]
     input: bool,
+    #[serde(rename = "sessionActive")]
+    session_active: Option<bool>,
 }
 
 fn input_permission<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
@@ -104,7 +110,9 @@ struct Screenshot {
 impl Backend for MacDesktop {
     fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
         let permissions: Permissions = self.helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
-        self.input_allowed = permissions.input;
+        let session_active = permissions.session_active != Some(false);
+        self.input_allowed = session_active && permissions.screen && permissions.input;
+        ensure!(session_active, "The macOS desktop session ended");
         ensure!(
             permissions.screen,
             "The macOS desktop session ended or Screen Recording access was revoked"
@@ -442,8 +450,9 @@ mod tests {
                 "-eu",
                 "-c",
                 r#"
-for response in '{"screen":true,"input":1}' '{"screen":true,"input":false}' \
-                '{"screen":true,"input":0}' '{"screen":false,"input":false}'; do
+for response in '{"screen":true,"input":1}' '{"screen":true,"input":false,"sessionActive":true}' \
+                '{"screen":true,"input":0}' '{"screen":false,"input":false,"sessionActive":true}' \
+                '{"screen":false,"input":false,"sessionActive":false}'; do
     IFS= read -r request
     test "$request" = '{"op":"probe"}'
     printf '{"result":%s}\n' "$response"
@@ -471,6 +480,8 @@ done
         desktop.validate_grant(&grant)?;
         let error = desktop.validate_grant(&grant).unwrap_err();
         assert!(error.to_string().contains("Screen Recording"));
+        let error = desktop.validate_grant(&grant).unwrap_err();
+        assert_eq!(error.to_string(), "The macOS desktop session ended");
         Ok(())
     }
 
