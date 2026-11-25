@@ -58,7 +58,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         &mut helper,
         &observe,
         &token,
-        "show the four preview colors",
+        "show the four preview colors with room to the right and below",
         |_, swatches| swatches.span,
     )
     .await?;
@@ -71,7 +71,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         &mut helper,
         &observe,
         &token,
-        "resize and redraw the preview",
+        "resize and redraw the full preview",
         |frame, swatches| {
             swatches.span.filter(|new_span| {
                 frame.width * 100 <= preview.width * 85
@@ -154,7 +154,9 @@ async fn wait_for_terminal<T>(
 }
 
 fn swatches(image: &RgbaImage) -> Swatches {
-    let mut totals = [[0_u64; 3]; 4];
+    let mut totals = [[0_u64; 4]; 4];
+    let right_edge = image.width() - image.width().div_ceil(100);
+    let bottom_edge = image.height() - image.height().div_ceil(100);
     for (x, y, pixel) in image.enumerate_pixels() {
         if pixel[3] >= 192
             && let Some(index) = COLORS.iter().position(|color| {
@@ -164,10 +166,11 @@ fn swatches(image: &RgbaImage) -> Swatches {
                     .all(|(expected, actual)| expected.abs_diff(actual) <= 24)
             })
         {
-            let [count, sum_x, sum_y] = &mut totals[index];
+            let [count, sum_x, sum_y, edge_count] = &mut totals[index];
             *count += 1;
             *sum_x += u64::from(x);
             *sum_y += u64::from(y);
+            *edge_count += u64::from(x >= right_edge || y >= bottom_edge);
         }
     }
     let minimum = (u64::from(image.width()) * u64::from(image.height()) / 500).max(64);
@@ -178,14 +181,45 @@ fn swatches(image: &RgbaImage) -> Swatches {
         };
     }
     let [top_left, top_right, bottom_left, bottom_right] =
-        totals.map(|[count, x, y]| (x as f64 / count as f64, y as f64 / count as f64));
+        totals.map(|[count, x, y, _]| (x as f64 / count as f64, y as f64 / count as f64));
     let span_x = (top_right.0 - top_left.0).min(bottom_right.0 - bottom_left.0);
     let span_y = (bottom_left.1 - top_left.1).min(bottom_right.1 - top_right.1);
+    // A resize can expose the previous raster clipped to the new window. The source has
+    // equally sized swatches and a margin, so wait for both the areas and the edges to fit.
+    let largest = totals
+        .into_iter()
+        .map(|[count, _, _, _]| count)
+        .max()
+        .unwrap_or(0);
+    let complete = totals
+        .into_iter()
+        .all(|[count, _, _, edge_count]| count * 100 >= largest * 85 && edge_count * 1000 <= count);
     Swatches {
         visible: true,
-        span: (span_x >= f64::from(image.width()) * 0.04
+        span: (complete
+            && span_x >= f64::from(image.width()) * 0.04
             && span_y >= f64::from(image.height()) * 0.04)
             .then_some((span_x, span_y)),
+    }
+}
+
+#[test]
+fn terminal_swatches_reject_a_clipped_raster() {
+    let full = RgbaImage::from_fn(160, 120, |x, y| {
+        let [r, g, b] = match (x, y) {
+            (20..=69, 15..=54) => COLORS[0],
+            (80..=129, 15..=54) => COLORS[1],
+            (20..=69, 65..=104) => COLORS[2],
+            (80..=129, 65..=104) => COLORS[3],
+            _ => [16, 24, 32],
+        };
+        image::Rgba([r, g, b, 255])
+    });
+    assert!(swatches(&full).span.is_some());
+    for (width, height) in [(129, 120), (160, 104), (129, 104)] {
+        let clipped = image::imageops::crop_imm(&full, 0, 0, width, height).to_image();
+        let swatches = swatches(&clipped);
+        assert!(swatches.visible && swatches.span.is_none());
     }
 }
 

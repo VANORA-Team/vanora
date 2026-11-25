@@ -139,4 +139,4 @@ Give the terminal window a unique title and close its preview before starting th
 cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture
 ```
 
-Follow the prompts in the test output. It checks that all four colors are rendered at their intended relative positions in the native terminal, that the preview redraws when the terminal shrinks, and that Escape dismisses the preview.
+Follow the prompts in the test output. It checks that all four colors appear at their intended relative positions, that the complete image remains visible after the terminal shrinks and redraws, and that Escape dismisses the preview.
