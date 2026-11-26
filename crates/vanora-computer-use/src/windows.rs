@@ -517,6 +517,29 @@ fn window_bounds(handle: HWND) -> Result<RECT> {
     Ok(bounds)
 }
 
+fn geometry_rect(geometry: Geometry) -> Option<RECT> {
+    Some(RECT {
+        left: geometry.x,
+        top: geometry.y,
+        right: geometry.x.checked_add(geometry.width.try_into().ok()?)?,
+        bottom: geometry.y.checked_add(geometry.height.try_into().ok()?)?,
+    })
+}
+
+fn intersection(first: RECT, second: RECT) -> Option<RECT> {
+    let result = RECT {
+        left: first.left.max(second.left),
+        top: first.top.max(second.top),
+        right: first.right.min(second.right),
+        bottom: first.bottom.min(second.bottom),
+    };
+    (result.left < result.right && result.top < result.bottom).then_some(result)
+}
+
+fn display_contains_window(display: Geometry, bounds: RECT) -> bool {
+    geometry_rect(display).and_then(|display| intersection(display, bounds)) == Some(bounds)
+}
+
 fn interactive_desktop() -> Result<()> {
     let station = unsafe { GetProcessWindowStation() }.context("read Windows window station")?;
     ensure!(

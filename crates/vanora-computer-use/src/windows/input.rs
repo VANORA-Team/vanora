@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use vanora_protocol::computer_use::{Delivery, ErrorCode};
 use windows::Win32::{
     Foundation::{HWND, POINT},
-    Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow},
+    Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
@@ -30,8 +30,8 @@ use windows::Win32::{
 };
 
 use super::{
-    Geometry, Input, Source, Target, clipboard, input_cancelled, input_failure,
-    picker::PickedCapture, session_watch, virtual_desktop,
+    Geometry, Input, Source, Target, clipboard, display_contains_window, input_cancelled,
+    input_failure, picker::PickedCapture, session_watch, virtual_desktop, window_bounds,
 };
 use crate::{Button, Modifier, Point};
 
@@ -111,8 +111,6 @@ pub(super) fn perform(
             let horizontal = delta_x
                 .checked_mul(120)
                 .context("Windows horizontal scroll amount out of range")?;
-            // Windows may deliver wheel messages to the focused window.
-            context.keyboard()?;
             context.ensure_keys_free(&[])?;
             let mut events = vec![context.motion(*point)?];
             if vertical != 0 {
@@ -121,6 +119,8 @@ pub(super) fn perform(
             if horizontal != 0 {
                 events.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, horizontal));
             }
+            // Windows may deliver wheel messages to the focused window.
+            context.keyboard()?;
             context.send(&events)
         }
         Input::Keypress {
@@ -208,21 +208,20 @@ impl ActionContext<'_> {
     fn keyboard(&self) -> Result<HWND> {
         let source = self.source()?;
         let foreground = unsafe { GetForegroundWindow() };
-        let belongs = unsafe {
-            !foreground.0.is_null()
-                && match source {
-                    Source::Window { handle, .. } => foreground == handle,
-                    Source::Display(handle) => {
-                        MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == handle
-                    }
-                }
-        };
-        if !belongs {
+        let belongs = !foreground.is_invalid()
+            && match source {
+                Source::Window { handle, .. } => foreground == handle,
+                // A window on two displays can have keyboard focus outside the shared pixels.
+                Source::Display(_) => window_bounds(foreground)
+                    .is_ok_and(|bounds| display_contains_window(self.geometry, bounds)),
+            };
+        if !belongs || unsafe { GetForegroundWindow() } != foreground {
             return Err(self.failure(
                 ErrorCode::TargetUnsafe,
                 anyhow!("keyboard focus moved away from the authorized Windows target"),
             ));
         }
+        self.check_cancelled()?;
         Ok(foreground)
     }
 
@@ -396,7 +395,6 @@ impl ActionContext<'_> {
     fn type_text(&mut self, held: &mut HeldInput, text: &str) -> Result<()> {
         let mut characters = text.chars().peekable();
         while characters.peek().is_some() {
-            self.keyboard()?;
             self.ensure_keys_free(&[])?;
             let mut events = Vec::with_capacity(64);
             for character in characters.by_ref().take(16) {
@@ -410,7 +408,7 @@ impl ActionContext<'_> {
                     ));
                 }
             }
-            self.check_session()?;
+            self.keyboard()?;
             let sent = send_input(&events);
             if !sent.is_multiple_of(2)
                 && let Some(release) = events.get(sent)
@@ -670,5 +668,43 @@ mod tests {
         };
         assert!(physical_point(geometry, Point { x: 800, y: 599 }).is_err());
         assert!(physical_point(geometry, Point { x: 799, y: 600 }).is_err());
+    }
+
+    #[test]
+    fn display_keyboard_requires_the_entire_window_inside_physical_bounds() {
+        use windows::Win32::Foundation::RECT;
+
+        let display = Geometry {
+            x: -1600,
+            y: -200,
+            width: 1600,
+            height: 900,
+            revision: 1,
+        };
+        let inside = RECT {
+            left: -1600,
+            top: -200,
+            right: 0,
+            bottom: 700,
+        };
+        assert!(display_contains_window(display, inside));
+        for outside in [
+            RECT {
+                left: -1601,
+                ..inside
+            },
+            RECT {
+                top: -201,
+                ..inside
+            },
+            RECT { right: 1, ..inside },
+            RECT {
+                bottom: 701,
+                ..inside
+            },
+            RECT { left: 0, ..inside },
+        ] {
+            assert!(!display_contains_window(display, outside));
+        }
     }
 }

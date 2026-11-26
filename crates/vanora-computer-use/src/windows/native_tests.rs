@@ -508,6 +508,7 @@ fn exercise_coordinate_fixture(verify_mixed_dpi: bool) -> Result<()> {
         assert_eq!(after, before, "the old frame moved the Windows pointer");
         let fresh = observation_frame(observe(&mut desktop, None))?;
         verify_scaled_and_cropped_markers(&mut desktop, fresh, destination.origin)?;
+        verify_display_keyboard_boundary(window, destination, &cancelled)?;
         eprintln!(
             "Windows coordinate fixture verified native clicks after moving from {} DPI at ({}, {}) to {} DPI at ({}, {})",
             source.dpi,
@@ -557,6 +558,57 @@ fn focus_fixture(window: HWND) -> Result<()> {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    Ok(())
+}
+
+fn verify_display_keyboard_boundary(
+    window: HWND,
+    placement: MarkerPlacement,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    use super::{Source, input};
+    use crate::BackendInputFailure;
+
+    let source = Source::Display(placement.monitor);
+    let geometry = source.geometry()?;
+    let target = Target {
+        id: source.id()?,
+        title: "Windows mixed-DPI test display".to_owned(),
+        kind: TargetKind::Display,
+    };
+    let key = Input::Keypress {
+        key: "F2".to_owned(),
+        modifiers: Vec::new(),
+        hold_ms: 0,
+    };
+    let press = || {
+        input::perform(
+            &mut input::HeldInput::default(),
+            None,
+            None,
+            &target,
+            geometry,
+            input::Action::Input(&key),
+            cancelled,
+        )
+    };
+    press()?;
+
+    // Keep most of the foreground window on this display while crossing its left edge.
+    let moved = place_marker_fixture(
+        window,
+        POINT {
+            x: geometry.x - COORDINATE_FIXTURE_INSET,
+            y: placement.origin.y,
+        },
+    )?;
+    assert_eq!(moved.monitor, placement.monitor);
+    focus_fixture(window)?;
+    let rejected = press()
+        .expect_err("display-scoped keyboard input reached a window outside the selected bounds")
+        .downcast::<BackendInputFailure>()?;
+    assert_eq!(rejected.error.code, ErrorCode::TargetUnsafe);
+    assert_eq!(rejected.delivery, Delivery::NotSent);
     Ok(())
 }
 

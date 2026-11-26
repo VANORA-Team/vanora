@@ -41,7 +41,10 @@ use windows::{
     core::{Error as WindowsError, Result as WindowsResult},
 };
 
-use super::{PhysicalPixels, Source, Target, WindowIdentity, WindowsDesktop, window_identity};
+use super::{
+    PhysicalPixels, Source, Target, WindowIdentity, WindowsDesktop, display_contains_window,
+    geometry_rect, intersection, window_identity,
+};
 use crate::{AccessibilitySnapshot, BackendInputFailure, Geometry, TargetKind};
 
 const CALL_TIMEOUT_MS: u32 = 120;
@@ -270,9 +273,7 @@ impl SelectedWindow {
         let window = Source::Window { handle, identity };
         let bounds = geometry_rect(window.geometry().map_err(|_| target_changed())?)
             .ok_or_else(target_changed)?;
-        if matches!(source, Source::Display(_))
-            && geometry_rect(source_geometry).and_then(|display| intersection(display, bounds))
-                != Some(bounds)
+        if matches!(source, Source::Display(_)) && !display_contains_window(source_geometry, bounds)
         {
             return Err(no_window_in_display());
         }
@@ -687,25 +688,6 @@ fn belongs_to_window(handle: HWND, root: HWND, owner: u32, pid: u32) -> bool {
     length > 0
         && !(String::from_utf16_lossy(&class[..length as usize]).eq_ignore_ascii_case("edit")
             && unsafe { GetWindowLongW(handle, GWL_STYLE) } & ES_PASSWORD != 0)
-}
-
-fn geometry_rect(geometry: Geometry) -> Option<RECT> {
-    Some(RECT {
-        left: geometry.x,
-        top: geometry.y,
-        right: geometry.x.checked_add(geometry.width.try_into().ok()?)?,
-        bottom: geometry.y.checked_add(geometry.height.try_into().ok()?)?,
-    })
-}
-
-fn intersection(first: RECT, second: RECT) -> Option<RECT> {
-    let result = RECT {
-        left: first.left.max(second.left),
-        top: first.top.max(second.top),
-        right: first.right.min(second.right),
-        bottom: first.bottom.min(second.bottom),
-    };
-    (result.left < result.right && result.top < result.bottom).then_some(result)
 }
 
 fn safe_string(name: &[u16]) -> Option<String> {
