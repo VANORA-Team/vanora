@@ -1,9 +1,11 @@
-//! The agents sidebar.
+//! The agents sidebar: a menu of the work the session orchestrates.
 //!
-//! The sidebar lists every run the agent started, newest first: a run with several agents opens
-//! into a row per agent, and each agent still working shows what it does now under its name. The
-//! workflow cells follow, each with the runs its script started, and then the team sessions. The
-//! page an entry opens is in [`super::agent_page`].
+//! Its sections are the work still going, the team the session joined, and what finished, each
+//! under a header that counts it. A run still going opens into a row per agent when it has
+//! several, and each agent still working shows what it does now under its name; a workflow cell
+//! lists the runs its script started. The team section lists the other members, whether each
+//! works now and on what, and what is open on the team's board. A finished run takes one row.
+//! Every entry opens its own page beside the menu, in [`super::agent_page`].
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,11 +31,23 @@ pub(crate) struct SidebarHits {
     pub(crate) area: Option<Rect>,
     /// The screen row of every painted entry row, with its entry.
     pub(crate) rows: Vec<(u16, AgentKey)>,
+    /// The screen cell of every painted preview chevron, with the entry it opens or closes.
+    pub(crate) toggles: Vec<(u16, u16, AgentKey)>,
     /// The first body row on screen, which the next frame starts from.
     pub(crate) scroll: usize,
 }
 
 impl SidebarHits {
+    /// The entry whose preview chevron is painted at the screen cell, if one is.
+    pub(crate) fn toggle_at(&self, column: u16, row: u16) -> Option<&AgentKey> {
+        self.toggles
+            .iter()
+            .find(|(painted_row, painted_column, _)| {
+                *painted_row == row && *painted_column == column
+            })
+            .map(|(_, _, key)| key)
+    }
+
     /// The entry painted at the screen cell, if the cell is on one of the sidebar's rows.
     pub(crate) fn entry_at(&self, column: u16, row: u16) -> Option<&AgentKey> {
         let area = self.area?;
@@ -57,10 +71,13 @@ impl SidebarHits {
     }
 }
 
-/// One sidebar row: its line, and the entry it belongs to, which headers and notes lack.
+/// One sidebar row: its line, the entry it belongs to, which headers and notes lack, and the
+/// column of the chevron that opens or closes the entry's conversation preview, on an agent's
+/// own row.
 pub(crate) struct SidebarRow {
     pub(crate) line: Line<'static>,
     pub(crate) key: Option<AgentKey>,
+    pub(crate) toggle: Option<usize>,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -187,32 +204,120 @@ fn spread(
     line
 }
 
-/// The sidebar's body rows for `width` columns.
+/// The most open tasks the team's board lists before it counts the rest.
+const BOARD_ROWS: usize = 6;
+
+/// The sidebar's body rows for `width` columns: a menu of sections, each under a header that
+/// names it and counts it.
+///
+/// What is still going comes first, with what each working agent does now under it; then the
+/// team the session joined, its other members and what is open on its board; then what finished,
+/// one row each, since its page holds the rest. A section with nothing in it is left out.
 pub(crate) fn sidebar_rows(app: &App, width: usize, now_ms: u64) -> Vec<SidebarRow> {
     let selected = app.sidebar_focused.then(|| app.selected_agent()).flatten();
+    let selected = selected.as_ref();
+    let menu = crate::sidebar_menu(app);
     let mut rows = Vec::new();
-    let runs = crate::ordered_runs(&app.subagent_runs);
-    if runs.is_empty() && app.workflow_cells.is_empty() && app.team_sessions.is_empty() {
-        rows.push(note_row("No agents yet", "muted"));
-        rows.push(note_row("The agent delegates with the agent tool;", "dim"));
-        rows.push(note_row("its runs show up here.", "dim"));
+    if menu.is_empty() && app.team_name.is_none() {
+        rows.push(note_row("Nothing running", "muted"));
+        rows.push(note_row("Runs and workflows the agent", "dim"));
+        rows.push(note_row("starts show up here.", "dim"));
+        rows.push(note_row("", "dim"));
+        rows.push(note_row("/team join works with other", "dim"));
+        rows.push(note_row("sessions on this workspace.", "dim"));
         return rows;
     }
-    // A run a listed workflow started is listed under the workflow instead.
-    for run in runs
-        .iter()
-        .copied()
-        .filter(|run| crate::run_cell(app, run).is_none())
-    {
-        push_run_rows(&mut rows, app, run, selected.as_ref(), width, now_ms, "");
+    if !menu.running.is_empty() {
+        push_section(&mut rows, "Running", None, menu.running.len(), width);
+        for item in &menu.running {
+            push_item_rows(&mut rows, app, item, selected, width, now_ms, false);
+        }
     }
-    if !app.workflow_cells.is_empty() {
+    if let Some(team) = &app.team_name {
+        push_team_rows(&mut rows, app, team, selected, width);
+    }
+    if !menu.finished.is_empty() {
+        push_section(&mut rows, "Finished", None, menu.finished.len(), width);
+        for item in &menu.finished {
+            push_item_rows(&mut rows, app, item, selected, width, now_ms, true);
+        }
+    }
+    rows
+}
+
+/// A section's header, `NAME · detail ─── count`, after a blank row when rows come before it.
+fn push_section(
+    rows: &mut Vec<SidebarRow>,
+    name: &str,
+    detail: Option<&str>,
+    count: usize,
+    width: usize,
+) {
+    if !rows.is_empty() {
         rows.push(SidebarRow {
             line: text::line(Vec::new()),
             key: None,
+            toggle: None,
         });
-        rows.push(header_row("Workflows"));
-        for cell in &app.workflow_cells {
+    }
+    let mut spans = vec![text::span(
+        theme::fg("muted").add_modifier(Modifier::BOLD),
+        format!(" {}", name.to_uppercase()),
+    )];
+    if let Some(detail) = detail {
+        spans.push(text::span(
+            theme::fg("muted"),
+            format!(" · {}", sanitize_single_line(detail)),
+        ));
+    }
+    let count = format!(" {count} ");
+    let used = text::line_width(&text::line(spans.clone()));
+    // The label gives way before the count does.
+    let room = width.saturating_sub(display_width(&count) + 2);
+    if used > room {
+        spans = vec![text::span(
+            theme::fg("muted").add_modifier(Modifier::BOLD),
+            clip(&crate::line_text(&text::line(spans)), room),
+        )];
+    }
+    let used = text::line_width(&text::line(spans.clone()));
+    spans.push(text::plain(" "));
+    spans.push(text::span(
+        theme::fg("borderMuted"),
+        "─".repeat(width.saturating_sub(used + 1 + display_width(&count))),
+    ));
+    spans.push(text::span(theme::fg("dim"), count));
+    rows.push(SidebarRow {
+        line: text::line(spans),
+        key: None,
+        toggle: None,
+    });
+}
+
+fn note_row(note: &str, color: &'static str) -> SidebarRow {
+    SidebarRow {
+        line: text::line(vec![text::span(theme::fg(color), format!(" {note}"))]),
+        key: None,
+        toggle: None,
+    }
+}
+
+/// An item's rows: a run, or a workflow with the runs its script started under it. A finished
+/// item is compact, one row a run.
+fn push_item_rows(
+    rows: &mut Vec<SidebarRow>,
+    app: &App,
+    item: &crate::MenuItem<'_>,
+    selected: Option<&AgentKey>,
+    width: usize,
+    now_ms: u64,
+    compact: bool,
+) {
+    match item {
+        crate::MenuItem::Run(run) => {
+            push_run_rows(rows, app, run, selected, width, now_ms, " ", compact);
+        }
+        crate::MenuItem::Workflow(cell, runs) => {
             let key = AgentKey::Workflow(cell.id.clone());
             let (glyph, color) = if cell.running {
                 ("◆", "accent")
@@ -225,80 +330,215 @@ pub(crate) fn sidebar_rows(app: &App, width: usize, now_ms: u64) -> Vec<SidebarR
             }
             rows.push(SidebarRow {
                 line: spread(
-                    text::span(theme::fg(color), format!(" {glyph} ")),
+                    text::span(theme::fg(color), format!("   {glyph} ")),
                     left,
                     Some(text::span(
                         theme::fg("dim"),
                         format_elapsed(cell.elapsed_ms / 1_000),
                     )),
                     width,
-                    selected.as_ref() == Some(&key),
+                    selected == Some(&key),
                 ),
                 key: Some(key),
+                toggle: None,
             });
-            for run in crate::cell_runs(app, &cell.id) {
-                push_run_rows(&mut rows, app, run, selected.as_ref(), width, now_ms, "  ");
+            for run in runs {
+                push_run_rows(rows, app, run, selected, width, now_ms, "   ", compact);
             }
         }
     }
-    if !app.team_sessions.is_empty() {
+}
+
+/// The team section: the other members, each with whether it works now and what it works on,
+/// then what is open on the shared board.
+fn push_team_rows(
+    rows: &mut Vec<SidebarRow>,
+    app: &App,
+    team: &str,
+    selected: Option<&AgentKey>,
+    width: usize,
+) {
+    push_section(rows, "Team", Some(team), app.team_sessions.len(), width);
+    if app.team_sessions.is_empty() {
+        rows.push(note_row("No other session joined yet", "dim"));
+    }
+    let own_workspace = app
+        .workspace_root
+        .as_deref()
+        .map(|root| root.display().to_string());
+    for session in &app.team_sessions {
+        let key = AgentKey::Team(session.id.clone());
+        let working = session.status == vanora_core::TeamSessionStatus::Working;
+        let (glyph, color, state, state_color) = if working {
+            ("●", "accent", "working", "accent")
+        } else {
+            ("○", "muted", "idle", "dim")
+        };
         rows.push(SidebarRow {
-            line: text::line(Vec::new()),
-            key: None,
+            line: spread(
+                text::span(theme::fg(color), format!(" {glyph} ")),
+                vec![text::span(
+                    theme::fg(if working { "text" } else { "muted" }),
+                    sanitize_single_line(&crate::team_session_label(session)),
+                )],
+                Some(text::span(theme::fg(state_color), state)),
+                width,
+                selected == Some(&key),
+            ),
+            key: Some(key.clone()),
+            toggle: None,
         });
-        rows.push(header_row("Team"));
-        for session in &app.team_sessions {
-            let key = AgentKey::Team(session.id.clone());
-            rows.push(SidebarRow {
-                line: spread(
-                    text::span(theme::fg("muted"), " ◇ "),
-                    vec![text::span(
-                        theme::fg("text"),
-                        sanitize_single_line(&crate::team_session_label(session)),
-                    )],
-                    None,
-                    width,
-                    selected.as_ref() == Some(&key),
-                ),
-                key: Some(key.clone()),
+        // What a member works on is the board task it took; failing that, where it works when
+        // that is somewhere else than this session.
+        let owns = |owner: &str| owner == session.id || Some(owner) == session.name.as_deref();
+        let detail = app
+            .team_tasks
+            .iter()
+            .find(|task| task.status == "in_progress" && task.owner.as_deref().is_some_and(owns))
+            .map(|task| format!("{} {}", task.id, task.title))
+            .or_else(|| {
+                session
+                    .workspace
+                    .as_deref()
+                    .filter(|workspace| Some(*workspace) != own_workspace.as_deref())
+                    .map(|workspace| {
+                        let name = std::path::Path::new(workspace).file_name().map_or_else(
+                            || workspace.to_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        format!("in {name}")
+                    })
             });
-            // What a member works on is the shared task it took.
-            let owns = |owner: &str| owner == session.id || Some(owner) == session.name.as_deref();
-            if let Some(task) = app.team_tasks.iter().find(|task| {
-                task.status == "in_progress" && task.owner.as_deref().is_some_and(owns)
-            }) {
-                let room = width.saturating_sub(5);
-                rows.push(SidebarRow {
-                    line: text::line(vec![
-                        text::span(theme::fg("dim"), "   ↳ "),
-                        text::span(
-                            theme::fg("dim").add_modifier(Modifier::ITALIC),
-                            clip(&sanitize_single_line(&task.title), room),
-                        ),
-                    ]),
-                    key: Some(key),
-                });
-            }
+        if let Some(detail) = detail {
+            push_detail_row(rows, "   ", &detail, width, &key);
         }
     }
-    rows
+    push_board_rows(rows, app, width);
 }
 
-fn note_row(note: &str, color: &'static str) -> SidebarRow {
-    SidebarRow {
-        line: text::line(vec![text::span(theme::fg(color), format!(" {note}"))]),
-        key: None,
+/// The shared board under the team: a count of its tasks by state, then the ones still open,
+/// the ones being worked first.
+fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
+    let tasks = &app.team_tasks;
+    if tasks.is_empty() {
+        return;
+    }
+    let done = |id: &str| {
+        tasks
+            .iter()
+            .any(|task| task.id == id && task.status == "completed")
+    };
+    let waiting = |task: &vanora_core::TeamTask| {
+        task.status == "pending" && task.depends_on.iter().any(|id| !done(id))
+    };
+    let count = |pick: &dyn Fn(&vanora_core::TeamTask) -> bool| {
+        tasks.iter().filter(|task| pick(task)).count()
+    };
+    let mut summary = Vec::new();
+    for (label, number) in [
+        ("active", count(&|task| task.status == "in_progress")),
+        (
+            "open",
+            count(&|task| task.status == "pending" && !waiting(task)),
+        ),
+        ("waiting", count(&|task| waiting(task))),
+        ("blocked", count(&|task| task.status == "blocked")),
+        ("done", count(&|task| task.status == "completed")),
+    ] {
+        if number > 0 {
+            summary.push(format!("{number} {label}"));
+        }
+    }
+    // The counts wrap under the label rather than lose the last of them to a narrow panel.
+    let room = width.saturating_sub(7).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for item in summary {
+        match lines.last_mut() {
+            Some(line) if display_width(line) + 3 + display_width(&item) <= room => {
+                line.push_str(" · ");
+                line.push_str(&item);
+            }
+            _ => lines.push(item),
+        }
+    }
+    for (index, line) in lines.into_iter().enumerate() {
+        rows.push(SidebarRow {
+            line: text::line(vec![
+                text::span(
+                    theme::fg("muted"),
+                    if index == 0 { " board " } else { "       " },
+                ),
+                text::span(theme::fg("dim"), clip(&line, room)),
+            ]),
+            key: None,
+            toggle: None,
+        });
+    }
+    let rank = |task: &vanora_core::TeamTask| match task.status.as_str() {
+        "in_progress" => 0,
+        "pending" if !waiting(task) => 1,
+        "pending" => 2,
+        "blocked" => 3,
+        _ => 4,
+    };
+    let mut open = tasks
+        .iter()
+        .filter(|task| task.status != "completed")
+        .collect::<Vec<_>>();
+    open.sort_by_key(|task| rank(task));
+    for task in open.iter().take(BOARD_ROWS) {
+        let (glyph, color, right) = match rank(task) {
+            0 => (
+                "●",
+                "accent",
+                task.owner.as_deref().map(|owner| owner_label(app, owner)),
+            ),
+            1 => ("○", "text", None),
+            2 => (
+                "◌",
+                "dim",
+                Some(format!("after {}", task.depends_on.join(","))),
+            ),
+            _ => ("!", "warning", Some("blocked".to_owned())),
+        };
+        rows.push(SidebarRow {
+            line: spread(
+                text::span(theme::fg(color), format!("   {glyph} ")),
+                vec![
+                    text::span(theme::fg("dim"), format!("{} ", task.id)),
+                    text::span(
+                        theme::fg(if rank(task) == 0 { "text" } else { "muted" }),
+                        sanitize_single_line(&task.title),
+                    ),
+                ],
+                right.map(|right| text::span(theme::fg("dim"), sanitize_single_line(&right))),
+                width,
+                false,
+            ),
+            key: None,
+            toggle: None,
+        });
+    }
+    if open.len() > BOARD_ROWS {
+        rows.push(note_row(
+            &format!("   +{} more on the board", open.len() - BOARD_ROWS),
+            "dim",
+        ));
     }
 }
 
-fn header_row(title: &str) -> SidebarRow {
-    SidebarRow {
-        line: text::line(vec![text::span(
-            theme::fg("muted").add_modifier(Modifier::BOLD),
-            format!(" {title}"),
-        )]),
-        key: None,
+/// Who owns a board task, as the reader knows them: a member's label, or this session.
+fn owner_label(app: &App, owner: &str) -> String {
+    if app.team_member.as_deref() == Some(owner) {
+        return "you".to_owned();
     }
+    app.team_sessions
+        .iter()
+        .find(|session| session.id == owner || session.name.as_deref() == Some(owner))
+        .map_or_else(
+            || owner.chars().take(8).collect(),
+            crate::team_session_label,
+        )
 }
 
 /// The last `phase()` a workflow cell reported, from its output.
@@ -310,8 +550,9 @@ fn last_phase(cell: &WorkflowCellSnapshot) -> Option<String> {
         .map(|phase| sanitize_single_line(phase.trim()))
 }
 
-/// A run's rows, `indent` columns in: its own, then one per agent when it has several, each with
-/// what a working agent does now.
+/// A run's rows, `indent` columns in: its own, then, while it runs, one per agent when it has
+/// several, each with what a working agent does now. A `compact` run is its own row alone.
+#[allow(clippy::too_many_arguments)]
 fn push_run_rows(
     rows: &mut Vec<SidebarRow>,
     app: &App,
@@ -320,39 +561,73 @@ fn push_run_rows(
     width: usize,
     now_ms: u64,
     indent: &'static str,
+    compact: bool,
 ) {
     let key = AgentKey::Run(run.task_id.clone());
     let (glyph, color) = run_glyph(run.status);
     let unread = app.unread_subagent_runs.contains(&run.task_id);
-    let marker = if unread {
-        text::span(
-            theme::fg("accent").add_modifier(Modifier::BOLD),
-            format!("{indent}•{glyph} "),
-        )
-    } else {
-        text::span(theme::fg(color), format!("{indent} {glyph} "))
-    };
+    // A run of one agent opens its conversation in place: its chevron leads the row.
+    let previewable = run.steps.len() == 1;
+    let open = previewable && app.preview_open(&key);
     let title_style = if crate::run_is_active(run.status) || unread {
         theme::fg("text")
     } else {
         theme::fg("muted")
     };
+    // A run of several agents says how far it got: how many of its agents are done.
+    let mut right = elapsed(Some(run.started_at_ms), run.ended_at_ms, now_ms).unwrap_or_default();
+    if run.steps.len() > 1 && crate::run_is_active(run.status) {
+        let done = run
+            .steps
+            .iter()
+            .filter(|step| step.status == SubagentStepStatus::Completed)
+            .count();
+        right = format!("{done}/{} {right}", run.steps.len());
+    }
+    // A run that finished since the reader last looked is marked new where its time is.
+    let right = right.trim().to_owned();
+    let right = if unread {
+        Some(text::span(
+            theme::fg("accent").add_modifier(Modifier::BOLD),
+            format!("• {right}").trim_end().to_owned(),
+        ))
+    } else {
+        (!right.is_empty()).then(|| text::span(theme::fg("dim"), right))
+    };
     rows.push(SidebarRow {
         line: spread(
-            marker,
-            vec![text::span(
-                title_style,
-                sanitize_single_line(&crate::run_title(run)),
-            )],
-            elapsed(Some(run.started_at_ms), run.ended_at_ms, now_ms)
-                .map(|elapsed| text::span(theme::fg("dim"), elapsed)),
+            text::span(
+                theme::fg("dim"),
+                format!("{indent}{} ", chevron(previewable, open)),
+            ),
+            vec![
+                text::span(theme::fg(color), format!("{glyph} ")),
+                text::span(title_style, sanitize_single_line(&crate::run_title(run))),
+            ],
+            right,
             width,
             selected == Some(&key),
         ),
         key: Some(key.clone()),
+        toggle: previewable.then(|| display_width(indent)),
     });
+    if open {
+        push_preview_rows(
+            rows,
+            app,
+            (&run.task_id, 0),
+            &format!("{indent}│ "),
+            width,
+            &key,
+        );
+        return;
+    }
+    // A finished run lists its agents on its page, not here, the way the selection skips them.
+    if compact || !crate::run_is_active(run.status) {
+        return;
+    }
     if let [step] = run.steps.as_slice() {
-        push_activity_row(rows, step, format!("{indent}   "), width, &key);
+        push_activity_row(rows, step, format!("{indent}  "), width, &key);
         return;
     }
     let last = run.steps.len().saturating_sub(1);
@@ -361,12 +636,14 @@ fn push_run_rows(
             task_id: run.task_id.clone(),
             index,
         };
+        let open = app.preview_open(&step_key);
         let (glyph, color) = step_glyph(step.status);
-        let branch = if index == last { "   └ " } else { "   ├ " };
+        let branch = if index == last { "  └ " } else { "  ├ " };
         rows.push(SidebarRow {
             line: spread(
                 text::span(theme::fg("borderMuted"), format!("{indent}{branch}")),
                 vec![
+                    text::span(theme::fg("dim"), format!("{} ", chevron(true, open))),
                     text::span(theme::fg(color), format!("{glyph} ")),
                     text::span(
                         if step.status == SubagentStepStatus::Running {
@@ -383,14 +660,296 @@ fn push_run_rows(
                 selected == Some(&step_key),
             ),
             key: Some(step_key.clone()),
+            toggle: Some(display_width(indent) + display_width(branch)),
         });
-        let rail = if index == last {
-            "       "
+        let rail = if index == last { "    " } else { "  │ " };
+        if open {
+            push_preview_rows(
+                rows,
+                app,
+                (&run.task_id, index),
+                &format!("{indent}{rail}│ "),
+                width,
+                &step_key,
+            );
         } else {
-            "   │   "
-        };
-        push_activity_row(rows, step, format!("{indent}{rail}"), width, &step_key);
+            push_activity_row(rows, step, format!("{indent}{rail}  "), width, &step_key);
+        }
     }
+}
+
+/// The chevron in front of an agent that opens its conversation in place: `▸` closed, `▾` open,
+/// and a blank for an entry that has none, so the glyphs after it line up.
+fn chevron(previewable: bool, open: bool) -> &'static str {
+    match (previewable, open) {
+        (false, _) => " ",
+        (true, false) => "▸",
+        (true, true) => "▾",
+    }
+}
+
+/// The most rows an agent's preview takes in the sidebar; its page holds the rest.
+const PREVIEW_ROWS: usize = 14;
+
+/// The most rows one message of a preview takes before it is cut.
+const PREVIEW_MESSAGE_ROWS: usize = 3;
+
+/// An agent's conversation shown in place under its row, `prefix` in front of every row: its
+/// task, what it wrote, and each tool it called with what it called it on, in the order they
+/// happened, the latest ones when there are more than the sidebar has room for. Reasoning and the
+/// turns themselves are left to the page.
+fn push_preview_rows(
+    rows: &mut Vec<SidebarRow>,
+    app: &App,
+    (task_id, step): (&str, usize),
+    prefix: &str,
+    width: usize,
+    key: &AgentKey,
+) {
+    let room = width.saturating_sub(display_width(prefix)).max(1);
+    let history = app.agent_histories.get(&(task_id.to_owned(), step));
+    let mut items: Vec<Vec<Line<'static>>> = Vec::new();
+    match history.filter(|history| history.loaded) {
+        Some(history) => {
+            if history.dropped > 0 {
+                items.push(vec![preview_note(
+                    &format!("{} earlier entries left out", history.dropped),
+                    room,
+                )]);
+            }
+            for entry in &history.entries {
+                if let Some(item) = preview_item(&entry.event, room) {
+                    items.push(item);
+                }
+            }
+            if items.is_empty() {
+                items.push(vec![preview_note("nothing yet", room)]);
+            }
+        }
+        None => {
+            // Before the first read lands, the task the run started with stands in for it.
+            if let Some(prompt) = app
+                .subagent_run(task_id)
+                .and_then(|run| run.steps.get(step))
+                .map(|step| step.prompt.clone())
+            {
+                items.push(preview_prompt(&prompt, room));
+            }
+            let note = match history.and_then(|history| history.error.as_deref()) {
+                Some(error) => format!("could not read: {error}"),
+                None => "reading…".to_owned(),
+            };
+            items.push(vec![preview_note(&note, room)]);
+        }
+    }
+    // The latest items that fit, in order, after a count of the ones left out.
+    let mut kept = Vec::new();
+    let mut used = 0;
+    let mut left_out = 0;
+    for item in items.into_iter().rev() {
+        if left_out == 0 && used + item.len() <= PREVIEW_ROWS {
+            used += item.len();
+            kept.push(item);
+        } else {
+            left_out += 1;
+        }
+    }
+    kept.reverse();
+    let mut lines = Vec::new();
+    if left_out > 0 {
+        lines.push(preview_note(
+            &format!("⋯ {left_out} earlier · ⏎ opens all"),
+            room,
+        ));
+    }
+    lines.extend(kept.into_iter().flatten());
+    for line in lines {
+        let mut spans = vec![text::span(theme::fg("borderMuted"), prefix.to_owned())];
+        spans.extend(line.spans);
+        rows.push(SidebarRow {
+            line: text::line(spans),
+            key: Some(key.clone()),
+            toggle: None,
+        });
+    }
+}
+
+/// One history entry as preview rows, `room` columns wide; `None` for what the preview leaves
+/// out.
+fn preview_item(
+    event: &vanora_core::SubagentHistoryEvent,
+    room: usize,
+) -> Option<Vec<Line<'static>>> {
+    use vanora_core::{SubagentHistoryEvent as Event, SubagentNoticeLevel, SubagentToolStatus};
+    Some(match event {
+        Event::Prompt { text } => preview_prompt(text, room),
+        Event::Reply { text } => wrap_preview(&plain_text(text), room, PREVIEW_MESSAGE_ROWS)
+            .into_iter()
+            .map(|row| text::line(vec![text::span(theme::fg("text"), row)]))
+            .collect(),
+        Event::Tool(call) => {
+            let (glyph, color) = match call.status {
+                SubagentToolStatus::Running => ("●", "accent"),
+                SubagentToolStatus::Completed => ("✓", "success"),
+                SubagentToolStatus::Failed => ("✗", "error"),
+            };
+            let (label, detail) = tool_label(call);
+            let used = 2 + display_width(&label);
+            let mut spans = vec![
+                text::span(theme::fg(color), format!("{glyph} ")),
+                text::span(theme::fg("text").add_modifier(Modifier::BOLD), label),
+            ];
+            if !detail.is_empty() && room > used + 1 {
+                spans.push(text::span(
+                    theme::fg("muted"),
+                    format!(" {}", clip(&detail, room - used - 1)),
+                ));
+            }
+            vec![text::line(spans)]
+        }
+        Event::Turn {
+            error: Some(error), ..
+        } => vec![preview_line(
+            "✗ ",
+            &format!("turn failed: {error}"),
+            "error",
+            room,
+        )],
+        Event::Retry {
+            attempt,
+            max_attempts,
+            error,
+            ..
+        } => vec![preview_line(
+            "↻ ",
+            &format!("retry {attempt}/{max_attempts}: {error}"),
+            "warning",
+            room,
+        )],
+        Event::Notice { level, message } => {
+            let color = match level {
+                SubagentNoticeLevel::Info => "dim",
+                SubagentNoticeLevel::Warning => "warning",
+                SubagentNoticeLevel::Error => "error",
+            };
+            vec![preview_line("! ", message, color, room)]
+        }
+        Event::Turn { .. } | Event::Thinking { .. } => return None,
+    })
+}
+
+/// A message the agent received: `›` and its first rows.
+fn preview_prompt(text: &str, room: usize) -> Vec<Line<'static>> {
+    wrap_preview(&plain_text(text), room.saturating_sub(2).max(1), 2)
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            text::line(vec![
+                text::span(theme::fg("accent"), if index == 0 { "› " } else { "  " }),
+                text::span(theme::fg("muted").add_modifier(Modifier::ITALIC), row),
+            ])
+        })
+        .collect()
+}
+
+/// A one-row entry: `mark`, then `message` in `color`, cut to `room`.
+fn preview_line(mark: &str, message: &str, color: &'static str, room: usize) -> Line<'static> {
+    text::line(vec![
+        text::span(theme::fg(color), mark.to_owned()),
+        text::span(
+            theme::fg(color),
+            clip(
+                &sanitize_single_line(message),
+                room.saturating_sub(display_width(mark)),
+            ),
+        ),
+    ])
+}
+
+/// A dim note in the preview.
+fn preview_note(note: &str, room: usize) -> Line<'static> {
+    text::line(vec![text::span(
+        theme::fg("dim").add_modifier(Modifier::ITALIC),
+        clip(note, room),
+    )])
+}
+
+/// `text` without the Markdown marks that would read as clutter on one row.
+fn plain_text(text: &str) -> String {
+    text.replace("**", "")
+        .replace('`', "")
+        .lines()
+        .map(|line| line.trim_start_matches(['#', '>', ' ']))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` wrapped at words into rows of `room` columns, at most `max_rows` of them, the last cut
+/// with an ellipsis when more was left.
+fn wrap_preview(text: &str, room: usize, max_rows: usize) -> Vec<String> {
+    let text = sanitize_single_line(text);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut more = false;
+    for word in text.split_whitespace() {
+        if rows.len() == max_rows {
+            more = true;
+            break;
+        }
+        let candidate = if current.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{current} {word}")
+        };
+        if display_width(&candidate) <= room {
+            current = candidate;
+        } else if current.is_empty() {
+            // A word longer than the row takes a row of its own, cut.
+            rows.push(clip(word, room));
+        } else {
+            rows.push(std::mem::replace(&mut current, word.to_owned()));
+        }
+    }
+    if !current.is_empty() {
+        if rows.len() < max_rows {
+            rows.push(current);
+        } else {
+            more = true;
+        }
+    }
+    if more && let Some(last) = rows.last_mut() {
+        *last = clip(&format!("{last} …"), room);
+    }
+    rows
+}
+
+/// What a tool call reads as in a preview: the tool, named as a reader would, and what it was
+/// called on: a command, a path or a pattern.
+fn tool_label(call: &vanora_core::SubagentToolCall) -> (String, String) {
+    let field = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| call.input.get(*name).and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
+    };
+    let detail = match call.name.as_str() {
+        "bash" => field(&["command"]),
+        "read" | "write" | "edit" | "ls" => field(&["path", "file_path"]),
+        "grep" | "find" => field(&["pattern"]),
+        _ => call
+            .input
+            .as_object()
+            .and_then(|input| input.values().find_map(serde_json::Value::as_str))
+            .map(str::to_owned),
+    }
+    .unwrap_or_default();
+    let name = call.name.replace('_', " ");
+    let mut characters = name.chars();
+    let label = characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default();
+    (label, sanitize_single_line(&detail))
 }
 
 /// The line under a working agent that says what it does now.
@@ -407,21 +966,38 @@ fn push_activity_row(
     let Some(activity) = step.activity.as_deref() else {
         return;
     };
-    let room = width.saturating_sub(display_width(&indent) + 2);
+    push_detail_row(rows, &indent, activity, width, key);
+}
+
+/// A `↳ detail` row under an entry, `indent` columns in, cut to the row: what an agent does now,
+/// or what a team member works on.
+fn push_detail_row(
+    rows: &mut Vec<SidebarRow>,
+    indent: &str,
+    detail: &str,
+    width: usize,
+    key: &AgentKey,
+) {
+    let room = width.saturating_sub(display_width(indent) + 2);
     rows.push(SidebarRow {
         line: text::line(vec![
-            text::span(theme::fg("borderMuted"), indent),
+            text::span(theme::fg("borderMuted"), indent.to_owned()),
             text::span(theme::fg("dim"), "↳ "),
             text::span(
                 theme::fg("dim").add_modifier(Modifier::ITALIC),
-                clip(&sanitize_single_line(activity), room),
+                clip(&sanitize_single_line(detail), room),
             ),
         ]),
         key: Some(key.clone()),
+        toggle: None,
     });
 }
 
 /// The panel's title: what it lists, and how many agents are working.
+///
+/// It carries no icon: the box-drawing and geometric glyphs a title might use are one column by
+/// their Unicode width, yet some terminals (Windows Terminal among them) draw them wider, over the
+/// letter after them.
 pub(crate) fn sidebar_title(app: &App) -> Line<'static> {
     let working = app
         .subagent_runs
@@ -431,7 +1007,7 @@ pub(crate) fn sidebar_title(app: &App) -> Line<'static> {
         .count();
     let mut spans = vec![
         text::span(theme::fg("borderMuted"), "─ "),
-        text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "⧉ agents"),
+        text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "Agents"),
     ];
     if working > 0 {
         spans.push(text::span(
@@ -447,20 +1023,12 @@ pub(crate) fn sidebar_title(app: &App) -> Line<'static> {
     text::line(spans)
 }
 
-/// The keys the focused sidebar takes, in its last row.
+/// The keys the focused sidebar takes, in its last row: only what the selected entry, or the
+/// open page, answers. A narrow panel keeps the hints that come first.
 pub(crate) fn sidebar_footer(app: &App, width: usize) -> Line<'static> {
-    let hints: &[&str] = if app.agent_view.is_some() {
-        &[
-            "esc back",
-            "n/p step",
-            "⏎ open",
-            "[ ] agents",
-            "s steer",
-            "x stop",
-        ]
-    } else {
-        // Stopping outranks a follow-up when the panel is too narrow for every hint.
-        &["⏎ open", "s steer", "x stop", "f follow up", "esc"]
+    let hints = match &app.agent_view {
+        Some(view) => crate::entry_hints(app, Some(view), true),
+        None => crate::entry_hints(app, app.selected_agent().as_ref(), false),
     };
     let mut row = String::from(" ");
     for hint in hints {

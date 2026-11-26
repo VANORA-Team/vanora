@@ -829,6 +829,9 @@ fn paint_agents_sidebar(
         );
         if let Some(key) = &row.key {
             hits.rows.push((y, key.clone()));
+            if let Some(column) = row.toggle.and_then(|column| u16::try_from(column).ok()) {
+                hits.toggles.push((y, inner.x + column, key.clone()));
+            }
         }
     }
     if rows.len() > scroll + body_height && body_height > 0 {
@@ -847,6 +850,8 @@ fn paint_agents_sidebar(
         );
         hits.rows
             .retain(|(row, _)| *row != inner.y + body_height as u16 - 1);
+        hits.toggles
+            .retain(|(row, ..)| *row != inner.y + body_height as u16 - 1);
     }
     if let Some(footer) = footer {
         frame.render_widget(

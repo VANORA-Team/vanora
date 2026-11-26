@@ -247,45 +247,101 @@ pub(crate) fn cell_runs<'a>(app: &'a App, id: &str) -> Vec<&'a BackgroundSubagen
         .collect()
 }
 
-fn push_run_keys(keys: &mut Vec<AgentKey>, run: &BackgroundSubagentSnapshot) {
-    keys.push(AgentKey::Run(run.task_id.clone()));
-    if run.steps.len() > 1 {
-        keys.extend((0..run.steps.len()).map(|index| AgentKey::Step {
-            task_id: run.task_id.clone(),
-            index,
-        }));
+/// One entry of the sidebar's menu: a run on its own, or a workflow cell with the runs its script
+/// started.
+pub(crate) enum MenuItem<'a> {
+    Run(&'a BackgroundSubagentSnapshot),
+    Workflow(
+        &'a WorkflowCellSnapshot,
+        Vec<&'a BackgroundSubagentSnapshot>,
+    ),
+}
+
+/// What the sidebar lists, by section: the work still going, then the team, then what finished.
+/// Each section keeps its entries newest first.
+#[derive(Default)]
+pub(crate) struct SidebarMenu<'a> {
+    pub(crate) running: Vec<MenuItem<'a>>,
+    pub(crate) finished: Vec<MenuItem<'a>>,
+}
+
+impl SidebarMenu<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.running.is_empty() && self.finished.is_empty()
     }
 }
 
-/// The sidebar entries in order: the runs the agent started, the agents of each run with
-/// several, each workflow cell followed by the runs its script started, then the team sessions.
-pub(crate) fn agent_keys(app: &App) -> Vec<AgentKey> {
-    let mut keys = Vec::new();
+/// The sidebar's menu for `app`. A run a listed workflow started goes under the workflow, and a
+/// workflow goes with its cell: still going while the cell runs, finished once it ended.
+pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
+    let mut menu = SidebarMenu::default();
     for run in ordered_runs(&app.subagent_runs) {
-        if run_cell(app, run).is_none() {
-            push_run_keys(&mut keys, run);
+        if run_cell(app, run).is_some() {
+            continue;
+        }
+        if run_is_active(run.status) {
+            menu.running.push(MenuItem::Run(run));
+        } else {
+            menu.finished.push(MenuItem::Run(run));
         }
     }
     for cell in &app.workflow_cells {
-        keys.push(AgentKey::Workflow(cell.id.clone()));
-        for run in cell_runs(app, &cell.id) {
-            push_run_keys(&mut keys, run);
+        let item = MenuItem::Workflow(cell, cell_runs(app, &cell.id));
+        if cell.running {
+            menu.running.push(item);
+        } else {
+            menu.finished.push(item);
         }
+    }
+    menu
+}
+
+/// The entries `item` lists, in order. A run still going lists the agents of a run with several;
+/// a finished one is one entry, whose page lists them.
+fn push_item_keys(keys: &mut Vec<AgentKey>, item: &MenuItem<'_>) {
+    let push_run = |keys: &mut Vec<AgentKey>, run: &BackgroundSubagentSnapshot| {
+        keys.push(AgentKey::Run(run.task_id.clone()));
+        if run.steps.len() > 1 && run_is_active(run.status) {
+            keys.extend((0..run.steps.len()).map(|index| AgentKey::Step {
+                task_id: run.task_id.clone(),
+                index,
+            }));
+        }
+    };
+    match item {
+        MenuItem::Run(run) => push_run(keys, run),
+        MenuItem::Workflow(cell, runs) => {
+            keys.push(AgentKey::Workflow(cell.id.clone()));
+            for run in runs {
+                push_run(keys, run);
+            }
+        }
+    }
+}
+
+/// The sidebar entries in the order it lists them: the work still going, the team's other
+/// members, then what finished.
+pub(crate) fn agent_keys(app: &App) -> Vec<AgentKey> {
+    let menu = sidebar_menu(app);
+    let mut keys = Vec::new();
+    for item in &menu.running {
+        push_item_keys(&mut keys, item);
     }
     keys.extend(
         app.team_sessions
             .iter()
             .map(|session| AgentKey::Team(session.id.clone())),
     );
+    for item in &menu.finished {
+        push_item_keys(&mut keys, item);
+    }
     keys
 }
 
-/// A team session's name: the one it registered, or the start of its ID.
+/// A team session's name: the one it has, else the start of its first message, else the start
+/// of its ID.
 pub(crate) fn team_session_label(session: &vanora_core::TeamSession) -> String {
-    session
-        .name
-        .clone()
-        .unwrap_or_else(|| session.id.chars().take(8).collect())
+    session.label()
 }
 
 /// How often the agent page reads an open team session again; it saves its conversation as it
@@ -380,6 +436,29 @@ impl App {
         Some(Action::Subagent(SessionSettingRequest::Workflows))
     }
 
+    /// Whether screen row `row` is in the agent page's window, as the last frame painted it.
+    pub(crate) fn agent_page_contains(&self, row: u16) -> bool {
+        let layout = &self.agent_page.layout;
+        self.agent_view.is_some()
+            && layout.view.is_some()
+            && row
+                .checked_sub(layout.first_screen_row)
+                .is_some_and(|offset| usize::from(offset) < layout.rows)
+    }
+
+    /// A left press at screen row `row`, on the sidebar when `on_sidebar`. The sidebar keeps the
+    /// keys only while the reader works in it or in the agent page it opened: a press anywhere
+    /// else, the editor included, gives them back to the composer, and closes the page as `Esc`
+    /// would. Returns whether it did.
+    pub(crate) fn press_outside_agents(&mut self, on_sidebar: bool, row: u16) -> bool {
+        if !self.sidebar_focused || on_sidebar || self.agent_page_contains(row) {
+            return false;
+        }
+        self.blur_agents();
+        self.status = "Sidebar unfocused · Ctrl+B to return".to_owned();
+        true
+    }
+
     /// Give the keys back to the composer. The sidebar stays while it was opened or a run is
     /// going; the agent page closes with it.
     pub(crate) fn blur_agents(&mut self) {
@@ -398,7 +477,7 @@ impl App {
             self.agent_page.reset();
         }
         self.sidebar_focused = true;
-        self.status = PAGE_STATUS.to_owned();
+        self.status = page_status(self);
     }
 
     /// The page above `view` and the entry `view` is on it: a run's overview above one of its
@@ -453,11 +532,63 @@ impl App {
         self.agent_histories.get(&key)
     }
 
-    /// The read of an agent's history the page needs now, if any: its first read, the changes
-    /// the run list says it has, the rest of a long one, or another look at a working agent,
-    /// whose running output reaches the run list only now and then.
+    /// The agent an entry's inline preview shows: a run's one agent, or one agent of a run with
+    /// several. A run of several agents, a workflow and a team session have none.
+    pub(crate) fn preview_agent(&self, key: &AgentKey) -> Option<(String, usize)> {
+        match key {
+            AgentKey::Run(task_id) => {
+                let run = self.subagent_run(task_id)?;
+                (run.steps.len() == 1).then(|| (task_id.clone(), 0))
+            }
+            AgentKey::Step { task_id, index } => self
+                .subagent_run(task_id)
+                .is_some_and(|run| *index < run.steps.len())
+                .then(|| (task_id.clone(), *index)),
+            AgentKey::Workflow(_) | AgentKey::Team(_) => None,
+        }
+    }
+
+    /// Whether the sidebar shows `key`'s conversation inline under it.
+    pub(crate) fn preview_open(&self, key: &AgentKey) -> bool {
+        self.preview_agent(key)
+            .is_some_and(|agent| self.sidebar_previews.contains(&agent))
+    }
+
+    /// Show or hide `key`'s conversation inline in the sidebar. Its page still opens it whole.
+    pub(crate) fn toggle_sidebar_preview(&mut self, key: &AgentKey) {
+        let Some(agent) = self.preview_agent(key) else {
+            self.status = match key {
+                AgentKey::Run(_) => "Expand one of its agents, or ⏎ to open the run".to_owned(),
+                _ => "⏎ opens it".to_owned(),
+            };
+            return;
+        };
+        if !self.sidebar_previews.remove(&agent) {
+            self.sidebar_previews.insert(agent);
+        }
+    }
+
+    /// The read of an agent's history the page or an open preview needs now, if any: its first
+    /// read, the changes the run list says it has, the rest of a long one, or another look at a
+    /// working agent, whose running output reaches the run list only now and then. The page's
+    /// agent comes first.
     pub(crate) fn agent_history_request(&mut self, now: Instant) -> Option<SessionSettingRequest> {
-        let (task_id, step) = self.viewed_history()?;
+        let mut agents = self.viewed_history().into_iter().collect::<Vec<_>>();
+        let mut previews = self.sidebar_previews.iter().cloned().collect::<Vec<_>>();
+        previews.sort();
+        agents.extend(previews);
+        agents
+            .into_iter()
+            .find_map(|(task_id, step)| self.history_request_for(task_id, step, now))
+    }
+
+    /// The read of agent `step` of run `task_id`'s history due now, if any.
+    fn history_request_for(
+        &mut self,
+        task_id: String,
+        step: usize,
+        now: Instant,
+    ) -> Option<SessionSettingRequest> {
         let snapshot = self.subagent_run(&task_id)?.steps.get(step)?;
         let (status, revision) = (snapshot.status, snapshot.history_revision);
         let history = self
@@ -514,6 +645,8 @@ impl App {
         let runs = &self.subagent_runs;
         self.agent_histories
             .retain(|(task_id, _), _| runs.iter().any(|run| &run.task_id == task_id));
+        self.sidebar_previews
+            .retain(|(task_id, _)| runs.iter().any(|run| &run.task_id == task_id));
     }
 
     /// Whether the sidebar should list the workflow cells again now: the agent's workflow tool
@@ -884,6 +1017,12 @@ impl App {
                     self.open_agent(key);
                 }
             }
+            // Space shows or hides the agent's conversation in place; Enter opens its page.
+            KeyCode::Char(' ') => {
+                if let Some(key) = selected {
+                    self.toggle_sidebar_preview(&key);
+                }
+            }
             KeyCode::Char('s') => {
                 if let Some(key) = selected {
                     self.begin_subagent_steer(&key, false);
@@ -899,8 +1038,10 @@ impl App {
                     return self.request_subagent_stop(&key).unwrap_or(Action::None);
                 }
             }
+            // The list reads the workflows and the team again.
             KeyCode::Char('r') => {
-                self.status = "Refreshing workflows…".to_owned();
+                self.status = "Refreshing workflows and the team…".to_owned();
+                self.team_stale = true;
                 return Action::Subagent(SessionSettingRequest::Workflows);
             }
             _ => {}
@@ -926,7 +1067,7 @@ impl App {
             // Esc lets go of the focused entry first, then goes up a page.
             KeyCode::Esc if self.agent_page.focus.is_some() => {
                 self.agent_page.focus = None;
-                self.status = PAGE_STATUS.to_owned();
+                self.status = page_status(self);
             }
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => self.leave_agent_page(&view),
             KeyCode::Up | KeyCode::Char('k') => scroll(self, 1),
@@ -981,15 +1122,60 @@ impl App {
     }
 }
 
+/// The keys `key` takes, in the order the footer gives them room: opening it, what it lets the
+/// reader do to it, and leaving. Only what the entry answers is offered: a finished run takes no
+/// message and stops no more, a team session is messaged but never stopped from here, and a
+/// workflow is read again with `r`.
+pub(crate) fn entry_hints(app: &App, key: Option<&AgentKey>, on_page: bool) -> Vec<&'static str> {
+    let mut hints = if on_page {
+        vec!["esc back", "n/p step", "⏎ open"]
+    } else if key.is_some_and(|key| app.preview_agent(key).is_some()) {
+        vec!["⏎ open", "space preview"]
+    } else {
+        vec!["⏎ open"]
+    };
+    match key {
+        Some(key @ (AgentKey::Run(_) | AgentKey::Step { .. })) => {
+            if key
+                .task_id()
+                .and_then(|task_id| app.subagent_run(task_id))
+                .is_some_and(|run| run.status == BackgroundSubagentStatus::Running)
+            {
+                hints.extend(["s steer", "x stop", "f follow up"]);
+            }
+        }
+        Some(AgentKey::Team(_)) => hints.extend(["s steer", "f follow up", "r reload"]),
+        Some(AgentKey::Workflow(_)) => hints.push("r refresh"),
+        None => hints.clear(),
+    }
+    if on_page {
+        hints.push("[ ] agents");
+    } else {
+        hints.insert(0, "↑↓ select");
+        hints.push("esc");
+    }
+    hints
+}
+
 /// The status line while the agent page has the keys.
-const PAGE_STATUS: &str =
-    "Agent · n/p step · ⏎ open · e open all · [ ] agents · s steer · x stop · Esc back";
+fn page_status(app: &App) -> String {
+    let mut status = "Agent · ".to_owned();
+    status.push_str(&entry_hints(app, app.agent_view.as_ref(), true).join(" · "));
+    status.push_str(" · e open all");
+    status
+}
 
 /// The status line while the sidebar has the keys.
 fn agents_status(app: &App) -> String {
-    if app.subagent_runs.is_empty() && app.workflow_cells.is_empty() {
-        "Agents · no runs yet · Esc back".to_owned()
+    let empty = sidebar_menu(app).is_empty() && app.team_sessions.is_empty();
+    if empty && app.team_name.is_none() {
+        "Agents · none yet · /team join works with other sessions · Esc back".to_owned()
+    } else if empty {
+        "Agents · nothing running · Esc back".to_owned()
     } else {
-        "Agents · ↑↓ select · Enter open · s steer · f follow up · x stop · Esc back".to_owned()
+        format!(
+            "Agents · {}",
+            entry_hints(app, app.selected_agent().as_ref(), false).join(" · ")
+        )
     }
 }

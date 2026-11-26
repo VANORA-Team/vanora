@@ -3140,6 +3140,14 @@ async fn run_with_args(
                         conversation::clear_gestures(&mut tabs[active_tab].app);
                         tabs[active_tab].app.prompt_selection = None;
                         tabs[active_tab].app.band_path_selection = None;
+                        // A press outside the sidebar and its page gives the keys back to the
+                        // composer before it does whatever else it does there.
+                        if tabs[active_tab].app.press_outside_agents(
+                            last_rows.sidebar.contains(mouse.column, mouse.row),
+                            mouse.row,
+                        ) {
+                            changed = true;
+                        }
                         // A docked picker keeps a press on its own rows: the press selected the
                         // row, or it is the picker's confirm key, which runs through the key path
                         // on the next turn so the mouse and the keyboard share one activation.
@@ -3162,10 +3170,23 @@ async fn run_with_args(
                             // A press on an agents sidebar entry selects it, and a second one
                             // opens it; a press elsewhere on the panel focuses it.
                             let app = &mut tabs[active_tab].app;
-                            let action = match last_rows.sidebar.entry_at(mouse.column, mouse.row) {
-                                Some(key) => app.click_agent(key.clone()),
-                                None if !app.sidebar_focused => app.focus_agents(),
-                                None => None,
+                            let action = if let Some(key) =
+                                last_rows.sidebar.toggle_at(mouse.column, mouse.row)
+                            {
+                                // A press on an agent's chevron shows or hides its conversation
+                                // in place, and selects it.
+                                let key = key.clone();
+                                let action =
+                                    (!app.sidebar_focused).then(|| app.focus_agents()).flatten();
+                                app.select_agent(key.clone());
+                                app.toggle_sidebar_preview(&key);
+                                action
+                            } else {
+                                match last_rows.sidebar.entry_at(mouse.column, mouse.row) {
+                                    Some(key) => app.click_agent(key.clone()),
+                                    None if !app.sidebar_focused => app.focus_agents(),
+                                    None => None,
+                                }
                             };
                             if let Some(Action::Subagent(request)) = action {
                                 send_subagent_request(&mut tabs[active_tab], request);

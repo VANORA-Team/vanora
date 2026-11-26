@@ -473,6 +473,8 @@ pub(crate) struct App {
     /// What the tab has read of each team session's conversation, by session ID.
     pub(crate) team_histories: HashMap<String, TeamHistoryRead>,
     pub(crate) tasks_scroll_from_bottom: usize,
+    /// The agents whose conversation the sidebar shows inline under them, by run and index.
+    pub(crate) sidebar_previews: HashSet<(String, usize)>,
     /// The team the session joined; `None` while it is in none, when the sidebar shows no team.
     pub(crate) team_name: Option<String>,
     /// The ID this session is a team member under, which the board's owners are named by.
@@ -797,6 +799,7 @@ impl App {
             team_histories: HashMap::new(),
             sidebar_preview_scroll_from_bottom: 0,
             tasks_scroll_from_bottom: 0,
+            sidebar_previews: HashSet::new(),
             team_name: None,
             team_member: None,
             team_sessions: Vec::new(),

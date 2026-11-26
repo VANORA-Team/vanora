@@ -252,31 +252,60 @@ fn the_sidebar_lists_runs_newest_first_with_their_agents_and_what_they_do() {
             .position(|row| row.contains(needle))
             .unwrap_or_else(|| panic!("{needle:?} in {texts:#?}"))
     };
-    // Newest first, and the order does not follow status.
+    // The work still going comes first, newest first, under a header that counts it: the two
+    // runs and the workflow cell, with its last phase.
+    assert_eq!(at("RUNNING"), 0, "{texts:#?}");
+    assert!(
+        texts[at("RUNNING")].trim_end().ends_with(" 3"),
+        "{texts:#?}"
+    );
     assert!(at("fixer: fixer the parser change") < at("batch 2 agents"));
-    assert!(at("batch 2 agents") < at("docs: docs the parser change"));
-    // A single agent's activity sits under its run; a batch lists its agents in a tree.
+    assert!(at("batch 2 agents") < at("◆ cell-3 · merge"));
+    // A single agent's activity sits under its run; a batch lists its agents in a tree and says
+    // how many of them are done.
     assert!(texts[at("fixer:") + 1].contains("↳ edit src/lib.rs"));
-    assert!(texts[at("batch 2 agents") + 1].contains("├ ● reviewer"));
-    assert!(texts[at("├ ● reviewer") + 1].contains("│   ↳ bash cargo test"));
-    assert!(texts[at("├ ● reviewer") + 2].contains("└ ✓ tester"));
+    assert!(
+        texts[at("batch 2 agents")]
+            .trim_end()
+            .ends_with("1/2 1m 30s"),
+        "{texts:#?}"
+    );
+    assert!(texts[at("batch 2 agents") + 1].contains("├ ▸ ● reviewer"));
+    assert!(texts[at("├ ▸ ● reviewer") + 1].contains("│   ↳ bash cargo test"));
+    assert!(texts[at("├ ▸ ● reviewer") + 2].contains("└ ▸ ✓ tester"));
+    // An agent that opens its conversation in place leads with a chevron; a run of several
+    // agents leaves the column blank, so the glyphs line up.
+    assert!(texts[at("fixer:")].starts_with(" ▸ ● fixer"), "{texts:#?}");
+    assert!(
+        texts[at("batch 2 agents")].starts_with("   ● batch"),
+        "{texts:#?}"
+    );
     // Elapsed time sits at the right edge of each run and agent.
     assert!(
         texts[at("fixer:")].trim_end().ends_with("30s"),
         "{texts:#?}"
     );
-    assert!(texts[at("├ ● reviewer")].trim_end().ends_with("45s"));
-    // Workflow cells follow, with their last phase.
-    assert!(texts[at("Workflows") + 1].contains("◆ cell-3 · merge"));
+    assert!(texts[at("├ ▸ ● reviewer")].trim_end().ends_with("45s"));
+    // What finished follows under its own header, one row a run.
+    assert!(at("◆ cell-3") < at("FINISHED"));
+    assert!(
+        texts[at("FINISHED")].trim_end().ends_with(" 1"),
+        "{texts:#?}"
+    );
+    assert_eq!(at("docs: docs the parser change"), at("FINISHED") + 1);
+    assert_eq!(texts.len(), at("FINISHED") + 2, "{texts:#?}");
     // Every agent row maps back to its entry, and headers map to none.
     assert_eq!(
-        rows[at("├ ● reviewer")].key,
+        rows[at("├ ▸ ● reviewer")].key,
         Some(AgentKey::Step {
             task_id: "batch".to_owned(),
             index: 0
         })
     );
-    assert_eq!(rows[at("Workflows")].key, None);
+    assert_eq!(rows[at("RUNNING")].key, None);
+    assert_eq!(rows[at("FINISHED")].key, None);
+    // No blank row opens the list.
+    assert!(!texts[0].trim().is_empty());
 }
 
 #[test]
@@ -284,7 +313,11 @@ fn an_empty_sidebar_says_where_runs_come_from() {
     init_test_theme();
     let app = test_app();
     let texts = texts(&crate::widgets::agents::sidebar_rows(&app, 40, NOW));
-    assert_eq!(texts[0].trim(), "No agents yet");
+    assert_eq!(texts[0].trim(), "Nothing running");
+    assert!(
+        texts.iter().any(|row| row.contains("/team join")),
+        "it says how to work with other sessions: {texts:#?}"
+    );
 }
 
 #[test]
@@ -303,7 +336,8 @@ fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
     let title: String = (area.x..area.x + area.width)
         .map(|x| buffer[(x, area.y)].symbol().to_owned())
         .collect();
-    assert!(title.contains("⧉ agents · 2 working"), "{title}");
+    // The title carries no glyph a terminal may draw wider than its width.
+    assert!(title.contains("─ Agents · 2 working"), "{title}");
     // A press on a painted row finds its entry.
     let (row, entry) = rows.sidebar.rows[0].clone();
     assert_eq!(rows.sidebar.entry_at(area.x + 2, row), Some(&entry));
@@ -340,7 +374,10 @@ fn keys_walk_the_entries_and_open_the_agent_page() {
             index: 0
         })
     );
+    // What finished is last.
     handle_key(&mut app, key(KeyCode::End), 80);
+    assert_eq!(app.selected_agent(), Some(AgentKey::Run("old".to_owned())));
+    handle_key(&mut app, key(KeyCode::Up), 80);
     assert_eq!(
         app.selected_agent(),
         Some(AgentKey::Workflow("cell-3".to_owned()))
@@ -378,7 +415,6 @@ fn stopping_a_run_takes_a_second_press() {
 
     // A finished run has nothing to stop.
     handle_key(&mut app, key(KeyCode::End), 80);
-    handle_key(&mut app, key(KeyCode::Up), 80);
     assert_eq!(app.selected_agent(), Some(AgentKey::Run("old".to_owned())));
     handle_key(&mut app, key(KeyCode::Char('x')), 80);
     assert_eq!(app.status, "The subagent run is already completed");
@@ -688,15 +724,20 @@ fn a_workflows_runs_are_listed_under_it() {
     };
     assert!(at("◆ cell-3") < at("fixer: fixer the parser change"));
     assert!(
-        texts[at("fixer:")].starts_with("   ● "),
+        texts[at("fixer:")].starts_with("   ▸ ● "),
         "indented under its workflow: {texts:#?}"
     );
-    assert!(texts[at("fixer:") + 1].starts_with("     ↳ edit src/lib.rs"));
-    // The keys walk the sidebar in the order it shows.
-    assert_eq!(
-        crate::agent_keys(&app).last(),
-        Some(&AgentKey::Run("solo".to_owned()))
+    assert!(
+        texts[at("fixer:") + 1].starts_with("     ↳ edit src/lib.rs"),
+        "{texts:#?}"
     );
+    // The keys walk the sidebar in the order it shows: the run right after its workflow.
+    let keys = crate::agent_keys(&app);
+    let cell = keys
+        .iter()
+        .position(|key| key == &AgentKey::Workflow("cell-3".to_owned()))
+        .expect("the workflow is an entry");
+    assert_eq!(keys[cell + 1], AgentKey::Run("solo".to_owned()));
 
     // The workflow's page lists the run, which Enter opens, and Esc goes back up to it.
     app.focus_agents();
@@ -827,7 +868,7 @@ fn reviewer_history(revision: u64) -> vanora_core::TeamSessionHistory {
 }
 
 #[test]
-fn team_sessions_are_entries_with_what_they_work_on() {
+fn team_members_show_who_they_are_whether_they_work_and_on_what() {
     let app = team_app();
     let rows = crate::widgets::agents::sidebar_rows(&app, 44, NOW);
     let texts = texts(&rows);
@@ -838,12 +879,51 @@ fn team_sessions_are_entries_with_what_they_work_on() {
             .unwrap_or_else(|| panic!("{needle:?} in {texts:#?}"))
     };
     let reviewer = AgentKey::Team("1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned());
-    assert_eq!(rows[at("◇ Code reviewer")].key, Some(reviewer.clone()));
-    assert!(texts[at("◇ Code reviewer") + 1].contains("↳ Review the parser change"));
-    // A session without a name goes by the start of its ID.
-    assert!(texts.iter().any(|row| row.contains("◇ 2a7d0b31")));
+    assert!(
+        texts[at("TEAM · vanora")].trim_end().ends_with(" 2"),
+        "the section names the team and counts its other members: {texts:#?}"
+    );
+    let row = at("● Code reviewer");
+    assert_eq!(rows[row].key, Some(reviewer.clone()));
+    assert!(texts[row].trim_end().ends_with("working"), "{texts:#?}");
+    assert!(texts[row + 1].contains("↳ team-4 Review the parser change"));
+    // A session without a name goes by the start of its first message, idle, and where it works
+    // when that is another workspace.
+    let other = at("○ Fix the flaky retry test");
+    assert!(texts[other].trim_end().ends_with("idle"), "{texts:#?}");
+    assert!(texts[other + 1].contains("↳ in vanora-retry"), "{texts:#?}");
+    assert!(
+        !texts.iter().any(|row| row.contains("2a7d0b31")),
+        "no raw session IDs: {texts:#?}"
+    );
+
+    // The board counts its tasks, wrapping the counts on a narrow panel, and lists what is open,
+    // the ones being worked first.
+    let counts = format!("{} {}", texts[at(" board ")], texts[at(" board ") + 1]);
+    for count in ["2 active", "1 open", "1 waiting", "1 blocked", "1 done"] {
+        assert!(counts.contains(count), "{count:?} in {texts:#?}");
+    }
+    let board = texts[at(" board ")..].to_vec();
+    let place = |needle: &str| board.iter().position(|row| row.contains(needle)).unwrap();
+    assert!(place("team-4 Review") < place("team-5 Write"));
+    assert!(board[place("team-8 Plan")].trim_end().ends_with("you"));
+    assert!(board[place("team-6 Ship")].contains("after team-5"));
+    assert!(board[place("team-7 Fix")].trim_end().ends_with("blocked"));
+    assert!(
+        !board.iter().any(|row| row.contains("team-3")),
+        "done tasks only count"
+    );
+
+    // The team sits between the work still going and what finished.
     let keys = crate::agent_keys(&app);
-    assert_eq!(keys[keys.len() - 2], reviewer);
+    let team = keys.iter().position(|key| key == &reviewer).unwrap();
+    let finished = |key: &AgentKey| {
+        key.task_id()
+            .and_then(|id| app.subagent_run(id))
+            .is_some_and(|run| !crate::run_is_active(run.status))
+    };
+    assert!(!keys[..team].iter().any(finished), "{keys:?}");
+    assert!(keys[team..].iter().any(finished), "{keys:?}");
 }
 
 #[test]
@@ -885,6 +965,209 @@ fn an_approval_takes_the_keys_from_an_open_page_and_gives_them_back() {
     app.scroll_with_wheel(-1, false);
     assert!(app.sidebar_preview_scroll_from_bottom > 0);
     assert_eq!(app.scroll_from_bottom, conversation);
+}
+
+#[test]
+fn a_press_outside_the_sidebar_and_its_page_gives_the_keys_back() {
+    let mut app = agents_app();
+    app.focus_agents();
+    // A press on the sidebar keeps them.
+    assert!(!app.press_outside_agents(true, 5));
+    assert!(app.sidebar_focused);
+    // A press anywhere else, the editor included, gives them back.
+    assert!(app.press_outside_agents(false, 22));
+    assert!(!app.sidebar_focused);
+    assert!(
+        !app.press_outside_agents(false, 22),
+        "nothing left to give back"
+    );
+
+    // With the agent page open, a press on the page keeps the keys; one below it, on the
+    // editor, gives them back and closes the page.
+    app.focus_agents();
+    app.open_agent(AgentKey::Run("solo".to_owned()));
+    lay_out_page(&mut app, 90, 10);
+    assert!(!app.press_outside_agents(false, 4), "row 4 is on the page");
+    assert_eq!(app.agent_view, Some(AgentKey::Run("solo".to_owned())));
+    assert!(app.press_outside_agents(false, 20));
+    assert!(!app.sidebar_focused);
+    assert_eq!(app.agent_view, None);
+}
+
+#[test]
+fn an_agent_opens_its_conversation_in_place_in_the_order_it_happened() {
+    let mut app = agents_app();
+    app.focus_agents();
+    let solo = AgentKey::Run("solo".to_owned());
+    app.select_agent(solo.clone());
+    let rows_of = |app: &App| crate::widgets::agents::sidebar_rows(app, 44, NOW);
+    let row = |rows: &[crate::widgets::agents::SidebarRow], needle: &str| {
+        rows.iter()
+            .position(|row| crate::line_text(&row.line).contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} in {:#?}", texts(rows)))
+    };
+
+    // Closed, the agent shows a chevron that opens it, at the row's first column.
+    let rows = rows_of(&app);
+    let fixer = row(&rows, "fixer: fixer the parser change");
+    assert!(crate::line_text(&rows[fixer].line).starts_with(" ▸ ● fixer"));
+    assert_eq!(rows[fixer].toggle, Some(1));
+    assert!(texts(&rows)[fixer + 1].contains("↳ edit src/lib.rs"));
+
+    // Space opens it. Before the history is read, the task stands in for it.
+    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
+    assert!(app.preview_open(&solo));
+    let texts_now = texts(&rows_of(&app));
+    assert!(texts_now[fixer].starts_with(" ▾ ● fixer"), "{texts_now:#?}");
+    assert!(texts_now[fixer + 1].starts_with(" │ › fixer the parser change"));
+    assert!(texts_now[fixer + 2].contains("reading…"), "{texts_now:#?}");
+    // The sidebar reads the history of an agent it previews, though no page is open.
+    assert!(matches!(
+        app.agent_history_request(Instant::now()),
+        Some(SessionSettingRequest::SubagentHistory { ref task_id, step: 0, .. }) if task_id == "solo"
+    ));
+
+    // Read, it shows the conversation in order: messages, replies and tool calls interleaved,
+    // reasoning and the turns themselves left to the page.
+    app.apply_agent_history("solo".to_owned(), 0, Ok(fixer_history()));
+    let rows = rows_of(&app);
+    let preview = texts(&rows)[fixer + 1..]
+        .iter()
+        .take_while(|row| row.starts_with(" │"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        preview,
+        [
+            " │ › fixer the parser change",
+            " │ Running the parser tests.",
+            " │ ✓ Bash cargo test parser",
+            " │ › also check the lexer",
+            " │ ● Bash cargo test lexer",
+        ],
+        "{:#?}",
+        texts(&rows)
+    );
+    assert!(
+        rows[fixer + 1..fixer + 6]
+            .iter()
+            .all(|row| row.key == Some(solo.clone())),
+        "a press on the preview selects the agent"
+    );
+    assert!(!preview.iter().any(|row| row.contains("thought")));
+
+    // An agent of a batch opens the same way, under its branch.
+    let reviewer = AgentKey::Step {
+        task_id: "batch".to_owned(),
+        index: 0,
+    };
+    let rows = rows_of(&app);
+    let step_row = row(&rows, "├ ▸ ● reviewer");
+    assert!(
+        crate::line_text(&rows[step_row].line).starts_with("   ├ ▸ ● reviewer"),
+        "{:#?}",
+        texts(&rows)
+    );
+    assert_eq!(rows[step_row].toggle, Some(5));
+    app.toggle_sidebar_preview(&reviewer);
+    let texts_now = texts(&rows_of(&app));
+    assert!(texts_now[step_row + 1].starts_with("   │ │ › reviewer the parser"));
+
+    // Space again closes it; Enter still opens the agent's whole conversation on its page.
+    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
+    assert!(!app.preview_open(&solo));
+    handle_key(&mut app, key(KeyCode::Enter), 80);
+    assert_eq!(app.agent_view, Some(solo));
+}
+
+#[test]
+fn a_long_conversation_previews_its_latest_entries() {
+    let mut app = agents_app();
+    let solo = AgentKey::Run("solo".to_owned());
+    app.toggle_sidebar_preview(&solo);
+    let mut page = fixer_history();
+    page.entries = (1..=30)
+        .map(|seq| {
+            entry(
+                seq,
+                1,
+                SubagentHistoryEvent::Reply {
+                    text: format!("reply {seq}"),
+                },
+            )
+        })
+        .collect();
+    page.revision = 30;
+    app.apply_agent_history("solo".to_owned(), 0, Ok(page));
+    let all = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
+    let preview = all
+        .iter()
+        .filter(|row| row.starts_with(" │"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(preview.len() <= 15, "{preview:#?}");
+    assert!(preview[0].contains("earlier · ⏎ opens all"), "{preview:#?}");
+    assert_eq!(preview.last().map(String::as_str), Some(" │ reply 30"));
+}
+
+#[test]
+fn a_session_in_no_team_shows_no_team() {
+    let mut app = team_app();
+    app.team_name = None;
+    app.team_sessions.clear();
+    app.team_tasks.clear();
+    let solo = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
+    assert!(!solo.iter().any(|row| row.contains("TEAM")), "{solo:#?}");
+    assert!(
+        !crate::agent_keys(&app)
+            .iter()
+            .any(|key| matches!(key, AgentKey::Team(_)))
+    );
+
+    // Joined but alone: the section says so.
+    app.team_name = Some("vanora".to_owned());
+    let alone = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
+    assert!(
+        alone
+            .iter()
+            .any(|row| row.contains("No other session joined yet")),
+        "{alone:#?}"
+    );
+}
+
+#[test]
+fn the_footer_offers_only_what_the_selected_entry_answers() {
+    let mut app = team_app();
+    app.focus_agents();
+    let footer = |app: &App| crate::line_text(&crate::widgets::agents::sidebar_footer(app, 80));
+    app.select_agent(AgentKey::Team(
+        "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned(),
+    ));
+    let team = footer(&app);
+    assert!(
+        team.contains("s steer") && team.contains("r reload"),
+        "{team}"
+    );
+    assert!(
+        !team.contains("x stop"),
+        "a team session is not stopped from here: {team}"
+    );
+
+    let finished = crate::agent_keys(&app)
+        .into_iter()
+        .find(|key| {
+            key.task_id()
+                .and_then(|id| app.subagent_run(id))
+                .is_some_and(|run| !crate::run_is_active(run.status))
+        })
+        .expect("a finished run");
+    app.select_agent(finished);
+    let done = footer(&app);
+    assert!(done.contains("⏎ open"), "{done}");
+    assert!(
+        !done.contains("x stop") && !done.contains("s steer"),
+        "{done}"
+    );
 }
 
 #[test]

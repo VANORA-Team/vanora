@@ -882,6 +882,17 @@ fn preview_gallery() {
             render(&focused, 140, 40),
         ));
 
+        // The reviewer's conversation opened in place in the sidebar, beside the conversation.
+        let mut previewed = make();
+        let _ = previewed.focus_agents();
+        previewed.select_agent(reviewer.clone());
+        previewed.toggle_sidebar_preview(&reviewer);
+        previewed.apply_agent_history("subagent-2".to_owned(), 0, Ok(reviewer_history()));
+        sections.push((
+            "An agent's conversation previewed in the sidebar · 140×40",
+            render(&previewed, 140, 40),
+        ));
+
         // The running command focused and opened: its whole output so far.
         let mut opened = make();
         let _ = opened.focus_agents();

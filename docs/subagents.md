@@ -205,59 +205,108 @@ not persisted, so they are not restored either.
 
 The **agents sidebar** opens on the right of a terminal at least 100 columns
 wide while a run is working, and steps aside when every run has ended unless
-it was opened on purpose. It lists the session's runs newest first, in an
-order that does not change as their state does:
+it was opened on purpose. It is a menu of the work the session orchestrates,
+in sections, each under a header that counts it:
 
 ```
-╭─ ⧉ agents · 3 working · 1 new ───────╮
-│ ● fixer: Even out the footer gap… 40s│
+╭─ Agents · 3 working · 1 new ─────────╮
+│ RUNNING ────────────────────────── 3 │
+│ ▸ ● fixer: Even out the footer g… 40s│
 │   ↳ edit crates/vanora-tui/src/widge…│
-│ ● batch 3 agents: Review the … 1m 35s│
-│   ├ ● reviewer                 1m 35s│
-│   │   ↳ bash cargo test -p vanora-tu…│
-│   ├ ✓ explorer                 1m 16s│
-│   └ ◌ tester                         │
-│•✓ docs: Update the changelog … 1m 00s│
-│                                      │
-│ Workflows                            │
-│ ◆ cell-2 · merge               1m 02s│
-│   ● explorer: Map the callers of… 20s│
+│   ● batch 3 agents: Revie… 1/3 1m 35s│
+│   ├ ▾ ● reviewer               1m 35s│
+│   │ │ › Review the status band layout│
+│   │ │   change for regressions. Focu…│
+│   │ │ I'll start with the renderer   │
+│   │ │ and its callers.               │
+│   │ │ ✓ Grep gauge_spans             │
+│   │ │ ✓ Read crates/vanora-tui/src/w…│
+│   │ │ The gap is added twice: once by│
+│   │ │ the band and once by the       │
+│   │ │ separator. Running the band …  │
+│   │ │ ● Bash cargo test -p vanora-tu…│
+│   ├ ▸ ✓ explorer               1m 16s│
+│   └ ▸ ◌ tester                       │
+│   ◆ cell-2 · merge             1m 02s│
+│   ▸ ● explorer: Map the callers … 20s│
 │     ↳ grep render_band               │
 │                                      │
-│ Team                                 │
-│ ◇ Code reviewer                      │
-│   ↳ Review the status band change    │
-│ ⏎ open · s steer · x stop            │
+│ TEAM · vanora ──────────────────── 2 │
+│ ● Code reviewer               working│
+│   ↳ team-4 Review the status band c… │
+│ ○ Fix the flaky retry test       idle│
+│   ↳ in vanora-retry                  │
+│ board 1 active · 1 open · 1 blocked  │
+│   ● team-4 Review the st… Code revie…│
+│   ○ team-5 Write the changelog       │
+│   ! team-7 Fix the CI cache   blocked│
+│                                      │
+│ FINISHED ───────────────────────── 1 │
+│ ▸ ✓ docs: Update the change… • 1m 00s│
+│ ↑↓ select · ⏎ open · space preview   │
 ╰──────────────────────────────────────╯
 ```
 
-A run with several agents opens into a row per agent; a working agent shows
-what it does now under its name. `•` marks a run that finished since you last
-looked at it, and the title counts the working agents and the new results.
-Workflow cells follow the runs, each with the runs its script started indented
-under it. The cells are read again while one of them runs, about once a second,
-and as soon as the agent's `workflow` tool starts, waits on or stops one, also
-in the middle of a turn. The other sessions registered with the team follow,
-each with the shared task it took, listed when the sidebar is focused. On a
-narrower terminal the status band counts the runs instead.
+**Running** lists the runs and workflow cells still going, newest first. A run
+with several agents opens into a row per agent and counts how many are done; a
+working agent shows what it does now under its name. A workflow cell lists the
+runs its script started under it. The cells are read again while one of them
+runs, about once a second, and as soon as the agent's `workflow` tool starts,
+waits on or stops one, also in the middle of a turn.
+
+Each agent (a run of one, or one agent of a run of several) leads with a
+chevron that opens its **conversation preview** in place: `Space` on the
+selected agent, or a click on the chevron, opens or closes it. The preview
+lists what the agent received and did in the order it happened: its task and
+any later message (`›`), what it wrote, and each tool call by its tool and
+what it called it on (`Bash cargo test`, `Read src/lib.rs`), marked running
+(`●`), done (`✓`) or failed (`✗`), with retries and runtime notices among them.
+Reasoning and the turns themselves are left to the page. A long conversation
+shows its latest entries, after a count of the ones left out; `Enter` still
+opens the agent's whole conversation on its page. The sidebar reads the history
+of every agent it previews as it works, the way an open page does, and several
+agents can be open at once.
+
+**Team** appears once the session joined a team (see Team sessions above). It
+lists the team's other members, never this session: each by its name or the
+start of its first message, whether it is working or idle, and what it works
+on (the board task it took) or, when it works in another directory, where.
+The **board** under it counts the shared tasks by state and lists the ones
+still open: being worked (with who works them, `you` for this session), open
+to claim, waiting on another task, and blocked.
+
+**Finished** lists what ended, one row a run; its page lists its agents. `•`
+before its time marks a run that finished since you last looked at it, and the
+title counts the working agents and the new results. A section with nothing in it is left
+out. On a narrower terminal the status band counts the runs instead.
+
+The footer offers only the keys the selected entry answers: a finished run is
+opened, not steered or stopped; a team session is messaged, not stopped.
 
 | Key | Sidebar | Agent page |
 | --- | --- | --- |
 | `Ctrl-B` | Focus the sidebar, opening it, or give the keys back to the prompt | Same |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End` | Select an entry | Scroll |
 | `n`/`p`, `Tab`/`Shift-Tab` | — | Step to the next / previous entry |
-| `Enter`, `Space`, `→` | Open the agent page | Open or fold the focused entry, or open the agent or run it names |
+| `Enter`, `→` | Open the agent page | Open or fold the focused entry, or open the agent or run it names |
+| `Space` | Open or close the selected agent's conversation preview | Same as `Enter` |
 | `e` | — | Open or fold every entry |
 | `[` / `]` | — | The previous / next agent in the sidebar |
 | `s` | Steer the selected run or team session: the prompt shows `Steer …`; type and submit | Same |
 | `f` | Queue a follow-up for when the run's agents, or the team session, would stop | Same |
 | `x` `x` | Stop the run (the second press within three seconds confirms) | Same |
-| `r` | Refresh the workflow cells | Same on a workflow's page; read a team session again on its page |
+| `r` | Refresh the workflow cells and the team | Same on a workflow's page; read a team session again on its page |
 | `Esc` | Give the keys back to the prompt | Let go of the focused entry, then go up a page, then back to the sidebar |
 
-A click selects an entry and a second click opens it; the wheel over the
-sidebar walks the selection while it has the keys and scrolls it otherwise.
-Selection stays on the same agent while runs start, progress and end.
+A click selects an entry and a second click opens it; a click on an agent's
+chevron opens or closes its preview. The sidebar keeps the keys only while you
+work in it: a click anywhere outside it and its page, the prompt included,
+gives the keys back to the prompt and closes the page. The wheel over the
+sidebar walks the selection while it has the keys and scrolls it otherwise,
+and the wheel over an open page scrolls the page. Selection stays on the same
+agent while runs start, progress and end. While the session waits on you, for
+an approval or a question, the keys go to its panel first, even with the
+sidebar or a page focused; once you answer they go back where they were.
 
 #### The agent page
 
