@@ -70,6 +70,12 @@ struct WindowsDesktop {
     clipboard_write: bool,
     accessibility: Option<accessibility::Snapshot>,
     picked: Option<picker::PickedCapture>,
+    scoped_target: Option<ScopedTarget>,
+}
+
+struct ScopedTarget {
+    id: String,
+    native: Target,
 }
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
@@ -83,6 +89,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         clipboard_write: false,
         accessibility: None,
         picked: None,
+        scoped_target: None,
     }))
 }
 
@@ -92,7 +99,38 @@ impl WindowsDesktop {
         if let Some(picked) = &self.picked {
             picked.validate()?;
         }
+        if let Some(scoped) = &self.scoped_target {
+            Source::resolve_identity(&scoped.native)
+                .context("The authorized Windows desktop source is no longer available")?;
+        }
         Ok(())
+    }
+
+    fn scope_target(&self, scope: &Scope) -> Result<Option<ScopedTarget>, Failure> {
+        let (target_id, kind) = match scope {
+            Scope::Target { target_id } => (target_id, TargetKind::Window),
+            Scope::Display { target_id } => (target_id, TargetKind::Display),
+            Scope::TestDesktop => return Ok(None),
+        };
+        let unavailable = |_| {
+            Failure::new(
+                ErrorCode::TargetChanged,
+                "The requested Windows desktop source is unknown or no longer available.",
+            )
+        };
+        let native = self
+            .target_ids
+            .resolve(&Target {
+                id: target_id.clone(),
+                title: String::new(),
+                kind,
+            })
+            .map_err(unavailable)?;
+        Source::resolve_identity(&native).map_err(unavailable)?;
+        Ok(Some(ScopedTarget {
+            id: target_id.clone(),
+            native,
+        }))
     }
 
     fn perform_input(
@@ -160,6 +198,7 @@ impl Backend for WindowsDesktop {
     fn authorize(&mut self, grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
         self.action_scope = None;
         self.clipboard_write = false;
+        self.scoped_target = None;
         self.discard_accessibility_snapshot();
         if let Some(picked) = &self.picked {
             if !picked.permits(grant) {
@@ -174,8 +213,10 @@ impl Backend for WindowsDesktop {
                 "Windows picker desktop watcher is unavailable"
             );
         } else {
+            let scoped_target = self.scope_target(&grant.scope)?;
             self.session_watch = None;
             self.session_watch = Some(SessionWatch::start()?);
+            self.scoped_target = scoped_target;
         }
         self.validate_desktop()?;
         if grant.access == Access::Control {
@@ -195,7 +236,7 @@ impl Backend for WindowsDesktop {
             return Ok(vec![picked.target().clone()]);
         }
         let _dpi = PhysicalPixels::enter()?;
-        let mut targets = Vec::new();
+        let mut targets = Vec::<Target>::new();
         let data = LPARAM(std::ptr::from_mut(&mut targets) as isize);
         // Both enumerations invoke their callbacks synchronously with the live vector.
         unsafe {
@@ -203,6 +244,17 @@ impl Backend for WindowsDesktop {
                 .ok()
                 .context("enumerate displays")?;
             EnumWindows(Some(enumerate_window), data).context("enumerate windows")?;
+        }
+        if let Some(scoped) = &self.scoped_target {
+            // A temporarily hidden window may be omitted without invalidating its scope.
+            return Ok(targets
+                .into_iter()
+                .filter(|target| target.kind == scoped.native.kind && target.id == scoped.native.id)
+                .map(|mut target| {
+                    target.id.clone_from(&scoped.id);
+                    target
+                })
+                .collect());
         }
         Ok(self.target_ids.refresh(targets))
     }
@@ -312,6 +364,7 @@ impl Backend for WindowsDesktop {
         self.clipboard_write = false;
         self.picked = None;
         self.session_watch = None;
+        self.scoped_target = None;
         self.target_ids.clear();
         released
     }
@@ -341,6 +394,14 @@ struct WindowIdentity {
 
 impl Source {
     fn resolve(target: &Target) -> Result<Self> {
+        let source = Self::resolve_identity(target)?;
+        if let Self::Window { handle, .. } = source {
+            window_bounds(handle)?;
+        }
+        Ok(source)
+    }
+
+    fn resolve_identity(target: &Target) -> Result<Self> {
         let (handle, _) = target
             .id
             .split_once(':')
@@ -351,7 +412,6 @@ impl Source {
             TargetKind::Display => Self::Display(HMONITOR(handle as _)),
             TargetKind::Window => {
                 let handle = HWND(handle as _);
-                window_bounds(handle)?;
                 Self::Window {
                     handle,
                     identity: window_identity(handle)?,

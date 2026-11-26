@@ -170,7 +170,7 @@ Add `--verify-provider /path/to/evidence` on macOS or `-VerifyProvider C:\path\t
 
 Add `--verify-input /path/to/input-evidence` on macOS or `-VerifyInput C:\path\to\input-evidence` on Windows to run the model-driven input scenario. Python 3 with Tk launches a native window in the dedicated graphical login. The loopback provider finds the controls in the actual PNG and issues a click, a held drag, pointer movement, scrolling, F5, and text entry. The fixture records native input, and the provider verifies the repaint and the closed grant. Use separate evidence directories when enabling both provider checks.
 
-The macOS smoke cancels a native key hold after the fixture reports key-down, checks for key-up, and verifies that the fixture can receive another key. The Windows smoke pauses the installed helper during a native key hold, verifies key-up, and checks that resume requires a fresh frame for input.
+The macOS smoke cancels a native key hold after the fixture reports key-down, checks for key-up, and verifies that the fixture can receive another key. The Windows smoke pauses the installed helper during a native key hold, verifies key-up, and checks that resume requires a fresh frame for input. It also minimizes and restores a scoped window, checks that its target ID stays the same, and verifies that destroying the window closes the grant while it is idle.
 
 Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Windows script to verify that the unpacked CLI and helper paste exact Unicode into a native editor and capture its repaint. This opt-in test replaces the test desktop's current clipboard with fixture text.
 

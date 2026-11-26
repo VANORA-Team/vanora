@@ -292,6 +292,7 @@ try {
     }
     foreach ($case in @(
         'captures_and_types_into_a_native_window',
+        'scoped_window_survives_minimizing_and_revokes_when_destroyed',
         $coordinateCase,
         'reads_only_visible_labels_from_the_authorized_window',
         'invokes_a_native_button_once_from_its_scoped_snapshot'

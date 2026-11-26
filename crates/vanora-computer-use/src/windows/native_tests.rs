@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use vanora_protocol::computer_use::{
-    Access, ActResult, Action, ActionOutcome, Button, Crop, Delivery, ErrorCode, Frame, Grant,
-    Reply, Request, Scope, TypeMethod,
+    Access, ActResult, Action, ActionOutcome, Button, Crop, Delivery, ErrorCode, Failure, Frame,
+    Grant, Reply, Request, Scope, SessionState, TypeMethod,
 };
 use windows::{
     Win32::{
@@ -297,6 +297,108 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
 #[ignore = "requires a dedicated unlocked Windows desktop with two monitors at different effective DPI"]
 fn maps_frames_after_moving_between_windows_dpi_scales() -> Result<()> {
     exercise_coordinate_fixture(true)
+}
+
+#[test]
+#[ignore = "requires a dedicated unlocked Windows desktop and minimizes and closes its fixture window"]
+fn scoped_window_survives_minimizing_and_revokes_when_destroyed() -> Result<()> {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
+    let title = format!(
+        "Vanora Windows scoped lifetime fixture {}",
+        std::process::id()
+    );
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopped) = mpsc::channel();
+    let (pointer_messages, _pointer_events) = mpsc::channel();
+    let fixture = thread::spawn({
+        let title = title.clone();
+        move || run_editor(&title, ready, stopped, pointer_messages)
+    });
+    let window = HWND(startup.recv_timeout(Duration::from_secs(3))? as _);
+    let mut backend = connect()?;
+    let selected = backend
+        .targets()?
+        .into_iter()
+        .find(|target| target.kind == TargetKind::Window && target.title == title)
+        .context("native scoped fixture window was not enumerated")?;
+    let id = "windows-scoped-window-lifetime";
+    let grant = Grant {
+        desktop_session_id: id.into(),
+        scope: Scope::Target {
+            target_id: selected.id.clone(),
+        },
+        access: Access::Observe,
+        clipboard_write: false,
+        max_image_width: 320,
+        max_image_height: 240,
+    };
+    let cancelled = AtomicBool::new(false);
+    for scope in [
+        Scope::Target {
+            target_id: "unknown".into(),
+        },
+        Scope::Display {
+            target_id: selected.id.clone(),
+        },
+    ] {
+        let failure = backend
+            .authorize(
+                &Grant {
+                    scope,
+                    ..grant.clone()
+                },
+                &cancelled,
+            )
+            .expect_err("an unknown or wrong-kind scoped source must not be authorized")
+            .downcast::<Failure>()?;
+        assert_eq!(failure.code, ErrorCode::TargetChanged);
+    }
+    backend.authorize(&grant, &cancelled)?;
+    let (mut desktop, first) = DesktopSession::open(backend, grant)?;
+    let Reply::Session {
+        frame: Some(first), ..
+    } = first
+    else {
+        bail!("scoped fixture did not produce an initial native PNG");
+    };
+    assert_eq!(first.mime_type, "image/png");
+    let status = Request::Status {
+        desktop_session_id: id.into(),
+    };
+    let targets = Request::Targets {
+        desktop_session_id: id.into(),
+    };
+    let observe = Request::Observe {
+        desktop_session_id: id.into(),
+        crop: None,
+    };
+
+    let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+    assert!(unsafe { IsIconic(window).as_bool() });
+    assert!(matches!(desktop.execute(status.clone(), &cancelled),
+        Reply::Session { session, .. } if session.state == SessionState::Active));
+    assert!(matches!(desktop.execute(targets.clone(), &cancelled),
+        Reply::Targets { targets } if targets.is_empty()));
+    assert!(matches!(desktop.execute(observe.clone(), &cancelled),
+        Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable));
+    assert!(matches!(desktop.execute(status.clone(), &cancelled),
+        Reply::Session { session, .. } if session.state == SessionState::Paused));
+
+    let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+    assert!(!unsafe { IsIconic(window).as_bool() });
+    assert!(matches!(desktop.execute(targets, &cancelled),
+        Reply::Targets { targets } if targets == [selected]));
+    let restored = observation_frame(desktop.execute(observe.clone(), &cancelled))?;
+    assert_ne!(first.frame_id, restored.frame_id);
+
+    stop.send(())?;
+    fixture.join().expect("scoped Windows fixture panicked")?;
+    assert!(matches!(desktop.execute(status, &cancelled),
+        Reply::Session { session, frame: None } if session.state == SessionState::Closed
+            && session.target.is_none()));
+    assert!(matches!(desktop.execute(observe, &cancelled),
+        Reply::Error { error } if error.code == ErrorCode::SessionClosed));
+    Ok(())
 }
 
 fn exercise_coordinate_fixture(verify_mixed_dpi: bool) -> Result<()> {
