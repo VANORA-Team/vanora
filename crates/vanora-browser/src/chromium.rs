@@ -22,7 +22,7 @@ const TEXT_LIMIT: usize = 16 * 1024;
 pub(crate) struct Chromium {
     cdp: Option<Cdp>,
     process: Process,
-    _profile: Profile,
+    _profile: Option<Profile>,
     version: String,
     tabs: HashMap<String, AttachedTab>,
     next_snapshot: u64,
@@ -78,7 +78,7 @@ impl Chromium {
             args.push("--headless".into());
         }
         args.push("about:blank".into());
-        let launched = process::launch(&path, &args, &profile.owner).map_err(|error| {
+        let launched = process::launch(&path, &args, profile.owner()).map_err(|error| {
             Failure::new(
                 ErrorCode::LaunchFailed,
                 format!("Could not start Chromium: {error}"),
@@ -87,7 +87,7 @@ impl Chromium {
         let mut browser = Self {
             cdp: Some(Cdp::new(launched.read, launched.write)),
             process: launched.process,
-            _profile: profile,
+            _profile: Some(profile),
             version: String::new(),
             tabs: HashMap::new(),
             next_snapshot: 0,
@@ -151,7 +151,17 @@ impl Chromium {
                 ErrorCode::Disconnected,
                 format!("Could not close the Chromium process tree: {error}"),
             )
-        })
+        })?;
+        #[cfg(windows)]
+        if let Some(profile) = self._profile.take() {
+            profile.close().map_err(|error| {
+                Failure::new(
+                    ErrorCode::Disconnected,
+                    format!("Could not remove the managed Chromium profile: {error}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn execute(&mut self, request: Request) -> Result<Reply, Failure> {

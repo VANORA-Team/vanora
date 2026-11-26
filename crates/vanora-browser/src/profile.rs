@@ -15,8 +15,8 @@ const PROFILE_PREFIX: &str = "profile-";
 const RANDOM_LENGTH: usize = 12;
 
 pub(super) struct Profile {
-    pub owner: File,
-    directory: TempDir,
+    owner: Option<File>,
+    directory: Option<TempDir>,
 }
 
 impl Profile {
@@ -24,15 +24,26 @@ impl Profile {
         Self::create_in(&profile_root(engine))
     }
 
+    pub(super) fn owner(&self) -> &File {
+        self.owner.as_ref().expect("managed profile owner")
+    }
+
     pub(super) fn path(&self) -> &Path {
-        self.directory.path()
+        self.directory.as_ref().expect("managed profile").path()
     }
 
     #[cfg(windows)]
-    pub(super) fn close(self) -> io::Result<()> {
-        let Self { owner, directory } = self;
-        drop(owner);
-        directory.close()
+    pub(super) fn close(mut self) -> io::Result<()> {
+        self.remove()
+    }
+
+    #[cfg(windows)]
+    fn remove(&mut self) -> io::Result<()> {
+        drop(self.owner.take());
+        if let Some(directory) = self.directory.take() {
+            remove_windows_profile(&directory.keep())?;
+        }
+        Ok(())
     }
 
     fn create_in(root: &Path) -> io::Result<Self> {
@@ -48,8 +59,71 @@ impl Profile {
         }
         let directory = builder.tempdir_in(root)?;
         let owner = File::create_new(directory.path().join(OWNER_FILE))?;
-        Ok(Self { owner, directory })
+        Ok(Self {
+            owner: Some(owner),
+            directory: Some(directory),
+        })
     }
+}
+
+#[cfg(windows)]
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_profile(path: &Path) -> io::Result<()> {
+    use std::{
+        io::Write,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    let marker = path.join(OWNER_FILE);
+    let owner = process_pid(&marker);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let failure = loop {
+        let error = match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let missing = error.kind() == io::ErrorKind::NotFound;
+        if missing
+            && fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || (!missing
+                && !matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(
+                        ERROR_ACCESS_DENIED
+                            | ERROR_DIR_NOT_EMPTY
+                            | ERROR_LOCK_VIOLATION
+                            | ERROR_SHARING_VIOLATION
+                    )
+                ))
+        {
+            break error;
+        }
+        // A job member can still be releasing profile files after its root exits.
+        thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    // A partial deletion can remove the ownership record before the locked entry.
+    if let Some(pid) = owner
+        && let Ok(mut marker) = File::create_new(marker)
+    {
+        let _ = marker.write_all(&pid.to_le_bytes());
+    }
+    Err(failure)
 }
 
 fn profile_root(engine: Engine) -> PathBuf {
@@ -248,14 +322,35 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("profiles");
-        let Profile {
-            mut owner,
-            directory,
-        } = Profile::create_in(&root).unwrap();
-        owner.write_all(&123_u32.to_le_bytes()).unwrap();
-        drop(owner);
-        let abandoned = directory.keep();
+        let mut profile = Profile::create_in(&root).unwrap();
+        profile.owner().write_all(&123_u32.to_le_bytes()).unwrap();
+        drop(profile.owner.take());
+        let abandoned = profile.directory.take().unwrap().keep();
         reclaim_abandoned(&root, |_| false).unwrap();
         assert!(!abandoned.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_waits_for_a_profile_file_to_unlock() {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::create_in(&root.path().join("profiles")).unwrap();
+        let directory = profile.path().to_owned();
+        let locked = File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(directory.join("locked"))
+            .unwrap();
+        assert!(fs::remove_dir_all(&directory).is_err());
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(locked);
+        });
+        profile.close().unwrap();
+        release.join().unwrap();
+        assert!(!directory.exists());
     }
 }

@@ -89,7 +89,7 @@ impl Driver {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             #[cfg(windows)]
-            &profile.owner,
+            profile.owner(),
         )
         .map_err(|err| {
             launch_error(format!(
