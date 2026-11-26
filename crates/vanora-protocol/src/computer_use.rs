@@ -5,7 +5,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod framing;
+mod windows_endpoint;
 pub use framing::MAX_RECORD_BYTES;
+pub use windows_endpoint::{
+    WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS, valid_windows_desktop_sid, windows_desktop_pipe_path,
+};
 
 /// Latest version offered when negotiating a desktop helper connection.
 pub const PROTOCOL_VERSION: u32 = CLIPBOARD_PROTOCOL_VERSION;
