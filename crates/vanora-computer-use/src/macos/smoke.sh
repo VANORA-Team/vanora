@@ -109,13 +109,10 @@ xcrun --sdk macosx clang -O2 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra 
 
 cargo test -p vanora-core --lib --locked --no-run
 title="Vanora desktop installed smoke ${temporary##*/}"
-"$fixture" "$title" > "$temporary/events" &
-fixture_pid=$!
-wait_fixture_event "$temporary/events" ready
-
 if $native_picker; then
   env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
     VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
+    VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
     cargo test -p vanora-core --lib --locked \
     computer_use_transport::installed_tests::macos_picker_smoke::installed_macos_picker_observes_and_revokes_one_source \
     -- --ignored --exact --nocapture | tee "$temporary/picker-tests.log"
@@ -125,6 +122,10 @@ if $native_picker; then
   fi
   exit 0
 fi
+
+"$fixture" "$title" > "$temporary/events" &
+fixture_pid=$!
+wait_fixture_event "$temporary/events" ready
 
 env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
   VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \

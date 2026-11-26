@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Availability.h>
 #import <Carbon/Carbon.h>
 #import <CoreFoundation/CFFileDescriptor.h>
 #import <CoreMedia/CoreMedia.h>
@@ -16,6 +17,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -238,6 +240,31 @@ static BOOL DesktopClientClosed(void) {
     return poll(&input, 1, 0) > 0 && (input.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
+static NSNumber *NativeWindowPresent(CGWindowID windowID, pid_t ownerPID, NSDate *ownerLaunch) {
+    // Quartz expects raw window IDs in this array. The query also describes offscreen windows.
+    const void *windowValue = (const void *)(uintptr_t)windowID;
+    CFArrayRef ids = CFArrayCreate(kCFAllocatorDefault, &windowValue, 1, NULL);
+    if (!ids) return nil;
+    NSArray<NSDictionary *> *descriptions = CFBridgingRelease(CGWindowListCreateDescriptionFromArray(ids));
+    CFRelease(ids);
+    if (!descriptions) return nil;
+    if (descriptions.count == 0) return @NO;
+    if (descriptions.count != 1) return nil;
+
+    NSDictionary *description = descriptions.firstObject;
+    NSNumber *number = description[(__bridge NSString *)kCGWindowNumber];
+    NSNumber *owner = description[(__bridge NSString *)kCGWindowOwnerPID];
+    if (![number isKindOfClass:NSNumber.class] || ![owner isKindOfClass:NSNumber.class]
+        || number.unsignedIntValue != windowID || owner.intValue <= 0) {
+        return nil;
+    }
+    if (owner.intValue != ownerPID) return @NO;
+
+    NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:ownerPID];
+    NSDate *launch = running.launchDate;
+    return launch ? @([launch isEqualToDate:ownerLaunch]) : nil;
+}
+
 static void StopNativeStream(SCStream *stream) {
     [stream stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; }];
 }
@@ -250,11 +277,16 @@ static void StopNativeStream(SCStream *stream) {
 @property(nonatomic, readonly) id frame;
 - (void)present;
 - (void)stop;
+- (BOOL)validateSource;
 @end
 
 @implementation VanoraNativeSelection {
     SCContentSharingPicker *_picker;
     SCContentFilter *_filter;
+    CGWindowID _sourceWindow;
+    pid_t _sourceOwner;
+    NSDate *_sourceOwnerLaunch;
+    NSString *_sourceDisplay;
     BOOL _started;
     // The delegate can revoke a stream during a main-thread PNG encode.
     atomic_bool _revoked;
@@ -275,6 +307,19 @@ static void StopNativeStream(SCStream *stream) {
     return _started && !self.revoked;
 }
 
+- (BOOL)validateSource {
+    if (!self.active) return NO;
+    NSNumber *present = nil;
+    if (_sourceOwnerLaunch) {
+        present = NativeWindowPresent(_sourceWindow, _sourceOwner, _sourceOwnerLaunch);
+    } else if (_sourceDisplay) {
+        present = DisplayPresent(_sourceDisplay);
+    }
+    // A failed metadata query is inconclusive. The stream still reports its own termination.
+    if (present && !present.boolValue) [self stop];
+    return self.active;
+}
+
 - (void)present {
     (void)NSApplication.sharedApplication;
     _picker = [SCContentSharingPicker sharedPicker];
@@ -293,6 +338,8 @@ static void StopNativeStream(SCStream *stream) {
     _started = NO;
     _frame = nil;
     _filter = nil;
+    _sourceOwnerLaunch = nil;
+    _sourceDisplay = nil;
     SCStream *stream = self.stream;
     self.stream = nil;
     if (_picker) {
@@ -315,6 +362,33 @@ static void StopNativeStream(SCStream *stream) {
         [self failWithCode:@"capability_unavailable" message:@"Choose one window or display in the macOS sharing picker."];
         return;
     }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150200
+    if (@available(macOS 15.2, *)) {
+        // Bind only a source whose identity is visible before media capture starts.
+        if (filter.style == SCShareableContentStyleWindow) {
+            NSArray<SCWindow *> *windows = filter.includedWindows;
+            SCWindow *window = windows.count == 1 ? windows.firstObject : nil;
+            CGWindowID windowID = window.windowID;
+            pid_t owner = window.owningApplication.processID;
+            if (windowID != kCGNullWindowID && owner > 0) {
+                NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:owner];
+                NSDate *launch = running.launchDate;
+                if (launch && NativeWindowPresent(windowID, owner, launch).boolValue) {
+                    _sourceWindow = windowID;
+                    _sourceOwner = owner;
+                    _sourceOwnerLaunch = launch;
+                }
+            }
+        } else {
+            NSArray<SCDisplay *> *displays = filter.includedDisplays;
+            SCDisplay *display = displays.count == 1 ? displays.firstObject : nil;
+            if (display && display.displayID != kCGNullDirectDisplay) {
+                NSString *identifier = DisplayID(display.displayID);
+                if (DisplayPresent(identifier).boolValue) _sourceDisplay = identifier;
+            }
+        }
+    }
+#endif
     const CGRect content = filter.contentRect;
     const double scale = filter.pointPixelScale;
     const double width = content.size.width * scale;
@@ -467,8 +541,8 @@ static NSDictionary *SelectNative(void) {
             && NSProcessInfo.processInfo.systemUptime < deadline) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
         }
-        if (selection.active && selection.frame && DesktopActive() && !DesktopClientClosed()
-            && NSProcessInfo.processInfo.systemUptime < deadline) {
+        if (selection.frame && DesktopActive() && !DesktopClientClosed()
+            && NSProcessInfo.processInfo.systemUptime < deadline && [selection validateSource]) {
             NSDictionary *reply = Result(nil);
             opened = YES;
             return reply;
@@ -486,11 +560,13 @@ static NSDictionary *SelectNative(void) {
 static NSDictionary *CaptureNative(void) {
     VanoraNativeSelection *selection = nativeSelection;
     const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 5;
-    while (selection.active && !selection.frame && DesktopActive() && !DesktopClientClosed()
-        && NSProcessInfo.processInfo.systemUptime < deadline) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    if (!selection.frame && [selection validateSource]) {
+        while (selection.active && !selection.frame && DesktopActive() && !DesktopClientClosed()
+            && NSProcessInfo.processInfo.systemUptime < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
     }
-    if (!selection.active || !DesktopActive() || DesktopClientClosed()) {
+    if (!DesktopActive() || DesktopClientClosed() || ![selection validateSource]) {
         CloseNative();
         return Failure(@"session_closed", @"The macOS sharing session ended.", NO);
     }
@@ -1565,7 +1641,7 @@ static NSDictionary *Handle(NSDictionary *request) {
         BOOL sessionActive = !desktopSessionEnded;
         NSMutableDictionary *permissions = [@{@"screen": @(screen), @"input": @(input),
             @"sessionActive": @(sessionActive), @"accessibilityActions": @YES, @"clipboardPaste": @YES,
-            @"nativePicker": @(NativePickerAvailable()), @"nativeActive": @(nativeSelection.active)} mutableCopy];
+            @"nativePicker": @(NativePickerAvailable()), @"nativeActive": @([nativeSelection validateSource])} mutableCopy];
         NSString *window = request[@"windowTarget"];
         if (screen && [window isKindOfClass:NSString.class]) {
             NSNumber *present = WindowPresent(window);
@@ -1618,7 +1694,7 @@ static BOOL ReplyToRecord(const char *line, size_t length) {
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
         if (reply[@"result"] && [request isKindOfClass:NSDictionary.class]
             && [request[@"op"] isEqualToString:@"captureNative"]
-            && (!nativeSelection.active || !DesktopActive() || DesktopClientClosed())) {
+            && (!DesktopActive() || DesktopClientClosed() || ![nativeSelection validateSource])) {
             CloseNative();
             reply = Failure(@"session_closed", @"The macOS sharing session ended.", NO);
             bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];

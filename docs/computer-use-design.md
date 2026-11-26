@@ -147,7 +147,7 @@ flowchart LR
 
 助手协议 v8 探测 macOS 系统选择器的可用性。图形助手保留 `SCContentSharingPicker` 返回的 `SCContentFilter`，并用它启动该次授权专用的 `SCStream`。作用域限于用户选择的一个窗口或显示器。采集流随授权存续，助手仅保留最近一张完整图像。系统停止共享、锁屏、连接结束或所选过滤器意外改变时，助手结束授权并清除帧。选择还在等待时，停止操作取消待发布的授权，并丢弃迟到的选择结果。Chromium 的实现记录了 `SCScreenshotManager` 在这条路径仍会检查全局录屏权限。 [Apple 源授权说明](https://developer.apple.com/videos/play/wwdc2023/10053/?time=345) · [Chromium 系统选择器实现](https://chromium.googlesource.com/chromium/src/+/main/content/browser/media/capture/native_screen_capture_picker_mac.mm#168)
 
-系统返回不透明来源时，用现有的 `Surface` 表示它，只开放观察。macOS 15.2 起，助手可从系统过滤器读取公开的窗口和显示器标识。显示器控制还需比对单一的 Quartz 显示器身份和坐标，并取得独立的输入权限。 [来源窗口](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/includedwindows) · [来源显示器](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/includeddisplays)
+选源授权通过 `Surface` 返回，只开放观察。macOS 15.2 起，如果系统过滤器提供可验证的窗口或显示器标识，助手用该标识检查窗口关闭或显示器断开。最小化窗口仍可由 Quartz 查到。助手在进程内保留系统标识，并继续监听采集流的停止通知。显示器控制还需比对单一的 Quartz 显示器身份和坐标，并取得独立的输入权限。 [来源窗口](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/includedwindows) · [来源显示器](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/includeddisplays)
 
 ### Windows
 

@@ -1,14 +1,14 @@
-use std::{ffi::OsString, process::Stdio, time::Duration};
+use std::{env, ffi::OsString, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
-    io::AsyncWriteExt,
-    process::Command,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{ChildStdout, Command},
     time::{sleep, timeout},
 };
 use vanora_protocol::computer_use::{
-    Access, Action, Capabilities, ErrorCode, Failure, PROTOCOL_VERSION, Reply, Request, Scope,
-    SessionState, TargetKind,
+    Access, Action, Capabilities, ErrorCode, Failure, Frame, PROTOCOL_VERSION, Reply, Request,
+    Scope, SessionState, TargetKind,
 };
 
 use super::{Transport, installed_fixture, picker_open, pixels, result, stop};
@@ -48,6 +48,23 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
         "turn off Screen Recording for Vanora Desktop before running this test"
     );
 
+    let fixture_binary = env::var_os("VANORA_MACOS_DESKTOP_FIXTURE")
+        .context("run the macOS smoke script with --verify-native-picker")?;
+    let mut fixture = Command::new(fixture_binary)
+        .arg(&title)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut events = BufReader::new(
+        fixture
+            .stdout
+            .take()
+            .context("missing picker fixture stdout")?,
+    )
+    .lines();
+    wait_for_fixture_event(&mut events, "ready").await?;
+
     args.push(OsString::from("helper"));
     let token = CancellationToken::new();
     let mut helper = Transport::start(&binary, &args, &token).await?;
@@ -78,16 +95,86 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
     .expect_err("dismissing the picker opened a grant");
     assert_eq!(error.downcast::<Failure>()?.code, ErrorCode::Cancelled);
 
-    let id = "macos-picker-window";
+    let id = "macos-picker-menu-stop";
+    let frame = share_fixture(&mut helper, id, &title, &token).await?;
+    let input = Request::Act {
+        desktop_session_id: id.into(),
+        frame_id: frame.frame_id,
+        actions: vec![Action::Move { x: 1, y: 1 }],
+        observe_after: false,
+    };
+    let Reply::Act { result: input } = result(helper.execute(input, &token).await?)? else {
+        bail!("expected a macOS picker input rejection");
+    };
+    assert_eq!(input.completed_actions, 0);
+    assert_eq!(
+        input.error.map(|error| error.code),
+        Some(ErrorCode::PermissionDenied)
+    );
+
+    eprintln!("Use the macOS menu bar sharing control to stop sharing the window.");
+    timeout(
+        Duration::from_secs(90),
+        verify_revoked(&mut helper, id, &token),
+    )
+    .await
+    .context("the menu bar sharing control did not revoke the grant")??;
+
+    let id = "macos-picker-window-closed";
+    share_fixture(&mut helper, id, &title, &token).await?;
+    fixture
+        .stdin
+        .as_mut()
+        .context("missing picker fixture stdin")?
+        .write_all(b"close\n")
+        .await?;
+    wait_for_fixture_event(&mut events, "closed").await?;
+    timeout(
+        Duration::from_secs(10),
+        verify_revoked(&mut helper, id, &token),
+    )
+    .await
+    .context("closing the selected window did not revoke the grant")??;
+    ensure!(
+        fixture.try_wait()?.is_none(),
+        "the selected window's owner exited"
+    );
+    fixture.kill().await?;
+    stop(helper).await
+}
+
+async fn wait_for_fixture_event(
+    events: &mut Lines<BufReader<ChildStdout>>,
+    expected: &str,
+) -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.next_line().await? {
+            if event == expected {
+                return Ok(());
+            }
+        }
+        bail!("the picker fixture exited before reporting {expected}");
+    })
+    .await
+    .context("timed out waiting for the macOS picker fixture")?
+}
+
+async fn share_fixture(
+    helper: &mut Transport,
+    id: &str,
+    title: &str,
+    token: &CancellationToken,
+) -> Result<Frame> {
     eprintln!("Select the window '{title}' in the macOS sharing picker.");
     let Reply::Session {
         session,
         frame: Some(frame),
-    } = result(picker_open(&mut helper, id, Access::Observe, &token).await?)?
+    } = result(picker_open(helper, id, Access::Observe, token).await?)?
     else {
         bail!("the macOS picker did not open the fixture and capture a frame");
     };
-    let target = session.target.expect("missing macOS picker target");
+    let target = session.target.context("missing macOS picker target")?;
+    assert_eq!(session.desktop_session_id, id);
     assert_eq!(session.state, SessionState::Active);
     assert_eq!(session.access, Access::Observe);
     assert_eq!(session.capabilities, Capabilities::default());
@@ -118,7 +205,7 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
                 Request::Targets {
                     desktop_session_id: id.into(),
                 },
-                &token,
+                token,
             )
             .await?,
     )?
@@ -126,57 +213,41 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
         bail!("expected the one macOS picker target");
     };
     assert_eq!(targets, [target]);
-    let input = Request::Act {
-        desktop_session_id: id.into(),
-        frame_id: frame.frame_id,
-        actions: vec![Action::Move { x: 1, y: 1 }],
-        observe_after: false,
-    };
-    let Reply::Act { result: input } = result(helper.execute(input, &token).await?)? else {
-        bail!("expected a macOS picker input rejection");
-    };
-    assert_eq!(input.completed_actions, 0);
-    assert_eq!(
-        input.error.map(|error| error.code),
-        Some(ErrorCode::PermissionDenied)
-    );
+    Ok(frame)
+}
 
-    eprintln!("Use the macOS menu bar sharing control to stop sharing the window.");
-    timeout(Duration::from_secs(90), async {
-        loop {
-            match result(
-                helper
-                    .execute(
-                        Request::Status {
-                            desktop_session_id: id.into(),
-                        },
-                        &token,
-                    )
-                    .await?,
-            )? {
-                Reply::Session {
-                    session,
-                    frame: None,
-                } if session.state == SessionState::Closed => {
-                    ensure!(
-                        session.target.is_none(),
-                        "a revoked scope retained its picker target"
-                    );
-                    return Ok(());
-                }
-                Reply::Session { frame: None, .. } => sleep(Duration::from_millis(250)).await,
-                _ => bail!("unexpected macOS picker status"),
+async fn verify_revoked(helper: &mut Transport, id: &str, token: &CancellationToken) -> Result<()> {
+    loop {
+        match result(
+            helper
+                .execute(
+                    Request::Status {
+                        desktop_session_id: id.into(),
+                    },
+                    token,
+                )
+                .await?,
+        )? {
+            Reply::Session {
+                session,
+                frame: None,
+            } if session.state == SessionState::Closed => {
+                ensure!(
+                    session.target.is_none(),
+                    "a revoked scope retained its picker target"
+                );
+                break;
             }
+            Reply::Session { frame: None, .. } => sleep(Duration::from_millis(250)).await,
+            _ => bail!("unexpected macOS picker status"),
         }
-    })
-    .await
-    .context("the menu bar sharing control did not revoke the grant")??;
+    }
     let observe = Request::Observe {
         desktop_session_id: id.into(),
         crop: None,
     };
-    let error = result(helper.execute(observe, &token).await?)
+    let error = result(helper.execute(observe, token).await?)
         .expect_err("a revoked macOS grant returned a frame");
     assert_eq!(error.downcast::<Failure>()?.code, ErrorCode::SessionClosed);
-    stop(helper).await
+    Ok(())
 }

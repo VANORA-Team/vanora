@@ -176,7 +176,7 @@ Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Window
 
 On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for `Vanora Desktop`. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
 
-To verify macOS source-scoped observation, turn off Screen Recording for `Vanora Desktop` and run the macOS smoke script with `--verify-native-picker` by itself. Follow the prompts to dismiss the first picker, share the fixture window, and stop sharing from the menu bar. The test checks the fixture pixels, input rejection, and authorization revocation through the installed CLI.
+To verify macOS source-scoped observation, turn off Screen Recording for `Vanora Desktop` and run the macOS smoke script with `--verify-native-picker` by itself. Dismiss the first picker, share the fixture window, and stop sharing from the menu bar. Share the same window again when prompted. The test checks the fixture pixels and input rejection, then closes the fixture window while keeping its application running and checks that the installed CLI revokes the grant.
 
 For a negative-origin macOS display, arrange a display to the left of or above the primary display and add `--verify-negative-origin`. The fixture verifies its Quartz origin and actual backing scale, then checks input coordinates against the scaled screenshot and a crop.
 
