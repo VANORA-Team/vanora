@@ -2,6 +2,7 @@
 
 mod chromium;
 mod firefox;
+mod profile;
 
 use std::io::Cursor;
 

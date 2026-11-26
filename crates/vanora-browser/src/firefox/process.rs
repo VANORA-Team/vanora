@@ -59,7 +59,10 @@ impl Process {
         }
     }
 
-    pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
+    pub(super) fn spawn(
+        command: &mut Command,
+        #[cfg(windows)] owner: &std::fs::File,
+    ) -> io::Result<Self> {
         command.kill_on_drop(true);
 
         #[cfg(unix)]
@@ -83,7 +86,7 @@ impl Process {
 
         #[cfg(windows)]
         {
-            let (child, job) = windows::spawn(command)?;
+            let (child, job) = windows::spawn(command, owner)?;
             Ok(Self {
                 child,
                 job: Some(job),
@@ -143,7 +146,8 @@ impl Drop for Process {
 #[cfg(windows)]
 mod windows {
     use std::{
-        io,
+        fs::File,
+        io::{self, Write},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::null,
     };
@@ -201,7 +205,7 @@ mod windows {
         }
     }
 
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Job)> {
+    pub(super) fn spawn(command: &mut Command, mut owner: &File) -> io::Result<(Child, Job)> {
         let job = Job::new()?;
         // Assign the process before its first instruction, when it cannot yet start Firefox.
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
@@ -216,6 +220,8 @@ mod windows {
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("geckodriver exited before startup"))?;
+        // The recovery record must be visible before this process can create Firefox data.
+        owner.write_all(&pid.to_le_bytes())?;
         resume(pid)?;
         Ok((child, job))
     }

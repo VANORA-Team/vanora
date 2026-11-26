@@ -1,4 +1,4 @@
-//! The next Chromium launch reclaims profiles left by a killed controller.
+//! The next browser launch reclaims its private profiles left by a killed controller.
 
 use std::{
     env, fs,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use tempfile::TempDir;
+use vanora_protocol::browser::Engine;
 
 const OWNER_FILE: &str = "browser-pid";
 const PROFILE_PREFIX: &str = "profile-";
@@ -15,13 +16,23 @@ const RANDOM_LENGTH: usize = 12;
 
 pub(super) struct Profile {
     pub owner: File,
-    pub path: PathBuf,
-    _directory: TempDir,
+    directory: TempDir,
 }
 
 impl Profile {
-    pub(super) fn create() -> io::Result<Self> {
-        Self::create_in(&profile_root())
+    pub(super) fn create(engine: Engine) -> io::Result<Self> {
+        Self::create_in(&profile_root(engine))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn close(self) -> io::Result<()> {
+        let Self { owner, directory } = self;
+        drop(owner);
+        directory.close()
     }
 
     fn create_in(root: &Path) -> io::Result<Self> {
@@ -37,24 +48,19 @@ impl Profile {
         }
         let directory = builder.tempdir_in(root)?;
         let owner = File::create_new(directory.path().join(OWNER_FILE))?;
-        let path = directory.path().join("data");
-        Ok(Self {
-            _directory: directory,
-            path,
-            owner,
-        })
+        Ok(Self { owner, directory })
     }
 }
 
-fn profile_root() -> PathBuf {
+fn profile_root(engine: Engine) -> PathBuf {
     #[cfg(unix)]
     let name = {
         // SAFETY: geteuid has no preconditions and identifies the owner of our data.
         let uid = unsafe { libc::geteuid() };
-        format!("vanora-chromium-profiles-{uid}")
+        format!("vanora-{}-profiles-{uid}", engine.as_str())
     };
     #[cfg(windows)]
-    let name = "vanora-chromium-profiles";
+    let name = format!("vanora-{}-profiles", engine.as_str());
     env::temp_dir().join(name)
 }
 
@@ -75,7 +81,7 @@ fn create_private_root(path: &Path) -> io::Result<()> {
     if !metadata.is_dir() || !trusted_directory(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Chromium profile root is not a private directory",
+            "Browser profile root is not a private directory",
         ));
     }
     Ok(())
@@ -98,10 +104,10 @@ fn reclaim_abandoned(root: &Path, alive: impl Fn(u32) -> bool) -> io::Result<()>
             continue;
         }
         let path = entry.path();
-        let reclaim = match browser_pid(&path.join(OWNER_FILE)) {
+        let reclaim = match process_pid(&path.join(OWNER_FILE)) {
             Some(browser) => !alive(browser),
-            // Chromium has not started writing a profile before registering its PID.
-            // Leave a data directory alone whenever listening ownership is uncertain.
+            // The child records its PID before it can write a profile. Preserve unexpected
+            // contents when the record is missing or malformed.
             None => fs::read_dir(&path).is_ok_and(|mut entries| {
                 entries.all(|entry| {
                     entry.is_ok_and(|entry| {
@@ -131,7 +137,7 @@ fn controller_pid(name: &std::ffi::OsStr) -> Option<u32> {
     .then_some(pid)
 }
 
-fn browser_pid(path: &Path) -> Option<u32> {
+fn process_pid(path: &Path) -> Option<u32> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() != 4 {
         return None;
@@ -229,6 +235,14 @@ mod tests {
     }
 
     #[test]
+    fn engines_have_separate_reclamation_roots() {
+        assert_ne!(
+            profile_root(Engine::Chromium),
+            profile_root(Engine::Firefox)
+        );
+    }
+
+    #[test]
     fn generated_profile_can_be_recovered_after_controller_loss() {
         use std::io::Write;
 
@@ -236,12 +250,11 @@ mod tests {
         let root = temp.path().join("profiles");
         let Profile {
             mut owner,
-            _directory,
-            ..
+            directory,
         } = Profile::create_in(&root).unwrap();
         owner.write_all(&123_u32.to_le_bytes()).unwrap();
         drop(owner);
-        let abandoned = _directory.keep();
+        let abandoned = directory.keep();
         reclaim_abandoned(&root, |_| false).unwrap();
         assert!(!abandoned.exists());
     }

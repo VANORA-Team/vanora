@@ -2,7 +2,6 @@
 
 mod input;
 mod process;
-mod profile;
 mod transport;
 
 use std::{collections::HashMap, ffi::OsString, time::Duration};
@@ -10,10 +9,12 @@ use std::{collections::HashMap, ffi::OsString, time::Duration};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 use vanora_protocol::browser::{
-    Delivery, Element, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
+    Delivery, Element, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 
-use self::{process::Process, profile::Profile, transport::Cdp};
+use crate::profile::Profile;
+
+use self::{process::Process, transport::Cdp};
 
 const MAX_ELEMENTS: usize = 256;
 const TEXT_LIMIT: usize = 16 * 1024;
@@ -54,14 +55,14 @@ impl Chromium {
                 "Install Chrome or Chromium, or configure its executable path.",
             )
         })?;
-        let profile = Profile::create().map_err(|error| {
+        let profile = Profile::create(Engine::Chromium).map_err(|error| {
             Failure::new(
                 ErrorCode::LaunchFailed,
                 format!("Could not create the Chromium profile: {error}"),
             )
         })?;
         let mut data_dir = OsString::from("--user-data-dir=");
-        data_dir.push(&profile.path);
+        data_dir.push(profile.path().join("data"));
         let mut args = vec![
             data_dir,
             "--remote-debugging-pipe".into(),

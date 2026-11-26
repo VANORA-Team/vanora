@@ -1,5 +1,7 @@
 //! Bootstraps a locally owned Firefox BiDi session through geckodriver.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -9,14 +11,20 @@ use std::{
 
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
-use tempfile::TempDir;
+#[cfg(unix)]
+use tempfile::TempDir as ManagedProfile;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::ChildStdout,
     task::JoinHandle,
 };
 use url::{Host, Url};
+#[cfg(windows)]
+use vanora_protocol::browser::Engine;
 use vanora_protocol::browser::{ErrorCode, Failure, LaunchOptions};
+
+#[cfg(windows)]
+use crate::profile::Profile as ManagedProfile;
 
 use super::process::Process;
 
@@ -27,7 +35,7 @@ const MAX_HTTP_RESPONSE: usize = 128 * 1024;
 
 pub(super) struct Driver {
     process: Process,
-    profile: Option<TempDir>,
+    profile: Option<ManagedProfile>,
     drain: Option<JoinHandle<()>>,
     client: Client,
     http: Url,
@@ -42,9 +50,14 @@ pub(super) struct Started {
 
 impl Driver {
     pub(super) async fn start(options: &LaunchOptions) -> Result<Started, Failure> {
+        #[cfg(unix)]
         let profile = tempfile::Builder::new()
             .prefix("vanora-firefox-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
+            .map_err(|err| launch_error(format!("create Firefox profile directory: {err}")))?;
+        #[cfg(windows)]
+        let profile = ManagedProfile::create(Engine::Firefox)
             .map_err(|err| launch_error(format!("create Firefox profile directory: {err}")))?;
         let binary = options
             .driver_path
@@ -58,8 +71,6 @@ impl Driver {
         #[cfg(not(unix))]
         let profile_path = profile.path().to_owned();
         let downloads = profile_path.join("downloads");
-        std::fs::create_dir(&downloads)
-            .map_err(|err| launch_error(format!("create Firefox downloads directory: {err}")))?;
         let mut process = Process::spawn(
             Process::command(binary, &profile_path)
                 .args([
@@ -77,12 +88,16 @@ impl Driver {
                 .env_remove("MOZ_HEADLESS")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
+            #[cfg(windows)]
+            &profile.owner,
         )
         .map_err(|err| {
             launch_error(format!(
                 "start geckodriver (install it or configure its executable): {err}"
             ))
         })?;
+        std::fs::create_dir(&downloads)
+            .map_err(|err| launch_error(format!("create Firefox downloads directory: {err}")))?;
         let stdout = process
             .child
             .stdout
