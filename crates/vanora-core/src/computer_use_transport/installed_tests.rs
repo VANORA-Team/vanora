@@ -8,9 +8,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora_protocol::computer_use::{
-    Access, Action, ActionOutcome, Button, Capabilities, Delivery, ErrorCode, Failure, Frame,
-    Grant, HelperCommand, HelperReply, Observation, PROTOCOL_VERSION, Reply, Request, Scope,
-    SessionState, Target, TargetKind,
+    Access, Action, ActionOutcome, Button, CLIPBOARD_PROTOCOL_VERSION, Capabilities, Delivery,
+    ErrorCode, Failure, Frame, Grant, HelperCommand, HelperReply, Observation, PROTOCOL_VERSION,
+    Reply, Request, Scope, SessionState, Target, TargetKind, TypeMethod,
 };
 
 use super::Transport;
@@ -260,6 +260,159 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
     );
     stop(contender).await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires installed Vanora, a focused native editor fixture, and permission to overwrite the test desktop clipboard"]
+async fn installed_clipboard_paste_reaches_the_native_editor() -> Result<()> {
+    let (binary, mut args, title) = installed_fixture()?;
+    let events = env::var_os("VANORA_DESKTOP_SMOKE_PASTE_EVENTS")
+        .map(PathBuf::from)
+        .context("set VANORA_DESKTOP_SMOKE_PASTE_EVENTS to the fixture event log")?;
+    ensure!(
+        events.is_absolute(),
+        "the fixture event log path must be absolute"
+    );
+    let saw_paste = || -> Result<bool> {
+        let log = std::fs::read_to_string(&events).context("read the native editor event log")?;
+        Ok(log.lines().any(|event| event == "paste-text"))
+    };
+    ensure!(!saw_paste()?, "the native fixture already reported a paste");
+
+    args.push(OsString::from("helper"));
+    let token = CancellationToken::new();
+    let mut helper = Transport::start(&binary, &args, &token).await?;
+    ensure!(
+        helper.protocol_version >= CLIPBOARD_PROTOCOL_VERSION,
+        "the installed helper cannot grant clipboard writes"
+    );
+    let target = find_target(&mut helper, &title, &token).await?;
+    let session_id = "installed-clipboard-smoke";
+    const SIDE: u32 = 512;
+    let grant = Grant {
+        desktop_session_id: session_id.to_owned(),
+        scope: Scope::TestDesktop,
+        access: Access::Control,
+        clipboard_write: true,
+        max_image_width: SIDE,
+        max_image_height: SIDE,
+    };
+    let Reply::Session { session, .. } = result(
+        helper
+            .request(HelperCommand::Open { grant }, &token)
+            .await?,
+    )?
+    else {
+        bail!("the installed helper did not open the clipboard control grant");
+    };
+    assert_eq!(session.state, SessionState::Active);
+    assert_eq!(session.access, Access::Control);
+    assert!(session.capabilities.clipboard_write);
+
+    let Reply::Session {
+        session,
+        frame: Some(before),
+    } = result(
+        helper
+            .execute(
+                Request::Select {
+                    desktop_session_id: session_id.to_owned(),
+                    target_id: target.id.clone(),
+                },
+                &token,
+            )
+            .await?,
+    )?
+    else {
+        bail!("the installed helper did not capture the native editor");
+    };
+    assert_eq!(session.target, Some(target));
+    let before_pixels = decode_pixels(&before, SIDE, SIDE)?;
+    let Reply::Act { result: paste } = result(
+        helper
+            .execute(
+                Request::Act {
+                    desktop_session_id: session_id.to_owned(),
+                    frame_id: before.frame_id.clone(),
+                    actions: vec![Action::Type {
+                        text: "Vanora 粘贴 👩‍🚀".to_owned(),
+                        method: TypeMethod::Paste,
+                    }],
+                    observe_after: false,
+                },
+                &token,
+            )
+            .await?,
+    )?
+    else {
+        bail!("the installed helper did not report the paste result");
+    };
+    assert_eq!(paste.outcome, ActionOutcome::Completed, "{:?}", paste.error);
+    assert_eq!(paste.delivery, Delivery::Sent);
+
+    timeout(Duration::from_secs(5), async {
+        while !saw_paste()? {
+            sleep(Duration::from_millis(40)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("the native editor did not report the exact pasted text")??;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let Reply::Observation { frame } = result(
+                helper
+                    .execute(
+                        Request::Observe {
+                            desktop_session_id: session_id.to_owned(),
+                            crop: None,
+                        },
+                        &token,
+                    )
+                    .await?,
+            )?
+            else {
+                bail!("the installed helper did not capture the editor after pasting");
+            };
+            assert_ne!(frame.frame_id, before.frame_id);
+            let after = decode_pixels(&frame, SIDE, SIDE)?;
+            assert_eq!(after.dimensions(), before_pixels.dimensions());
+            // A single-pixel caret blink cannot satisfy this row-level repaint check.
+            if before_pixels
+                .rows()
+                .zip(after.rows())
+                .any(|(before, after)| {
+                    before
+                        .zip(after)
+                        .filter(|(before, after)| before != after)
+                        .take(8)
+                        .count()
+                        == 8
+                })
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .context("the native editor did not repaint after pasting")??;
+
+    let Reply::Session { session, .. } = result(
+        helper
+            .execute(
+                Request::Close {
+                    desktop_session_id: session_id.to_owned(),
+                },
+                &token,
+            )
+            .await?,
+    )?
+    else {
+        bail!("the installed helper did not close the clipboard grant");
+    };
+    assert_eq!(session.state, SessionState::Closed);
+    stop(helper).await
 }
 
 #[tokio::test]

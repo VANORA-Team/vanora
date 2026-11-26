@@ -62,6 +62,49 @@ function Set-SmokeEnvironment {
     }
 }
 
+function Invoke-SmokeFixture {
+    param([string]$Source, [scriptblock]$Test)
+
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $encodedFixture = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Source))
+    $startInfo.Arguments = "-NoProfile -NonInteractive -STA -EncodedCommand $encodedFixture"
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardError = $true
+    $fixture = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $fixture.Refresh()
+            if ($fixture.HasExited) {
+                throw "The Windows desktop fixture exited early. $($fixture.StandardError.ReadToEnd())"
+            }
+            $pasteEvents = $env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS
+            $editorReady = -not $pasteEvents -or [System.IO.FileInfo]::new($pasteEvents).Length -gt 0
+            if ($fixture.MainWindowTitle -ceq $env:VANORA_DESKTOP_SMOKE_WINDOW -and $editorReady) {
+                break
+            }
+            if ($timer.Elapsed.TotalSeconds -ge 15) {
+                throw 'The Windows desktop fixture did not become ready.'
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        & $Test
+    } finally {
+        if (-not $fixture.HasExited) {
+            [void]$fixture.CloseMainWindow()
+            if (-not $fixture.WaitForExit(1000)) {
+                Stop-Process -InputObject $fixture -ErrorAction SilentlyContinue
+                if (-not $fixture.WaitForExit(3000)) {
+                    throw 'The Windows desktop fixture did not stop.'
+                }
+            }
+        }
+        $fixture.Dispose()
+    }
+}
+
 $fixtureScript = @'
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -74,31 +117,49 @@ try {
     $form.StartPosition = 'CenterScreen'
     $form.ClientSize = [System.Drawing.Size]::new(360, 180)
     $form.BackColor = [System.Drawing.Color]::FromArgb(0x24, 0x90, 0xa8)
-    if ($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
-        $form.Add_MouseMove({
+    if ($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS) {
+        $editor = [System.Windows.Forms.TextBox]::new()
+        $editor.Bounds = [System.Drawing.Rectangle]::new(45, 64, 265, 41)
+        # Encode the fixture text as ASCII to keep it exact in Windows PowerShell 5.1.
+        $editor.Tag = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('VmFub3JhIOeymOi0tCDwn5Gp4oCN8J+agA=='))
+        $editor.Add_TextChanged({
             param($sender, $eventArgs)
-            $bounds = [System.Windows.Forms.Screen]::FromControl($sender).Bounds
-            $cursor = $sender.PointToScreen($eventArgs.Location)
-            $position = @($bounds.X, $bounds.Y, $bounds.Width, $bounds.Height, $cursor.X, $cursor.Y)
-            $record = ConvertTo-Json -InputObject $position -Compress
-            [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS, $record + "`n")
+            if ([string]::Equals($sender.Text, $sender.Tag, [StringComparison]::Ordinal)) {
+                [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS, "paste-text`n")
+            }
         })
-    }
+        $form.Controls.Add($editor)
+        $form.ActiveControl = $editor
+    } else {
+        if ($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
+            $form.Add_MouseMove({
+                param($sender, $eventArgs)
+                $bounds = [System.Windows.Forms.Screen]::FromControl($sender).Bounds
+                $cursor = $sender.PointToScreen($eventArgs.Location)
+                $position = @($bounds.X, $bounds.Y, $bounds.Width, $bounds.Height, $cursor.X, $cursor.Y)
+                $record = ConvertTo-Json -InputObject $position -Compress
+                [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_POINTER_EVENTS, $record + "`n")
+            })
+        }
 
-    $button = [System.Windows.Forms.Button]::new()
-    $button.Text = $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL
-    $button.Bounds = [System.Drawing.Rectangle]::new(45, 64, 265, 41)
-    $button.FlatStyle = 'System'
-    $button.Tag = 0
-    $button.Add_Click({
-        param($sender, $eventArgs)
-        $sender.Tag = [int]$sender.Tag + 1
-        $sender.Text = '{0} {1}' -f $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL, $sender.Tag
-    })
-    $form.Controls.Add($button)
+        $button = [System.Windows.Forms.Button]::new()
+        $button.Text = $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL
+        $button.Bounds = [System.Drawing.Rectangle]::new(45, 64, 265, 41)
+        $button.FlatStyle = 'System'
+        $button.Tag = 0
+        $button.Add_Click({
+            param($sender, $eventArgs)
+            $sender.Tag = [int]$sender.Tag + 1
+            $sender.Text = '{0} {1}' -f $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL, $sender.Tag
+        })
+        $form.Controls.Add($button)
+    }
     $form.Add_Shown({
         param($sender, $eventArgs)
         $sender.Activate()
+        if ($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS -and $sender.ActiveControl.Focus()) {
+            [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS, "paste-ready`n")
+        }
     })
     [void]$form.ShowDialog()
 } finally {
@@ -112,6 +173,7 @@ $smokeEnvironment = @{
     VANORA_DESKTOP_SMOKE_INITIAL_LABEL = 'Vanora press fixture'
     VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL = 'Vanora press fixture 1'
     VANORA_DESKTOP_SMOKE_POINTER_EVENTS = $null
+    VANORA_DESKTOP_SMOKE_PASTE_EVENTS = $null
     VANORA_DESKTOP_SMOKE_X11_DISPLAY = $null
 }
 $previousEnvironment = @{}
@@ -132,30 +194,7 @@ try {
     }
     Set-SmokeEnvironment $smokeEnvironment
 
-    $startInfo = [Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $encodedFixture = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixtureScript))
-    $startInfo.Arguments = "-NoProfile -NonInteractive -STA -EncodedCommand $encodedFixture"
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardError = $true
-    $fixture = [Diagnostics.Process]::Start($startInfo)
-    try {
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        while ($true) {
-            $fixture.Refresh()
-            if ($fixture.HasExited) {
-                throw "The Windows desktop fixture exited early. $($fixture.StandardError.ReadToEnd())"
-            }
-            if ($fixture.MainWindowTitle -ceq $env:VANORA_DESKTOP_SMOKE_WINDOW) {
-                break
-            }
-            if ($timer.Elapsed.TotalSeconds -ge 15) {
-                throw 'The Windows desktop fixture did not show its window.'
-            }
-            Start-Sleep -Milliseconds 100
-        }
-
+    Invoke-SmokeFixture -Source $fixtureScript -Test {
         Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
         if ($NativePicker) {
             Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_the_selected_window' -ExpectedTests 1 -Exact
@@ -163,19 +202,18 @@ try {
         if ($NativePickerDisplayControl) {
             Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_display_control' -ExpectedTests 1 -Exact
         }
-    } finally {
-        if (-not $fixture.HasExited) {
-            [void]$fixture.CloseMainWindow()
-            if (-not $fixture.WaitForExit(1000)) {
-                Stop-Process -InputObject $fixture -ErrorAction SilentlyContinue
-                if (-not $fixture.WaitForExit(3000)) {
-                    throw 'The Windows desktop fixture did not stop.'
-                }
-            }
-        }
-        $fixture.Dispose()
     }
 
+    if ($VerifyClipboard) {
+        Write-Warning 'Testing clipboard paste replaces the current clipboard with fixture text.'
+        $smokeEnvironment.VANORA_DESKTOP_SMOKE_WINDOW = "Vanora installed clipboard fixture $([Guid]::NewGuid())"
+        $smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS = [System.IO.Path]::GetTempFileName()
+        Set-SmokeEnvironment $smokeEnvironment
+        Invoke-SmokeFixture -Source $fixtureScript -Test {
+            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor' -ExpectedTests 1 -Exact
+        }
+        Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
+    }
     foreach ($case in @(
         'captures_and_types_into_a_native_window',
         'maps_scaled_and_cropped_frames_to_real_windows_pointer_input',
@@ -183,10 +221,6 @@ try {
         'invokes_a_native_button_once_from_its_scoped_snapshot'
     )) {
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter "windows::native_tests::$case" -ExpectedTests 1 -Exact
-    }
-    if ($VerifyClipboard) {
-        Write-Warning 'Testing clipboard paste replaces the current clipboard with fixture text.'
-        Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
     }
     Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
     if ($VerifySessionLock) {
@@ -196,6 +230,9 @@ try {
     Set-SmokeEnvironment $previousEnvironment
     if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
         Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS
+    }
+    if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS) {
+        Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS
     }
     Pop-Location
 }

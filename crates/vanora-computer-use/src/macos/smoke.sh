@@ -31,6 +31,16 @@ stop_fixture() {
     fixture_pid=
   fi
 }
+wait_fixture_event() {
+  local event_file=$1 expected=$2 deadline=$((SECONDS + 10))
+  until [[ -f $event_file ]] && grep -Fxq "$expected" "$event_file"; do
+    if ! kill -0 "$fixture_pid" 2>/dev/null || (( SECONDS >= deadline )); then
+      printf 'The native fixture did not report %s.\n' "$expected" >&2
+      exit 1
+    fi
+    sleep 0.1
+  done
+}
 cleanup() {
   stop_fixture
   rm -rf -- "$temporary"
@@ -66,14 +76,7 @@ cargo test -p vanora-core --lib --locked --no-run
 title="Vanora desktop installed smoke ${temporary##*/}"
 "$fixture" "$title" > "$temporary/events" &
 fixture_pid=$!
-deadline=$((SECONDS + 10))
-until grep -Fxq ready "$temporary/events"; do
-  if ! kill -0 "$fixture_pid" 2>/dev/null || (( SECONDS >= deadline )); then
-    printf 'The native fixture did not become the foreground window.\n' >&2
-    exit 1
-  fi
-  sleep 0.1
-done
+wait_fixture_event "$temporary/events" ready
 
 env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
   VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
@@ -108,11 +111,23 @@ fi
 
 if [[ ${2:-} == --verify-clipboard ]]; then
   printf 'Testing clipboard paste replaces the current clipboard with fixture text.\n' >&2
-  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
-    cargo test -p vanora-computer-use --lib --locked macos::tests::native_desktop_clipboard_paste -- --ignored --exact --nocapture \
+  clipboard_title="Vanora desktop clipboard smoke ${temporary##*/}"
+  clipboard_events="$temporary/clipboard-events"
+  "$fixture" "$clipboard_title" > "$clipboard_events" <<< 'focus-paste' &
+  fixture_pid=$!
+  wait_fixture_event "$clipboard_events" ready
+  wait_fixture_event "$clipboard_events" paste-focused
+
+  env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
+    VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$clipboard_title" \
+    VANORA_DESKTOP_SMOKE_PASTE_EVENTS="$clipboard_events" \
+    cargo test -p vanora-core --lib --locked \
+    computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor \
+    -- --ignored --exact --nocapture \
     | tee "$temporary/clipboard-tests.log"
   if ! grep -Fxq 'running 1 test' "$temporary/clipboard-tests.log"; then
-    printf 'Expected the native macOS clipboard paste test.\n' >&2
+    printf 'Expected the installed macOS clipboard paste test.\n' >&2
     exit 1
   fi
+  stop_fixture
 fi
