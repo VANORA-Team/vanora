@@ -82,7 +82,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         &observe,
         &token,
         "show the four preview colors with room to the right and below",
-        |_, swatches| swatches.span,
+        |_, _, swatches| swatches.span,
     )
     .await?;
     verify_tui_image(tui_pid, &expected_image)?;
@@ -96,7 +96,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         &observe,
         &token,
         "resize and redraw the full preview",
-        |frame, swatches| {
+        |frame, _, swatches| {
             swatches.span.filter(|new_span| {
                 frame.width * 100 <= preview.width * 85
                     && frame.height * 100 <= preview.height * 85
@@ -117,7 +117,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         &observe,
         &token,
         "dismiss the preview with Escape",
-        |frame, swatches| {
+        |frame, _, swatches| {
             (!swatches.visible
                 && (frame.width, frame.height) == (resized.width, resized.height)
                 && frame.data != resized.data)
@@ -130,6 +130,40 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
     println!(
         "Captured the terminal before, during, after resizing, and after dismissing its preview. Swatch span changed from {span:?} to {resized_span:?}."
     );
+
+    println!("Reopen /computer preview in the named terminal.");
+    let (reopened, ()) = wait_for_terminal(
+        &mut helper,
+        &observe,
+        &token,
+        "reopen the preview on the still-active grant",
+        |frame, _, swatches| {
+            (swatches.span.is_some()
+                && (frame.width, frame.height) == (resized.width, resized.height))
+                .then_some(())
+        },
+    )
+    .await?;
+    verify_tui_image(tui_pid, &expected_image)?;
+    save_frame("terminal-preview-reopened.png", &reopened)?;
+
+    let opened_pixels = decode_pixels(&reopened, WIDTH, HEIGHT)?;
+    let dismissed_pixels = decode_pixels(&dismissed, WIDTH, HEIGHT)?;
+    let heading = preview_heading(&opened_pixels, &dismissed_pixels)
+        .context("the reopened preview did not render a distinct heading")?;
+    println!("Press S to stop Computer Use, leaving the preview open.");
+    let (stopped, ()) = wait_for_terminal(
+        &mut helper,
+        &observe,
+        &token,
+        "clear the stopped desktop frame while retaining the preview heading",
+        |_, image, swatches| {
+            (!swatches.visible && heading_is_visible(&opened_pixels, image, &heading)).then_some(())
+        },
+    )
+    .await?;
+    verify_tui_image(tui_pid, &expected_image)?;
+    save_frame("terminal-preview-stopped.png", &stopped)?;
 
     let closed = result(
         helper
@@ -192,15 +226,15 @@ async fn wait_for_terminal<T>(
     request: &Request,
     token: &CancellationToken,
     stage: &str,
-    matches: impl Fn(&Frame, Swatches) -> Option<T>,
+    matches: impl Fn(&Frame, &RgbaImage, Swatches) -> Option<T>,
 ) -> Result<(Frame, T)> {
     timeout(OPERATOR_TIMEOUT, async {
         loop {
             let reply = helper.execute(request.clone(), token).await?;
             match result(reply) {
                 Ok(Reply::Observation { frame }) => {
-                    let swatches = swatches(&decode_pixels(&frame, WIDTH, HEIGHT)?);
-                    if let Some(value) = matches(&frame, swatches) {
+                    let image = decode_pixels(&frame, WIDTH, HEIGHT)?;
+                    if let Some(value) = matches(&frame, &image, swatches(&image)) {
                         return Ok((frame, value));
                     }
                 }
@@ -217,6 +251,33 @@ async fn wait_for_terminal<T>(
     })
     .await
     .with_context(|| format!("the terminal did not {stage}"))?
+}
+
+fn preview_heading(opened: &RgbaImage, dismissed: &RgbaImage) -> Option<(u32, Vec<u32>)> {
+    if opened.dimensions() != dismissed.dimensions() {
+        return None;
+    }
+    // The first text line is above the image. Sample pixels that distinguish it from the
+    // same terminal at the same size with the preview dismissed.
+    let width = opened.width() / 2;
+    let minimum = (width / 20).max(16) as usize;
+    (0..opened.height() / 10).find_map(|y| {
+        let columns = (0..width)
+            .filter(|x| opened[(*x, y)] != dismissed[(*x, y)])
+            .collect::<Vec<_>>();
+        (columns.len() >= minimum).then_some((y, columns))
+    })
+}
+
+fn heading_is_visible(opened: &RgbaImage, image: &RgbaImage, heading: &(u32, Vec<u32>)) -> bool {
+    let (y, columns) = heading;
+    image.dimensions() == opened.dimensions()
+        && columns
+            .iter()
+            .filter(|x| opened[(**x, *y)] == image[(**x, *y)])
+            .count()
+            * 10
+            >= columns.len() * 9
 }
 
 fn swatches(image: &RgbaImage) -> Swatches {

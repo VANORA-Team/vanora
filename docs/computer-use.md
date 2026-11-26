@@ -237,10 +237,10 @@ Use a dedicated graphical login with a true-color terminal, such as Windows Term
 
 Give the terminal window a unique title and launch the unpacked Vanora there. On macOS and Linux, write the shell PID (`$$`) to a file before using `exec` to launch Vanora. In Windows Terminal, start Vanora with PowerShell's `Start-Process -NoNewWindow -PassThru`, save the returned object's `Id`, and call `WaitForExit()` on that object so Vanora owns terminal input. Close the preview before starting the test.
 
-Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed executable path, `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title, and `VANORA_TERMINAL_SMOKE_TUI_PID` to the recorded process ID. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the four captured terminal PNGs.
+Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed executable path, `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title, and `VANORA_TERMINAL_SMOKE_TUI_PID` to the recorded process ID. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the captured terminal PNGs.
 
 ```sh
 cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture
 ```
 
-Follow the prompts in the test output. The test checks the live process's executable path at every capture stage. It also checks that all four colors appear at their intended relative positions, that the complete image remains visible after the terminal shrinks and redraws, and that Escape dismisses the preview.
+Follow the prompts in the test output. The test checks the live process's executable path at every capture stage, verifies all four colors after resizing, and checks that Escape dismisses the preview. It then reopens the preview and checks that pressing `S` clears the desktop image while the preview remains open.
