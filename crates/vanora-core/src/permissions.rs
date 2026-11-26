@@ -1474,7 +1474,8 @@ pub(crate) fn decide_with_approval_kind(
     }
     if context.axes.sandbox_mode == SandboxMode::ReadOnly
         && capability == ToolCapability::Desktop
-        && (input_action(call.input) == Some("act") || call.input["access"] == "control")
+        && (matches!(input_action(call.input), Some("act" | "invoke"))
+            || call.input["access"] == "control")
     {
         return Decision::deny("the read-only session denies desktop input");
     }
@@ -2690,6 +2691,24 @@ mod tests {
         assert_eq!(
             decide_for("bash", &json!({"command": "make"}), &unavailable).action,
             DecisionAction::Ask
+        );
+    }
+
+    #[test]
+    fn read_only_preset_allows_desktop_inspection_and_denies_element_invocation() {
+        let rules = PermissionRules::empty();
+        let read_only = context(PermissionPreset::ReadOnly, Boundary::InsideSandbox, &rules);
+        let observe = json!({"action": "accessibility", "desktopSessionId": "desktop"});
+        let invoke = json!({
+            "action": "invoke",
+            "desktopSessionId": "desktop",
+            "snapshotId": "snapshot",
+            "elementId": "element"
+        });
+        assert!(decide_for("computer_use", &observe, &read_only).is_allowed());
+        assert_eq!(
+            decide_for("computer_use", &invoke, &read_only).action,
+            DecisionAction::Deny
         );
     }
 
