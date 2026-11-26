@@ -380,10 +380,12 @@ impl Transport {
         let mut started = false;
         let mut record_aligned = false;
         let mut close_ticket = None;
+        // Keep the in-flight frame readers off the agent worker's stack, even
+        // when the current turn is executing an unrelated tool.
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(anyhow!("cancelled")),
-            result = timeout(request_timeout, async {
+            result = timeout(request_timeout, Box::pin(async {
                 if let (Some(close), Some(session)) = (close.as_deref_mut(), close_session)
                     && let Ok(ticket) = close.receiver.try_recv()
                 {
@@ -449,7 +451,7 @@ impl Transport {
                     let _ = close_ticket.take().expect("correlated close").send(Ok(reply));
                 }
                 Ok(reply)
-            }) => result.unwrap_or_else(|_| Err(anyhow!("desktop helper request timed out"))),
+            })) => result.unwrap_or_else(|_| Err(anyhow!("desktop helper request timed out"))),
         };
         match result {
             Ok(reply) => {
