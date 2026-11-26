@@ -149,14 +149,26 @@ static NSString *WindowID(CGWindowID window, pid_t pid) {
 }
 
 static NSDictionary *WindowForTarget(NSArray<NSDictionary *> *windows, NSString *target) {
+    NSArray<NSString *> *parts = [target componentsSeparatedByString:@":"];
+    if (parts.count != 4 || ![parts[0] isEqualToString:@"window"]) return nil;
+    long long requested = [parts[1] longLongValue];
+    if (requested <= 0 || requested > UINT32_MAX) return nil;
     for (NSDictionary *window in windows) {
         CGWindowID windowId = [window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (windowId != (CGWindowID)requested) continue;
         pid_t pid = [window[(__bridge NSString *)kCGWindowOwnerPID] intValue];
         if ([target isEqualToString:WindowID(windowId, pid)]) {
             return window;
         }
     }
     return nil;
+}
+
+static NSNumber *WindowPresent(NSString *target) {
+    // The on-screen list used for capture also omits minimized windows and other Spaces.
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll, kCGNullWindowID));
+    return windows ? @(WindowForTarget(windows, target) != nil) : nil;
 }
 
 static NSString *DisplayID(CGDirectDisplayID display) {
@@ -1247,8 +1259,14 @@ static NSDictionary *Handle(NSDictionary *request) {
         BOOL screen = ScreenAuthorized();
         BOOL input = screen && InputAuthorized();
         BOOL sessionActive = !desktopSessionEnded;
-        return Result(@{@"screen": @(screen), @"input": @(input), @"sessionActive": @(sessionActive),
-            @"accessibilityActions": @YES, @"clipboardPaste": @YES});
+        NSMutableDictionary *permissions = [@{@"screen": @(screen), @"input": @(input),
+            @"sessionActive": @(sessionActive), @"accessibilityActions": @YES, @"clipboardPaste": @YES} mutableCopy];
+        NSString *window = request[@"windowTarget"];
+        if (screen && [window isKindOfClass:NSString.class]) {
+            NSNumber *present = WindowPresent(window);
+            if (present) permissions[@"windowPresent"] = present;
+        }
+        return Result(permissions);
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);

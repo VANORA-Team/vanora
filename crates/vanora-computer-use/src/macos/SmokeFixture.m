@@ -92,6 +92,17 @@ static void MiniaturizeFixture(NSWindow *window) {
     }];
 }
 
+static void RestoreFixture(NSWindow *window) {
+    [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
+    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+        if (!window.isMiniaturized && !CGRectIsNull(WindowServerBounds(window))) {
+            [timer invalidate];
+            Signal("restored");
+        }
+    }];
+}
+
 @interface FocusFixturePanel : NSPanel
 @end
 
@@ -231,9 +242,10 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         [app finishLaunching];
-        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
-            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable
+        __block NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
+        window.releasedWhenClosed = NO;
         window.title = [NSString stringWithUTF8String:argv[1]];
         FixtureView *view = [[FixtureView alloc] initWithFrame:window.contentView.bounds];
         window.contentView = view;
@@ -274,6 +286,14 @@ int main(int argc, const char *argv[]) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MoveFixture(window); });
                 } else if (strcmp(command, "minimize\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MiniaturizeFixture(window); });
+                } else if (strcmp(command, "restore\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ RestoreFixture(window); });
+                } else if (strcmp(command, "close\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [window close];
+                        window = nil;
+                        Signal("closed");
+                    });
                 } else if (strcmp(command, "focus-panel\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ panel = ShowFocusPanel(window); });
                 } else if (strcmp(command, "focus-paste\n") == 0) {

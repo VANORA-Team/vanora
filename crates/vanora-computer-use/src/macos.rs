@@ -19,7 +19,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use vanora_protocol::computer_use::{
-    Access, AccessibilityTree, Delivery, ErrorCode, Failure, Grant,
+    Access, AccessibilityTree, Delivery, ErrorCode, Failure, Grant, Scope, TargetKind,
 };
 
 use crate::{
@@ -65,6 +65,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         clipboard_paste: permissions.clipboard_paste,
         clipboard_write: false,
         target_ids: TargetIds::default(),
+        scoped_window: None,
     }))
 }
 
@@ -75,6 +76,12 @@ struct MacDesktop {
     clipboard_paste: bool,
     clipboard_write: bool,
     target_ids: TargetIds,
+    scoped_window: Option<ScopedWindow>,
+}
+
+struct ScopedWindow {
+    id: String,
+    native_id: String,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +95,8 @@ struct Permissions {
     accessibility_actions: bool,
     #[serde(default, rename = "clipboardPaste")]
     clipboard_paste: bool,
+    #[serde(rename = "windowPresent")]
+    window_present: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +139,34 @@ struct Screenshot {
 impl Backend for MacDesktop {
     fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
         self.clipboard_write = false;
-        let permissions: Permissions = self.helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
+        let mut probe = json!({"op":"probe"});
+        if let Scope::Target { target_id } = &grant.scope {
+            if !self
+                .scoped_window
+                .as_ref()
+                .is_some_and(|window| window.id == *target_id)
+            {
+                let native = self.target_ids.resolve(&Target {
+                    id: target_id.clone(),
+                    title: String::new(),
+                    kind: TargetKind::Window,
+                })?;
+                ensure!(
+                    native.id.starts_with("window:"),
+                    "The selected macOS source is not a window"
+                );
+                self.scoped_window = Some(ScopedWindow {
+                    id: target_id.clone(),
+                    native_id: native.id,
+                });
+            }
+            if let Some(window) = &self.scoped_window {
+                probe["windowTarget"] = json!(window.native_id);
+            }
+        } else {
+            self.scoped_window = None;
+        }
+        let permissions: Permissions = self.helper.call(probe, INPUT_TIMEOUT)?;
         let session_active = permissions.session_active != Some(false);
         self.input_allowed = session_active && permissions.screen && permissions.input;
         ensure!(session_active, "The macOS desktop session ended");
@@ -142,6 +178,10 @@ impl Backend for MacDesktop {
             grant.access == Access::Observe || permissions.input,
             "A macOS control grant requires Accessibility and event posting access"
         );
+        ensure!(
+            permissions.window_present != Some(false),
+            "The selected macOS window closed"
+        );
         self.clipboard_write = grant.clipboard_write
             && grant.access == Access::Control
             && self.clipboard_paste_supported();
@@ -149,7 +189,20 @@ impl Backend for MacDesktop {
     }
 
     fn targets(&mut self) -> Result<Vec<Target>> {
-        let targets = self.helper.call(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
+        let targets = self
+            .helper
+            .call::<Vec<Target>>(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
+        if let Some(window) = &self.scoped_window {
+            // The visible picker omits minimized windows. Keep the grant's native mapping until it closes.
+            return Ok(targets
+                .into_iter()
+                .filter(|target| target.id == window.native_id)
+                .map(|mut target| {
+                    target.id.clone_from(&window.id);
+                    target
+                })
+                .collect());
+        }
         Ok(self.target_ids.refresh(targets))
     }
 
@@ -428,6 +481,7 @@ impl Backend for MacDesktop {
     fn close(&mut self) -> Result<()> {
         self.clipboard_write = false;
         self.target_ids.clear();
+        self.scoped_window = None;
         self.release()
     }
 }
@@ -652,7 +706,7 @@ mod tests {
     use crate::DesktopSession;
     use vanora_protocol::computer_use::{
         ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
-        Scope, TargetKind, TypeMethod,
+        SessionState, TypeMethod,
     };
 
     #[test]
@@ -672,6 +726,7 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
+            scoped_window: None,
         };
         let native = Target {
             id: "window:39:10:0.000000".into(),
@@ -717,6 +772,7 @@ printf '%s\n' '{"result":null}'
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
+            scoped_window: None,
         };
         let target = desktop
             .target_ids
@@ -764,6 +820,7 @@ done
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
+            scoped_window: None,
         };
         let mut grant = Grant {
             desktop_session_id: "test".into(),
@@ -786,6 +843,73 @@ done
         assert!(error.to_string().contains("Screen Recording"));
         let error = desktop.validate_grant(&grant).unwrap_err();
         assert_eq!(error.to_string(), "The macOS desktop session ended");
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_window_probe_distinguishes_invisibility_from_closure() -> Result<()> {
+        let mut desktop = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu",
+                "-c",
+                r#"
+fixture='{"id":"window:39:10:0.000000","title":"fixture","kind":"window"}'
+replacement='{"id":"window:39:11:0.000000","title":"fixture","kind":"window"}'
+probe() {
+    IFS= read -r request
+    test "$request" = '{"op":"probe","windowTarget":"window:39:10:0.000000"}'
+    printf '{"result":{"screen":true,"input":true%s}}\n' "$1"
+}
+targets() {
+    IFS= read -r request
+    test "$request" = '{"op":"targets"}'
+    printf '{"result":[%s]}\n' "$1"
+}
+targets "$fixture"
+probe ',"windowPresent":true'
+targets "$replacement"
+probe ',"windowPresent":true'
+probe ''
+targets "$fixture,$replacement"
+probe ',"windowPresent":false'
+"#,
+            ]))?,
+            input_allowed: true,
+            accessibility_actions: false,
+            clipboard_paste: false,
+            clipboard_write: false,
+            target_ids: TargetIds::default(),
+            scoped_window: None,
+        };
+        let target = desktop.targets()?.remove(0);
+        let grant = Grant {
+            desktop_session_id: "window-fixture".into(),
+            scope: Scope::Target {
+                target_id: target.id.clone(),
+            },
+            access: Access::Observe,
+            clipboard_write: false,
+            max_image_width: 100,
+            max_image_height: 100,
+        };
+
+        desktop.validate_grant(&grant)?;
+        assert!(desktop.targets()?.is_empty());
+        desktop.validate_grant(&grant)?;
+        desktop.validate_grant(&grant)?;
+        assert_eq!(
+            desktop.target_ids.resolve(&target)?.id,
+            "window:39:10:0.000000"
+        );
+        let [restored] = desktop
+            .targets()?
+            .try_into()
+            .expect("one authorized target");
+        assert_eq!(restored.id, target.id);
+        assert_eq!(
+            desktop.validate_grant(&grant).unwrap_err().to_string(),
+            "The selected macOS window closed"
+        );
         Ok(())
     }
 
@@ -815,6 +939,7 @@ IFS= read -r lost_reply
             clipboard_paste: true,
             clipboard_write: false,
             target_ids: TargetIds::default(),
+            scoped_window: None,
         };
         let target = desktop
             .target_ids
@@ -1534,6 +1659,24 @@ IFS= read -r lost_reply
             .frame
             .context("the shortcut did not refresh the frame")?;
 
+        let scoped_session_id = "macos-window-lifetime-fixture";
+        let mut scoped_backend = connect()?;
+        let scoped_target = fixture_target(&mut *scoped_backend, &target.title)?;
+        let (mut scoped, initial) = DesktopSession::open(
+            scoped_backend,
+            Grant {
+                desktop_session_id: scoped_session_id.into(),
+                scope: Scope::Target {
+                    target_id: scoped_target.id,
+                },
+                access: Access::Observe,
+                clipboard_write: false,
+                max_image_width: 128,
+                max_image_height: 128,
+            },
+        )?;
+        assert!(matches!(initial, Reply::Session { frame: Some(_), .. }));
+
         change_window("minimize", "miniaturized")?;
         let minimized = click(&mut desktop, &visible)?;
         expect_rejection(&minimized, ErrorCode::TargetChanged);
@@ -1550,6 +1693,50 @@ IFS= read -r lost_reply
             Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable
         ));
         desktop.close()?;
+        assert!(matches!(
+            scoped.execute(Request::Targets { desktop_session_id: scoped_session_id.into() }, cancelled),
+            Reply::Targets { targets } if targets.is_empty()
+        ));
+        change_window("restore", "restored")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match scoped.execute(
+                Request::Observe {
+                    desktop_session_id: scoped_session_id.into(),
+                    crop: None,
+                },
+                cancelled,
+            ) {
+                Reply::Observation { .. } => break,
+                Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable => (),
+                reply => anyhow::bail!("the scoped grant did not survive minimization: {reply:?}"),
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the restored fixture could not be captured"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        change_window("close", "closed")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                scoped.execute(Request::Status { desktop_session_id: scoped_session_id.into() }, cancelled),
+                Reply::Session { session, frame: None } if session.state == SessionState::Closed
+            ) {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "the idle grant remained open after the window closed"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        ensure!(
+            fixture.0.try_wait()?.is_none(),
+            "the fixture exited with its window"
+        );
         Ok(())
     }
 
