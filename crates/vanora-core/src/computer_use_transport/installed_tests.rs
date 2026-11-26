@@ -993,7 +993,7 @@ async fn stop(mut helper: Transport) -> Result<()> {
         .connection
         .take()
         .context("desktop helper connection closed")?;
-        drop(connection.writer.take());
+    drop(connection.writer.take());
     let mut child = connection
         .child
         .take()
