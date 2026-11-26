@@ -454,4 +454,50 @@ mod tests {
         .await
         .expect("the abandoned process group, listener, and private directory were reclaimed");
     }
+
+    #[tokio::test]
+    #[ignore = "requires native Firefox and geckodriver"]
+    async fn firefox_reports_a_closed_idle_browser_with_a_live_driver() {
+        use std::path::PathBuf;
+
+        use vanora_protocol::browser::Engine;
+
+        use super::super::{Bidi, Firefox};
+
+        let Started {
+            driver,
+            socket,
+            version,
+        } = Driver::start(&LaunchOptions {
+            engine: Engine::Firefox,
+            headless: true,
+            browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
+            driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
+        })
+        .await
+        .unwrap();
+        let mut browser = Firefox {
+            bidi: Bidi::connect(&socket).await.unwrap(),
+            driver,
+            version,
+            observations: Default::default(),
+            snapshot_id: 0,
+        };
+        assert!(browser.is_running());
+        let session = format!("session/{}", browser.driver.session);
+        browser
+            .driver
+            .http_request(Method::DELETE, &session, None, STOP_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(browser.driver.is_running());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while browser.is_running() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an idle Firefox socket close is reflected in status");
+        browser.stop().await.unwrap();
+    }
 }

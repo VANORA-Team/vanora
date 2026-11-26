@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -65,6 +65,34 @@ impl Bidi {
 
     pub(super) fn is_connected(&self) -> bool {
         !self.closed
+    }
+
+    pub(super) fn poll_connected(&mut self) -> bool {
+        // The idle socket can close while the driver's HTTP process is still
+        // alive. With exclusive access, there is no outstanding command reply.
+        if !self.closed {
+            for _ in 0..32 {
+                match self.socket.next().now_or_never() {
+                    None => break,
+                    Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                    Some(Some(Ok(Message::Text(text)))) => {
+                        let event = serde_json::from_str::<Value>(text.as_str());
+                        match event {
+                            Ok(event) if event["type"] == "event" => self.observe(&event),
+                            _ => {
+                                self.closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        self.closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.is_connected()
     }
 
     pub(super) fn watch(&mut self, context: &str) {

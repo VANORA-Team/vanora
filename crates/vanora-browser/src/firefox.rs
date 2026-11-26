@@ -60,7 +60,7 @@ impl Firefox {
     }
 
     pub(crate) fn is_running(&mut self) -> bool {
-        self.bidi.is_connected() && self.driver.is_running()
+        self.bidi.poll_connected() && self.driver.is_running()
     }
 
     pub(crate) fn version(&self) -> &str {
