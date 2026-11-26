@@ -4,6 +4,9 @@ runs:
   using: composite
   steps:
     - shell: bash
+      env:
+        GIT_TERMINAL_PROMPT: '0'
+        GCM_INTERACTIVE: '0'
       run: |
         workspace_path="$(pwd -W 2>/dev/null || pwd -P)"
         known_hosts="$workspace_path/.github/actions/checkout-sandbox/known_hosts"
