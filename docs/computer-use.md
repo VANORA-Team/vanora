@@ -80,7 +80,7 @@ An MCP 2025-11-25 client can launch this command as a local stdio server.
 vanora computer-use mcp --workspace /path/to/project --environment gui-tests
 ```
 
-The command exposes the `computer_use` tool for that configured test desktop. The default grants observation. To allow input, start the server with `--allow-control` and enable `control` for the named environment. Use the same `open`, `select`, `observe`, and `accessibility` calls as in Vanora. The MCP response includes the image and any live accessibility data returned by the selected source. Closing the client connection ends the desktop grant. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+The command exposes the `computer_use` tool for that configured test desktop. The default grants observation. To allow input, start the server with `--allow-control` and enable `control` for the named environment. Use the same `open`, `select`, `observe`, and `accessibility` calls as in Vanora. The MCP response includes the image and any live accessibility data returned by the selected source. A `close` for the active desktop session interrupts an in-flight input call. The close succeeds after the helper confirms input release. The interrupted call retains its own request ID and omits the frame. Closing the client connection ends the desktop grant. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
 For paste, also pass `--allow-clipboard-write` and enable `clipboardWrite` in the environment configuration. The client requests clipboard access when opening a control grant.
 

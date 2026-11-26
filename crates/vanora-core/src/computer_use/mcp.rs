@@ -9,15 +9,19 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    Access, ErrorCode, Reply, Request, Source, framing::FramedWriter,
+    Access, ErrorCode, HelperReply, Reply, Request, SessionState, Source, framing::FramedWriter,
 };
 
 use super::{DesktopTool, TOOL_NAME, failure, split_reply};
-use crate::{CancellationToken, model::PiInputContent};
+use crate::{
+    CancellationToken,
+    computer_use_transport::{CloseReply, PriorityClose},
+    model::PiInputContent,
+};
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
@@ -103,36 +107,87 @@ fn tool_definition(desktop: &DesktopTool, maximum_access: Access) -> Value {
 }
 
 #[derive(Default)]
-struct Calls(Mutex<Option<(Value, CancellationToken)>>);
+struct Calls(Mutex<Reservations>);
+
+#[derive(Default)]
+struct Reservations {
+    active: Option<Correlation>,
+    close: Option<Correlation>,
+    interrupt: Option<(String, oneshot::Sender<CloseReply>)>,
+}
+
+struct Correlation {
+    id: Value,
+    cancellation: CancellationToken,
+}
 
 impl Calls {
     fn uses_id(&self, id: &Value) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(active, _)| active == id)
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        [&pending.active, &pending.close]
+            .into_iter()
+            .flatten()
+            .any(|call| &call.id == id)
     }
 
-    fn reserve(&self, id: Value) -> Option<PendingCall<'_>> {
-        let mut active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if active.is_some() {
+    fn reserve(&self, id: Value, input_session: Option<&str>) -> Option<PendingCall<'_>> {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.active.is_some() || pending.close.is_some() {
             return None;
         }
         let cancellation = CancellationToken::new();
-        *active = Some((id, cancellation.clone()));
+        pending.active = Some(Correlation {
+            id,
+            cancellation: cancellation.clone(),
+        });
+        let close = input_session.map(|session| {
+            let (sender, receiver) = oneshot::channel();
+            pending.interrupt = Some((session.to_owned(), sender));
+            PriorityClose {
+                receiver,
+                started: false,
+            }
+        });
         Some(PendingCall {
             calls: self,
             cancellation,
+            kind: PendingKind::Call(close),
+        })
+    }
+
+    fn reserve_close(&self, id: Value, session: &str) -> Option<PendingCall<'_>> {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.active.is_none() {
+            drop(pending);
+            return self.reserve(id, None);
+        }
+        if pending.close.is_some() {
+            return None;
+        }
+        let (_, interrupt) = pending.interrupt.take_if(|(active, _)| active == session)?;
+        let (acknowledge, reply) = oneshot::channel();
+        // If the input completed first, dispatch close through the ordinary path.
+        let _ = interrupt.send(acknowledge);
+        let cancellation = CancellationToken::new();
+        pending.close = Some(Correlation {
+            id,
+            cancellation: cancellation.clone(),
+        });
+        Some(PendingCall {
+            calls: self,
+            cancellation,
+            kind: PendingKind::Close(reply),
         })
     }
 
     fn cancel(&self, id: &Value) {
-        let active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((active_id, cancellation)) = active.as_ref()
-            && active_id == id
+        let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(call) = [&pending.active, &pending.close]
+            .into_iter()
+            .flatten()
+            .find(|call| &call.id == id)
         {
-            cancellation.cancel();
+            call.cancellation.cancel();
         }
     }
 }
@@ -140,15 +195,24 @@ impl Calls {
 struct PendingCall<'a> {
     calls: &'a Calls,
     cancellation: CancellationToken,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Call(Option<PriorityClose>),
+    Close(oneshot::Receiver<std::result::Result<HelperReply, ()>>),
 }
 
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
-        self.calls
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let mut pending = self.calls.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.kind {
+            PendingKind::Call(_) => {
+                pending.interrupt = None;
+                pending.active = None;
+            }
+            PendingKind::Close(_) => pending.close = None,
+        }
     }
 }
 
@@ -202,7 +266,18 @@ fn decode<'a>(record: &[u8], calls: &'a Calls) -> Option<Message<'a>> {
         )));
     }
     let call = if method == "tools/call" {
-        calls.reserve(id.clone())
+        match (params["name"] == TOOL_NAME)
+            .then(|| serde_json::from_value::<Request>(params["arguments"].clone()).ok())
+            .flatten()
+        {
+            Some(Request::Close { desktop_session_id }) => {
+                calls.reserve_close(id.clone(), &desktop_session_id)
+            }
+            Some(request) if request.sends_input() => {
+                calls.reserve(id.clone(), request.desktop_session_id())
+            }
+            _ => calls.reserve(id.clone(), None),
+        }
     } else {
         None
     };
@@ -316,7 +391,7 @@ async fn serve(
             () = disconnected.cancelled() => return Ok(()),
             message = receiver.recv() => message,
         };
-        let (id, method, params, call) = match message {
+        let (id, method, params, mut call) = match message {
             None => return Ok(()),
             Some(Message::Initialized) => {
                 if phase == Phase::AwaitingInitialized {
@@ -346,7 +421,7 @@ async fn serve(
                 "tools/list" if params.get("cursor").is_none() => Ok(json!({"tools":[definition]})),
                 "tools/list" => Err(INVALID_PARAMS),
                 "tools/call" => {
-                    let Some(call) = call.as_ref() else {
+                    let Some(call) = call.as_mut() else {
                         enqueue_response(
                             responses,
                             RpcError(-32000, "A desktop call is already in progress.").response(id),
@@ -356,12 +431,12 @@ async fn serve(
                     if call.cancellation.is_cancelled() {
                         continue;
                     }
-                    let result = execute(
+                    let result = dispatch_call(
                         &mut desktop,
                         environment,
                         maximum_access,
                         &params,
-                        &call.cancellation,
+                        call,
                         disconnected,
                     )
                     .await;
@@ -381,6 +456,68 @@ async fn serve(
         };
         enqueue_response(responses, response)?;
     }
+}
+
+async fn dispatch_call(
+    desktop: &mut DesktopTool,
+    environment: &str,
+    maximum_access: Access,
+    params: &Value,
+    call: &mut PendingCall<'_>,
+    disconnected: &CancellationToken,
+) -> std::result::Result<Value, RpcError> {
+    let close = match &mut call.kind {
+        PendingKind::Call(close) => close.as_mut(),
+        PendingKind::Close(reply) => match reply.await {
+            Ok(Ok(reply)) => return confirmed_close(desktop, &params["arguments"], reply),
+            Ok(Err(())) => return tool_result(unconfirmed_close()),
+            Err(_) => None,
+        },
+    };
+    execute(
+        desktop,
+        environment,
+        maximum_access,
+        params,
+        &call.cancellation,
+        disconnected,
+        close,
+    )
+    .await
+}
+
+fn confirmed_close(
+    desktop: &mut DesktopTool,
+    arguments: &Value,
+    reply: HelperReply,
+) -> std::result::Result<Value, RpcError> {
+    let reply = match reply {
+        HelperReply::Result {
+            result: Reply::Session { session, .. },
+        } if session.state == SessionState::Closed
+            && arguments["desktopSessionId"] == session.desktop_session_id =>
+        {
+            let reply = Reply::Session {
+                session,
+                frame: None,
+            };
+            desktop.closed = Some(reply.clone());
+            reply
+        }
+        HelperReply::Result {
+            result: reply @ Reply::Error { .. },
+        } => reply,
+        HelperReply::Error { error } => Reply::Error { error },
+        _ => unconfirmed_close(),
+    };
+    tool_result(reply)
+}
+
+fn unconfirmed_close() -> Reply {
+    failure(
+        ErrorCode::BackendUnavailable,
+        "The desktop helper did not confirm input release.",
+    )
 }
 
 fn authorized(request: &Request, environment: &str, maximum_access: Access) -> bool {
@@ -405,6 +542,7 @@ async fn execute(
     params: &Value,
     cancellation: &CancellationToken,
     disconnected: &CancellationToken,
+    close: Option<&mut PriorityClose>,
 ) -> std::result::Result<Value, RpcError> {
     if params["name"] != TOOL_NAME {
         return Err(RpcError(-32602, "Unknown MCP tool."));
@@ -420,7 +558,7 @@ async fn execute(
     }
     // The transport uses cancellation to close an interrupted desktop grant.
     // Allow that cleanup to run before discarding the connection's last owner.
-    let operation = desktop.execute(arguments, cancellation, None, None);
+    let operation = desktop.execute_interruptible(arguments, cancellation, None, None, close);
     tokio::pin!(operation);
     let reply = tokio::select! {
         biased;
@@ -503,9 +641,12 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ComputerUseControl;
+    use crate::{ComputerUseControl, computer_use_transport::Transport};
     use tokio::io::{AsyncReadExt, BufReader, BufStream, duplex, split};
-    use vanora_protocol::computer_use::Frame;
+    use vanora_protocol::computer_use::{
+        ActResult, ActionOutcome, Capabilities, Delivery, Failure, Frame, HelperCommand,
+        HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, Observation, Scope, SessionInfo,
+    };
 
     fn desktop() -> DesktopTool {
         DesktopTool {
@@ -634,7 +775,7 @@ mod tests {
     #[tokio::test]
     async fn ping_bypasses_a_reserved_desktop_call() -> Result<()> {
         let calls = Calls::default();
-        let call = calls.reserve(json!(1)).unwrap();
+        let call = calls.reserve(json!(1), None).unwrap();
         let disconnected = CancellationToken::new();
         let (server, mut client) = duplex(128);
         let mut input = BufReader::new(server);
@@ -665,7 +806,7 @@ mod tests {
     #[test]
     fn cancellation_matches_only_the_reserved_request() {
         let calls = Calls::default();
-        let call = calls.reserve(json!("pending")).unwrap();
+        let call = calls.reserve(json!("pending"), None).unwrap();
         decode(
             br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
             &calls,
@@ -674,7 +815,216 @@ mod tests {
         decode(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"pending"}}"#, &calls);
         assert!(call.cancellation.is_cancelled());
         drop(call);
-        assert!(calls.reserve(json!(2)).is_some());
+        assert!(calls.reserve(json!(2), None).is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_confirms_release_without_returning_the_old_frame() -> Result<()> {
+        for confirmed in [true, false] {
+            timeout(Duration::from_secs(2), exercise_concurrent_close(confirmed)).await??;
+        }
+        Ok(())
+    }
+
+    async fn exercise_concurrent_close(confirmed: bool) -> Result<()> {
+        let mut desktop = desktop();
+        let lease = desktop.control.begin().context("create desktop lease")?;
+        let mut session = SessionInfo {
+            desktop_session_id: lease.id.clone(),
+            state: SessionState::Active,
+            access: Access::Control,
+            scope: Scope::TestDesktop,
+            target: None,
+            capabilities: Capabilities::default(),
+        };
+        lease.publish(&Reply::Session {
+            session: session.clone(),
+            frame: None,
+        });
+        let session_id = session.desktop_session_id.clone();
+        let (runtime, helper) = duplex(4096);
+        let (started, pending) = oneshot::channel();
+        let helper = tokio::spawn(async move {
+            let mut helper = BufStream::new(helper);
+            loop {
+                let hello: HelperRequest =
+                    serde_json::from_value(read_response(&mut helper).await?)?;
+                let HelperCommand::Hello { version } = hello.command else {
+                    bail!("expected helper handshake");
+                };
+                let reply = if version == LEGACY_PROTOCOL_VERSION {
+                    HelperReply::Hello { version }
+                } else {
+                    HelperReply::Error {
+                        error: Failure::new(
+                            ErrorCode::InvalidRequest,
+                            "Fixture accepts version 1.",
+                        ),
+                    }
+                };
+                write_request(
+                    &mut helper,
+                    serde_json::to_value(HelperResponse {
+                        id: hello.id,
+                        reply,
+                    })?,
+                )
+                .await?;
+                if version == LEGACY_PROTOCOL_VERSION {
+                    break;
+                }
+            }
+            let input: HelperRequest = serde_json::from_value(read_response(&mut helper).await?)?;
+            assert!(matches!(
+                input.command,
+                HelperCommand::Execute {
+                    request: Request::Act { .. },
+                    operation_id: None
+                }
+            ));
+            started.send(()).expect("MCP client is waiting");
+            let close: HelperRequest = serde_json::from_value(read_response(&mut helper).await?)?;
+            assert_eq!(
+                close.command,
+                HelperCommand::Cancel {
+                    desktop_session_id: session.desktop_session_id.clone()
+                }
+            );
+            assert!(close.id > input.id);
+            // An action may already have completed when the helper receives the close.
+            let reply = HelperReply::Result {
+                result: Reply::Act {
+                    result: ActResult {
+                        outcome: ActionOutcome::Completed,
+                        completed_actions: 1,
+                        delivery: Delivery::Sent,
+                        observation: Observation::Fresh,
+                        frame: Some(Frame {
+                            frame_id: "discard-this".to_owned(),
+                            width: 1,
+                            height: 1,
+                            mime_type: "image/png".to_owned(),
+                            data: "ZXhhbXBsZQ==".to_owned(),
+                        }),
+                        failed_action_index: None,
+                        error: None,
+                    },
+                },
+            };
+            write_request(
+                &mut helper,
+                serde_json::to_value(HelperResponse {
+                    id: input.id,
+                    reply,
+                })?,
+            )
+            .await?;
+            let reply = if confirmed {
+                session.state = SessionState::Closed;
+                HelperReply::Result {
+                    result: Reply::Session {
+                        session,
+                        frame: None,
+                    },
+                }
+            } else {
+                HelperReply::Error {
+                    error: Failure::new(
+                        ErrorCode::BackendUnavailable,
+                        "Fixture cannot release input.",
+                    ),
+                }
+            };
+            write_request(
+                &mut helper,
+                serde_json::to_value(HelperResponse {
+                    id: close.id,
+                    reply,
+                })?,
+            )
+            .await?;
+            assert!(helper.fill_buf().await?.is_empty());
+            Ok::<(), anyhow::Error>(())
+        });
+        let transport = Transport::from_test_stream(runtime, &lease.cancellation).await?;
+        desktop.active = Some(super::super::ActiveDesktop::new(
+            transport,
+            lease,
+            None,
+            false,
+            desktop.control.clone(),
+        ));
+        let (server, client) = duplex(4096);
+        let (input, output) = split(server);
+        let client = async {
+            let mut stream = BufStream::new(client);
+            write_request(&mut stream, initialize_request()).await?;
+            assert_eq!(read_response(&mut stream).await?["id"], "init");
+            write_request(
+                &mut stream,
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            )
+            .await?;
+            let call = |id, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":TOOL_NAME,"arguments":arguments}});
+            write_request(
+                &mut stream,
+                call(
+                    2,
+                    json!({
+                        "action":"act","desktopSessionId":session_id,"frameId":"frame",
+                        "actions":[{"type":"wait","durationMs":10000}]
+                    }),
+                ),
+            )
+            .await?;
+            pending.await?;
+            write_request(
+                &mut stream,
+                call(3, json!({"action":"close","desktopSessionId":"other"})),
+            )
+            .await?;
+            let close = json!({"action":"close","desktopSessionId":session_id});
+            write_request(&mut stream, call(4, close.clone())).await?;
+            let input = read_response(&mut stream).await?;
+            assert_eq!(input["id"], 2);
+            assert_eq!(
+                input["result"]["structuredContent"]["result"]["delivery"],
+                "sent"
+            );
+            assert_eq!(
+                input["result"]["structuredContent"]["result"]["observation"],
+                "skipped"
+            );
+            assert_eq!(input["result"]["content"].as_array().unwrap().len(), 1);
+            let stale = read_response(&mut stream).await?;
+            assert_eq!(stale["id"], 3);
+            assert_eq!(stale["error"]["code"], -32000);
+            let closed = read_response(&mut stream).await?;
+            assert_eq!(closed["id"], 4);
+            if confirmed {
+                assert_eq!(
+                    closed["result"]["structuredContent"]["session"]["state"],
+                    "closed"
+                );
+                write_request(&mut stream, call(5, close)).await?;
+                let repeated = read_response(&mut stream).await?;
+                assert_eq!(repeated["id"], 5);
+                assert_eq!(repeated["result"], closed["result"]);
+            } else {
+                assert_eq!(
+                    closed["result"]["structuredContent"]["error"]["code"],
+                    "backend_unavailable"
+                );
+            }
+            stream.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(
+            run(desktop, Access::Control, BufReader::new(input), output),
+            client
+        )?;
+        helper.await??;
+        Ok(())
     }
 
     #[test]

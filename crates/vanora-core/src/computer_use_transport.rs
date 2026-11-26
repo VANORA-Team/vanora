@@ -52,6 +52,14 @@ struct PauseQueue {
     receiver: mpsc::Receiver<oneshot::Sender<HelperReply>>,
 }
 
+pub(crate) type CloseReply = oneshot::Sender<std::result::Result<HelperReply, ()>>;
+
+/// One explicitly correlated close may interrupt the current input request.
+pub(crate) struct PriorityClose {
+    pub(crate) receiver: oneshot::Receiver<CloseReply>,
+    pub(crate) started: bool,
+}
+
 struct Connection {
     child: Option<Child>,
     writer: Option<HelperWriter>,
@@ -79,6 +87,15 @@ impl Drop for Connection {
 }
 
 impl Transport {
+    #[cfg(test)]
+    pub(crate) async fn from_test_stream(
+        stream: tokio::io::DuplexStream,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        let (reader, writer) = tokio::io::split(stream);
+        Self::negotiate(Connection::new(None, reader, writer), cancellation).await
+    }
+
     pub(crate) async fn start(
         path: &Path,
         args: &[OsString],
@@ -258,6 +275,16 @@ impl Transport {
         request: Request,
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
+        self.execute_interruptible(request, cancellation, None)
+            .await
+    }
+
+    pub(crate) async fn execute_interruptible(
+        &mut self,
+        request: Request,
+        cancellation: &CancellationToken,
+        close: Option<&mut PriorityClose>,
+    ) -> Result<HelperReply> {
         if self.protocol_version < request.minimum_protocol_version() {
             return Ok(unsupported_version(request.minimum_protocol_version()));
         }
@@ -271,12 +298,13 @@ impl Transport {
             } else {
                 None
             };
-        self.request(
+        self.request_interruptible(
             HelperCommand::Execute {
                 request,
                 operation_id,
             },
             cancellation,
+            close,
         )
         .await
     }
@@ -285,6 +313,16 @@ impl Transport {
         &mut self,
         command: HelperCommand,
         cancellation: &CancellationToken,
+    ) -> Result<HelperReply> {
+        self.request_interruptible(command, cancellation, None)
+            .await
+    }
+
+    async fn request_interruptible(
+        &mut self,
+        command: HelperCommand,
+        cancellation: &CancellationToken,
+        close: Option<&mut PriorityClose>,
     ) -> Result<HelperReply> {
         ensure!(!cancellation.is_cancelled(), "cancelled");
         if self.protocol_version < command.minimum_protocol_version() {
@@ -326,6 +364,8 @@ impl Transport {
         };
         let may_send_input =
             matches!(&command, HelperCommand::Execute { request, .. } if request.sends_input());
+        let mut close = close.filter(|_| may_send_input);
+        let close_session = cancel_session.as_deref();
         let can_pause = !matches!(&command, HelperCommand::Pause { .. });
         let id = allocate_id(&mut self.next_id)?;
         let record = encode(&HelperRequest { id, command })?;
@@ -339,46 +379,74 @@ impl Transport {
         let mut pause = self.pause.take();
         let mut started = false;
         let mut record_aligned = false;
+        let mut close_ticket = None;
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(anyhow!("cancelled")),
             result = timeout(request_timeout, async {
+                if let (Some(close), Some(session)) = (close.as_deref_mut(), close_session)
+                    && let Ok(ticket) = close.receiver.try_recv()
+                {
+                    // A queued close must not cause a still-unsubmitted input to start.
+                    close.started = true;
+                    close_ticket = Some(ticket);
+                    let id = allocate_id(&mut self.next_id)?;
+                    Connection::write(&mut connection.writer, &cancel_record(id, session)?).await?;
+                    let reply = Connection::read_reply(&mut connection.reader, id, ExpectedReply::Result).await?;
+                    let _ = close_ticket.take().expect("correlated close").send(Ok(reply));
+                    return Ok(HelperReply::Error {
+                        error: Failure::new(ErrorCode::Cancelled, "The desktop closed before input was sent."),
+                    });
+                }
                 started = true;
                 Connection::write(&mut connection.writer, &record).await?;
                 record_aligned = true;
-                let mut pending = None;
+                let mut pending_pause = None;
+                let mut pending_close = None;
                 let reply = {
                     // A pause must not discard any partial bytes already read for this reply.
                     let reading = Connection::read_reply(&mut connection.reader, id, expected);
                     tokio::pin!(reading);
-                    if let Some(queue) = pause.as_mut().filter(|queue| {
-                        can_pause && cancel_session.as_deref() == Some(&queue.desktop_session_id)
-                    }) {
-                        tokio::select! {
-                            biased;
-                            ticket = queue.receiver.recv() => {
-                                if let Some(ticket) = ticket {
-                                    let id = allocate_id(&mut self.next_id)?;
-                                    let command = HelperCommand::Pause {
-                                        desktop_session_id: queue.desktop_session_id.clone(),
-                                    };
-                                    let record = encode(&HelperRequest { id, command })?;
-                                    record_aligned = false;
-                                    Connection::write(&mut connection.writer, &record).await?;
-                                    record_aligned = true;
-                                    pending = Some((id, ticket));
-                                }
-                                reading.await
-                            }
-                            reply = &mut reading => reply,
+                    let queue = pause.as_mut().filter(|queue| {
+                        can_pause && close_session == Some(&queue.desktop_session_id)
+                    });
+                    tokio::select! {
+                        biased;
+                        Some(ticket) = async { (&mut close.as_deref_mut()?.receiver).await.ok() } => {
+                            let close = close.as_deref_mut().expect("active close queue");
+                            close.started = true;
+                            close_ticket = Some(ticket);
+                            let id = allocate_id(&mut self.next_id)?;
+                            let record = cancel_record(id, close_session.expect("input belongs to a grant"))?;
+                            record_aligned = false;
+                            Connection::write(&mut connection.writer, &record).await?;
+                            record_aligned = true;
+                            pending_close = Some(id);
+                            reading.await
                         }
-                    } else {
-                        reading.await
+                        Some((desktop_session_id, ticket)) = async {
+                            let queue = queue?;
+                            Some((queue.desktop_session_id.clone(), queue.receiver.recv().await?))
+                        } => {
+                            let id = allocate_id(&mut self.next_id)?;
+                            let command = HelperCommand::Pause { desktop_session_id };
+                            let record = encode(&HelperRequest { id, command })?;
+                            record_aligned = false;
+                            Connection::write(&mut connection.writer, &record).await?;
+                            record_aligned = true;
+                            pending_pause = Some((id, ticket));
+                            reading.await
+                        }
+                        reply = &mut reading => reply,
                     }
                 }?;
-                if let Some((id, ticket)) = pending {
+                if let Some((id, ticket)) = pending_pause {
                     let reply = Connection::read_reply(&mut connection.reader, id, ExpectedReply::Session).await?;
                     let _ = ticket.send(reply);
+                }
+                if let Some(id) = pending_close {
+                    let reply = Connection::read_reply(&mut connection.reader, id, ExpectedReply::Result).await?;
+                    let _ = close_ticket.take().expect("correlated close").send(Ok(reply));
                 }
                 Ok(reply)
             }) => result.unwrap_or_else(|_| Err(anyhow!("desktop helper request timed out"))),
@@ -390,13 +458,14 @@ impl Transport {
                 Ok(reply)
             }
             Err(error) => {
-                if record_aligned && let Some(desktop_session_id) = cancel_session {
+                if let Some(ticket) = close_ticket {
+                    let _ = ticket.send(Err(()));
+                } else if record_aligned && let Some(desktop_session_id) = cancel_session {
                     let _ = timeout(CANCEL_WRITE_TIMEOUT, async {
                         let id = allocate_id(&mut self.next_id)?;
-                        let command = HelperCommand::Cancel { desktop_session_id };
                         Connection::write(
                             &mut connection.writer,
-                            &encode(&HelperRequest { id, command })?,
+                            &cancel_record(id, &desktop_session_id)?,
                         )
                         .await
                     })
@@ -409,6 +478,15 @@ impl Transport {
             }
         }
     }
+}
+
+fn cancel_record(id: u64, desktop_session_id: &str) -> Result<Vec<u8>> {
+    encode(&HelperRequest {
+        id,
+        command: HelperCommand::Cancel {
+            desktop_session_id: desktop_session_id.to_owned(),
+        },
+    })
 }
 
 fn allocate_id(next: &mut u64) -> Result<u64> {
@@ -572,6 +650,80 @@ mod tests {
         assert_eq!(transport.protocol_version, PROTOCOL_VERSION);
         drop(transport);
         timeout(Duration::from_secs(3), peer).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_close_queued_before_dispatch_never_sends_input() -> Result<()> {
+        let (runtime, helper) = tokio::io::duplex(1024);
+        let peer = async {
+            let (reader, mut writer) = tokio::io::split(helper);
+            let mut requests = BufReader::new(reader).lines();
+            let hello: HelperRequest =
+                serde_json::from_str(&requests.next_line().await?.context("helper handshake")?)?;
+            let mut response = serde_json::to_vec(&HelperResponse {
+                id: hello.id,
+                reply: HelperReply::Hello {
+                    version: PROTOCOL_VERSION,
+                },
+            })?;
+            response.push(b'\n');
+            writer.write_all(&response).await?;
+
+            let close: HelperRequest =
+                serde_json::from_str(&requests.next_line().await?.context("helper close")?)?;
+            assert_eq!(
+                close.command,
+                HelperCommand::Cancel {
+                    desktop_session_id: "desktop".to_owned(),
+                }
+            );
+            let mut response = serde_json::to_vec(&HelperResponse {
+                id: close.id,
+                reply: HelperReply::Error {
+                    error: Failure::new(ErrorCode::SessionClosed, "The fixture is already closed."),
+                },
+            })?;
+            response.push(b'\n');
+            writer.write_all(&response).await?;
+            assert!(requests.next_line().await?.is_none());
+            Ok::<(), anyhow::Error>(())
+        };
+        let runtime = async {
+            let token = CancellationToken::new();
+            let mut runtime = Transport::from_test_stream(runtime, &token).await?;
+            let (interrupt, receiver) = oneshot::channel();
+            let (acknowledge, reply) = oneshot::channel();
+            assert!(interrupt.send(acknowledge).is_ok());
+            let mut close = PriorityClose {
+                receiver,
+                started: false,
+            };
+            let input = runtime
+                .execute_interruptible(
+                    Request::Act {
+                        desktop_session_id: "desktop".to_owned(),
+                        frame_id: "stale".to_owned(),
+                        actions: Vec::new(),
+                        observe_after: true,
+                    },
+                    &token,
+                    Some(&mut close),
+                )
+                .await?;
+            assert!(close.started);
+            assert!(
+                matches!(input, HelperReply::Error { error } if error.code == ErrorCode::Cancelled)
+            );
+            assert!(
+                matches!(reply.await?, Ok(HelperReply::Error { error }) if error.code == ErrorCode::SessionClosed)
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::try_join!(peer, runtime)
+        })
+        .await??;
         Ok(())
     }
     #[cfg(unix)]

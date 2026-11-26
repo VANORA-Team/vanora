@@ -36,7 +36,7 @@ use crate::{
     CancellationToken, ComputerUseControl, DesktopLaunch, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision,
     computer_use_control::{ComputerUseLease, ObservationPermit, TakeoverRoute},
-    computer_use_transport::Transport,
+    computer_use_transport::{PriorityClose, Transport},
     model::{
         PiAssistantContent, PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec,
     },
@@ -284,7 +284,8 @@ impl ActiveDesktop {
         request: Request,
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
-        self.request_observed(request, cancellation, None).await
+        self.request_observed(request, cancellation, None, None)
+            .await
     }
 
     async fn request_observed(
@@ -292,6 +293,7 @@ impl ActiveDesktop {
         request: Request,
         cancellation: &CancellationToken,
         observation: Option<&ObservationPermit>,
+        close: Option<&mut PriorityClose>,
     ) -> Result<HelperReply> {
         let lease_cancel = &self.lease.cancellation;
         with_cancellation(cancellation, lease_cancel, async {
@@ -304,7 +306,9 @@ impl ActiveDesktop {
             let transport = transport
                 .as_mut()
                 .context("The desktop session is closed.")?;
-            transport.execute(request, lease_cancel).await
+            transport
+                .execute_interruptible(request, lease_cancel, close)
+                .await
         })
         .await
     }
@@ -468,6 +472,18 @@ impl DesktopTool {
         interaction: Option<&InteractionClient>,
         image_limits: Option<&crate::ModelImageResizeOptions>,
     ) -> Reply {
+        self.execute_interruptible(arguments, cancellation, interaction, image_limits, None)
+            .await
+    }
+
+    async fn execute_interruptible(
+        &mut self,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+        interaction: Option<&InteractionClient>,
+        image_limits: Option<&crate::ModelImageResizeOptions>,
+        mut close: Option<&mut PriorityClose>,
+    ) -> Reply {
         let request = match serde_json::from_value::<Request>(arguments.clone()) {
             Ok(request) => request,
             Err(_) => return failure(ErrorCode::InvalidRequest, "Invalid computer_use arguments."),
@@ -508,8 +524,10 @@ impl DesktopTool {
                 request,
                 cancellation,
                 observation.as_ref().filter(|_| !status_command),
+                close.as_deref_mut(),
             )
             .await;
+        let preempted = close.is_some_and(|close| close.started);
         let reply = match result {
             Ok(HelperReply::Result {
                 result: Reply::Session { session, .. },
@@ -542,6 +560,23 @@ impl DesktopTool {
                 };
             }
         };
+        if preempted {
+            self.control.stop_lease(&active.lease.id);
+            self.active = None;
+            return match reply {
+                Reply::Act { mut result } => {
+                    if result.frame.take().is_some() {
+                        result.observation = Observation::Skipped;
+                    }
+                    Reply::Act { result }
+                }
+                reply @ Reply::Error { .. } => reply,
+                _ => failure(
+                    ErrorCode::Cancelled,
+                    "The desktop grant closed during input.",
+                ),
+            };
+        }
         if observation
             .as_ref()
             .is_some_and(|permit| permit.cancellation.is_cancelled())
