@@ -98,6 +98,8 @@ Use `/computer status` and `/computer preview` in the TUI to inspect the current
 
 With desktop helper protocol v6, use `/computer pause` to take over the desktop during the current run. Vanora clears the preview, interrupts the current input batch, and confirms the pause after releasing held keys and buttons. The model can check status while you work. Use `/computer resume` to reuse the grant after Vanora verifies it and captures a fresh frame. Previously issued frames and accessibility references expire. The preview accepts `P` to pause, `R` to resume, and `S` to stop.
 
+When a desktop grant is paused or revoked before the model starts responding, Vanora rebuilds the pending model request without those desktop observations. Requests that carry desktop observations use SSE with Codex and skip provider continuation when the provider supports that option.
+
 In an interactive session with file writes enabled, ask Vanora to save the latest screenshot to a new workspace-relative `.png` path. Confirm the frame and destination when prompted. The file is created in the execution host's workspace and remains after the desktop grant closes. The tool result records the path. If the screenshot is replaced or the desktop grant closes before the save, request a new screenshot.
 
 ## Platform setup

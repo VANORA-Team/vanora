@@ -898,10 +898,19 @@ impl ProviderClient {
         &self,
         conversation: &ProviderRequestOptions,
     ) -> ProviderRequestOptions {
-        let mut options = conversation.clone();
+        let mut options = self.request_options_without_continuation(conversation);
         options.tool_choice = Some(ToolChoice::None);
         options.mid_convo = None;
         options.deferred = None;
+        options
+    }
+
+    /// Send the complete request without adding its contents to a provider continuation.
+    pub(crate) fn request_options_without_continuation(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> ProviderRequestOptions {
+        let mut options = options.clone();
         // A WebSocket keeps one conversation's continuation; plain SSE is stateless. Adapters
         // without a transport choice ignore the preference.
         options.transport = Some(PreferredTransport::Sse);
@@ -1953,6 +1962,33 @@ mod tests {
                     panic!("{api:?} rejected the transport preference: {error:#}")
                 });
         }
+    }
+
+    #[test]
+    fn a_request_without_continuation_keeps_the_conversation_options() {
+        let conversation = ProviderRequestOptions {
+            transport: Some(PreferredTransport::WebsocketCached),
+            max_retries: Some(2),
+            session_id: Some("test-session".to_owned()),
+            ..Default::default()
+        };
+        for api in [ChatApi::OpenAiCodexResponses, ChatApi::AnthropicMessages] {
+            let (client, _) = configured_client(api);
+            let request = client.request_options_without_continuation(&conversation);
+            assert_eq!(request.transport, Some(PreferredTransport::Sse));
+            assert_eq!(request.max_retries, conversation.max_retries);
+            assert_eq!(request.session_id, conversation.session_id);
+            assert_eq!(
+                request.disable_continuation,
+                (api == ChatApi::AnthropicMessages).then_some(true)
+            );
+            client.ensure_supported_request_options(&request).unwrap();
+        }
+        assert_eq!(
+            conversation.transport,
+            Some(PreferredTransport::WebsocketCached)
+        );
+        assert_eq!(conversation.disable_continuation, None);
     }
 
     #[test]

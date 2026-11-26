@@ -18,8 +18,8 @@ use vanora_protocol::computer_use::{
 };
 
 use crate::{
-    AgentSession, ProviderHttpRequest, ProviderHttpResponse, ProviderResponse,
-    ProviderResponseBody, ProviderTransport, SessionStore,
+    AgentEvent, AgentSession, ComputerUseControl, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderResponse, ProviderResponseBody, ProviderTransport, SessionStore,
     session_tree::branch_navigation_tests::run_config,
 };
 
@@ -150,6 +150,106 @@ async fn failed_capture_removes_the_old_model_frame_until_observation_recovers()
     );
     assert!(inputs[4].contains(&png));
     assert!(inputs[4].contains(RECOVERED_FRAME_ID));
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_retry_rebuilds_only_revoked_desktop_observations() -> Result<()> {
+    for revoke in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let root = dunce::canonicalize(directory.path())?;
+        let png = screenshot_png()?;
+        let provider = Arc::new(DesktopRetryProvider {
+            requests: Mutex::new(Vec::new()),
+            control: Mutex::new(None),
+            revoke,
+        });
+        let mut config = run_config(&root);
+        config.request_options.http_transport = Some(provider.clone());
+        config.request_options.max_retries = Some(1);
+        let mut session = AgentSession::new(config)?;
+        let control = session.computer_use_control();
+        control.install_test_config(desktop_helper(&root, &png)?);
+        *provider.control.lock().unwrap() = Some(control);
+        let mut events = Vec::new();
+        session
+            .prompt("Inspect the fixture desktop.".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await?;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), if revoke { 4 } else { 3 });
+        assert!(requests[1]["input"].to_string().contains(&png));
+        if revoke {
+            assert!(!requests[2]["input"].to_string().contains(&png));
+            assert!(requests[2]["input"].to_string().contains(FRAME_ID));
+            assert_eq!(
+                requests[2], requests[3],
+                "the stripped request can still retry"
+            );
+        } else {
+            assert_eq!(requests[1], requests[2], "an active grant can still retry");
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::TurnStart { .. }))
+                .count(),
+            2,
+            "the discarded provider attempt does not start a new turn"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::MessageStart { message } if message["role"] == "assistant"))
+                .count(),
+            2,
+            "the discarded provider attempt does not produce an assistant message"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_does_not_interrupt_an_authorized_provider_response() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    let png = screenshot_png()?;
+    let provider = Arc::new(DesktopProvider::default());
+    let control = Arc::new(Mutex::new(None::<ComputerUseControl>));
+    let mut config = run_config(&root);
+    config.request_options.http_transport = Some(provider.clone());
+    config.request_options.on_provider_stream_event = Some(Arc::new({
+        let control = control.clone();
+        move |event, _| {
+            let control = control.clone();
+            Box::pin(async move {
+                if event["type"] == "response.output_text.delta" {
+                    assert!(control.lock().unwrap().as_ref().unwrap().stop());
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            })
+        }
+    }));
+    let mut session = AgentSession::new(config)?;
+    let desktop = session.computer_use_control();
+    desktop.install_test_config(desktop_helper(&root, &png)?);
+    *control.lock().unwrap() = Some(desktop);
+    let mut text = String::new();
+    session
+        .prompt("Inspect the fixture desktop.".to_owned(), &mut |event| {
+            if let AgentEvent::TextDelta { text: delta } = event {
+                text.push_str(&delta);
+            }
+            Ok(())
+        })
+        .await?;
+
+    assert_eq!(text, COMPLETION_TEXT);
+    assert_eq!(provider.requests.lock().unwrap().len(), 2);
     Ok(())
 }
 
@@ -440,21 +540,61 @@ impl ProviderTransport for DesktopProvider {
                 2 => desktop_reviewed(),
                 _ => bail!("unexpected provider request {turn}"),
             };
-            let (sender, body) = ProviderResponseBody::channel(1);
-            sender
-                .send(Ok(reply))
-                .await
-                .map_err(|_| anyhow::anyhow!("provider response receiver dropped"))?;
-            Ok(ProviderHttpResponse {
-                metadata: ProviderResponse {
-                    status: 200,
-                    status_text: None,
-                    headers: BTreeMap::new(),
-                },
-                body,
-            })
+            desktop_response(200, reply).await
         })
     }
+}
+
+struct DesktopRetryProvider {
+    requests: Mutex<Vec<Value>>,
+    control: Mutex<Option<ComputerUseControl>>,
+    revoke: bool,
+}
+
+impl ProviderTransport for DesktopRetryProvider {
+    fn send<'a>(
+        &'a self,
+        request: ProviderHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let request =
+                serde_json::from_slice(&request.body.context("missing Responses request body")?)?;
+            let attempt = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
+            if attempt == 2 && self.revoke {
+                assert!(self.control.lock().unwrap().as_ref().unwrap().stop());
+            }
+            let (status, reply) = match (attempt, self.revoke) {
+                (1, _) => (200, desktop_call(None)),
+                (2, _) | (3, true) => (
+                    500,
+                    br#"{"error":{"message":"retry this request"}}"#.to_vec(),
+                ),
+                (3, false) | (4, true) => (200, desktop_reviewed()),
+                _ => bail!("unexpected provider request {attempt}"),
+            };
+            desktop_response(status, reply).await
+        })
+    }
+}
+
+async fn desktop_response(status: u16, reply: Vec<u8>) -> Result<ProviderHttpResponse> {
+    let (sender, body) = ProviderResponseBody::channel(1);
+    sender
+        .send(Ok(reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("provider response receiver dropped"))?;
+    Ok(ProviderHttpResponse {
+        metadata: ProviderResponse {
+            status,
+            status_text: None,
+            headers: BTreeMap::new(),
+        },
+        body,
+    })
 }
 
 fn desktop_call(source: Option<&Value>) -> Vec<u8> {

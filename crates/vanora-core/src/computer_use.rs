@@ -474,11 +474,11 @@ impl DesktopTool {
     }
 
     pub(crate) fn observation_generation(&self) -> Option<u64> {
-        self.active
-            .as_ref()?
-            .lease
-            .observation()
-            .map(|permit| permit.generation)
+        self.observation_permit().map(|permit| permit.generation)
+    }
+
+    pub(crate) fn observation_permit(&self) -> Option<ObservationPermit> {
+        self.active.as_ref()?.lease.observation()
     }
 
     pub(crate) fn has_live_frame(&self) -> bool {

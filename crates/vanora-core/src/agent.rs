@@ -1357,10 +1357,12 @@ async fn run_prompt_inner(
             )
         });
         let mut context_messages = request_view.request_messages(messages);
-        let desktop_generation = desktop
+        let mut desktop_request_cancellation = None;
+        if let Some(permit) = desktop
             .as_ref()
-            .and_then(crate::computer_use::DesktopTool::observation_generation);
-        if desktop_generation.is_some() && desktop_generation == desktop_context_generation {
+            .and_then(crate::computer_use::DesktopTool::observation_permit)
+            .filter(|permit| Some(permit.generation) == desktop_context_generation)
+        {
             // A failed capture can clear the frame while keeping the desktop grant open.
             if desktop_frame.is_some()
                 && !desktop
@@ -1378,6 +1380,7 @@ async fn run_prompt_inner(
                 }) && let Message::ToolResult { replay: Some(result), .. } = &mut context_messages.to_mut()[index]
                 {
                     result.content.push(observation.clone());
+                    desktop_request_cancellation = Some(permit.cancellation.clone());
                 }
             }
         } else {
@@ -1550,19 +1553,47 @@ async fn run_prompt_inner(
                 }
                 Ok(())
             };
-            let completion_future = provider.complete_with_stream_events(
-                &context_messages,
-                system_prompt,
-                &tool_specs,
-                &observed_request_options,
-                &mut on_text,
-                &mut on_stream_event,
-            );
-            tokio::pin!(completion_future);
-            tokio::select! {
-                biased;
-                result = &mut completion_future => Some((result, request_started.elapsed())),
-                _ = cancellation.cancelled() => None,
+            loop {
+                {
+                    let desktop_request_options = desktop_request_cancellation.as_ref().map(|_| {
+                        provider.request_options_without_continuation(&observed_request_options)
+                    });
+                    let completion_future = provider.complete_with_stream_events(
+                        &context_messages,
+                        system_prompt,
+                        &tool_specs,
+                        desktop_request_options
+                            .as_ref()
+                            .unwrap_or(&observed_request_options),
+                        &mut on_text,
+                        &mut on_stream_event,
+                    );
+                    let desktop_revoked = async {
+                        if let Some(signal) = &desktop_request_cancellation {
+                            signal.cancelled().await;
+                            // HTTP adapters finish their request retries before starting a response stream.
+                            if !stream_started.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::pin!(completion_future);
+                    tokio::select! {
+                        biased;
+                        () = desktop_revoked => {},
+                        result = &mut completion_future => break Some((result, request_started.elapsed())),
+                        _ = cancellation.cancelled() => break None,
+                    }
+                }
+                // The adapter can retry its serialized payload before the stream starts.
+                // Rebuild this request from the transcript after its observation grant ends.
+                context_messages = request_view.request_messages(messages);
+                desktop_request_cancellation = None;
+                desktop_frame = None;
+                desktop_accessibility = None;
+                desktop_context_generation = None;
+                retry_response.take();
             }
         };
         // The request may borrow the transcript; release it before the
