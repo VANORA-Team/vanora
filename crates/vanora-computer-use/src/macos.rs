@@ -1638,6 +1638,19 @@ IFS= read -r lost_reply
             .context("move did not refresh the fixture frame")?;
         let visible = expect_click(click(&mut desktop, &moved)?)?;
 
+        change_window("resize", "resized")?;
+        let stale = click(&mut desktop, &visible)?;
+        expect_rejection(&stale, ErrorCode::TargetChanged);
+        assert_eq!(stale.observation, Observation::Fresh);
+        let resized = stale
+            .frame
+            .context("resize did not refresh the fixture frame")?;
+        ensure!(
+            resized.height * visible.width > visible.height * resized.width,
+            "the narrower fixture did not change the capture aspect ratio"
+        );
+        let visible = expect_click(click(&mut desktop, &resized)?)?;
+
         let shortcut = || Action::Keypress {
             key: "ArrowDown".into(),
             modifiers: vec![Modifier::Shift],

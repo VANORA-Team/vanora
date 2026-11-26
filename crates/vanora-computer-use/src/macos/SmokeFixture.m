@@ -82,6 +82,25 @@ static void MoveFixture(NSWindow *window) {
     }];
 }
 
+static void ResizeFixture(NSWindow *window) {
+    const CGRect before = WindowServerBounds(window);
+    const CGFloat width = CGRectGetWidth(before);
+    const NSSize content = window.contentView.bounds.size;
+    if (CGRectIsNull(before) || content.width < 304) {
+        Signal("resize-unavailable");
+        return;
+    }
+    // Keep the blue marker inside the narrower window and preserve its local coordinates.
+    [window setContentSize:NSMakeSize(content.width - 32, content.height)];
+    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+        const CGRect after = WindowServerBounds(window);
+        if (!CGRectIsNull(after) && CGRectGetWidth(after) < width) {
+            [timer invalidate];
+            Signal("resized");
+        }
+    }];
+}
+
 static void MiniaturizeFixture(NSWindow *window) {
     [window miniaturize:nil];
     [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
@@ -284,6 +303,8 @@ int main(int argc, const char *argv[]) {
             while (fgets(command, sizeof(command), stdin)) {
                 if (strcmp(command, "move\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MoveFixture(window); });
+                } else if (strcmp(command, "resize\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ ResizeFixture(window); });
                 } else if (strcmp(command, "minimize\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MiniaturizeFixture(window); });
                 } else if (strcmp(command, "restore\n") == 0) {
