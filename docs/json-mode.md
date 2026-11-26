@@ -240,6 +240,25 @@ Explicit waits cap at one second. For a running command, Core sends its exit
 status back to the originating session. Use `process read` to collect the
 remaining output when needed.
 
+### Live Computer Use controls
+
+Local RPC clients can send `computer_use_status`, `computer_use_pause`,
+`computer_use_resume`, and `computer_use_stop` as JSONL requests with a
+unique string `id`. These requests are handled during a model turn.
+
+```jsonl
+{"type":"computer_use_status","id":"desktop-status"}
+{"type":"computer_use_stop","id":"desktop-stop"}
+```
+
+Status returns the current grant in `data.session`, or `null` if there is
+none. Stop revokes the grant and interrupts input. Its response sets
+`data.stopped` to indicate whether a grant was revoked. With helper protocol
+v6 or later, pause returns the retained grant after the helper releases input,
+and resume returns it after validating the target and taking a fresh frame.
+Both return `data.session`. Closing stdin revokes any active desktop grant.
+See [Computer Use](computer-use.md) for desktop configuration.
+
 ## Additional Vanora records
 
 `agent_error` reports runtime errors. `agent_settled` marks the end of the

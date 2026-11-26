@@ -2,8 +2,10 @@
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
+    future::{Future, pending, ready},
     io::{self, BufRead, Write},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -18,20 +20,21 @@ use vanora_core::session_rpc::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    CancellationToken, InteractionEvent, InteractionIdAllocator, InteractionReceiver,
-    InteractionRequest, ManualCompactionResult, ModelCycleDirection, PromptBehavior,
-    PromptTemplates, QueueMode, RawImageContent, RetryControlHandle, RpcBashExecutionHandle,
-    RunConfig, ScopedModel, ScopedModelDefaults, SessionForkPosition, SessionId, SessionNameHandle,
-    SessionReadHandle, SessionStore, SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel,
-    ThinkingSelection, parse_image_contents,
+    CancellationToken, ComputerUseControl, InteractionEvent, InteractionIdAllocator,
+    InteractionReceiver, InteractionRequest, ManualCompactionResult, ModelCycleDirection,
+    PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, RunConfig, ScopedModel, ScopedModelDefaults, SessionForkPosition,
+    SessionId, SessionNameHandle, SessionReadHandle, SessionStore, SkillCatalog,
+    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
-use vanora_protocol::commands::{is_known_input_record_type, unknown_record_correlation};
+use vanora_protocol::commands::{is_known_stdio_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    CompactResult, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
-    InteractionResolvedMessage, InteractionResolvedType, InteractionResponse,
-    PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel, RpcThinkingLevel,
-    StreamingBehavior, SwitchSessionResult, parse_input_record, serialize_jsonl_record,
+    CompactResult, ComputerUseControlRequest, InteractionReplyStatus, InteractionRequestMessage,
+    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
+    InteractionResponse, PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel,
+    RpcStdioInput, RpcThinkingLevel, StreamingBehavior, SwitchSessionResult, parse_stdio_input,
+    serialize_jsonl_record,
 };
 
 use crate::TaskNotificationTracker;
@@ -84,6 +87,7 @@ struct PendingInteractionState {
 
 enum InputRecord {
     Record(RpcInputRecord),
+    ComputerUse(ComputerUseControlRequest),
     /// A syntactically valid command object whose `type` is not supported.
     UnknownCommand {
         id: Option<String>,
@@ -380,6 +384,83 @@ fn write_failure(
     write_response(output, RpcResponse::failure(id, command, error))
 }
 
+#[derive(Default)]
+struct DesktopRequests {
+    transition: Option<Pin<Box<dyn Future<Output = RpcResponse> + Send>>>,
+}
+
+impl DesktopRequests {
+    async fn handle(
+        &mut self,
+        control: &ComputerUseControl,
+        request: ComputerUseControlRequest,
+        output: &Output,
+    ) -> Result<()> {
+        let id = Some(request.id().to_owned());
+        let command = request.command_name();
+        if !request.has_valid_id() {
+            return write_failure(output, id, command, "Invalid Computer Use correlation ID");
+        }
+
+        let response = match request {
+            ComputerUseControlRequest::Status { .. } => RpcResponse::success(
+                id,
+                command,
+                Some(json!({
+                    "session": control.snapshot(),
+                    "restrictedBySharing": !control.is_available(),
+                })),
+            ),
+            ComputerUseControlRequest::Stop { .. } => {
+                RpcResponse::success(id, command, Some(json!({"stopped": control.stop()})))
+            }
+            ComputerUseControlRequest::Pause { .. } | ComputerUseControlRequest::Resume { .. } => {
+                if self.transition.is_some() {
+                    return write_failure(
+                        output,
+                        id,
+                        command,
+                        "A desktop takeover request is already in progress.",
+                    );
+                }
+                let control = control.clone();
+                let mut transition = Box::pin(async move {
+                    let result = match request {
+                        ComputerUseControlRequest::Pause { .. } => control.pause().await,
+                        _ => control.resume().await,
+                    };
+                    match result {
+                        Ok(session) => {
+                            RpcResponse::success(id, command, Some(json!({"session": session})))
+                        }
+                        Err(error) => RpcResponse::failure(id, command, error.message),
+                    }
+                });
+                // Poll now so the control captures this grant before the next input
+                // can stop it or switch sessions.
+                tokio::select! {
+                    biased;
+                    response = &mut transition => response,
+                    _ = ready(()) => {
+                        self.transition = Some(transition);
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        write_response(output, response)
+    }
+
+    async fn next(&mut self) -> RpcResponse {
+        let Some(transition) = &mut self.transition else {
+            return pending().await;
+        };
+        let response = transition.await;
+        self.transition = None;
+        response
+    }
+}
+
 fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> {
     if session_path.trim().is_empty() {
         anyhow::bail!("sessionPath cannot be empty");
@@ -579,8 +660,8 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                         return;
                     }
                 }
-                Ok(LimitedLine::Complete) => match parse_input_record(&line) {
-                    Ok(RpcInputRecord::Command(command))
+                Ok(LimitedLine::Complete) => match parse_stdio_input(&line) {
+                    Ok(RpcStdioInput::Record(RpcInputRecord::Command(command)))
                         if relay_worker
                             && !matches!(
                                 command,
@@ -597,8 +678,21 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                             return;
                         }
                     }
-                    Ok(record) => {
+                    Ok(RpcStdioInput::Record(record)) => {
                         if sender.send(InputRecord::Record(record)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(RpcStdioInput::ComputerUse(request)) => {
+                        let record = if relay_worker {
+                            InputRecord::UnknownCommand {
+                                id: Some(request.id().to_owned()),
+                                command: request.command_name().to_owned(),
+                            }
+                        } else {
+                            InputRecord::ComputerUse(request)
+                        };
+                        if sender.send(record).is_err() {
                             return;
                         }
                     }
@@ -634,7 +728,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
 /// a known command that fails to decode keeps the generic parse error.
 fn unknown_command_record(line: &[u8]) -> Option<(Option<String>, String)> {
     let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-    unknown_record_correlation(&value, is_known_input_record_type)
+    unknown_record_correlation(&value, is_known_stdio_record_type)
 }
 
 fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<LimitedLine> {
@@ -1046,6 +1140,7 @@ pub async fn run(
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
+    let mut desktop = DesktopRequests::default();
     spawn_input_reader(input_sender.clone(), relay.is_some());
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     let interaction_client = if relay.is_none() {
@@ -1065,9 +1160,19 @@ pub async fn run(
                 Ok(CliRunInput::Background(text))
             }
             record = input_receiver.recv() => Err(record),
+            response = desktop.next() => {
+                write_response(&output, response)?;
+                continue;
+            }
         };
         let turn = match next {
             Ok(turn) => turn,
+            Err(Some(InputRecord::ComputerUse(request))) => {
+                desktop
+                    .handle(&agent.computer_use_control(), request, &output)
+                    .await?;
+                continue;
+            }
             Err(Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message)))) => {
                 handle_interaction_response(message.id, message.response, &pending, &output)?;
                 continue;
@@ -1133,6 +1238,7 @@ pub async fn run(
                         bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
+                        desktop: &mut desktop,
                         deferred_model_scope: &mut deferred_model_scope,
                     })
                     .await?;
@@ -1270,6 +1376,7 @@ pub async fn run(
             bash_executor,
             input_sender: input_sender.clone(),
             input: &mut input_receiver,
+            desktop: &mut desktop,
             deferred_model_scope: &mut deferred_model_scope,
             model_snapshot: &model_snapshot,
             notification_mode: switch_context.task_completion_notification_mode,
@@ -1315,6 +1422,7 @@ pub async fn run(
                 bash_executor,
                 input_sender: input_sender.clone(),
                 input: &mut input_receiver,
+                desktop: &mut desktop,
                 deferred_model_scope: &mut deferred_model_scope,
             })
             .await?;
@@ -1361,6 +1469,12 @@ pub async fn run(
     }
 
     queue.abort();
+    if relay.is_none() {
+        agent.computer_use_control().stop();
+        if desktop.transition.is_some() {
+            write_response(&output, desktop.next().await)?;
+        }
+    }
     queue.wait_for_idle().await;
     bash_control.abort_bash();
     bash_control.wait_for_idle().await;
@@ -1453,6 +1567,7 @@ struct CliRunCompactParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    desktop: &'a mut DesktopRequests,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
 }
 
@@ -1471,9 +1586,11 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         bash_executor,
         input_sender,
         input,
+        desktop,
         deferred_model_scope,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
+    let desktop_control = agent.computer_use_control();
     let mut event_mapper = PiJsonEventMapper::default();
     let mut sink = |event| {
         for value in event_mapper.map(event)? {
@@ -1488,9 +1605,13 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
     let result = loop {
         tokio::select! {
             biased;
+            response = desktop.next() => write_response(output, response)?,
             result = &mut compact_future => break result,
             input_record = input.recv(), if !eof => {
                 match input_record {
+                    Some(InputRecord::ComputerUse(request)) => {
+                        desktop.handle(&desktop_control, request, output).await?;
+                    }
                     Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
                         handle_interaction_response(message.id, message.response, pending, output)?;
                     }
@@ -2028,6 +2149,7 @@ struct CliRunTurnParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    desktop: &'a mut DesktopRequests,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
@@ -2078,12 +2200,14 @@ async fn run_turn(
         bash_executor,
         input_sender,
         input,
+        desktop,
         deferred_model_scope,
         model_snapshot,
         notification_mode,
         relay,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
+    let desktop_control = agent.computer_use_control();
     let cancellation = CancellationToken::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
@@ -2161,9 +2285,13 @@ async fn run_turn(
             loop {
                 tokio::select! {
                     biased;
+                    response = desktop.next() => write_response(&output, response)?,
                     result = &mut turn_future => break result,
                     next = input.recv(), if !input_closed => {
                         match next {
+                            Some(InputRecord::ComputerUse(request)) => {
+                                desktop.handle(&desktop_control, request, &output).await?;
+                            }
                             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
                                 handle_interaction_response(message.id, message.response, &pending, &output)?;
                             }
@@ -2842,6 +2970,7 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vanora_protocol::parse_input_record;
 
     #[test]
     fn permission_preset_rpc_values_map_to_core_presets() {
@@ -2913,13 +3042,18 @@ mod tests {
             unknown_command_record(line),
             Some((Some("req-1".to_owned()), "set_theme".to_owned()))
         );
-        assert!(!is_known_input_record_type("set_theme"));
-        assert!(is_known_input_record_type("switch_session"));
-        assert!(is_known_input_record_type("get_state"));
+        assert!(!is_known_stdio_record_type("set_theme"));
+        assert!(is_known_stdio_record_type("switch_session"));
+        assert!(is_known_stdio_record_type("get_state"));
+        assert!(is_known_stdio_record_type("computer_use_stop"));
         assert_eq!(
             unknown_command_record(br#"{"type": "switch_session", "id": "req-2"}"#),
             None,
             "a known command that fails to decode keeps the parse error"
+        );
+        assert_eq!(
+            unknown_command_record(br#"{"type":"computer_use_stop","id":7}"#),
+            None
         );
         assert_eq!(unknown_command_record(b"not json"), None);
     }

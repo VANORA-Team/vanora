@@ -873,6 +873,36 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
 }
 
 #[tokio::test]
+async fn rpc_desktop_controls_correlate_replies_without_a_grant() {
+    let project = TestProject::new();
+    let records = project
+        .rpc_records(
+            &["--no-session"],
+            br#"{"type":"computer_use_status","id":"desktop"}
+{"type":"computer_use_stop","id":"stop"}
+{"type":"computer_use_pause","id":"pause"}
+{"type":"computer_use_resume","id":"resume"}
+{"type":"computer_use_stop","id":" "}
+"#,
+        )
+        .await;
+    let status = rpc_response_with_id(&records, "desktop");
+    assert_eq!(status["command"], "computer_use_status");
+    assert_eq!(status["success"], true);
+    assert_eq!(
+        status["data"],
+        json!({"session": null, "restrictedBySharing": false})
+    );
+    let stop = rpc_response_with_id(&records, "stop");
+    assert_eq!(stop["success"], true);
+    assert_eq!(stop["data"], json!({"stopped": false}));
+    for id in ["pause", "resume", " "] {
+        let response = rpc_response_with_id(&records, id);
+        assert_eq!(response["success"], false, "{response}");
+    }
+}
+
+#[tokio::test]
 async fn rpc_switch_session_replaces_the_idle_session() {
     let project = TestProject::new();
     let store = project.store();
