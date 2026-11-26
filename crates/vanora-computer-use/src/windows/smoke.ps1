@@ -6,7 +6,9 @@ param(
     [switch]$NativePickerDisplayControl,
     [switch]$VerifySessionLock,
     [switch]$VerifyClipboard,
-    [switch]$VerifyMixedDpi
+    [switch]$VerifyMixedDpi,
+    [ValidateNotNullOrEmpty()]
+    [string]$VerifyProvider
 )
 
 Set-StrictMode -Version Latest
@@ -22,6 +24,16 @@ if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentPro
 $binary = Get-Item -LiteralPath $VanoraPath
 if ($binary.PSIsContainer -or $binary.Name -ne 'vanora.exe') {
     throw 'Pass the path of an unpacked vanora.exe.'
+}
+
+$providerEvidence = $null
+if ($PSBoundParameters.ContainsKey('VerifyProvider')) {
+    $providerPython = Get-Command -Name python, python3 -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $providerPython) {
+        throw 'Install Python 3 to run the packaged desktop provider smoke test.'
+    }
+    $providerEvidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VerifyProvider)
 }
 
 function Invoke-DesktopSmoke {
@@ -225,6 +237,20 @@ try {
     Set-SmokeEnvironment $smokeEnvironment
 
     Invoke-SmokeFixture -Source $fixtureScript -Test {
+        if ($providerEvidence) {
+            $providerScript = Join-Path $repository 'crates\vanora-core\src\computer_use_transport\fixtures\installed_provider_smoke.py'
+            $providerArgs = @(
+                $providerScript
+                '--ephemeral'
+                '--vanora', $binary.FullName
+                '--window', $env:VANORA_DESKTOP_SMOKE_WINDOW
+                '--evidence-dir', $providerEvidence
+            )
+            & $providerPython.Source @providerArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Packaged desktop provider smoke test failed.'
+            }
+        }
         Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
         Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::windows_takeover_smoke::installed_windows_takeover_releases_the_native_key' -ExpectedTests 1 -Exact
         if ($NativePicker) {

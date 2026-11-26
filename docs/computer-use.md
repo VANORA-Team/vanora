@@ -160,7 +160,7 @@ bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install
 powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
 ```
 
-Add `--verify-provider /path/to/evidence` to the macOS command to save the fixture screenshot that reaches the model and its verification receipt. Python 3 runs the loopback provider check with a temporary observation-only desktop configuration.
+Add `--verify-provider /path/to/evidence` on macOS or `-VerifyProvider C:\path\to\evidence` on Windows to save the fixture screenshot that reaches the model and its verification receipt. Python 3 runs the loopback provider check with a temporary observation-only desktop configuration.
 
 The macOS smoke cancels a native key hold after the fixture reports key-down, checks for key-up, and verifies that the fixture can receive another key. The Windows smoke pauses the installed helper during a native key hold, verifies key-up, and checks that resume requires a fresh frame for input.
 
