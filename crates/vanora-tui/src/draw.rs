@@ -9,10 +9,13 @@ pub(crate) fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
     paint::paint_text_line(frame.buffer_mut(), row, &line);
 }
 
-/// Paints `line` into `row` starting at `column`, leaving the cells before it alone.
+/// Paints `line` into `row` starting at `column`, leaving the cells before and after it alone.
 ///
 /// A row that floats over the document must not blank the columns beside it the way
-/// [`paint_line`] blanks its whole row.
+/// [`paint_line`] blanks its whole row. It does own the cells it covers, though: `set_line` only
+/// patches a cell's style, so a span that leaves its background unset (a border, a blank) would
+/// let what the document painted there show through it, such as a search match's highlight under
+/// the search box. The covered cells are cleared first for that reason.
 pub(crate) fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: &Line<'static>) {
     let area = frame.area();
     let (Ok(row), Ok(column)) = (u16::try_from(row), u16::try_from(column)) else {
@@ -22,7 +25,14 @@ pub(crate) fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: 
         return;
     }
     let width = area.width.saturating_sub(column);
-    frame.buffer_mut().set_line(column, row, line, width);
+    let covered = u16::try_from(text::line_width(line))
+        .unwrap_or(u16::MAX)
+        .min(width);
+    let buffer = frame.buffer_mut();
+    for x in column..column + covered {
+        buffer[(x, row)].reset();
+    }
+    buffer.set_line(column, row, line, width);
 }
 
 /// Paints `app`'s live flash against the top-right corner of the first document row.

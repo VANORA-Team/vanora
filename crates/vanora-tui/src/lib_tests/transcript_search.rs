@@ -1067,3 +1067,65 @@ fn the_open_search_highlights_only_the_matched_columns_and_the_current_one_stron
         "a search without matches highlights nothing"
     );
 }
+
+#[test]
+fn match_highlights_never_show_through_the_search_box() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    // Every row is matched from edge to edge, so the rows the box floats over are highlighted
+    // under every one of its cells.
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.transcript
+        .push_str(&format!("{}\n", "needle ".repeat(11)).repeat(40));
+    open_search(&mut app);
+    for character in "needle".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            80,
+        );
+    }
+    settle_frames(&mut app, &tabs, 0, 80, 24);
+    assert!(
+        search(&app).matches.len() > 100,
+        "the document is full of matches"
+    );
+    // The last match keeps the window on the needle rows, below the document's opening.
+    let last = search(&app).matches.len() - 1;
+    crate::input::select_transcript_search_match(&mut app, last);
+    settle_frames(&mut app, &tabs, 0, 80, 24);
+
+    let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
+    let (column, box_width) = crate::search_box_area(80);
+    let box_rows =
+        1..=widgets::status::search_box(search(&app), box_width, &search_button_labels(None))
+            .rows
+            .len();
+    let highlights = [
+        crate::selection::SEARCH_MATCH_BG,
+        crate::selection::SEARCH_CURRENT_BG,
+    ];
+    let left_of_box = (0..column)
+        .flat_map(|x| box_rows.clone().map(move |y| (x as u16, y as u16)))
+        .filter(|cell| highlights.contains(&buffer[*cell].bg))
+        .count();
+    assert!(
+        left_of_box > 0,
+        "the matches beside the box stay highlighted"
+    );
+    for y in box_rows {
+        for x in column..column + box_width {
+            let cell = &buffer[(x as u16, y as u16)];
+            assert!(
+                !highlights.contains(&cell.bg),
+                "the box cell at ({x}, {y}) {:?} shows a highlight through it",
+                cell.symbol()
+            );
+        }
+    }
+}
