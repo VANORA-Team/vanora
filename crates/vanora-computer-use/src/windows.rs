@@ -125,6 +125,13 @@ impl WindowsDesktop {
 }
 
 impl Backend for WindowsDesktop {
+    fn supports_native_selection(&self, _access: Access) -> bool {
+        // Control still requires the user to choose a display with a verifiable identity.
+        interactive_desktop().is_ok()
+            && capture::check_support().is_ok()
+            && picker::check_support().is_ok()
+    }
+
     fn select_native_target(
         &mut self,
         access: Access,

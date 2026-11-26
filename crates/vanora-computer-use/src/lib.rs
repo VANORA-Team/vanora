@@ -75,6 +75,11 @@ pub enum Input {
 /// Backends own their connection to the graphical login session or test display.
 /// Recheck target identity, geometry, and input routing before sending input.
 pub trait Backend {
+    /// Report whether an idle helper can show its native picker for this access.
+    fn supports_native_selection(&self, _access: Access) -> bool {
+        false
+    }
+
     /// Ask the desktop user to choose a source and retain its native authorization.
     fn select_native_target(
         &mut self,

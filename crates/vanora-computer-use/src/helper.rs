@@ -332,7 +332,8 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                         HelperCommand::Resume { desktop_session_id } => {
                             Some(desktop_session_id.clone())
                         }
-                        HelperCommand::AvailableTargets => None,
+                        HelperCommand::AvailableTargets
+                        | HelperCommand::NativeSelectionAvailability { .. } => None,
                         HelperCommand::Hello { .. } => unreachable!(),
                     };
                     WorkCommand::Dispatch {
@@ -427,19 +428,26 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 self.open(command, cancellation.interrupted)
             }
             HelperCommand::AvailableTargets => self.available_targets(),
+            HelperCommand::NativeSelectionAvailability { access } => {
+                self.native_selection_availability(access)
+            }
             HelperCommand::Hello { .. } => unreachable!(),
         }
+    }
+
+    fn prepare_candidate(&mut self) -> Result<()> {
+        if self.candidate.is_none() {
+            self.candidate = Some((self.connect)()?);
+        }
+        Ok(())
     }
 
     fn available_targets(&mut self) -> HelperReply {
         if self.has_active_session() {
             return busy();
         }
-        if self.candidate.is_none() {
-            match (self.connect)() {
-                Ok(backend) => self.candidate = Some(backend),
-                Err(error) => return backend_error(error),
-            }
+        if let Err(error) = self.prepare_candidate() {
+            return backend_error(error);
         }
         match self.candidate.as_mut().unwrap().targets() {
             Ok(targets) => HelperReply::Targets { targets },
@@ -447,6 +455,28 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 self.candidate = None;
                 backend_error(error)
             }
+        }
+    }
+
+    fn native_selection_availability(&mut self, access: Access) -> HelperReply {
+        if !matches!(self.policy, OpenPolicy::Inherited) {
+            return error(
+                ErrorCode::PermissionDenied,
+                "This registered desktop does not authorize native source selection.",
+            );
+        }
+        if self.has_active_session() {
+            return busy();
+        }
+        if let Err(error) = self.prepare_candidate() {
+            return backend_error(error);
+        }
+        HelperReply::NativeSelectionAvailability {
+            available: self
+                .candidate
+                .as_ref()
+                .unwrap()
+                .supports_native_selection(access),
         }
     }
 
@@ -743,6 +773,11 @@ mod tests {
     }
 
     impl Backend for FixtureBackend {
+        fn supports_native_selection(&self, access: Access) -> bool {
+            self.native
+                .is_some_and(|(kind, _)| access == Access::Observe || kind == TargetKind::Display)
+        }
+
         fn select_native_target(
             &mut self,
             _: Access,
@@ -1005,14 +1040,21 @@ mod tests {
         };
         let mut connection = TestConnection::start_with_policy(false, None, mode);
         connection.hello(1);
-        connection.send(2, native_open(Access::Observe));
+        connection.send(
+            2,
+            HelperCommand::NativeSelectionAvailability {
+                access: Access::Observe,
+            },
+        );
         assert_error(connection.receive(2), ErrorCode::PermissionDenied);
-        connection.send(3, HelperCommand::Open { grant: grant() });
+        connection.send(3, native_open(Access::Observe));
         assert_error(connection.receive(3), ErrorCode::PermissionDenied);
+        connection.send(4, HelperCommand::Open { grant: grant() });
+        assert_error(connection.receive(4), ErrorCode::PermissionDenied);
         let mut observed = grant();
         observed.access = Access::Observe;
         connection.send(
-            4,
+            5,
             HelperCommand::Open {
                 grant: Grant {
                     scope: Scope::Target {
@@ -1022,11 +1064,11 @@ mod tests {
                 },
             },
         );
-        assert_error(connection.receive(4), ErrorCode::PermissionDenied);
+        assert_error(connection.receive(5), ErrorCode::PermissionDenied);
         assert_eq!(connection.connections.load(Ordering::Relaxed), 0);
-        connection.send(5, HelperCommand::Open { grant: observed });
+        connection.send(6, HelperCommand::Open { grant: observed });
         assert!(matches!(
-            connection.receive(5),
+            connection.receive(6),
             HelperReply::Result { result: Reply::Session { session, frame: Some(_) } }
                 if session.access == Access::Observe
         ));
@@ -1052,6 +1094,70 @@ mod tests {
             }
             .permits(&clipboard)
         );
+    }
+
+    #[test]
+    fn native_selection_queries_do_not_show_the_picker_and_reuse_the_candidate() {
+        let mut connection =
+            TestConnection::start_with_options(false, Some((TargetKind::Window, false)));
+        connection.hello(1);
+        for (id, access, available) in [(2, Access::Observe, true), (3, Access::Control, false)] {
+            connection.send(id, HelperCommand::NativeSelectionAvailability { access });
+            assert_eq!(
+                connection.receive(id),
+                HelperReply::NativeSelectionAvailability { available }
+            );
+        }
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
+        connection.send(4, HelperCommand::AvailableTargets);
+        assert!(
+            matches!(connection.receive(4), HelperReply::Targets { targets } if targets.len() == 1)
+        );
+        assert!(matches!(
+            connection.started.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        connection.send(5, native_open(Access::Observe));
+        assert!(matches!(
+            connection.receive(5),
+            HelperReply::Result {
+                result: Reply::Session { frame: Some(_), .. }
+            }
+        ));
+        connection.started.try_recv().unwrap();
+        connection.send(
+            6,
+            HelperCommand::NativeSelectionAvailability {
+                access: Access::Observe,
+            },
+        );
+        assert_error(connection.receive(6), ErrorCode::DesktopBusy);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
+        connection.finish();
+    }
+
+    #[test]
+    fn legacy_native_selection_opens_without_an_availability_query() {
+        let mut connection =
+            TestConnection::start_with_options(false, Some((TargetKind::Window, false)));
+        connection.hello_version(1, NATIVE_SELECTION_PROTOCOL_VERSION);
+        connection.send(
+            2,
+            HelperCommand::NativeSelectionAvailability {
+                access: Access::Observe,
+            },
+        );
+        assert_error(connection.receive(2), ErrorCode::CapabilityUnavailable);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 0);
+        connection.send(3, native_open(Access::Observe));
+        assert!(matches!(
+            connection.receive(3),
+            HelperReply::Result {
+                result: Reply::Session { frame: Some(_), .. }
+            }
+        ));
+        connection.finish();
     }
 
     #[test]

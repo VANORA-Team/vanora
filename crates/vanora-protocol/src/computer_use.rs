@@ -12,7 +12,9 @@ pub use windows_endpoint::{
 };
 
 /// Latest version offered when negotiating a desktop helper connection.
-pub const PROTOCOL_VERSION: u32 = CLIPBOARD_PROTOCOL_VERSION;
+pub const PROTOCOL_VERSION: u32 = NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION;
+/// This version lets the runtime query whether the native chooser supports the requested access.
+pub const NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION: u32 = 8;
 /// This version can authorize a grant to write text to the desktop clipboard.
 pub const CLIPBOARD_PROTOCOL_VERSION: u32 = 7;
 /// This version lets the owner suspend input without releasing the desktop grant.
@@ -27,8 +29,9 @@ pub const ACCESSIBILITY_PROTOCOL_VERSION: u32 = 3;
 pub const OPERATION_ID_PROTOCOL_VERSION: u32 = 2;
 /// The initial version uses frame invalidation alone to prevent repeat input.
 pub const LEGACY_PROTOCOL_VERSION: u32 = 1;
-pub const SUPPORTED_PROTOCOL_VERSIONS: [u32; 7] = [
+pub const SUPPORTED_PROTOCOL_VERSIONS: [u32; 8] = [
     PROTOCOL_VERSION,
+    CLIPBOARD_PROTOCOL_VERSION,
     DESKTOP_TAKEOVER_PROTOCOL_VERSION,
     NATIVE_SELECTION_PROTOCOL_VERSION,
     ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
@@ -662,6 +665,10 @@ pub enum HelperCommand {
     },
     /// Enumerate candidates for trusted local approval, before showing any tool reply.
     AvailableTargets,
+    /// Check native chooser availability before asking for a source.
+    NativeSelectionAvailability {
+        access: Access,
+    },
     Open {
         grant: Grant,
     },
@@ -696,6 +703,9 @@ pub enum HelperCommand {
 impl HelperCommand {
     pub fn minimum_protocol_version(&self) -> u32 {
         match self {
+            Self::NativeSelectionAvailability { .. } => {
+                NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION
+            }
             Self::Pause { .. } | Self::Resume { .. } => DESKTOP_TAKEOVER_PROTOCOL_VERSION,
             Self::Open { grant } if grant.clipboard_write => CLIPBOARD_PROTOCOL_VERSION,
             Self::OpenNative {
@@ -721,6 +731,7 @@ pub struct HelperResponse {
 pub enum HelperReply {
     Hello { version: u32 },
     Targets { targets: Vec<Target> },
+    NativeSelectionAvailability { available: bool },
     Result { result: Reply },
     Error { error: Failure },
 }
@@ -761,9 +772,77 @@ mod tests {
         );
         assert_eq!(to_value(command).unwrap(), wire);
 
+        let mut opted_in = wire.clone();
+        opted_in["access"] = json!("control");
+        opted_in["clipboardWrite"] = json!(true);
+        let command: HelperCommand = from_value(opted_in.clone()).unwrap();
+        assert_eq!(
+            command.minimum_protocol_version(),
+            CLIPBOARD_PROTOCOL_VERSION
+        );
+        assert_eq!(to_value(command).unwrap(), opted_in);
+
         let mut supplied_target = wire;
         supplied_target["targetId"] = json!("arbitrary");
         assert!(from_value::<HelperCommand>(supplied_target).is_err());
+    }
+
+    #[test]
+    fn native_selection_availability_is_a_strict_v8_helper_exchange() {
+        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, [8, 7, 6, 5, 4, 3, 2, 1]);
+
+        for (access, label) in [(Access::Observe, "observe"), (Access::Control, "control")] {
+            let wire = json!({"id": 42, "command": {
+                "type": "native_selection_availability", "access": label
+            }});
+            let request: HelperRequest = from_value(wire.clone()).unwrap();
+            assert_eq!(
+                request.command,
+                HelperCommand::NativeSelectionAvailability { access }
+            );
+            assert_eq!(
+                request.command.minimum_protocol_version(),
+                NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION
+            );
+            assert_eq!(to_value(request).unwrap(), wire);
+        }
+        for available in [true, false] {
+            let wire = json!({"id": 42, "reply": {
+                "type": "native_selection_availability", "available": available
+            }});
+            let response: HelperResponse = from_value(wire.clone()).unwrap();
+            assert_eq!(
+                response.reply,
+                HelperReply::NativeSelectionAvailability { available }
+            );
+            assert_eq!(to_value(response).unwrap(), wire);
+        }
+
+        assert!(
+            from_value::<HelperCommand>(json!({
+                "type": "native_selection_availability", "access": "observe", "targetId": "display"
+            }))
+            .is_err()
+        );
+        assert!(
+            from_value::<HelperReply>(json!({
+                "type": "native_selection_availability", "available": true, "targetId": "display"
+            }))
+            .is_err()
+        );
+        assert!(
+            from_value::<HelperCommand>(json!({"type": "native_selection_availability"})).is_err()
+        );
+        assert!(
+            from_value::<HelperReply>(json!({"type": "native_selection_availability"})).is_err()
+        );
+        assert!(
+            from_value::<Request>(json!({
+                "action": "native_selection_availability", "access": "observe"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

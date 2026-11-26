@@ -10,10 +10,11 @@ use tokio::{
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode, Failure,
-    HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
-    MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
-    SUPPORTED_PROTOCOL_VERSIONS, framing::FramedWriter,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, Access, DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode,
+    Failure, HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
+    MAX_RECORD_BYTES, NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION,
+    OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request, SUPPORTED_PROTOCOL_VERSIONS,
+    framing::FramedWriter,
 };
 
 use crate::{CancellationToken, DesktopLaunch};
@@ -309,6 +310,28 @@ impl Transport {
         .await
     }
 
+    /// Older helpers did not provide an explicit capability answer.
+    pub(crate) async fn native_selection_available(
+        &mut self,
+        access: Access,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>> {
+        if self.protocol_version < NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION {
+            return Ok(None);
+        }
+        match self
+            .request(
+                HelperCommand::NativeSelectionAvailability { access },
+                cancellation,
+            )
+            .await?
+        {
+            HelperReply::NativeSelectionAvailability { available } => Ok(Some(available)),
+            HelperReply::Error { error } => Err(error.into()),
+            _ => bail!("unexpected desktop helper response"),
+        }
+    }
+
     pub(crate) async fn request(
         &mut self,
         command: HelperCommand,
@@ -331,6 +354,11 @@ impl Transport {
         let (expected, cancel_session, request_timeout) = match &command {
             HelperCommand::Hello { .. } => (ExpectedReply::Hello, None, HANDSHAKE_TIMEOUT),
             HelperCommand::AvailableTargets => (ExpectedReply::Targets, None, REQUEST_TIMEOUT),
+            HelperCommand::NativeSelectionAvailability { .. } => (
+                ExpectedReply::NativeSelectionAvailability,
+                None,
+                REQUEST_TIMEOUT,
+            ),
             HelperCommand::Execute { request, .. } => (
                 if matches!(request, Request::Accessibility { .. }) {
                     ExpectedReply::Accessibility {
@@ -503,6 +531,7 @@ fn allocate_id(next: &mut u64) -> Result<u64> {
 enum ExpectedReply {
     Hello,
     Targets,
+    NativeSelectionAvailability,
     Result,
     Session,
     Accessibility { interactive: bool },
@@ -548,6 +577,10 @@ impl Connection {
             (_, HelperReply::Error { .. })
             | (ExpectedReply::Hello, HelperReply::Hello { .. })
             | (ExpectedReply::Targets, HelperReply::Targets { .. })
+            | (
+                ExpectedReply::NativeSelectionAvailability,
+                HelperReply::NativeSelectionAvailability { .. },
+            )
             | (
                 ExpectedReply::Session,
                 HelperReply::Result {
@@ -1210,6 +1243,72 @@ printf '{"id":%s,"reply":{"type":"result","result":{"type":"accessibility_intera
                     },
                 }
             );
+        }
+
+        #[tokio::test]
+        async fn native_selection_probe_matches_the_requested_access() {
+            let (directory, path) = fixture(
+                r#"IFS= read -r observe
+printf '%s\n' "$observe" > observe
+printf '{"id":%s,"reply":{"type":"native_selection_availability","available":true}}\n' "$next_id"
+IFS= read -r control
+printf '%s\n' "$control" > control
+printf '{"id":%s,"reply":{"type":"native_selection_availability","available":false}}\n' "$((next_id + 1))""#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            for (file, access, available) in [
+                ("observe", Access::Observe, true),
+                ("control", Access::Control, false),
+            ] {
+                assert_eq!(
+                    transport
+                        .native_selection_available(access, &token)
+                        .await
+                        .unwrap(),
+                    Some(available)
+                );
+                let request: HelperRequest =
+                    serde_json::from_slice(&fs::read(directory.path().join(file)).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    request.command,
+                    HelperCommand::NativeSelectionAvailability { access }
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn version_seven_skips_native_selection_probe_without_spending_an_id() {
+            use vanora_protocol::computer_use::CLIPBOARD_PROTOCOL_VERSION;
+
+            let (directory, path) = fixture_at_version(
+                CLIPBOARD_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '{"id":%s,"reply":{"type":"targets","targets":[]}}\n' "$next_id""#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            assert_eq!(
+                transport
+                    .native_selection_available(Access::Observe, &token)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(matches!(
+                transport
+                    .request(HelperCommand::AvailableTargets, &token)
+                    .await
+                    .unwrap(),
+                HelperReply::Targets { .. }
+            ));
+            let request: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("request")).unwrap())
+                    .unwrap();
+            assert_eq!(request.id, first_request_id(CLIPBOARD_PROTOCOL_VERSION));
+            assert_eq!(request.command, HelperCommand::AvailableTargets);
         }
 
         #[tokio::test]

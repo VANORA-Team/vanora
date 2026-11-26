@@ -993,7 +993,17 @@ async fn start(
     };
     let max_image_width = image_dimension(image_limits.and_then(|limits| limits.max_width));
     let max_image_height = image_dimension(image_limits.and_then(|limits| limits.max_height));
-    let command = if cfg!(windows) && selection.is_some() {
+    let use_native_picker = if selection.is_some() {
+        route_native_selection(
+            transport
+                .native_selection_available(access, cancellation)
+                .await?,
+            cfg!(windows),
+        )?
+    } else {
+        false
+    };
+    let command = if use_native_picker {
         HelperCommand::OpenNative {
             desktop_session_id: lease.id.clone(),
             access,
@@ -1044,6 +1054,19 @@ async fn start(
         );
     }
     Ok((transport, reply))
+}
+
+fn route_native_selection(
+    availability: Option<bool>,
+    native_required: bool,
+) -> Result<bool, Failure> {
+    if native_required && availability == Some(false) {
+        return Err(Failure::new(
+            ErrorCode::CapabilityUnavailable,
+            "The Windows system sharing dialog is unavailable.",
+        ));
+    }
+    Ok(availability.unwrap_or(native_required))
 }
 
 fn open_grant_matches(command: &HelperCommand, session: &SessionInfo) -> bool {
@@ -1477,6 +1500,19 @@ mod tests {
         assert_eq!(approval.unwrap_err().code, ErrorCode::PermissionDenied);
     }
     use vanora_protocol::computer_use::Frame;
+
+    #[test]
+    fn native_selection_falls_back_only_when_a_local_picker_is_allowed() {
+        assert!(route_native_selection(Some(true), false).unwrap());
+        assert!(route_native_selection(Some(true), true).unwrap());
+        assert!(!route_native_selection(Some(false), false).unwrap());
+        assert_eq!(
+            route_native_selection(Some(false), true).unwrap_err().code,
+            ErrorCode::CapabilityUnavailable
+        );
+        assert!(!route_native_selection(None, false).unwrap());
+        assert!(route_native_selection(None, true).unwrap());
+    }
 
     #[test]
     fn native_grants_match_only_the_selected_source_and_access() {

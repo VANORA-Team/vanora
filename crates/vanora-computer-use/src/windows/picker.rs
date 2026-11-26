@@ -187,15 +187,24 @@ impl Drop for PickedCapture {
     }
 }
 
-fn pick_item(cancelled: &AtomicBool, watch: &SessionWatch) -> Result<GraphicsCaptureItem, Failure> {
-    let owner = PickerWindow::create().map_err(unavailable)?;
-    let picker = GraphicsCapturePicker::new()
-        .context("create the Windows sharing picker")
-        .map_err(unavailable)?;
+pub(super) fn check_support() -> Result<()> {
+    let _apartment = PickerApartment::enter()?;
+    // The picker can be created and checked without an owner window or a selection request.
+    create_picker()?;
+    Ok(())
+}
+
+fn create_picker() -> Result<(GraphicsCapturePicker, IInitializeWithWindow)> {
+    let picker = GraphicsCapturePicker::new().context("create the Windows sharing picker")?;
     let interop: IInitializeWithWindow = picker
         .cast()
-        .context("get the Windows picker window interface")
-        .map_err(unavailable)?;
+        .context("get the Windows picker window interface")?;
+    Ok((picker, interop))
+}
+
+fn pick_item(cancelled: &AtomicBool, watch: &SessionWatch) -> Result<GraphicsCaptureItem, Failure> {
+    let owner = PickerWindow::create().map_err(unavailable)?;
+    let (picker, interop) = create_picker().map_err(unavailable)?;
     unsafe { interop.Initialize(owner.0) }
         .context("attach the Windows sharing picker to its owner")
         .map_err(unavailable)?;
