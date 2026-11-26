@@ -952,24 +952,28 @@ where
         && call.input["action"].as_str() == Some("start")
         && call.input.get("desktopSessionId").is_some()
     {
-        let desktop_launch = match (desktop, call.input["desktopSessionId"].as_str()) {
-            (Some(desktop), Some(id)) => desktop.process_launch(id, cancellation).await,
-            _ => None,
-        };
-        return match process::run_process_with_desktop(
-            &call.input,
-            root,
-            command_executor.as_ref(),
-            desktop_launch,
-            cancellation,
-            &call.id,
-            emit_event,
-        )
-        .await
-        {
-            Ok(result) => finalize_tool_result(result),
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        };
+        // Keep the desktop transport and launch state off the shared tool dispatch future.
+        return Box::pin(async {
+            let desktop_launch = match (desktop, call.input["desktopSessionId"].as_str()) {
+                (Some(desktop), Some(id)) => desktop.process_launch(id, cancellation).await,
+                _ => None,
+            };
+            match process::run_process_with_desktop(
+                &call.input,
+                root,
+                command_executor.as_ref(),
+                desktop_launch,
+                cancellation,
+                &call.id,
+                emit_event,
+            )
+            .await
+            {
+                Ok(result) => finalize_tool_result(result),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            }
+        })
+        .await;
     }
 
     if let Some(plugins) = plugins
