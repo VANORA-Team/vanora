@@ -81,7 +81,12 @@ impl Terminal {
     }
 
     fn submit(&mut self, prompt: &str) {
-        write!(self.writer, "\x1b[200~{prompt}\x1b[201~\r").unwrap();
+        if cfg!(windows) {
+            // Crossterm reads ConPTY keyboard records without bracketed paste events.
+            write!(self.writer, "{prompt}\r").unwrap();
+        } else {
+            write!(self.writer, "\x1b[200~{prompt}\x1b[201~\r").unwrap();
+        }
         self.writer.flush().unwrap();
     }
 
@@ -382,28 +387,49 @@ async fn run_browser(engine: &str) {
 
 fn profile_paths(runtime: &Path, engine: &str) -> Vec<std::path::PathBuf> {
     let prefix = format!("vanora-{engine}-");
+    let root_name = format!("{prefix}profiles");
+    let unix_root_prefix = format!("{root_name}-");
     fs::read_dir(runtime)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
         })
         .flat_map(|path| {
-            if path.file_name().is_some_and(|name| {
-                name.to_string_lossy()
-                    .starts_with(&format!("{prefix}profiles-"))
-            }) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name == root_name || name.starts_with(&unix_root_prefix) {
                 fs::read_dir(path)
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
                     .filter(|path| path.is_dir())
                     .collect()
             } else {
+                // Firefox on Unix owns a temporary directory directly under the runtime.
                 vec![path]
             }
         })
         .collect()
+}
+
+#[test]
+fn managed_profile_paths_exclude_persistent_roots() {
+    let runtime = tempfile::tempdir().unwrap();
+    let profiles = ["vanora-chromium-profiles", "vanora-chromium-profiles-1000"]
+        .map(|root| runtime.path().join(root).join("profile-123-example"));
+    for profile in &profiles {
+        fs::create_dir_all(profile).unwrap();
+    }
+
+    let mut paths = profile_paths(runtime.path(), "chromium");
+    paths.sort();
+    assert_eq!(paths, profiles);
+
+    let firefox_profile = runtime.path().join("vanora-firefox-example");
+    fs::create_dir(&firefox_profile).unwrap();
+    assert_eq!(profile_paths(runtime.path(), "firefox"), [firefox_profile]);
 }
 
 fn session_text(home: &Path) -> Vec<String> {
