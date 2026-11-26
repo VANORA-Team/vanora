@@ -268,6 +268,21 @@ impl ActiveDesktop {
 
 impl DesktopTool {
     pub(crate) fn for_workspace(root: &Path, control: ComputerUseControl) -> Result<Option<Self>> {
+        Self::load_for_workspace(root, control, false)
+    }
+
+    pub(crate) fn for_host_task(
+        workspace: &Path,
+        control: ComputerUseControl,
+    ) -> Result<Option<Self>> {
+        Self::load_for_workspace(workspace, control, true)
+    }
+
+    fn load_for_workspace(
+        workspace: &Path,
+        control: ComputerUseControl,
+        test_only: bool,
+    ) -> Result<Option<Self>> {
         if !control.can_acquire_grant() {
             return Ok(None);
         }
@@ -278,12 +293,17 @@ impl DesktopTool {
         if config.test_desktops.is_empty() && config.personal_desktop.is_none() {
             return Ok(None);
         }
-        let root = dunce::canonicalize(root)?;
+        let root = dunce::canonicalize(workspace)?;
+        if test_only && root != workspace {
+            return Ok(None);
+        }
         config.test_desktops.retain(|name, environment| {
             !name.trim().is_empty() && matches_workspace(environment, &root)
         });
         let personal = config.personal_desktop.filter(|environment| {
-            control.local_target_selection_enabled() && matches_workspace(environment, &root)
+            !test_only
+                && control.local_target_selection_enabled()
+                && matches_workspace(environment, &root)
         });
         Ok(
             (!config.test_desktops.is_empty() || personal.is_some()).then_some(Self {

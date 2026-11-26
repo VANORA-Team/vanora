@@ -18,6 +18,7 @@ pub struct AgentSession {
     pub(crate) context_files_enabled: bool,
     pub(crate) workspace_trusted: bool,
     pub(crate) host_task_checkout: Option<PathBuf>,
+    pub(crate) host_task_desktop_workspace: Option<PathBuf>,
     /// Directory whose parent supplies the global user instruction file.
     pub(crate) context_agent_dir: PathBuf,
     /// Explicit system prompt supplied at construction, before context files.
@@ -377,6 +378,7 @@ impl AgentSession {
             context_files_enabled,
             workspace_trusted: config.workspace_trusted,
             host_task_checkout,
+            host_task_desktop_workspace: None,
             context_agent_dir,
             custom_system_prompt,
             append_system_prompt,
@@ -1157,6 +1159,7 @@ impl AgentSession {
 
     /// Select the tools available to a delegated run.
     pub fn configure_host_task_tools(&mut self) {
+        self.host_task_desktop_workspace = None;
         self.permission
             .host_task_checkout
             .get_or_insert_with(|| self.tool_dir.clone());
@@ -1171,6 +1174,31 @@ impl AgentSession {
             .map(str::to_owned)
             .collect(),
         );
+    }
+
+    /// Allow configured test desktops for the original workspace of a fresh owner Host task.
+    /// Call after configuring the standard Host task tools with the registered workspace path.
+    pub fn configure_host_task_computer_use(&mut self, workspace: &Path) {
+        let Some(checkout) = &self.host_task_checkout else {
+            return;
+        };
+        let Some(tools) = self.tool_allowlist.as_mut() else {
+            return;
+        };
+        let checkout = dunce::simplified(checkout);
+        let registered = dunce::simplified(workspace);
+        let workspace = dunce::canonicalize(registered).ok().filter(|original| {
+            original.as_path() == registered
+                && registered != checkout
+                && checkout.starts_with(registered)
+        });
+        self.host_task_desktop_workspace = workspace;
+        if self.host_task_desktop_workspace.is_some() {
+            tools.insert(crate::computer_use::TOOL_NAME.to_owned());
+        } else {
+            tools.remove(crate::computer_use::TOOL_NAME);
+        }
+        self.invalidate_context_usage();
     }
 
     /// Whether the session is executing a delegated Host task.

@@ -853,6 +853,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) command_executor: &'a Arc<dyn ToolCommandExecutor>,
     pub(crate) permissions: &'a mut SessionPermissions,
     pub(crate) computer_use: Option<&'a crate::ComputerUseControl>,
+    pub(crate) host_task_desktop_workspace: Option<&'a Path>,
     pub(crate) reviewer: Option<&'a dyn AutoReviewer>,
     pub(crate) tool_execution_mode: ToolExecutionMode,
     pub(crate) interaction: Option<&'a InteractionClient>,
@@ -958,6 +959,7 @@ pub(crate) async fn run_prompt(
         |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
     let context = PromptRunContext {
         computer_use: None,
+        host_task_desktop_workspace: None,
         provider,
         messages,
         tool_dir,
@@ -1054,6 +1056,7 @@ async fn run_prompt_inner(
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
         computer_use,
+        host_task_desktop_workspace,
         provider,
         messages,
         tool_dir,
@@ -1128,15 +1131,23 @@ async fn run_prompt_inner(
         subagent_config.codemode_inline_budget,
         session_search.is_some(),
     )?;
+    let host_task = permissions.host_task_checkout.is_some();
     let mut desktop = if allowed_tools
         .is_none_or(|tools| tools.contains(crate::computer_use::TOOL_NAME))
         && !permissions.plan.is_active()
     {
         computer_use
             .and_then(|control| {
-                crate::computer_use::DesktopTool::for_workspace(tool_dir, control.clone())
-                    .ok()
-                    .flatten()
+                use crate::computer_use::DesktopTool;
+
+                if host_task {
+                    let workspace = host_task_desktop_workspace?;
+                    DesktopTool::for_host_task(workspace, control.clone())
+                } else {
+                    DesktopTool::for_workspace(tool_dir, control.clone())
+                }
+                .ok()
+                .flatten()
             })
             .filter(|_| {
                 let (provider_id, _, model_id) = provider.history_identity();
@@ -1158,16 +1169,16 @@ async fn run_prompt_inner(
         && !permissions.plan.is_active()
         && permissions.effective_sandbox_mode() != crate::permissions::SandboxMode::ReadOnly
         && allowed_tools.is_none_or(|tools| tools.contains("write"));
-    if let Some(desktop) = &desktop {
+    if host_task || desktop.is_some() {
         tool_specs.retain(|tool| tool.name != crate::computer_use::TOOL_NAME);
+    }
+    if let Some(desktop) = &desktop {
         tool_specs.push(desktop.definition(desktop_export));
     }
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     let mut desktop_context_generation = None;
-    if permissions.host_task_checkout.is_some()
-        && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask")
-    {
+    if host_task && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask") {
         ask.description = "Ask the user on the originating Host and wait for the answer before resuming the task.".to_owned();
         ask.input_schema["properties"]["blocking"]["default"] = serde_json::json!(true);
     }

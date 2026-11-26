@@ -107,6 +107,128 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
     Ok(())
 }
 
+#[tokio::test]
+async fn owner_host_task_uses_only_the_registered_workspace_test_desktop() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    let registered = root.join("registered");
+    let checkout = registered.join(".vanora/host-tasks/task/checkout");
+    let working_directory = checkout.join("nested");
+    let unrelated = root.join("unrelated");
+    let alias = root.join("aliased-workspace");
+    std::fs::create_dir_all(&working_directory)?;
+    std::fs::create_dir(&unrelated)?;
+    std::os::unix::fs::symlink(&registered, &alias)?;
+    let png = screenshot_png()?;
+    let desktop_config = desktop_helper(&registered, &png)?;
+    let mut desktop_configuration: Value =
+        serde_json::from_slice(&std::fs::read(&desktop_config)?)?;
+    let desktop = desktop_configuration["testDesktops"]["fixture"].clone();
+    let mut other_desktop = desktop.clone();
+    other_desktop["workspace"] = json!(unrelated);
+    let mut checkout_desktop = desktop.clone();
+    checkout_desktop["workspace"] = json!(checkout);
+    desktop_configuration["testDesktops"]["unrelated"] = other_desktop;
+    desktop_configuration["testDesktops"]["private-checkout"] = checkout_desktop;
+    desktop_configuration["personalDesktop"] = desktop;
+    std::fs::write(&desktop_config, serde_json::to_vec(&desktop_configuration)?)?;
+
+    let test_desktop = |id| json!({"kind":"test_desktop", "environmentId": id});
+    for (workspace, shared, source, offers_desktop, shows_frame) in [
+        (None, false, test_desktop("fixture"), false, false),
+        (Some(&root), false, test_desktop("fixture"), false, false),
+        (Some(&alias), false, test_desktop("fixture"), false, false),
+        (
+            Some(&checkout),
+            false,
+            test_desktop("private-checkout"),
+            false,
+            false,
+        ),
+        (
+            Some(&registered),
+            true,
+            test_desktop("fixture"),
+            false,
+            false,
+        ),
+        (
+            Some(&registered),
+            false,
+            test_desktop("unrelated"),
+            true,
+            false,
+        ),
+        (
+            Some(&registered),
+            false,
+            json!({"kind":"user_selected"}),
+            true,
+            false,
+        ),
+        (
+            Some(&registered),
+            false,
+            test_desktop("fixture"),
+            true,
+            true,
+        ),
+    ] {
+        let provider = Arc::new(DesktopProvider {
+            source: Some(source),
+            ..DesktopProvider::default()
+        });
+        let mut config = run_config(&working_directory);
+        config.request_options.http_transport = Some(provider.clone());
+        let config = config
+            .with_session_defaults(crate::SessionDefaults::default())
+            .with_host_task_checkout(&checkout);
+        let mut session = AgentSession::new(config)?;
+        let control = session.computer_use_control();
+        control.install_test_config(desktop_config.clone());
+        control.enable_local_target_selection();
+        session.configure_host_task_tools();
+        if let Some(workspace) = workspace {
+            session.configure_host_task_computer_use(workspace);
+        }
+        if shared {
+            control.disable_for_shared_session();
+        }
+        assert_eq!(session.tool_dir, working_directory);
+        assert_eq!(
+            session.permission.host_task_checkout.as_ref(),
+            Some(&checkout)
+        );
+        session
+            .prompt("Inspect the fixture desktop.".to_owned(), &mut |_| Ok(()))
+            .await?;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let spec = requests[0]["tools"]
+            .as_array()
+            .context("model tools")?
+            .iter()
+            .find(|tool| tool["name"] == "computer_use");
+        assert_eq!(spec.is_some(), offers_desktop);
+        if let Some(spec) = spec {
+            let schema = spec["parameters"].to_string();
+            assert!(schema.contains("\"enum\":[\"fixture\"]"));
+            for hidden in ["private-checkout", "unrelated", "user_selected"] {
+                assert!(!schema.contains(hidden), "offered {hidden}");
+            }
+        }
+        let next_input = requests[1]["input"].to_string();
+        assert_eq!(next_input.contains(&png), shows_frame);
+        if offers_desktop && !shows_frame {
+            assert!(next_input.contains("permission_denied"), "{next_input}");
+        } else if !offers_desktop {
+            assert!(next_input.contains("not found"), "{next_input}");
+        }
+    }
+    Ok(())
+}
+
 fn screenshot_png() -> Result<String> {
     let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(11, 7, Rgba([12, 51, 203, 255])));
     let mut png = Cursor::new(Vec::new());
@@ -179,6 +301,7 @@ while IFS= read -r record; do :; done
 #[derive(Default)]
 struct DesktopProvider {
     requests: Mutex<Vec<Value>>,
+    source: Option<Value>,
 }
 
 impl ProviderTransport for DesktopProvider {
@@ -195,7 +318,7 @@ impl ProviderTransport for DesktopProvider {
                 requests.len()
             };
             let reply = match turn {
-                1 => desktop_call(),
+                1 => desktop_call(self.source.as_ref()),
                 2 => desktop_reviewed(),
                 _ => bail!("unexpected provider request {turn}"),
             };
@@ -216,10 +339,11 @@ impl ProviderTransport for DesktopProvider {
     }
 }
 
-fn desktop_call() -> Vec<u8> {
+fn desktop_call(source: Option<&Value>) -> Vec<u8> {
+    let default_source = json!({"kind": "test_desktop", "environmentId": "fixture"});
     let arguments = json!({
         "action": "open",
-        "source": {"kind": "test_desktop", "environmentId": "fixture"},
+        "source": source.unwrap_or(&default_source),
         "access": "observe",
         "purpose": PRIVATE_PURPOSE,
     })
