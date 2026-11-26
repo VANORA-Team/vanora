@@ -25,7 +25,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F2},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, SetFocus, VK_CONTROL, VK_F2},
             WindowsAndMessaging::{
                 BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, ES_PASSWORD, GetClientRect, GetCursorPos, GetForegroundWindow,
@@ -306,9 +306,10 @@ fn exercise_coordinate_fixture(verify_mixed_dpi: bool) -> Result<()> {
     let (ready, startup) = mpsc::sync_channel(1);
     let (stop, stopped) = mpsc::channel();
     let (pointer_messages, pointer_events) = mpsc::channel();
+    let (switch_focus, focus_switches) = mpsc::channel();
     let window_thread = thread::spawn({
         let title = title.clone();
-        move || run_marker_fixture(&title, ready, stopped, pointer_messages)
+        move || run_marker_fixture(&title, ready, stopped, pointer_messages, focus_switches)
     });
     let (window, other, origin) = startup.recv_timeout(Duration::from_secs(3))?;
     let window = HWND(window as _);
@@ -490,6 +491,8 @@ fn exercise_coordinate_fixture(verify_mixed_dpi: bool) -> Result<()> {
         click(&mut desktop, &visible, 33, 26)?,
         (moved.x + 80, moved.y + 64),
     )?;
+    verify_held_key_focus(window, other, &switch_focus, &cancelled)?;
+    focus_fixture(window)?;
 
     if let Some((source, destination)) = mixed_dpi {
         assert_eq!(place_marker_fixture(window, source.origin)?, source);
@@ -555,6 +558,65 @@ fn focus_fixture(window: HWND) -> Result<()> {
         ensure!(
             Instant::now() < deadline,
             "native fixture did not become foreground"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn verify_held_key_focus(
+    window: HWND,
+    other: HWND,
+    switch_focus: &mpsc::Sender<()>,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    use super::{Source, display_contains_window, input, window_bounds};
+    use crate::BackendInputFailure;
+
+    let source = Source::Display(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) });
+    let geometry = source.geometry()?;
+    ensure!(
+        display_contains_window(geometry, window_bounds(window)?)
+            && display_contains_window(geometry, window_bounds(other)?),
+        "both focus fixtures must fit on the authorized display"
+    );
+    let target = Target {
+        id: source.id()?,
+        title: "Windows focus test display".to_owned(),
+        kind: TargetKind::Display,
+    };
+    let key = Input::Keypress {
+        key: "F2".to_owned(),
+        modifiers: Vec::new(),
+        hold_ms: 4_000,
+    };
+    switch_focus.send(())?;
+    let started = Instant::now();
+    let mut held = input::HeldInput::default();
+    let result = input::perform(
+        &mut held,
+        None,
+        None,
+        &target,
+        geometry,
+        input::Action::Input(&key),
+        cancelled,
+    );
+    let pending_release = held.has_pending_releases();
+    held.release()?;
+    let interrupted = result
+        .expect_err("the held key must stop when focus switches to the second window")
+        .downcast::<BackendInputFailure>()?;
+    assert_eq!(unsafe { GetForegroundWindow() }, other);
+    assert_eq!(interrupted.error.code, ErrorCode::TargetUnsafe);
+    assert_eq!(interrupted.delivery, Delivery::Sent);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!pending_release);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while unsafe { GetAsyncKeyState(i32::from(VK_F2.0)) } < 0 {
+        ensure!(
+            Instant::now() < deadline,
+            "Windows still holds the fixture key"
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -762,6 +824,7 @@ fn run_marker_fixture(
     ready: mpsc::SyncSender<(usize, usize, POINT)>,
     stopped: mpsc::Receiver<()>,
     pointer_messages: mpsc::Sender<PointerEvent>,
+    focus_switches: mpsc::Receiver<()>,
 ) -> Result<()> {
     let _dpi = PhysicalPixels::enter()?;
     let work = coordinate_fixture_work_area(monitor_work_areas()?).context(
@@ -824,7 +887,16 @@ fn run_marker_fixture(
         .send((window.0 as usize, other.0 as usize, origin))
         .is_ok()
     {
-        pump_messages(window, stopped, Some(&pointer_messages), |_| false);
+        pump_messages(window, stopped, Some(&pointer_messages), |message| {
+            if message.message == WM_KEYDOWN
+                && message.wParam.0 == usize::from(VK_F2.0)
+                && focus_switches.try_recv().is_ok()
+            {
+                let _ = unsafe { SetForegroundWindow(other) };
+                return true;
+            }
+            false
+        });
     }
     unsafe {
         DestroyWindow(other)?;

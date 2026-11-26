@@ -120,7 +120,7 @@ pub(super) fn perform(
                 events.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, horizontal));
             }
             // Windows may deliver wheel messages to the focused window.
-            context.keyboard()?;
+            context.keyboard(None)?;
             context.send(&events)
         }
         Input::Keypress {
@@ -205,7 +205,7 @@ impl ActionContext<'_> {
         Ok(physical)
     }
 
-    fn keyboard(&self) -> Result<HWND> {
+    fn keyboard(&self, expected: Option<HWND>) -> Result<HWND> {
         let source = self.source()?;
         let foreground = unsafe { GetForegroundWindow() };
         let belongs = !foreground.is_invalid()
@@ -215,7 +215,10 @@ impl ActionContext<'_> {
                 Source::Display(_) => window_bounds(foreground)
                     .is_ok_and(|bounds| display_contains_window(self.geometry, bounds)),
             };
-        if !belongs || unsafe { GetForegroundWindow() } != foreground {
+        if !belongs
+            || expected.is_some_and(|expected| expected != foreground)
+            || unsafe { GetForegroundWindow() } != foreground
+        {
             return Err(self.failure(
                 ErrorCode::TargetUnsafe,
                 anyhow!("keyboard focus moved away from the authorized Windows target"),
@@ -226,7 +229,7 @@ impl ActionContext<'_> {
     }
 
     fn paste_focus(&self) -> Result<(HWND, HWND)> {
-        let foreground = self.keyboard()?;
+        let foreground = self.keyboard(None)?;
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
@@ -341,7 +344,7 @@ impl ActionContext<'_> {
         modifiers: &[Modifier],
         hold_ms: u32,
     ) -> Result<()> {
-        let foreground = self.keyboard()?;
+        let foreground = self.keyboard(None)?;
         let (key, layout_modifiers) = virtual_key(key, foreground)
             .map_err(|error| self.failure(ErrorCode::CapabilityUnavailable, error))?;
         let mut keys = Vec::with_capacity(5);
@@ -360,20 +363,24 @@ impl ActionContext<'_> {
         }
         self.ensure_keys_free(&keys)?;
 
-        for key in keys {
-            self.keyboard()?;
-            held.press(
-                self,
-                &[keyboard_event(key, false)],
-                keyboard_event(key, true),
-            )?;
+        let gesture = (|| {
+            for key in keys {
+                self.keyboard(Some(foreground))?;
+                let sent = send_input(&[keyboard_event(key, false)]);
+                self.check_delivery(1, sent)?;
+                held.releases.push(keyboard_event(key, true));
+            }
+            let deadline = Instant::now() + Duration::from_millis(u64::from(hold_ms));
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                self.keyboard(Some(foreground))?;
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Ok(())
+        })();
+        if held.has_pending_releases() {
+            self.release(held)?;
         }
-        let deadline = Instant::now() + Duration::from_millis(u64::from(hold_ms));
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            self.check_session()?;
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
-        self.release(held)
+        gesture
     }
 
     fn ensure_keys_free(&self, keys: &[VIRTUAL_KEY]) -> Result<()> {
@@ -394,6 +401,7 @@ impl ActionContext<'_> {
 
     fn type_text(&mut self, held: &mut HeldInput, text: &str) -> Result<()> {
         let mut characters = text.chars().peekable();
+        let mut foreground = None;
         while characters.peek().is_some() {
             self.ensure_keys_free(&[])?;
             let mut events = Vec::with_capacity(64);
@@ -408,7 +416,7 @@ impl ActionContext<'_> {
                     ));
                 }
             }
-            self.keyboard()?;
+            foreground = Some(self.keyboard(foreground)?);
             let sent = send_input(&events);
             if !sent.is_multiple_of(2)
                 && let Some(release) = events.get(sent)
