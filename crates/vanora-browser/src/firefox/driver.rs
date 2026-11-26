@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{ChildStdout, Command},
+    process::ChildStdout,
     task::JoinHandle,
 };
 use url::{Host, Url};
@@ -50,8 +50,18 @@ impl Driver {
             .driver_path
             .as_deref()
             .unwrap_or_else(|| Path::new("geckodriver"));
+        #[cfg(unix)]
+        let profile_path = profile
+            .path()
+            .canonicalize()
+            .map_err(|err| launch_error(format!("resolve Firefox profile directory: {err}")))?;
+        #[cfg(not(unix))]
+        let profile_path = profile.path().to_owned();
+        let downloads = profile_path.join("downloads");
+        std::fs::create_dir(&downloads)
+            .map_err(|err| launch_error(format!("create Firefox downloads directory: {err}")))?;
         let mut process = Process::spawn(
-            Command::new(binary)
+            Process::command(binary, &profile_path)
                 .args([
                     "--host",
                     "127.0.0.1",
@@ -61,11 +71,10 @@ impl Driver {
                     "0",
                     "--profile-root",
                 ])
-                .arg(profile.path())
+                .arg(&profile_path)
                 .env_remove("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS")
                 .env_remove("MOZ_MARIONETTE")
                 .env_remove("MOZ_HEADLESS")
-                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
         )
@@ -105,6 +114,15 @@ impl Driver {
 
         let mut settings = json!({
             "args": if options.headless { vec!["-headless"] } else { vec![] },
+            "prefs": {
+                "browser.download.dir": downloads
+                    .to_str()
+                    .ok_or_else(|| launch_error("Firefox downloads path is not UTF-8"))?,
+                "browser.download.folderList": 2,
+                "browser.download.useDownloadDir": true,
+                "browser.download.alwaysOpenPanel": false,
+                "browser.download.start_downloads_in_tmp_dir": false,
+            },
         });
         if let Some(path) = &options.browser_path {
             let path = path
@@ -169,12 +187,22 @@ impl Driver {
             self.session.clear();
         }
         let stopped = self.process.stop().await;
-        if let Some(drain) = self.drain.take() {
+        if let Some(mut drain) = self.drain.take()
+            && tokio::time::timeout(STOP_TIMEOUT, &mut drain)
+                .await
+                .is_err()
+        {
+            self.process.force_stop();
             drain.abort();
         }
         stopped.map_err(|err| Failure::new(ErrorCode::Disconnected, err.to_string()))?;
         if let Some(profile) = self.profile.take() {
-            profile.close().map_err(|err| {
+            let result = if profile.path().exists() {
+                profile.close()
+            } else {
+                Ok(())
+            };
+            result.map_err(|err| {
                 Failure::new(
                     ErrorCode::Disconnected,
                     format!("remove managed Firefox profile: {err}"),
@@ -224,7 +252,7 @@ impl Drop for Driver {
         if let Some(drain) = self.drain.take() {
             drain.abort();
         }
-        // Process drops before the profile so the owned browser cannot outlive the session.
+        // Process closes the guardian's lifetime pipe before the temporary profile drops.
     }
 }
 
@@ -298,5 +326,132 @@ mod tests {
         ] {
             assert!(bidi_url(url, "abc").is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires native Firefox and geckodriver"]
+    async fn firefox_owner_death_reclaims_driver_and_profile() {
+        use std::{os::unix::process::ExitStatusExt, path::PathBuf};
+
+        use tokio::{net::TcpStream, process::Command};
+        use tokio_tungstenite::tungstenite::{
+            Error as WebSocketError, client::IntoClientRequest, http::header::ORIGIN,
+        };
+        use vanora_protocol::browser::Engine;
+
+        const CHILD_MODE: &str = "VANORA_TEST_FIREFOX_GUARD_OWNER";
+        const READY: &str = "vanora-firefox-guard-ready ";
+        if std::env::var_os(CHILD_MODE).is_some() {
+            let started = Driver::start(&LaunchOptions {
+                engine: Engine::Firefox,
+                headless: true,
+                browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
+                driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
+            })
+            .await
+            .unwrap();
+            println!(
+                "\n{READY}{}",
+                json!({
+                    "endpoint": started.driver.http.socket_addrs(|| None).unwrap()[0].to_string(),
+                    "profile": started.driver.profile.as_ref().unwrap().path(),
+                    "socket": started.socket.as_str(),
+                    "process_group": started.driver.process.child.id().unwrap(),
+                })
+            );
+            std::future::pending::<()>().await;
+            return;
+        }
+
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "firefox::driver::tests::firefox_owner_death_reclaims_driver_and_profile",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE, "1")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(owner.stdout.take().unwrap()).lines();
+        let startup = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let line = output.next_line().await.unwrap().expect("owner exited");
+                if let Some(remainder) = line.strip_prefix(READY) {
+                    break serde_json::from_str::<Value>(remainder).unwrap();
+                }
+            }
+        })
+        .await
+        .expect("owner started managed Firefox");
+        let endpoint = startup["endpoint"]
+            .as_str()
+            .unwrap()
+            .parse::<SocketAddr>()
+            .unwrap();
+        let profile = PathBuf::from(startup["profile"].as_str().unwrap());
+        let process_group = startup["process_group"].as_u64().unwrap().to_string();
+        assert!(TcpStream::connect(endpoint).await.is_ok());
+        assert!(profile.join("downloads").is_dir());
+
+        let origin = "http://127.0.0.1:1";
+        let response = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{endpoint}/status"))
+            .header(reqwest::header::ORIGIN, origin)
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        let bidi_endpoint = Url::parse(startup["socket"].as_str().unwrap())
+            .unwrap()
+            .socket_addrs(|| None)
+            .unwrap()[0];
+        let mut request = startup["socket"]
+            .as_str()
+            .unwrap()
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(ORIGIN, origin.parse().unwrap());
+        assert!(matches!(
+            tokio_tungstenite::connect_async(request).await,
+            Err(WebSocketError::Http(response)) if response.status().is_client_error()
+        ));
+        owner.start_kill().unwrap();
+        assert_eq!(owner.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let processes = Command::new("ps")
+                    .args(["-ax", "-o", "pgid=,stat="])
+                    .output()
+                    .await
+                    .unwrap();
+                let living_group = String::from_utf8_lossy(&processes.stdout)
+                    .lines()
+                    .any(|line| {
+                        let mut columns = line.split_whitespace();
+                        columns.next() == Some(process_group.as_str())
+                            && columns.next().is_some_and(|state| !state.starts_with('Z'))
+                    });
+                if !living_group
+                    && !profile.exists()
+                    && TcpStream::connect(endpoint).await.is_err()
+                    && TcpStream::connect(bidi_endpoint).await.is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the abandoned process group, listener, and private directory were reclaimed");
     }
 }

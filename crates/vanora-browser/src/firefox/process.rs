@@ -1,34 +1,83 @@
 //! Keeps the driver and the Firefox processes it starts in one owned group.
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-use std::{io, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use tokio::process::{Child, Command};
+
+#[cfg(unix)]
+use std::{os::unix::process::CommandExt, process::Stdio};
+#[cfg(unix)]
+use tokio::process::ChildStdin;
+
+#[cfg(unix)]
+const WATCHED_LAUNCH: &str = r#"
+profile=$1
+shift
+command -v "$1" >/dev/null || exit 127
+(
+    trap '' HUP INT TERM
+    IFS= read -r ignored <&3 || :
+    # This process belongs to the same private group it is about to stop.
+    kill -TERM 0 2>/dev/null || :
+    /bin/sleep 1
+    /bin/rm -rf -- "$profile"
+    kill -KILL 0 2>/dev/null || :
+) 3<&0 </dev/null &
+"$@" </dev/null &
+wait "$!"
+"#;
 
 pub(super) struct Process {
     pub(super) child: Child,
     #[cfg(unix)]
-    group: Option<i32>,
+    lifeline: Option<ChildStdin>,
+    #[cfg(unix)]
+    group: i32,
     #[cfg(windows)]
     job: Option<windows::Job>,
 }
 
 impl Process {
+    pub(super) fn command(binary: &Path, profile: &Path) -> Command {
+        #[cfg(unix)]
+        {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", WATCHED_LAUNCH, "vanora-firefox-guardian"])
+                .arg(profile)
+                .arg(binary)
+                .stdin(Stdio::piped());
+            command
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = profile;
+            let mut command = Command::new(binary);
+            command.stdin(std::process::Stdio::null());
+            command
+        }
+    }
+
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
         command.kill_on_drop(true);
 
         #[cfg(unix)]
         {
             command.as_std_mut().process_group(0);
-            let child = command.spawn()?;
+            let mut child = command.spawn()?;
             let group = child
                 .id()
                 .and_then(|id| i32::try_from(id).ok())
-                .ok_or_else(|| io::Error::other("geckodriver has no process group"))?;
+                .ok_or_else(|| io::Error::other("geckodriver guardian has no process group"))?;
+            let lifeline = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("geckodriver guardian has no lifetime pipe"))?;
             Ok(Self {
                 child,
-                group: Some(group),
+                lifeline: Some(lifeline),
+                group,
             })
         }
 
@@ -50,11 +99,11 @@ impl Process {
         }
     }
 
-    fn terminate(&mut self) {
+    pub(super) fn force_stop(&mut self) {
         #[cfg(unix)]
-        if let Some(group) = self.group.take() {
-            // SAFETY: the positive ID belongs to the private process group created at spawn.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        {
+            // SAFETY: only used when the owned process group has failed to shut down.
+            unsafe { libc::kill(-self.group, libc::SIGKILL) };
         }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
@@ -63,9 +112,22 @@ impl Process {
         let _ = self.child.start_kill();
     }
 
+    fn request_shutdown(&mut self) {
+        #[cfg(unix)]
+        drop(self.lifeline.take());
+        #[cfg(windows)]
+        self.force_stop();
+    }
+
     pub(super) async fn stop(&mut self) -> io::Result<()> {
-        self.terminate();
-        tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+        self.request_shutdown();
+        let deadline = Duration::from_secs(3);
+        if let Ok(status) = tokio::time::timeout(deadline, self.child.wait()).await {
+            status?;
+            return Ok(());
+        }
+        self.force_stop();
+        tokio::time::timeout(deadline, self.child.wait())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "geckodriver did not exit"))??;
         Ok(())
@@ -74,7 +136,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.terminate();
+        self.request_shutdown();
     }
 }
 
