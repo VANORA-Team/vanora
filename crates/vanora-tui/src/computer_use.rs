@@ -167,54 +167,75 @@ pub(crate) fn command(
             "Computer Use controls require a local session or a server owner connection".to_owned();
         return true;
     };
-    let stop = match arguments.trim() {
-        "" | "status" => false,
-        "stop" => true,
+    let id = CONTROL_REQUEST_ID.to_owned();
+    let request = match arguments.trim() {
+        "" | "status" => ComputerUseControlRequest::Status { id },
+        "pause" => ComputerUseControlRequest::Pause { id },
+        "resume" => ComputerUseControlRequest::Resume { id },
+        "stop" => ComputerUseControlRequest::Stop { id },
         "preview" => {
             app.computer_use
                 .open_preview(endpoint, tab_id, events.clone());
             return true;
         }
         _ => {
-            app.status = "Usage /computer [status|preview|stop]".to_owned();
+            app.status = "Usage /computer [status|preview|pause|resume|stop]".to_owned();
             return true;
         }
     };
+    let host = match &endpoint {
+        Endpoint::Local(control) => {
+            match request {
+                ComputerUseControlRequest::Status { .. } => {
+                    app.status = status_message(LOCAL_DESKTOP_LABEL, control.snapshot());
+                    return true;
+                }
+                ComputerUseControlRequest::Stop { .. } => {
+                    app.status = stop_message(control.stop());
+                    return true;
+                }
+                _ => {}
+            }
+            LOCAL_DESKTOP_LABEL
+        }
+        Endpoint::Remote { host, .. } => host.as_str(),
+    };
+    app.status = match request {
+        ComputerUseControlRequest::Status { .. } => {
+            format!("Checking Computer Use status on {host}…")
+        }
+        ComputerUseControlRequest::Pause { .. } => format!("Pausing Computer Use on {host}…"),
+        ComputerUseControlRequest::Resume { .. } => format!("Resuming Computer Use on {host}…"),
+        ComputerUseControlRequest::Stop { .. } => "Stopping Computer Use…".to_owned(),
+    };
+    let events = events.clone();
+    tokio::spawn(async move {
+        let status = match timeout(CONTROL_TIMEOUT, execute_control(endpoint, request)).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => format!("Computer Use · {error:#}"),
+            Err(_) => "Computer Use request timed out".to_owned(),
+        };
+        let _ = events.send((tab_id, UiEvent::SessionRuntimeError(status)));
+    });
+    true
+}
+
+async fn execute_control(endpoint: Endpoint, request: ComputerUseControlRequest) -> Result<String> {
     match endpoint {
         Endpoint::Local(control) => {
-            app.status = if stop {
-                stop_message(control.stop())
-            } else {
-                status_message(LOCAL_DESKTOP_LABEL, control.snapshot())
+            let session = match request {
+                ComputerUseControlRequest::Pause { .. } => control.pause().await?,
+                ComputerUseControlRequest::Resume { .. } => control.resume().await?,
+                _ => unreachable!("local status and stop complete synchronously"),
             };
+            Ok(status_message(LOCAL_DESKTOP_LABEL, Some(session)))
         }
         Endpoint::Remote {
             client,
             session_id,
             host,
-        } => {
-            app.status = if stop {
-                "Stopping Computer Use…".to_owned()
-            } else {
-                format!("Checking Computer Use status on {host}…")
-            };
-            let events = events.clone();
-            tokio::spawn(async move {
-                let status = match timeout(
-                    CONTROL_TIMEOUT,
-                    remote_control(&client, &session_id, &host, stop),
-                )
-                .await
-                {
-                    Ok(Ok(status)) => status,
-                    Ok(Err(error)) => format!("Computer Use: {error:#}"),
-                    Err(_) => "Computer Use request timed out".to_owned(),
-                };
-                let _ = events.send((tab_id, UiEvent::SessionRuntimeError(status)));
-            });
-        }
+        } => remote_control(&client, &session_id, &host, request).await,
     }
-    true
 }
 
 fn status_message(host: &str, session: Option<SessionInfo>) -> String {
@@ -251,18 +272,13 @@ async fn remote_control(
     client: &RemoteServerClient,
     session_id: &str,
     host: &str,
-    stop: bool,
+    request: ComputerUseControlRequest,
 ) -> Result<String> {
     let (mut writer, mut reader) = client
         .connect_computer_use(session_id, false)
         .await?
         .into_parts();
-    let id = CONTROL_REQUEST_ID.to_owned();
-    let request = if stop {
-        ComputerUseControlRequest::Stop { id }
-    } else {
-        ComputerUseControlRequest::Status { id }
-    };
+    let stop = matches!(request, ComputerUseControlRequest::Stop { .. });
     let command = request.command_name();
     writer.send_computer_use(request).await?;
     while let Some(record) = reader.receive_record().await? {
@@ -349,16 +365,16 @@ async fn receive_preview(
                         .remove("preview")
                         .context("missing Computer Use preview field")?,
                 )?;
-                source = preview.as_ref().and_then(|preview| {
-                    Some((
+                let next_source = preview.as_ref().map(|preview| {
+                    (
                         preview.desktop_session_id.clone(),
-                        preview.target_id.clone()?,
-                    ))
+                        preview.target_id.clone(),
+                    )
                 });
-                if source.is_none() {
-                    requested_source = None;
+                if source != next_source {
                     publish_status.send_replace(None);
                 }
+                source = next_source;
                 publish.send_replace(preview);
             }
             RpcOutputRecord::Response(mut reply)
@@ -371,7 +387,9 @@ async fn receive_preview(
                     .as_mut()
                     .filter(|_| reply.success)
                     .and_then(|data| read_status(data).ok().flatten());
-                publish_status.send_replace(session);
+                if requested_source.as_ref() == Some(&source) {
+                    publish_status.send_replace(session);
+                }
             }
             _ => continue,
         }
@@ -381,8 +399,8 @@ async fn receive_preview(
         {
             return Ok(());
         }
-        if !status_pending && source.is_some() && source != requested_source {
-            requested_source = source.clone();
+        if !status_pending && requested_source.as_ref() != Some(&source) {
+            requested_source = Some(source.clone());
             status_pending = writer
                 .send_computer_use(ComputerUseControlRequest::Status {
                     id: PREVIEW_STATUS_ID.to_owned(),
@@ -475,7 +493,7 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
         }
         source_title
     };
-    let heading = format!("Computer Use · {host} · Esc close · S stop");
+    let heading = format!("Computer Use · {host} · P pause · R resume · S stop · Esc close");
     let status = match source_title {
         Some(source) if !app.status.is_empty() => format!("{source} · {}", app.status),
         Some(source) => source,
@@ -487,6 +505,10 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
     } else if view.task.is_finished() {
         lines.push(Line::from(
             "Live desktop preview closed. Press Esc to return.",
+        ));
+    } else if session.is_some_and(|session| session.state == SessionState::Paused) {
+        lines.push(Line::from(
+            "Desktop paused. Waiting for the session to resume…",
         ));
     } else {
         lines.push(Line::from("Waiting for a live desktop frame…"));
@@ -562,7 +584,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preview_is_hidden_while_the_user_answers_an_interaction() {
+    async fn preview_routes_takeover_keys_and_yields_to_the_user_interaction() {
+        use crate::{Action, input::handle_key};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         let mut app = App::new("openai", None, "model", String::new(), None);
         app.computer_use = ComputerUseUi::local(ComputerUseControl::default());
         let (events, _receiver) = mpsc::unbounded_channel();
@@ -579,7 +604,25 @@ mod tests {
         assert!(!preview_visible(&app));
         app.state = RunState::Running;
         assert!(preview_visible(&app));
-        app.computer_use.close_preview();
+
+        for (key, command) in [
+            ('p', "/computer pause"),
+            ('r', "/computer resume"),
+            ('s', "/computer stop"),
+        ] {
+            let event = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
+            assert!(
+                matches!(handle_key(&mut app, event, 80), Action::RunCommand(actual) if actual == command)
+            );
+        }
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                80
+            ),
+            Action::None
+        ));
         assert!(!preview_visible(&app));
     }
 }

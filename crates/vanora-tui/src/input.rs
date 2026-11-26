@@ -2317,6 +2317,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.computer_use.close_preview();
                 Action::None
             }
+            KeyCode::Char('p') if key.modifiers.is_empty() => Action::RunCommand("/computer pause"),
+            KeyCode::Char('r') if key.modifiers.is_empty() => {
+                Action::RunCommand("/computer resume")
+            }
             KeyCode::Char('s') => Action::RunCommand("/computer stop"),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Action::RunCommand("/computer stop")
