@@ -418,7 +418,10 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
             SegmentKind::Cache,
             vec![
                 text::span(muted, "cache "),
-                text::span(surface.patch(theme::fg(token)), format!("{rate:.0}%")),
+                text::span(
+                    surface.patch(theme::fg(token)),
+                    crate::format_cache_rate(rate),
+                ),
             ],
         ));
     }
@@ -1079,18 +1082,33 @@ mod tests {
             "⑂ main",
             "25%",
             "200k",
-            "cache 76%",
+            "cache 76.4%",
             "↯ 42 tok/s",
             "$0.250",
         ] {
             assert!(text.contains(part), "{part:?} missing from {text:?}");
         }
         assert!(
-            text.find("cache 76%") < text.find("↯ 42 tok/s")
+            text.find("cache 76.4%") < text.find("↯ 42 tok/s")
                 && text.find("↯ 42 tok/s") < text.find("$0.250"),
             "the right group reads cache, speed, spend: {text:?}"
         );
         assert!(text.contains(GAUGE_USED) && text.contains(GAUGE_FREE));
+    }
+
+    #[test]
+    fn the_cache_rate_keeps_its_tenth_and_never_reads_as_a_full_hit_early() {
+        for (rate, expected) in [
+            (76.4, "76.4%"),
+            (57.3, "57.3%"),
+            (35.294, "35.2%"),
+            (80.0, "80.0%"),
+            (99.96, "99.9%"),
+            (100.0, "100.0%"),
+            (0.0, "0.0%"),
+        ] {
+            assert_eq!(crate::format_cache_rate(rate), expected, "{rate}");
+        }
     }
 
     #[test]
@@ -1297,7 +1315,7 @@ mod tests {
         for width in (30..=120).rev() {
             let text = band_text(&app, width);
             let provider = text.contains("(anthropic)");
-            if !text.contains("cache 76%") {
+            if !text.contains("cache 76.4%") {
                 assert!(
                     !text.contains("/work/vanora"),
                     "the path's head goes before the cache rate: {text:?}"
@@ -1329,7 +1347,7 @@ mod tests {
         let narrow = band_text(&app, 52);
         assert!(narrow.contains("claude-opus"), "{narrow:?}");
         assert!(
-            !narrow.contains("cache 76%"),
+            !narrow.contains("cache 76.4%"),
             "the cache rate goes first: {narrow:?}"
         );
         assert!(display_width(&narrow) <= 52);

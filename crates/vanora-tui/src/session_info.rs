@@ -330,8 +330,9 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
         prompt_spans.push(value(
             "muted",
             format!(
-                " · {} from the cache ({rate:.0}%)",
-                format_session_tokens(tokens.cache_read)
+                " · {} from the cache ({})",
+                format_session_tokens(tokens.cache_read),
+                crate::format_cache_rate(rate)
             ),
         ));
     }

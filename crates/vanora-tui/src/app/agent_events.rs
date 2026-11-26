@@ -81,6 +81,14 @@ pub(crate) fn format_token_speed(speed: f64) -> String {
     }
 }
 
+/// A cache hit rate the way the band and `/session` print it: `76.4%`. The tenth is cut rather
+/// than rounded, so a rate just short of a full hit never reads as `100.0%`; the tiny offset keeps
+/// a rate such as 57.3, which a float holds as 57.2999…, from losing its last tenth.
+pub(crate) fn format_cache_rate(rate: f64) -> String {
+    let tenths = (rate.clamp(0.0, 100.0) * 10.0 + 1e-6).floor() / 10.0;
+    format!("{tenths:.1}%")
+}
+
 fn retry_status_text(attempt: u32, max_attempts: u32, remaining_secs: u64) -> String {
     format!("Retrying ({attempt}/{max_attempts}) in {remaining_secs}s… · Esc cancel")
 }

@@ -388,7 +388,7 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     };
     let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
-        row_with(&rows, "Prompt").ends_with("1.7K · 600 from the cache (35%)"),
+        row_with(&rows, "Prompt").ends_with("1.7K · 600 from the cache (35.2%)"),
         "{rows:?}"
     );
     assert!(row_with(&rows, "Cache write").ends_with("100"), "{rows:?}");
@@ -473,7 +473,7 @@ fn session_page_reads_large_token_counts_with_unit_suffixes() {
     };
     let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
-        row_with(&rows, "Prompt").ends_with("1.29B · 41.6M from the cache (3%)"),
+        row_with(&rows, "Prompt").ends_with("1.29B · 41.6M from the cache (3.2%)"),
         "{rows:?}"
     );
     assert!(
