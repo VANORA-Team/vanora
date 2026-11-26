@@ -13,8 +13,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use vanora_protocol::computer_use::{
-    Access, Capabilities, ErrorCode, Failure, Frame, HelperReply, HelperResponse, PROTOCOL_VERSION,
-    Reply, Scope, SessionInfo, SessionState, Target, TargetKind,
+    Access, AccessibilityNode, AccessibilityTree, Capabilities, ErrorCode, Failure, Frame,
+    HelperReply, HelperResponse, PROTOCOL_VERSION, Reply, Scope, SessionInfo, SessionState, Target,
+    TargetKind,
 };
 
 use crate::{
@@ -25,6 +26,8 @@ use crate::{
 
 const FRAME_ID: &str = "desktop-context-test-frame";
 const RECOVERED_FRAME_ID: &str = "desktop-context-recovered-frame";
+const OLD_LABEL: &str = "Original visible desktop label";
+const FRESH_LABEL: &str = "Fresh accessibility label without a frame";
 const TOOL_CALL_ID: &str = "call_desktop_context";
 const PRIVATE_PURPOSE: &str = "private desktop purpose for this test";
 const COMPLETION_TEXT: &str = "Desktop frame inspected.";
@@ -109,7 +112,7 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
 }
 
 #[tokio::test]
-async fn failed_capture_removes_the_old_model_frame_until_observation_recovers() -> Result<()> {
+async fn failed_capture_removes_old_model_pixels_and_accessibility() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = dunce::canonicalize(directory.path())?;
     let png = screenshot_png()?;
@@ -132,24 +135,29 @@ async fn failed_capture_removes_the_old_model_frame_until_observation_recovers()
         .await?;
 
     let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
     let inputs = requests
         .iter()
         .map(|request| request["input"].to_string())
         .collect::<Vec<_>>();
     assert!(inputs[1].contains(&png));
-    assert!(inputs[2].contains("invalid_request"));
+    assert!(inputs[2].contains(OLD_LABEL));
+    assert!(inputs[3].contains("invalid_request"));
     assert!(
-        inputs[2].contains(&png),
-        "an invalid crop preserves the current full capture"
+        inputs[3].contains(&png) && inputs[3].contains(OLD_LABEL),
+        "an invalid crop preserves the current full capture and accessibility"
     );
-    assert!(inputs[3].contains("capture_unavailable"));
+    assert!(inputs[4].contains("capture_unavailable"));
     assert!(
-        !inputs[3].contains(&png),
-        "a failed capture must invalidate the previous PNG"
+        !inputs[4].contains(&png) && !inputs[4].contains(OLD_LABEL),
+        "a failed full capture invalidates the previous PNG and UI tree"
     );
-    assert!(inputs[4].contains(&png));
-    assert!(inputs[4].contains(RECOVERED_FRAME_ID));
+    assert!(!inputs[5].contains(&png));
+    assert!(inputs[5].contains(FRESH_LABEL));
+    assert!(inputs[6].contains(&png));
+    assert!(inputs[6].contains(RECOVERED_FRAME_ID));
+    assert!(inputs[6].contains(FRESH_LABEL));
+    assert!(inputs[4..].iter().all(|input| !input.contains(OLD_LABEL)));
     Ok(())
 }
 
@@ -457,6 +465,24 @@ fn capture_recovery_script(png: &str) -> Result<String> {
     };
     let crop = error(ErrorCode::InvalidRequest, "Crop outside the frame.")?;
     let capture = error(ErrorCode::CaptureUnavailable, "Window not visible.")?;
+    let accessibility = |snapshot_id: &str, label: &str| {
+        serde_json::to_string(&HelperReply::Result {
+            result: Reply::Accessibility {
+                snapshot_id: snapshot_id.to_owned(),
+                tree: AccessibilityTree {
+                    nodes: vec![AccessibilityNode {
+                        depth: 0,
+                        role: "button".to_owned(),
+                        label: Some(label.to_owned()),
+                        text: None,
+                    }],
+                    truncated: false,
+                },
+            },
+        })
+    };
+    let old_tree = accessibility("old-snapshot", OLD_LABEL)?;
+    let fresh_tree = accessibility("fresh-snapshot", FRESH_LABEL)?;
     let recovered = serde_json::to_string(&HelperReply::Result {
         result: Reply::Observation {
             frame: Frame {
@@ -492,6 +518,12 @@ do
     id=${{record#*'"id":'}}
     id=${{id%%,*}}
     case "$record" in
+        *'"action":"accessibility"'*)
+            if [ "$state" = active ]; then
+                printf '{{"id":%s,"reply":%s}}\n' "$id" '{old_tree}'
+            else
+                printf '{{"id":%s,"reply":%s}}\n' "$id" '{fresh_tree}'
+            fi ;;
         *'"action":"observe"'*'"crop":{{'*)
             printf '{{"id":%s,"reply":%s}}\n' "$id" '{crop}' ;;
         *'"action":"observe"'*)
@@ -535,8 +567,8 @@ impl ProviderTransport for DesktopProvider {
             };
             let reply = match turn {
                 1 => desktop_call(self.source.as_ref()),
-                2..=4 if self.capture_recovery => observe_call(turn, &request)?,
-                5 if self.capture_recovery => desktop_reviewed(),
+                2..=6 if self.capture_recovery => capture_recovery_call(turn, &request)?,
+                7 if self.capture_recovery => desktop_reviewed(),
                 2 => desktop_reviewed(),
                 _ => bail!("unexpected provider request {turn}"),
             };
@@ -608,7 +640,7 @@ fn desktop_call(source: Option<&Value>) -> Vec<u8> {
     desktop_tool_call(TOOL_CALL_ID, arguments)
 }
 
-fn observe_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
+fn capture_recovery_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
     let open = request["input"]
         .as_array()
         .context("missing provider input")?
@@ -627,14 +659,19 @@ fn observe_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
         })
         .context("missing desktop open metadata")?;
     let metadata: Value = serde_json::from_str(metadata)?;
+    let action = if matches!(turn, 2 | 5) {
+        "accessibility"
+    } else {
+        "observe"
+    };
     let mut arguments = json!({
-        "action":"observe","desktopSessionId":metadata["session"]["desktopSessionId"],
+        "action":action,"desktopSessionId":metadata["session"]["desktopSessionId"],
     });
-    if turn == 2 {
+    if turn == 3 {
         arguments["crop"] = json!({"frameId":FRAME_ID,"x":99,"y":0,"width":1,"height":1});
     }
     Ok(desktop_tool_call(
-        &format!("call_desktop_observe_{turn}"),
+        &format!("call_desktop_{action}_{turn}"),
         arguments,
     ))
 }

@@ -563,7 +563,7 @@ impl DesktopSession {
             )
         })?;
         let raw = self.backend.capture(target).map_err(|error| {
-            self.state = SessionState::Paused;
+            self.pause_after_capture_loss();
             Failure::new(
                 ErrorCode::CaptureUnavailable,
                 format!("Desktop screenshot failed: {error}"),
@@ -575,7 +575,7 @@ impl DesktopSession {
             || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS
             || (width, height) != (raw.geometry.width, raw.geometry.height)
         {
-            self.state = SessionState::Paused;
+            self.pause_after_capture_loss();
             return Err(Failure::new(
                 ErrorCode::CaptureUnavailable,
                 "The capture dimensions are invalid or do not match its geometry.",
@@ -588,7 +588,7 @@ impl DesktopSession {
             height,
         };
         let (frame, full) = frame(&raw.image, region, limits, false).inspect_err(|_| {
-            self.state = SessionState::Paused;
+            self.pause_after_capture_loss();
         })?;
         self.captured = Some(ObservedCapture {
             raw,
@@ -597,6 +597,11 @@ impl DesktopSession {
         });
         self.state = SessionState::Active;
         Ok(frame)
+    }
+
+    fn pause_after_capture_loss(&mut self) {
+        self.invalidate_accessibility_snapshot();
+        self.state = SessionState::Paused;
     }
 
     fn act(
@@ -1631,6 +1636,23 @@ mod tests {
         desktop.accessibility_snapshot.as_mut().unwrap().observed_at =
             Instant::now() - ACCESSIBILITY_SNAPSHOT_LIFETIME;
         assert_stale(&mut desktop, expired);
+
+        let before_capture_failure = read(&mut desktop);
+        let observe = Request::Observe {
+            desktop_session_id: "desktop".into(),
+            crop: None,
+        };
+        calls.borrow_mut().fail_capture = true;
+        assert!(matches!(
+            desktop.execute(observe.clone(), &cancelled),
+            Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable
+        ));
+        calls.borrow_mut().fail_capture = false;
+        assert!(matches!(
+            desktop.execute(observe, &cancelled),
+            Reply::Observation { .. }
+        ));
+        assert_stale(&mut desktop, before_capture_failure);
 
         let other_target = read(&mut desktop);
         let Reply::Session {

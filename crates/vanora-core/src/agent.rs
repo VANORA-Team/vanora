@@ -2331,17 +2331,25 @@ async fn run_prompt_inner(
                                 }
                             }
                         }
-                        Ok(authorized) => crate::computer_use::split_reply(
-                            desktop
+                        Ok(authorized) => {
+                            let input = &authorized.call().input;
+                            let reply = desktop
                                 .execute(
-                                    &authorized.call().input,
+                                    input,
                                     cancellation,
                                     interaction,
                                     provider.model_image_resize(),
                                 )
-                                .await,
-                            authorized.call().input["action"] == "status",
-                        )?,
+                                .await;
+                            if input["action"] == "observe"
+                                && input["crop"].is_null()
+                                && matches!(&reply, Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable)
+                            {
+                                // A full capture failure also invalidates the preceding UI tree.
+                                desktop_accessibility = None;
+                            }
+                            crate::computer_use::split_reply(reply, input["action"] == "status")?
+                        }
                         Err(error) => crate::computer_use::split_reply(
                             Reply::Error {
                                 error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
