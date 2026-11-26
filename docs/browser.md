@@ -52,6 +52,10 @@ over a private process pipe. Firefox uses
 managed geckodriver session. Model-facing tool parameters do not expose driver
 endpoints or arbitrary protocol commands.
 
+On Linux, Chromium uses its default temporary directory for internal sockets
+when `TMPDIR` is too long for a Unix socket address. The managed profile remains
+in Vanora's temporary directory.
+
 ## Run native verification
 
 Install the engine binaries and set the overrides above if needed. Run each

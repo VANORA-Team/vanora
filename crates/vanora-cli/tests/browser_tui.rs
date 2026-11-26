@@ -312,7 +312,12 @@ async fn run_browser(engine: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let workspace = tmp.path().join("workspace");
-    let runtime = tmp.path().join("runtime");
+    let runtime = if cfg!(target_os = "linux") && engine == "chromium" {
+        // The browser should launch even when the user's temp path exceeds a socket address.
+        tmp.path().join("x".repeat(108))
+    } else {
+        tmp.path().join("runtime")
+    };
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     fs::create_dir(&runtime).unwrap();

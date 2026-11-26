@@ -30,6 +30,12 @@ pub(super) fn launch(path: &Path, args: &[OsString], owner: &File) -> io::Result
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("TMPDIR").is_some_and(|path| path.len() >= 60) {
+        // Chromium appends its generated temp directory and SingletonSocket to TMPDIR.
+        // Leave room within Linux's 108-byte socket address, using Chromium's default /tmp.
+        command.env_remove("TMPDIR");
+    }
     // SAFETY: The child only uses async-signal-safe system calls before exec. The pipes and
     // ownership file are distinct, valid descriptors. dup2 creates inheritable CDP endpoints.
     unsafe {
