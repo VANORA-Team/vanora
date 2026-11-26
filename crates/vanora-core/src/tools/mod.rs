@@ -708,6 +708,7 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "team_task_update",
     "team_task_claim",
     "team_task_list",
+    vanora_protocol::browser::TOOL_NAME,
 ];
 
 pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result<Vec<ToolSpec>> {
@@ -752,6 +753,7 @@ pub(crate) fn definitions_for_with_plugins(
     }
     for tool in plugins.into_iter().flat_map(PluginManager::tools) {
         if tool.name == crate::computer_use::TOOL_NAME
+            || tool.name == vanora_protocol::browser::TOOL_NAME
             || definitions
                 .iter()
                 .any(|existing| existing.name == tool.name)
@@ -2245,7 +2247,7 @@ async fn request_permission(
     })?;
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
-        input: crate::computer_use::recorded_call(call).0,
+        input: crate::browser::approval_input(call),
         reason: Some(reason.to_owned()),
         prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
     });

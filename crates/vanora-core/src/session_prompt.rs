@@ -698,6 +698,7 @@ impl AgentSession {
                         command_executor,
                         permissions: permission,
                         computer_use: Some(&self.computer_use),
+                        browser: self.browser.as_ref().map(|owner| &owner.0),
                         host_task_desktop_workspace: self.host_task_desktop_workspace.as_deref(),
                         reviewer: Some(&reviewer),
                         tool_execution_mode: *tool_execution_mode,

@@ -2,6 +2,7 @@
 
 mod agent;
 mod auto_review;
+mod browser;
 pub mod classifier;
 mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
@@ -132,6 +133,7 @@ pub use plan_quota::{
 };
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
+pub use browser::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
 pub use model::{ImageContent, RawImageContent};

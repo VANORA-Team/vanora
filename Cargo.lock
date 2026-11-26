@@ -4685,6 +4685,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "uuid",
+ "vanora-browser",
  "vanora-durable",
  "vanora-protocol",
  "vanora-session",

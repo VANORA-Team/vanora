@@ -843,6 +843,20 @@ pub(crate) enum RunPromptOutcome {
     },
 }
 
+fn is_private_tool(name: &str) -> bool {
+    matches!(
+        name,
+        crate::computer_use::TOOL_NAME | vanora_protocol::browser::TOOL_NAME
+    )
+}
+
+async fn wait_for_revocation(signal: Option<&CancellationToken>) {
+    match signal {
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Session state, services, and settings that one agent pass reads and
 /// updates, and where the pass starts.
 pub(crate) struct PromptRunContext<'a> {
@@ -853,6 +867,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) command_executor: &'a Arc<dyn ToolCommandExecutor>,
     pub(crate) permissions: &'a mut SessionPermissions,
     pub(crate) computer_use: Option<&'a crate::ComputerUseControl>,
+    pub(crate) browser: Option<&'a crate::BrowserControl>,
     pub(crate) host_task_desktop_workspace: Option<&'a Path>,
     pub(crate) reviewer: Option<&'a dyn AutoReviewer>,
     pub(crate) tool_execution_mode: ToolExecutionMode,
@@ -959,6 +974,7 @@ pub(crate) async fn run_prompt(
         |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
     let context = PromptRunContext {
         computer_use: None,
+        browser: None,
         host_task_desktop_workspace: None,
         provider,
         messages,
@@ -1056,6 +1072,7 @@ async fn run_prompt_inner(
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
         computer_use,
+        browser,
         host_task_desktop_workspace,
         provider,
         messages,
@@ -1182,6 +1199,17 @@ async fn run_prompt_inner(
     if let Some(desktop) = &desktop {
         tool_specs.push(desktop.definition(desktop_export));
     }
+    let browser = browser.filter(|_| {
+        !host_task
+            && !permissions.plan.is_active()
+            && permissions.effective_sandbox_mode() != crate::permissions::SandboxMode::ReadOnly
+            && allowed_tools.is_none_or(|tools| tools.contains(vanora_protocol::browser::TOOL_NAME))
+    });
+    if browser.is_some() {
+        tool_specs.push(crate::browser::definition());
+    }
+    let mut browser_observations: Vec<(String, crate::browser::Observation, CancellationToken)> =
+        Vec::new();
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     let mut desktop_context_generation = None;
@@ -1389,6 +1417,27 @@ async fn run_prompt_inner(
             desktop_context_generation = None;
         }
 
+        let mut browser_request_cancellation = None;
+        let browser_lifetime = browser.map(crate::BrowserControl::current_lifetime);
+        if !browser_observations.is_empty()
+            && let Some(browser) = browser
+            && browser.status().await.running
+        {
+            for (id, observation, lifetime) in browser_observations.drain(..) {
+                if !lifetime.is_cancelled()
+                    && let Some(index) = context_messages.iter().rposition(|message| {
+                        matches!(message, Message::ToolResult { id: result_id, replay: Some(_), .. } if *result_id == id)
+                    })
+                    && let Message::ToolResult { replay: Some(result), .. } =
+                        &mut context_messages.to_mut()[index]
+                {
+                    result.content.push(observation.content);
+                    browser_request_cancellation = Some(lifetime);
+                }
+            }
+        }
+        browser_observations.clear();
+
         // Freeze the schema set for this model response. A `tool_search` call
         // can load tools for the next request, not the current call batch.
         let request_tool_names = tool_specs
@@ -1420,7 +1469,7 @@ async fn run_prompt_inner(
         let first_token_at = Mutex::new(None::<Instant>);
         let request_started = Instant::now();
         let retry_response = RetryResponseObserver::default();
-        let mut desktop_stream_blocks = HashSet::new();
+        let mut private_tool_stream_blocks = HashSet::new();
         if pending_mid_convo.is_none() {
             pending_mid_convo = mid_convo_updates(mid_convo_state, system_prompt, &tool_specs);
         }
@@ -1508,8 +1557,8 @@ async fn run_prompt_inner(
                         id,
                         name,
                         ..
-                    } if name == crate::computer_use::TOOL_NAME => {
-                        desktop_stream_blocks.insert(content_index);
+                    } if is_private_tool(&name) => {
+                        private_tool_stream_blocks.insert(content_index);
                         AssistantStreamEvent::ToolCallStart {
                             content_index,
                             id,
@@ -1518,7 +1567,7 @@ async fn run_prompt_inner(
                         }
                     }
                     AssistantStreamEvent::ToolCallDelta { content_index, .. }
-                        if desktop_stream_blocks.contains(&content_index) =>
+                        if private_tool_stream_blocks.contains(&content_index) =>
                     {
                         return Ok(());
                     }
@@ -1528,12 +1577,17 @@ async fn run_prompt_inner(
                         name,
                         arguments,
                         ..
-                    } if name == crate::computer_use::TOOL_NAME => {
+                    } if is_private_tool(&name) => {
+                        let arguments = if name == vanora_protocol::browser::TOOL_NAME {
+                            crate::browser::redact_input(&arguments)
+                        } else {
+                            crate::computer_use::redact_input(&arguments)
+                        };
                         AssistantStreamEvent::ToolCallEnd {
                             content_index,
                             id,
                             name,
-                            arguments: crate::computer_use::redact_input(&arguments),
+                            arguments,
                             arguments_error: None,
                         }
                     }
@@ -1555,33 +1609,35 @@ async fn run_prompt_inner(
             };
             loop {
                 {
-                    let desktop_request_options = desktop_request_cancellation.as_ref().map(|_| {
+                    let live_request_options = (desktop_request_cancellation.is_some()
+                        || browser_request_cancellation.is_some())
+                    .then(|| {
                         provider.request_options_without_continuation(&observed_request_options)
                     });
                     let completion_future = provider.complete_with_stream_events(
                         &context_messages,
                         system_prompt,
                         &tool_specs,
-                        desktop_request_options
+                        live_request_options
                             .as_ref()
                             .unwrap_or(&observed_request_options),
                         &mut on_text,
                         &mut on_stream_event,
                     );
-                    let desktop_revoked = async {
-                        if let Some(signal) = &desktop_request_cancellation {
-                            signal.cancelled().await;
-                            // HTTP adapters finish their request retries before starting a response stream.
-                            if !stream_started.load(Ordering::Relaxed) {
-                                return;
-                            }
+                    let observation_revoked = async {
+                        tokio::select! {
+                            () = wait_for_revocation(desktop_request_cancellation.as_ref()) => (),
+                            () = wait_for_revocation(browser_request_cancellation.as_ref()) => (),
                         }
-                        std::future::pending::<()>().await;
+                        // HTTP adapters finish request retries before starting a response stream.
+                        if stream_started.load(Ordering::Relaxed) {
+                            std::future::pending::<()>().await;
+                        }
                     };
                     tokio::pin!(completion_future);
                     tokio::select! {
                         biased;
-                        () = desktop_revoked => {},
+                        () = observation_revoked => {},
                         result = &mut completion_future => break Some((result, request_started.elapsed())),
                         _ = cancellation.cancelled() => break None,
                     }
@@ -1590,6 +1646,7 @@ async fn run_prompt_inner(
                 // Rebuild this request from the transcript after its observation grant ends.
                 context_messages = request_view.request_messages(messages);
                 desktop_request_cancellation = None;
+                browser_request_cancellation = None;
                 desktop_frame = None;
                 desktop_accessibility = None;
                 desktop_context_generation = None;
@@ -1696,6 +1753,7 @@ async fn run_prompt_inner(
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
         crate::computer_use::redact_assistant_message(&mut assistant_message);
+        crate::browser::redact_assistant_message(&mut assistant_message);
         if let (
             Message::Assistant {
                 replay: Some(replay),
@@ -2136,7 +2194,7 @@ async fn run_prompt_inner(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
-                let (input, arguments_error) = crate::computer_use::recorded_call(call);
+                let (input, arguments_error) = crate::browser::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -2235,7 +2293,7 @@ async fn run_prompt_inner(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
-                let (input, arguments_error) = crate::computer_use::recorded_call(call);
+                let (input, arguments_error) = crate::browser::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -2264,8 +2322,8 @@ async fn run_prompt_inner(
                 }
 
                 if let Some(content) = call.arguments_error_message() {
-                    let content = if call.name == crate::computer_use::TOOL_NAME {
-                        "Invalid arguments for computer_use.".to_owned()
+                    let content = if is_private_tool(&call.name) {
+                        format!("Invalid arguments for {}.", call.name)
                     } else {
                         content
                     };
@@ -2283,6 +2341,94 @@ async fn run_prompt_inner(
                         persist,
                         sink,
                     )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
+
+                if call.name == vanora_protocol::browser::TOOL_NAME
+                    && let (Some(browser), Some(lifetime)) = (browser, browser_lifetime.as_ref())
+                {
+                    use vanora_protocol::browser::{ErrorCode, Failure, Request};
+
+                    let started_at = Instant::now();
+                    let cancelled =
+                        || Failure::new(ErrorCode::Cancelled, "The browser action was cancelled.");
+                    let authorization = tokio::select! {
+                        biased;
+                        () = lifetime.cancelled() => Err(cancelled()),
+                        () = cancellation.cancelled() => Err(cancelled()),
+                        authorized = tools::authorize(
+                            call,
+                            tool_dir,
+                            permissions,
+                            interaction,
+                            session_allowed_tools,
+                            cancellation,
+                            reviewer,
+                        ) => authorized.map_err(|_| Failure::new(
+                            ErrorCode::PermissionDenied,
+                            "The current session policy denied the browser action.",
+                        )),
+                    };
+                    record_review_usage(reviewer, provider, goal, persist_review_usage)?;
+                    let result = match authorization {
+                        Ok(authorized) => {
+                            match serde_json::from_value::<Request>(authorized.call().input.clone())
+                            {
+                                Ok(request) => {
+                                    if request.is_mutating() {
+                                        let target = crate::browser::request_tab(&request);
+                                        browser_observations.retain(|(_, observation, _)| {
+                                            observation
+                                                .tab_id
+                                                .as_deref()
+                                                .is_some_and(|id| Some(id) != target)
+                                        });
+                                    }
+                                    Box::pin(browser.execute(request, lifetime, cancellation)).await
+                                }
+                                Err(_) => Err(Failure::new(
+                                    ErrorCode::InvalidRequest,
+                                    "Invalid browser action parameters.",
+                                )),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let (details, is_error) = match result {
+                        Ok((reply, lifetime)) => {
+                            let (details, observation) = crate::browser::split_reply(reply);
+                            if let Some(observation) = observation {
+                                // Keep a bounded set of observations for this batch only.
+                                if browser_observations.len() == 4 {
+                                    browser_observations.remove(0);
+                                }
+                                browser_observations.push((call.id.clone(), observation, lifetime));
+                            }
+                            (details, false)
+                        }
+                        Err(error) => (crate::browser::failure_details(error), true),
+                    };
+                    let duration_ms =
+                        Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                    goal.record_usage(0, started_at.elapsed().as_secs());
+                    let content = details.to_string();
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error,
+                        details: Some(details.clone()),
+                        duration_ms,
+                    })?;
+                    let message = tool_result_message_with_details(
+                        call,
+                        content,
+                        is_error,
+                        duration_ms,
+                        details,
+                    );
+                    let value = append_tool_result_message(messages, message, persist, sink)?;
                     tool_result_values.push(value);
                     continue;
                 }
@@ -3513,7 +3659,7 @@ where
         };
 
         if index != first_unfinished || !first_was_started {
-            let (input, arguments_error) = crate::computer_use::recorded_call(call);
+            let (input, arguments_error) = crate::browser::recorded_call(call);
             sink(AgentEvent::ToolCallStart {
                 id: call.id.clone(),
                 name: call.name.clone(),

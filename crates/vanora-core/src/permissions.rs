@@ -1473,6 +1473,11 @@ pub(crate) fn decide_with_approval_kind(
         return Decision::deny("the read-only sandbox denies file writes");
     }
     if context.axes.sandbox_mode == SandboxMode::ReadOnly
+        && call.name == vanora_protocol::browser::TOOL_NAME
+    {
+        return Decision::deny("the read-only session denies browser control");
+    }
+    if context.axes.sandbox_mode == SandboxMode::ReadOnly
         && capability == ToolCapability::Desktop
         && (matches!(input_action(call.input), Some("act" | "invoke"))
             || call.input["access"] == "control")

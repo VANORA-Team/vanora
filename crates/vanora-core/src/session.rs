@@ -73,6 +73,7 @@ pub struct AgentSession {
     pub(crate) retry_control: RetryControlHandle,
     pub(crate) bash_control: BashControlHandle,
     pub(crate) computer_use: crate::ComputerUseControl,
+    pub(crate) browser: Option<crate::browser::BrowserOwner>,
     pub(crate) queue: AgentQueueHandle,
     pub(crate) pending_switch: PendingSwitchHandle,
     pub(crate) mcp: mcp::McpClientManager,
@@ -447,6 +448,7 @@ impl AgentSession {
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
             computer_use: crate::ComputerUseControl::default(),
+            browser: None,
             queue: AgentQueueHandle::new(defaults),
             pending_switch: PendingSwitchHandle::default(),
             mcp,
@@ -468,6 +470,33 @@ impl AgentSession {
     /// Observe and revoke the foreground desktop grant without waiting for the agent loop.
     pub fn computer_use_control(&self) -> crate::ComputerUseControl {
         self.computer_use.clone()
+    }
+
+    /// Enable a managed browser for the local TUI session that owns this handle.
+    pub fn enable_browser_control(&mut self) -> crate::BrowserControl {
+        let control = self
+            .browser
+            .get_or_insert_with(|| crate::browser::BrowserOwner(crate::BrowserControl::default()))
+            .0
+            .clone();
+        self.sync_browser_permissions();
+        self.invalidate_context_usage();
+        control
+    }
+
+    fn sync_browser_permissions(&self) {
+        if let Some(browser) = &self.browser {
+            browser.0.set_available(
+                !self.is_host_task()
+                    && self.permission.effective_sandbox_mode() != SandboxMode::ReadOnly,
+            );
+        }
+    }
+
+    fn revoke_browser(&self) {
+        if let Some(browser) = &self.browser {
+            browser.0.revoke();
+        }
     }
 
     /// Replace the process-wide plugin host (CLI/server inject a loaded manager).
@@ -1195,6 +1224,7 @@ impl AgentSession {
     /// supplied workspace must refer to the same logical working directory.
     pub fn set_tool_workspace(&mut self, mut workspace: ToolWorkspace) {
         self.computer_use.stop();
+        self.revoke_browser();
         workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
         self.permission
@@ -1279,6 +1309,7 @@ impl AgentSession {
             || self.permission.sandbox_active != sandbox_active
         {
             self.computer_use.stop();
+            self.revoke_browser();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
@@ -1299,6 +1330,7 @@ impl AgentSession {
 
     /// Rebuild the executor only when the effective sandbox mode changed.
     pub(crate) fn sync_command_executor(&mut self) {
+        self.sync_browser_permissions();
         if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
             self.rebuild_command_executor();
         }
@@ -1368,6 +1400,7 @@ impl AgentSession {
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         if self.permission.effective_axes() != previous_axes {
             self.computer_use.stop();
+            self.revoke_browser();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
@@ -1435,6 +1468,7 @@ impl AgentSession {
         }
         if self.permission.plan.is_active() != previous_plan.is_active() {
             self.computer_use.stop();
+            self.revoke_browser();
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
