@@ -470,7 +470,7 @@ async fn dispatch_call(
         PendingKind::Call(close) => close.as_mut(),
         PendingKind::Close(reply) => match reply.await {
             Ok(Ok(reply)) => return confirmed_close(desktop, &params["arguments"], reply),
-            Ok(Err(())) => return tool_result(unconfirmed_close()),
+            Ok(Err(())) => return tool_result(unconfirmed_close(), false),
             Err(_) => None,
         },
     };
@@ -510,7 +510,7 @@ fn confirmed_close(
         HelperReply::Error { error } => Reply::Error { error },
         _ => unconfirmed_close(),
     };
-    tool_result(reply)
+    tool_result(reply, false)
 }
 
 fn unconfirmed_close() -> Reply {
@@ -551,10 +551,13 @@ async fn execute(
     let request =
         serde_json::from_value::<Request>(arguments.clone()).map_err(|_| INVALID_PARAMS)?;
     if !authorized(&request, environment, maximum_access) {
-        return tool_result(failure(
-            ErrorCode::PermissionDenied,
-            "The requested source or access is outside this MCP connection's desktop grant.",
-        ));
+        return tool_result(
+            failure(
+                ErrorCode::PermissionDenied,
+                "The requested source or access is outside this MCP connection's desktop grant.",
+            ),
+            false,
+        );
     }
     // The transport uses cancellation to close an interrupted desktop grant.
     // Allow that cleanup to run before discarding the connection's last owner.
@@ -571,11 +574,12 @@ async fn execute(
     if cancellation.is_cancelled() {
         return Ok(Value::Null);
     }
-    tool_result(reply)
+    tool_result(reply, matches!(request, Request::Status { .. }))
 }
 
-fn tool_result(reply: Reply) -> std::result::Result<Value, RpcError> {
-    let (metadata, observation, is_error) = split_reply(reply).map_err(|_| INTERNAL_ERROR)?;
+fn tool_result(reply: Reply, status: bool) -> std::result::Result<Value, RpcError> {
+    let (metadata, observation, is_error) =
+        split_reply(reply, status).map_err(|_| INTERNAL_ERROR)?;
     let mut content = vec![json!({"type":"text","text":metadata.to_string()})];
     if let Some(observation) = observation {
         content.push(match observation {
@@ -1029,15 +1033,18 @@ mod tests {
 
     #[test]
     fn screenshot_uses_a_standard_mcp_image_block() {
-        let report = tool_result(Reply::Observation {
-            frame: Frame {
-                frame_id: "fixture-frame".into(),
-                width: 1,
-                height: 1,
-                mime_type: "image/png".into(),
-                data: "ZXhhbXBsZQ==".into(),
+        let report = tool_result(
+            Reply::Observation {
+                frame: Frame {
+                    frame_id: "fixture-frame".into(),
+                    width: 1,
+                    height: 1,
+                    mime_type: "image/png".into(),
+                    data: "ZXhhbXBsZQ==".into(),
+                },
             },
-        })
+            false,
+        )
         .expect("encode observation");
         assert_eq!(
             report["content"][1],
@@ -1049,5 +1056,60 @@ mod tests {
             "fixture-frame"
         );
         assert_eq!(report["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_runtime_execution_host() -> Result<()> {
+        let mut desktop = desktop();
+        let session = SessionInfo {
+            desktop_session_id: "fixture-session".to_owned(),
+            state: SessionState::Closed,
+            access: Access::Observe,
+            scope: Scope::TestDesktop,
+            target: None,
+            capabilities: Capabilities::default(),
+        };
+        desktop.closed = Some(Reply::Session {
+            session: session.clone(),
+            frame: None,
+        });
+        let cancellation = CancellationToken::new();
+        for (action, id, reports_host) in [
+            ("status", "fixture-session", true),
+            ("close", "fixture-session", false),
+            ("status", "unrelated-session", false),
+        ] {
+            let report = execute(
+                &mut desktop,
+                "fixture",
+                Access::Observe,
+                &json!({"name": TOOL_NAME, "arguments": {"action": action, "desktopSessionId": id}}),
+                &cancellation,
+                &cancellation,
+                None,
+            )
+            .await
+            .expect("call desktop MCP tool");
+            let metadata = &report["structuredContent"];
+            if reports_host {
+                assert_eq!(
+                    metadata["executionHost"],
+                    gethostname::gethostname().to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    serde_json::from_value::<SessionInfo>(metadata["session"].clone())?,
+                    session
+                );
+                let text: Value = serde_json::from_str(
+                    report["content"][0]["text"]
+                        .as_str()
+                        .context("missing text metadata")?,
+                )?;
+                assert_eq!(text, *metadata);
+            } else {
+                assert!(metadata.get("executionHost").is_none());
+            }
+        }
+        Ok(())
     }
 }

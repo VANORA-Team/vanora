@@ -1108,7 +1108,10 @@ fn hide_interrupted_observation(reply: Reply) -> Reply {
 
 /// Tool history contains only response metadata. Desktop observations travel
 /// separately to the active model request.
-pub(crate) fn split_reply(reply: Reply) -> Result<(Value, Option<PiInputContent>, bool)> {
+pub(crate) fn split_reply(
+    reply: Reply,
+    status: bool,
+) -> Result<(Value, Option<PiInputContent>, bool)> {
     let mut reply = match reply {
         Reply::Accessibility { snapshot_id, tree } => {
             return split_accessibility(snapshot_id, tree, &[]);
@@ -1124,6 +1127,7 @@ pub(crate) fn split_reply(reply: Reply) -> Result<(Value, Option<PiInputContent>
     };
     let is_error = matches!(&reply, Reply::Error { .. })
         || matches!(&reply, Reply::Act { result } if result.error.is_some());
+    let include_host = status && matches!(&reply, Reply::Session { .. });
     let frame = match &mut reply {
         Reply::Session { frame, .. } => frame.as_mut(),
         Reply::Observation { frame } => Some(frame),
@@ -1137,6 +1141,17 @@ pub(crate) fn split_reply(reply: Reply) -> Result<(Value, Option<PiInputContent>
         })
     });
     let mut metadata = serde_json::to_value(reply)?;
+    if include_host {
+        // The agent and desktop helper run on this host, including when a remote client submitted the task.
+        let hostname = gethostname::gethostname();
+        let hostname: String = hostname
+            .to_string_lossy()
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        let hostname = hostname.trim();
+        metadata["executionHost"] = json!((!hostname.is_empty()).then_some(hostname));
+    }
     for pointer in ["/frame", "/result/frame"] {
         if let Some(frame) = metadata.pointer_mut(pointer).and_then(Value::as_object_mut) {
             frame.remove("data");
@@ -1271,7 +1286,7 @@ fn definition(
     }
     let mut spec = ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
+        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Status reports the execution host and current grant. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
             action("open",open,&["source","access","purpose"]),
             action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
@@ -1630,7 +1645,7 @@ while IFS= read -r ignored; do :; done
                 data: "only-for-model".into(),
             },
         };
-        let (report, image, is_error) = split_reply(reply)?;
+        let (report, image, is_error) = split_reply(reply, false)?;
         assert!(!is_error);
         assert_eq!(report["frame"]["frameId"], "frame-7");
         assert_eq!(report["frame"]["width"], 1280);
@@ -1674,7 +1689,7 @@ while IFS= read -r ignored; do :; done
                 true,
             ),
         ] {
-            let (metadata, observation, is_error) = split_reply(reply)?;
+            let (metadata, observation, is_error) = split_reply(reply, false)?;
             assert!(!is_error);
             assert_eq!(
                 metadata,

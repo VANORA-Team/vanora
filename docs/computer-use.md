@@ -84,6 +84,8 @@ The command exposes the `computer_use` tool for that configured test desktop. Th
 
 For paste, also pass `--allow-clipboard-write` and enable `clipboardWrite` in the environment configuration. The client requests clipboard access when opening a control grant.
 
+A successful `computer_use` `status` call includes `executionHost` alongside the session state. This is the operating system hostname of the Vanora process running the desktop grant, including when a registered Host runs a remote task. MCP includes the same field in `structuredContent`.
+
 ## Share a local desktop source
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.

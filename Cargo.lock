@@ -4645,6 +4645,7 @@ dependencies = [
  "dunce",
  "fs2",
  "futures-util",
+ "gethostname",
  "globset",
  "google-cloud-auth",
  "ignore",

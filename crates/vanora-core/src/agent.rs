@@ -2279,7 +2279,7 @@ async fn run_prompt_inner(
                             {
                                 Ok(details) => (details, None, false),
                                 Err(error) => {
-                                    crate::computer_use::split_reply(Reply::Error { error })?
+                                    crate::computer_use::split_reply(Reply::Error { error }, false)?
                                 }
                             }
                         }
@@ -2292,10 +2292,14 @@ async fn run_prompt_inner(
                                     provider.model_image_resize(),
                                 )
                                 .await,
+                            authorized.call().input["action"] == "status",
                         )?,
-                        Err(error) => crate::computer_use::split_reply(Reply::Error {
-                            error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
-                        })?,
+                        Err(error) => crate::computer_use::split_reply(
+                            Reply::Error {
+                                error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
+                            },
+                            false,
+                        )?,
                     };
                     match call.input["action"].as_str() {
                         Some("open" | "close" | "select" | "act" | "invoke") => {
