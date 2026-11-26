@@ -16,6 +16,7 @@ use vanora_core::{
     SubagentStepSnapshot,
 };
 use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
+use vanora_protocol::computer_use::SessionInfo;
 use vanora_protocol::{
     ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, EVENT_SUBAGENT_RUNS, InteractionKind,
     MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
@@ -1038,6 +1039,12 @@ async fn switch_websocket_session(
     true
 }
 
+fn owner_desktop_session(mut session: SessionInfo) -> SessionInfo {
+    // The owner WebSocket has a strict capabilities schema. Clipboard is part of the tool grant.
+    session.capabilities.clipboard_write = false;
+    session
+}
+
 fn immediate_desktop_control_reply(
     control: &vanora_core::ComputerUseControl,
     opted_in: bool,
@@ -1061,7 +1068,7 @@ fn immediate_desktop_control_reply(
     }
     let data = match request {
         ComputerUseControlRequest::Status { .. } => serde_json::json!({
-            "session": control.snapshot(),
+            "session": control.snapshot().map(owner_desktop_session),
             "restrictedBySharing": !control.is_available(),
         }),
         ComputerUseControlRequest::Stop { .. } => serde_json::json!({"stopped": control.stop()}),
@@ -1084,9 +1091,11 @@ async fn desktop_takeover_reply(
         _ => unreachable!("status and stop complete synchronously"),
     };
     match result {
-        Ok(session) => {
-            RpcResponse::success(id, command, Some(serde_json::json!({"session": session})))
-        }
+        Ok(session) => RpcResponse::success(
+            id,
+            command,
+            Some(serde_json::json!({"session": owner_desktop_session(session)})),
+        ),
         Err(error) => RpcResponse::failure(id, command, error.message),
     }
 }
@@ -1450,6 +1459,33 @@ async fn request_session_command(session: &SessionHandle, command: RpcCommand) -
 mod tests {
     use super::*;
     use serde_json::json;
+    use vanora_protocol::computer_use::{Access, Capabilities, Scope, SessionState};
+
+    #[test]
+    fn owner_websocket_status_uses_the_existing_capabilities_schema() {
+        let session = SessionInfo {
+            desktop_session_id: "desktop".into(),
+            state: SessionState::Active,
+            access: Access::Control,
+            scope: Scope::TestDesktop,
+            target: None,
+            capabilities: Capabilities {
+                pointer: true,
+                keyboard: true,
+                text: true,
+                window_control: false,
+                clipboard_write: true,
+            },
+        };
+        let owner = serde_json::to_value(owner_desktop_session(session.clone())).unwrap();
+        assert_eq!(
+            owner["capabilities"],
+            json!({"pointer": true, "keyboard": true, "text": true, "windowControl": false}),
+        );
+        let restored = serde_json::from_value::<SessionInfo>(owner).unwrap();
+        assert_eq!(restored, owner_desktop_session(session.clone()));
+        assert!(serde_json::to_value(session).unwrap()["capabilities"]["clipboardWrite"] == true);
+    }
 
     #[test]
     fn remote_subagent_snapshot_preserves_live_steering_ids_and_bounds_details() {

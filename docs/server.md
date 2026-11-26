@@ -1533,7 +1533,8 @@ or `computer_use_stop` record with a unique `id`. Status replies contain
 `data.session` with the current grant or `null`, and `data.restrictedBySharing`
 when shared session access restricts Computer Use. Stop replies contain
 `data.stopped` indicating whether the server found and revoked an active grant.
-Stop takes effect while a model tool call is in progress.
+Stop takes effect while a model tool call is in progress. The `computer_use`
+tool reports clipboard availability in its session response.
 
 With desktop helper protocol v6, an opted-in owner can send raw
 `computer_use_pause` and `computer_use_resume` records with unique `id` values.
