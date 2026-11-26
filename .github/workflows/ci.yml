@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   linux-checks:
-    name: Linux x64 checks and binaries (Debian 13)
+    name: Check workspace (Linux x64, Debian 13)
     runs-on: [self-hosted, linux, x64, docker-debian13]
     timeout-minutes: 120
     steps:
@@ -49,33 +49,16 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
-      - name: Build Linux release binaries
-        run: >-
-          cargo build --release --locked
-          --package vanora-cli
-
-      - name: Package Linux release archive
-        run: >-
-          tar -czf target/vanora-x86_64-unknown-linux-gnu.tar.gz
-          -C target/release vanora linux-sandbox-runner
-
-      - name: Upload Linux release archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: vanora-x86_64-unknown-linux-gnu
-          path: target/vanora-x86_64-unknown-linux-gnu.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
-
-  cross-build-linux:
-    name: Linux cross build (${{ matrix.target }})
+  linux-build:
+    name: Linux build (${{ matrix.target }})
     needs: linux-checks
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false
       matrix:
         include:
+          - target: x86_64-unknown-linux-gnu
+            packages: ''
           - target: aarch64-unknown-linux-gnu
             linker: aarch64-linux-gnu-gcc
             cc: aarch64-linux-gnu-gcc
@@ -155,8 +138,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  windows-checks:
+  windows-build:
     name: Windows x64 checks and binaries
+    needs: linux-checks
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
@@ -197,8 +181,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  macos-checks:
+  macos-build:
     name: macOS checks and binaries (${{ matrix.target }})
+    needs: linux-checks
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
