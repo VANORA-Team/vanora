@@ -191,17 +191,28 @@ impl WaylandBackend {
         Ok(())
     }
 
+    fn check_key_down(&mut self, delivery: Delivery, cancelled: &AtomicBool) -> Result<()> {
+        guard_key_down(delivery, cancelled, || {
+            self.check_output_before_input(delivery)
+        })
+    }
+
     fn prime_keyboard(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if self.keyboard_needs_priming {
-            check_cancelled(cancelled)?;
+            self.check_key_down(Delivery::NotSent, cancelled)?;
             // GNOME creates the virtual keyboard on the first press and discards XKB NoSymbol.
             // The seat can announce the new device before the first real keystroke.
             self.notify(Notification::Key {
                 symbol: NO_KEYSYM,
                 pressed: true,
             })?;
-            wait(INPUT_SETTLE, cancelled)?;
-            self.check_output_before_input(Delivery::NotSent)?;
+            wait(INPUT_SETTLE, cancelled).map_err(|_| {
+                input_error(
+                    ErrorCode::Cancelled,
+                    Delivery::NotSent,
+                    "Wayland input was cancelled",
+                )
+            })?;
             self.keyboard_needs_priming = false;
         }
         Ok(())
@@ -212,15 +223,18 @@ impl WaylandBackend {
         symbol: i32,
         modifiers: &[i32],
         duration: Duration,
+        mut delivery: Delivery,
         cancelled: &AtomicBool,
     ) -> Result<()> {
         self.prime_keyboard(cancelled)?;
         let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
         for key in keys() {
-            check_cancelled(cancelled)?;
+            self.check_key_down(delivery, cancelled)?;
             self.key(key, true)?;
+            delivery = Delivery::Unknown;
         }
         wait(duration, cancelled)?;
+        // Releases still go to the virtual seat if the output configuration has changed.
         for key in keys().rev() {
             self.key(key, false)?;
         }
@@ -306,6 +320,7 @@ impl WaylandBackend {
                     symbol,
                     &mapped,
                     Duration::from_millis(u64::from(*hold_ms)),
+                    Delivery::NotSent,
                     cancelled,
                 )
             }
@@ -317,13 +332,16 @@ impl WaylandBackend {
                         "literal text contains a control character",
                     ));
                 }
+                let mut delivery = Delivery::NotSent;
                 for character in text.chars() {
                     self.press(
                         char_keysym(character) as i32,
                         &[],
                         Duration::ZERO,
+                        delivery,
                         cancelled,
                     )?;
+                    delivery = Delivery::Unknown;
                 }
                 Ok(())
             }
@@ -479,9 +497,13 @@ impl Backend for WaylandBackend {
             let _ = self.release_held();
         }
         if cancelled.load(Ordering::Acquire) {
+            let delivery = result
+                .as_ref()
+                .err()
+                .map_or(Delivery::Unknown, input_failure_delivery);
             return Err(input_error(
                 ErrorCode::Cancelled,
-                Delivery::Unknown,
+                delivery,
                 "Wayland input was cancelled",
             ));
         }
@@ -555,17 +577,15 @@ impl Backend for WaylandBackend {
         if !self.session(target)?.owns_clipboard() || cancelled.load(Ordering::Acquire) {
             return Err(clipboard_changed(Delivery::NotSent));
         }
-        if self
-            .press(
-                char_keysym('v') as i32,
-                &[CONTROL_LEFT],
-                Duration::ZERO,
-                cancelled,
-            )
-            .is_err()
-        {
+        if let Err(error) = self.press(
+            char_keysym('v') as i32,
+            &[CONTROL_LEFT],
+            Duration::ZERO,
+            Delivery::NotSent,
+            cancelled,
+        ) {
             let _ = self.release_held();
-            return Err(clipboard_changed(Delivery::Unknown));
+            return Err(clipboard_changed(input_failure_delivery(&error)));
         }
         Ok(())
     }
@@ -813,6 +833,33 @@ fn input_error(code: ErrorCode, delivery: Delivery, text: &str) -> anyhow::Error
     .into()
 }
 
+fn input_failure_delivery(error: &anyhow::Error) -> Delivery {
+    error
+        .downcast_ref::<BackendInputFailure>()
+        .map_or(Delivery::Unknown, |failure| failure.delivery)
+}
+
+fn guard_key_down(
+    delivery: Delivery,
+    cancelled: &AtomicBool,
+    verify_output: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let check_cancelled = || {
+        ensure!(
+            !cancelled.load(Ordering::Acquire),
+            input_error(
+                ErrorCode::Cancelled,
+                delivery,
+                "Wayland input was cancelled"
+            )
+        );
+        Ok(())
+    };
+    check_cancelled()?;
+    verify_output()?;
+    check_cancelled()
+}
+
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Err(anyhow!("Wayland input was cancelled"));
@@ -836,6 +883,28 @@ fn wait(duration: Duration, cancelled: &AtomicBool) -> Result<()> {
 mod tests {
     use super::*;
     use image::{ImageEncoder, codecs::png::PngEncoder};
+
+    #[test]
+    fn key_down_rechecks_cancellation_after_output_sync() {
+        for delivery in [Delivery::NotSent, Delivery::Unknown] {
+            let cancelled = AtomicBool::new(false);
+            let error = guard_key_down(delivery, &cancelled, || {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            })
+            .unwrap_err()
+            .downcast::<BackendInputFailure>()
+            .unwrap();
+            assert_eq!(error.error.code, ErrorCode::Cancelled);
+            assert_eq!(error.delivery, delivery);
+
+            let error = guard_key_down(delivery, &cancelled, || {
+                panic!("a cancelled key-down should not wait for output synchronization")
+            })
+            .unwrap_err();
+            assert_eq!(input_failure_delivery(&error), delivery);
+        }
+    }
 
     #[test]
     fn uses_stream_orientation_unless_the_host_requests_vertical_flip() {
