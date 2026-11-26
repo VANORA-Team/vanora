@@ -257,6 +257,16 @@ mod tests {
             decoder.decode(json!({"type":"turn_end", "toolResults":[]}))?,
             AgentEvent::TurnEnd { turn: 1, .. }
         ));
+        // The next turn of the pass takes the next number, and a new pass starts again at 1.
+        assert!(matches!(
+            decoder.decode(json!({"type":"turn_start"}))?,
+            AgentEvent::TurnStart { turn: 2 }
+        ));
+        decoder.decode(json!({"type":"agent_start"}))?;
+        assert!(matches!(
+            decoder.decode(json!({"type":"turn_start"}))?,
+            AgentEvent::TurnStart { turn: 1 }
+        ));
         Ok(())
     }
 

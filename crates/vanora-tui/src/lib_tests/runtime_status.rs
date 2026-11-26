@@ -640,6 +640,89 @@ fn a_failed_turn_keeps_the_last_cache_hit_rate() {
 }
 
 #[test]
+fn the_working_row_counts_model_turns_since_the_readers_message() {
+    widgets::init_test_theme();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    let send = |app: &mut App, event| app.handle_worker_event(UiEvent::Agent(event));
+    let message = |role: &str| AgentEvent::MessageStart {
+        message: json!({"role": role, "content": "go on"}),
+    };
+    let turn_end = |turn| AgentEvent::TurnEnd {
+        turn,
+        tool_calls: 1,
+        usage: None,
+        stop_reason: Some("toolUse".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    };
+    let row = |app: &App, width| {
+        crate::line_text(&widgets::status_line::working_row(
+            app,
+            width,
+            Instant::now(),
+        ))
+    };
+
+    // The reader's prompt enters at the start of the first turn, and each tool round adds one.
+    send(&mut app, AgentEvent::AgentStart);
+    send(&mut app, AgentEvent::TurnStart { turn: 1 });
+    send(&mut app, message("user"));
+    assert_eq!(app.turns_since_message, 1);
+    send(&mut app, turn_end(1));
+    send(&mut app, AgentEvent::TurnStart { turn: 2 });
+    assert_eq!(app.turns_since_message, 2);
+    let text = row(&app, 100);
+    assert!(text.contains("turn 2 since your message"), "{text:?}");
+    assert!(
+        !text.contains("Turn 2"),
+        "the status does not repeat the count without saying what it counts: {text:?}"
+    );
+    send(&mut app, turn_end(2));
+    send(&mut app, AgentEvent::AgentEnd);
+
+    // An active goal goes on in a new pass, which the runtime numbers from 1 again behind a
+    // developer message; the row counts on.
+    send(&mut app, AgentEvent::AgentStart);
+    send(&mut app, AgentEvent::TurnStart { turn: 1 });
+    send(&mut app, message("system"));
+    assert_eq!(app.turns_since_message, 3);
+
+    // A steer starts the count again with the turn that reads it.
+    send(&mut app, turn_end(1));
+    send(&mut app, AgentEvent::TurnStart { turn: 2 });
+    send(&mut app, message("user"));
+    assert_eq!(app.turns_since_message, 1);
+
+    // A row too narrow for the phrase leaves it out rather than show a bare number.
+    let narrow = row(&app, 40);
+    assert!(!narrow.contains("since"), "{narrow:?}");
+
+    // A failed turn is named by the same count.
+    send(
+        &mut app,
+        AgentEvent::TurnEnd {
+            turn: 2,
+            tool_calls: 0,
+            usage: None,
+            stop_reason: Some("error".to_owned()),
+            response_id: None,
+            error_message: Some("overloaded".to_owned()),
+            message: None,
+            tool_results: Vec::new(),
+        },
+    );
+    assert_eq!(app.status, "Turn 1 failed");
+
+    // Back at the editor the run is over, and the next one counts afresh.
+    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    assert_eq!(app.state, RunState::Editing);
+    assert_eq!(app.turns_since_message, 0);
+}
+
+#[test]
 fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     let mut app = test_app();
     assert_eq!(app.last_cache_hit_rate, None);

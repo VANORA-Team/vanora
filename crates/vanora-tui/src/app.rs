@@ -237,6 +237,13 @@ pub(crate) struct App {
     pub(crate) spinner_frame: usize,
     /// When the current agent pass started, for the working row's timer.
     pub(crate) working_since: Option<Instant>,
+    /// The model turns since the reader's last message, the current one included. The runtime
+    /// numbers turns per agent pass, so its own number starts again at 1 with every automatic goal
+    /// continuation; this count runs on until the reader writes again.
+    pub(crate) turns_since_message: usize,
+    /// Whether a model turn has started and not yet ended, so a message the reader sent at its
+    /// start counts it as the first turn since the message.
+    pub(crate) turn_open: bool,
     pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     pub(crate) streaming_thinking: BTreeMap<usize, String>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
@@ -651,6 +658,8 @@ impl App {
             anthropic_warning_shown: false,
             spinner_frame: 0,
             working_since: None,
+            turns_since_message: 0,
+            turn_open: false,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,

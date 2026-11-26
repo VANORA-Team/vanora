@@ -915,9 +915,14 @@ pub(crate) fn format_elapsed(seconds: u64) -> String {
     }
 }
 
-/// The row above the band: the spinner, the working label, the elapsed time and the interrupt key
-/// on the left while the tab works, and the session name on the right.
+/// The row above the band: the spinner, the working label, the elapsed time, the interrupt key and
+/// the model turns since the reader's message on the left while the tab works, and the session
+/// name on the right.
 pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static> {
+    let name = app.session_name.as_deref().map(sanitize_single_line);
+    let reserved_for_name = name
+        .as_ref()
+        .map_or(0, |name| (display_width(name) + 3).min(width / 3));
     let mut left = Vec::new();
     if let Some(label) = working_label(app) {
         let waiting = app.state == RunState::AwaitingInteraction;
@@ -965,8 +970,29 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
                 ));
             }
         }
+        // The model turns since the reader's last message, counted on through the passes an active
+        // goal starts by itself. The row names what it counts, so the number does not read as the
+        // goal's own turn count or a turn of the session; a row too narrow for the whole phrase
+        // leaves it out rather than show a bare number.
+        if app.turns_since_message > 0 && matches!(app.state, RunState::Running) {
+            let turns = [
+                text::span(theme::fg("dim"), " · "),
+                text::span(
+                    theme::fg("muted"),
+                    format!("turn {}", app.turns_since_message),
+                ),
+                text::span(theme::fg("dim"), " since your message"),
+            ];
+            let used = left
+                .iter()
+                .chain(&turns)
+                .map(|span| display_width(&span.content))
+                .sum::<usize>();
+            if used + reserved_for_name <= width {
+                left.extend(turns);
+            }
+        }
     }
-    let name = app.session_name.as_deref().map(sanitize_single_line);
     let waiting_on = app.host_tasks.awaiting_reply_on();
     let status = match waiting_on {
         Some(host) => format!("/host-task · {} needs a reply", sanitize_single_line(host)),
@@ -979,9 +1005,6 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
             .iter()
             .map(|span| display_width(&span.content))
             .sum::<usize>();
-        let reserved_for_name = name
-            .as_ref()
-            .map_or(0, |name| (display_width(name) + 3).min(width / 3));
         let room = width.saturating_sub(used + display_width(separator) + reserved_for_name);
         if room >= 4 {
             left.push(text::span(theme::fg("dim"), separator));

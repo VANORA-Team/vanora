@@ -20,6 +20,16 @@ impl App {
     }
 
     pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
+        self.apply_worker_event(event);
+        // A tab back at its editor has finished its run, so the next run counts its turns afresh
+        // however it starts: a prompt, `/goal resume`, or a queued message.
+        if self.state == RunState::Editing {
+            self.turns_since_message = 0;
+            self.turn_open = false;
+        }
+    }
+
+    fn apply_worker_event(&mut self, event: UiEvent) {
         match event {
             UiEvent::ComputerUsePreviewChanged => {}
             UiEvent::HistorySearchReady => {

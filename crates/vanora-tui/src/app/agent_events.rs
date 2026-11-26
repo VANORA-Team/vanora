@@ -269,9 +269,16 @@ impl App {
                 };
             }
             AgentEvent::MessageStart { message } => {
-                if message.get("role").and_then(Value::as_str) == Some("assistant") {
-                    self.retry_stream_start_offset = Some(self.transcript.text.len());
-                    self.assistant_needs_spacer = true;
+                match message.get("role").and_then(Value::as_str) {
+                    Some("assistant") => {
+                        self.retry_stream_start_offset = Some(self.transcript.text.len());
+                        self.assistant_needs_spacer = true;
+                    }
+                    // The reader's message (a prompt, a steer or a follow-up) enters at the start
+                    // of the turn that reads it, so the count starts again with that turn. A goal's
+                    // continuation is a developer message and leaves the count running.
+                    Some("user") => self.turns_since_message = usize::from(self.turn_open),
+                    _ => {}
                 }
             }
             AgentEvent::MessageEnd { message } => {
@@ -360,7 +367,13 @@ impl App {
                         .unwrap_or_else(|| "Retry failed".to_owned())
                 };
             }
-            AgentEvent::TurnStart { turn } => self.status = format!("Turn {turn} · working…"),
+            AgentEvent::TurnStart { .. } => {
+                // The working row shows the count with what it counts; the status row is left
+                // for what happens within the turn.
+                self.turn_open = true;
+                self.turns_since_message = self.turns_since_message.saturating_add(1);
+                self.status.clear();
+            }
             AgentEvent::TextDelta { text } => {
                 self.token_speed.first_token(Instant::now());
                 self.finish_streaming_thinking();
@@ -451,6 +464,14 @@ impl App {
             } => {
                 self.notification_stop_reason = stop_reason.clone();
                 self.notification_error = error_message.clone();
+                self.turn_open = false;
+                // The turn as the working row counted it; a tab that joined the run mid-turn has
+                // no count, and keeps the runtime's number.
+                let turn = if self.turns_since_message > 0 {
+                    self.turns_since_message
+                } else {
+                    turn
+                };
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -487,12 +508,14 @@ impl App {
             }
             AgentEvent::AgentError { message } => {
                 self.notification_error = Some(message);
+                self.turn_open = false;
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
             }
             AgentEvent::AgentEnd => {
                 self.working_since = None;
+                self.turn_open = false;
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -505,6 +528,7 @@ impl App {
             }
             AgentEvent::AgentCancelled => {
                 self.working_since = None;
+                self.turn_open = false;
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();

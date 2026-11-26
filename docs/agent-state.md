@@ -86,6 +86,14 @@ The TUI shows a compact goal/TODO status line; `Alt+O` toggles the detailed
 goal and plan view. `/todos` opens the read-only checklist panel; it scrolls
 with `↑/↓`/`PgUp`/`PgDn` and closes with `Esc` or `Ctrl+C`.
 
+While the agent works, the TUI's working row counts the model turns since your
+last message, for example `turn 3 since your message`. A turn is one model
+response, with the tool calls it makes. The runtime numbers turns per pass, so
+its own count starts again at 1 with each automatic goal continuation; the
+working row keeps counting through those passes, and starts again when you send
+a message (a prompt or a steer) or when the run ends. It is not the goal's
+automatic-turn count, which `/goal` shows against the `--turns` cap.
+
 ## `/goal` command
 
 The command surface follows Codex's goal command:
