@@ -65,7 +65,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         clipboard_paste: permissions.clipboard_paste,
         clipboard_write: false,
         target_ids: TargetIds::default(),
-        scoped_window: None,
+        scoped_target: None,
     }))
 }
 
@@ -76,12 +76,13 @@ struct MacDesktop {
     clipboard_paste: bool,
     clipboard_write: bool,
     target_ids: TargetIds,
-    scoped_window: Option<ScopedWindow>,
+    scoped_target: Option<ScopedTarget>,
 }
 
-struct ScopedWindow {
+struct ScopedTarget {
     id: String,
     native_id: String,
+    kind: TargetKind,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +98,8 @@ struct Permissions {
     clipboard_paste: bool,
     #[serde(rename = "windowPresent")]
     window_present: Option<bool>,
+    #[serde(rename = "displayPresent")]
+    display_present: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -140,31 +143,41 @@ impl Backend for MacDesktop {
     fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
         self.clipboard_write = false;
         let mut probe = json!({"op":"probe"});
-        if let Scope::Target { target_id } = &grant.scope {
-            if !self
-                .scoped_window
+        let scoped = match &grant.scope {
+            Scope::Target { target_id } => {
+                Some((target_id, TargetKind::Window, "window:", "windowTarget"))
+            }
+            Scope::Display { target_id } => {
+                Some((target_id, TargetKind::Display, "display:", "displayTarget"))
+            }
+            Scope::TestDesktop => None,
+        };
+        if let Some((target_id, kind, native_prefix, probe_field)) = scoped {
+            if self
+                .scoped_target
                 .as_ref()
-                .is_some_and(|window| window.id == *target_id)
+                .is_none_or(|target| target.id != *target_id || target.kind != kind)
             {
                 let native = self.target_ids.resolve(&Target {
                     id: target_id.clone(),
                     title: String::new(),
-                    kind: TargetKind::Window,
+                    kind,
                 })?;
                 ensure!(
-                    native.id.starts_with("window:"),
-                    "The selected macOS source is not a window"
+                    native.id.starts_with(native_prefix),
+                    "The selected macOS source does not match the authorized scope"
                 );
-                self.scoped_window = Some(ScopedWindow {
+                self.scoped_target = Some(ScopedTarget {
                     id: target_id.clone(),
                     native_id: native.id,
+                    kind,
                 });
             }
-            if let Some(window) = &self.scoped_window {
-                probe["windowTarget"] = json!(window.native_id);
+            if let Some(target) = &self.scoped_target {
+                probe[probe_field] = json!(target.native_id);
             }
         } else {
-            self.scoped_window = None;
+            self.scoped_target = None;
         }
         let permissions: Permissions = self.helper.call(probe, INPUT_TIMEOUT)?;
         let session_active = permissions.session_active != Some(false);
@@ -182,6 +195,10 @@ impl Backend for MacDesktop {
             permissions.window_present != Some(false),
             "The selected macOS window closed"
         );
+        ensure!(
+            permissions.display_present != Some(false),
+            "The selected macOS display disconnected"
+        );
         self.clipboard_write = grant.clipboard_write
             && grant.access == Access::Control
             && self.clipboard_paste_supported();
@@ -192,13 +209,13 @@ impl Backend for MacDesktop {
         let targets = self
             .helper
             .call::<Vec<Target>>(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
-        if let Some(window) = &self.scoped_window {
-            // The visible picker omits minimized windows. Keep the grant's native mapping until it closes.
+        if let Some(scoped) = &self.scoped_target {
+            // Keep the authorized mapping while a source is temporarily absent from the picker.
             return Ok(targets
                 .into_iter()
-                .filter(|target| target.id == window.native_id)
+                .filter(|target| target.kind == scoped.kind && target.id == scoped.native_id)
                 .map(|mut target| {
-                    target.id.clone_from(&window.id);
+                    target.id.clone_from(&scoped.id);
                     target
                 })
                 .collect());
@@ -481,7 +498,7 @@ impl Backend for MacDesktop {
     fn close(&mut self) -> Result<()> {
         self.clipboard_write = false;
         self.target_ids.clear();
-        self.scoped_window = None;
+        self.scoped_target = None;
         self.release()
     }
 }
@@ -726,7 +743,7 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
-            scoped_window: None,
+            scoped_target: None,
         };
         let native = Target {
             id: "window:39:10:0.000000".into(),
@@ -772,7 +789,7 @@ printf '%s\n' '{"result":null}'
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
-            scoped_window: None,
+            scoped_target: None,
         };
         let target = desktop
             .target_ids
@@ -820,7 +837,7 @@ done
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
-            scoped_window: None,
+            scoped_target: None,
         };
         let mut grant = Grant {
             desktop_session_id: "test".into(),
@@ -879,7 +896,7 @@ probe ',"windowPresent":false'
             clipboard_paste: false,
             clipboard_write: false,
             target_ids: TargetIds::default(),
-            scoped_window: None,
+            scoped_target: None,
         };
         let target = desktop.targets()?.remove(0);
         let grant = Grant {
@@ -914,6 +931,98 @@ probe ',"windowPresent":false'
     }
 
     #[test]
+    fn idle_scoped_display_closes_only_after_confirmed_disconnection() -> Result<()> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, ImageFormat::Png)?;
+        let png = STANDARD.encode(png.into_inner());
+        let mut backend = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu", "-c", r#"
+selected='{"id":"display:39","title":"selected display","kind":"display"}'
+other='{"id":"display:40","title":"other display","kind":"display"}'
+probe() {
+    IFS= read -r request
+    case "$request" in
+        '{"op":"probe","displayTarget":"display:39"}'|'{"displayTarget":"display:39","op":"probe"}') ;;
+        *) exit 1 ;;
+    esac
+    printf '{"result":{"screen":true,"input":true%s}}\n' "$1"
+}
+targets() {
+    IFS= read -r request
+    test "$request" = '{"op":"targets"}'
+    printf '{"result":[%s]}\n' "$1"
+}
+targets "$selected,$other"
+# Older helpers did not return the connected-display result.
+probe ''
+targets "$selected,$other"
+IFS= read -r request
+test "$request" = '{"op":"capture","target":"display:39"}'
+printf '{"result":{"png":"%s","x":0,"y":0,"width":1,"height":1,"revision":1}}\n' "$1"
+probe ',"displayPresent":true'
+targets "$other"
+# A failed query also omits the result.
+probe ''
+probe ',"displayPresent":true'
+targets "$other,$selected"
+probe ',"displayPresent":false'
+IFS= read -r request
+test "$request" = '{"op":"release"}'
+printf '%s\n' '{"result":null}'
+"#,
+                "fixture", &png,
+            ]))?,
+            input_allowed: true,
+            accessibility_actions: false,
+            clipboard_paste: false,
+            clipboard_write: false,
+            target_ids: TargetIds::default(),
+            scoped_target: None,
+        };
+        let selected = backend.targets()?.remove(0);
+        let id = "display-lifetime";
+        let (mut desktop, initial) = DesktopSession::open(
+            Box::new(backend),
+            Grant {
+                desktop_session_id: id.into(),
+                scope: Scope::Display {
+                    target_id: selected.id.clone(),
+                },
+                access: Access::Control,
+                clipboard_write: false,
+                max_image_width: 100,
+                max_image_height: 100,
+            },
+        )?;
+        assert!(matches!(initial, Reply::Session { frame: Some(_), .. }));
+        let cancelled = AtomicBool::new(false);
+        let status = Request::Status {
+            desktop_session_id: id.into(),
+        };
+        let targets = Request::Targets {
+            desktop_session_id: id.into(),
+        };
+        assert!(
+            matches!(desktop.execute(targets.clone(), &cancelled), Reply::Targets { targets } if targets.is_empty())
+        );
+        assert!(
+            matches!(desktop.execute(status.clone(), &cancelled), Reply::Session { session, frame: None } if session.state == SessionState::Active)
+        );
+        assert!(
+            matches!(desktop.execute(targets, &cancelled), Reply::Targets { targets } if targets == [selected])
+        );
+        assert!(
+            matches!(desktop.execute(status, &cancelled), Reply::Session { session, frame: None } if session.state == SessionState::Closed && session.target.is_none())
+        );
+        assert!(
+            matches!(desktop.execute(Request::Observe { desktop_session_id: id.into(), crop: None }, &cancelled),
+            Reply::Error { error } if error.code == ErrorCode::SessionClosed)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn paste_wire_requires_an_authorized_grant_and_distinguishes_clipboard_changes() -> Result<()> {
         let mut desktop = MacDesktop {
             helper: Helper::spawn(Command::new("/bin/sh").args([
@@ -939,7 +1048,7 @@ IFS= read -r lost_reply
             clipboard_paste: true,
             clipboard_write: false,
             target_ids: TargetIds::default(),
-            scoped_window: None,
+            scoped_target: None,
         };
         let target = desktop
             .target_ids

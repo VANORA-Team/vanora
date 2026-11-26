@@ -175,6 +175,19 @@ static NSString *DisplayID(CGDirectDisplayID display) {
     return [NSString stringWithFormat:@"display:%u", display];
 }
 
+static NSNumber *DisplayPresent(NSString *target) {
+    // Sleeping and mirrored displays can remain connected without appearing in the active list.
+    CGDirectDisplayID displays[64];
+    const uint32_t capacity = sizeof(displays) / sizeof(displays[0]);
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(capacity, displays, &count) != kCGErrorSuccess) return nil;
+    for (uint32_t i = 0; i < count; i++) {
+        if ([target isEqualToString:DisplayID(displays[i])]) return @YES;
+    }
+    // A full buffer may omit other connected displays.
+    return count < capacity ? @NO : nil;
+}
+
 static CGRect DisplayBoundsInSnapshot(NSArray *displays, NSString *target) {
     for (NSArray *display in displays) {
         if ([target isEqualToString:DisplayID([display[0] unsignedIntValue])]) {
@@ -1265,6 +1278,11 @@ static NSDictionary *Handle(NSDictionary *request) {
         if (screen && [window isKindOfClass:NSString.class]) {
             NSNumber *present = WindowPresent(window);
             if (present) permissions[@"windowPresent"] = present;
+        }
+        NSString *display = request[@"displayTarget"];
+        if (screen && [display isKindOfClass:NSString.class]) {
+            NSNumber *present = DisplayPresent(display);
+            if (present) permissions[@"displayPresent"] = present;
         }
         return Result(permissions);
     }
