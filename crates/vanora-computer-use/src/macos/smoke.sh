@@ -1,14 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 ||
-  ($# -eq 2 && ${2:-} != --verify-revocation && ${2:-} != --verify-clipboard && ${2:-} != --verify-negative-origin) ]]; then
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation|--verify-clipboard|--verify-negative-origin]\n' "$0" >&2
+usage() {
+  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>]\n' "$0" >&2
   exit 2
-fi
+}
+
+[[ $# -ge 1 && ${1:-} != --* ]] || usage
+installation=$1
+shift
+verify_revocation=false
+verify_clipboard=false
+negative_origin=0
+provider_evidence=
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --verify-revocation) verify_revocation=true ;;
+    --verify-clipboard) verify_clipboard=true ;;
+    --verify-negative-origin) negative_origin=1 ;;
+    --verify-provider)
+      [[ -z $provider_evidence && -n ${2:-} && ${2:-} != --* ]] || usage
+      provider_evidence=$2
+      shift
+      ;;
+    *) usage ;;
+  esac
+  shift
+done
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-bundle_dir=$(cd -- "$1" && pwd)
+bundle_dir=$(cd -- "$installation" && pwd)
 vanora="$bundle_dir/vanora"
 bundle="$bundle_dir/VanoraDesktop.app"
 helper="$bundle/Contents/MacOS/vanora-desktop-macos"
@@ -89,11 +110,14 @@ if ! grep -Fxq 'running 2 tests' "$temporary/installed-tests.log"; then
   printf 'Expected two installed desktop smoke tests.\n' >&2
   exit 1
 fi
+if [[ -n $provider_evidence ]]; then
+  provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
+  env -u VANORA_MACOS_DESKTOP_HELPER \
+    python3 "$provider_smoke" --ephemeral --vanora "$vanora" --window "$title" --evidence-dir "$provider_evidence"
+fi
 stop_fixture
 
-negative_origin=0
-if [[ ${2:-} == --verify-negative-origin ]]; then
-  negative_origin=1
+if (( negative_origin )); then
   printf 'Testing a negative Quartz origin and the fixture display backing scale.\n' >&2
 fi
 VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
@@ -105,18 +129,7 @@ if ! grep -Fxq 'running 1 test' "$temporary/native-tests.log"; then
   exit 1
 fi
 
-if [[ ${2:-} == --verify-revocation ]]; then
-  revocation_started=true
-  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
-    cargo test -p vanora-computer-use --lib --locked macos::tests::native_permission_revocation -- --ignored --exact --nocapture \
-    | tee "$temporary/revocation-tests.log"
-  if ! grep -Fxq 'running 1 test' "$temporary/revocation-tests.log"; then
-    printf 'Expected the native macOS permission revocation test.\n' >&2
-    exit 1
-  fi
-fi
-
-if [[ ${2:-} == --verify-clipboard ]]; then
+if $verify_clipboard; then
   printf 'Testing clipboard paste replaces the current clipboard with fixture text.\n' >&2
   clipboard_title="Vanora desktop clipboard smoke ${temporary##*/}"
   clipboard_events="$temporary/clipboard-events"
@@ -137,4 +150,15 @@ if [[ ${2:-} == --verify-clipboard ]]; then
     exit 1
   fi
   stop_fixture
+fi
+
+if $verify_revocation; then
+  revocation_started=true
+  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
+    cargo test -p vanora-computer-use --lib --locked macos::tests::native_permission_revocation -- --ignored --exact --nocapture \
+    | tee "$temporary/revocation-tests.log"
+  if ! grep -Fxq 'running 1 test' "$temporary/revocation-tests.log"; then
+    printf 'Expected the native macOS permission revocation test.\n' >&2
+    exit 1
+  fi
 fi
