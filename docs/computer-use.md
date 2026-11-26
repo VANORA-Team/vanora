@@ -66,6 +66,8 @@ The listener prints the helper account SID and session ID. In the runtime accoun
 
 The listener grants pipe access to the configured runtime SID and accepts the configured Windows runtime session. The runtime checks the pipe owner's SID and the helper's Windows session before exchanging desktop messages. The endpoint is local to that machine. Keep the listener running in the test login and update the runtime configuration if that login's session ID changes. [Windows named pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
 
+When the runtime disconnects, the listener closes the helper's input and waits for the helper to release desktop input before accepting another connection. The listener exits with an error if the helper cannot confirm release.
+
 Observation is the default. Enable control with `--allow-control` in the graphical login and `control: true` in the runtime configuration. Clipboard writes also require `--allow-clipboard-write` and `clipboardWrite: true`. Start test applications in the graphical login. Desktop-bound `process.start` requires an executor running in that login and its own command authorization.
 
 ## Expose a test desktop over MCP

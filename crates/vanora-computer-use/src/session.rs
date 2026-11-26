@@ -78,6 +78,7 @@ pub struct DesktopSession {
     backend: Box<dyn Backend>,
     grant: Grant,
     state: SessionState,
+    backend_closed: bool,
     user_paused: bool,
     target: Option<Target>,
     captured: Option<ObservedCapture>,
@@ -121,6 +122,7 @@ impl DesktopSession {
             backend,
             grant,
             state: SessionState::Active,
+            backend_closed: false,
             user_paused: false,
             target: None,
             captured: None,
@@ -391,18 +393,22 @@ impl DesktopSession {
 
     /// Releases input owned by the session even if no frame has been captured.
     pub fn close(&mut self) -> Result<(), Failure> {
-        if self.state == SessionState::Closed {
+        if self.backend_closed {
             return Ok(());
         }
-        self.state = SessionState::Closed;
-        self.clear_observation();
-        self.target = None;
+        if !self.is_closed() {
+            self.state = SessionState::Closed;
+            self.clear_observation();
+            self.target = None;
+        }
         self.backend.close().map_err(|_| {
             Failure::new(
                 ErrorCode::BackendUnavailable,
                 "Desktop backend could not confirm input release.",
             )
-        })
+        })?;
+        self.backend_closed = true;
+        Ok(())
     }
 
     fn clear_observation(&mut self) {

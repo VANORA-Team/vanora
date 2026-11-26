@@ -138,10 +138,12 @@ fn run_connection(
             return Err(error).context("write desktop helper response");
         }
     }
+    let release = worker.close_registered_session();
     drop(worker);
     reader
         .join()
-        .map_err(|_| anyhow!("desktop helper reader panicked"))?
+        .map_err(|_| anyhow!("desktop helper reader panicked"))??;
+    release.context("confirm registered desktop input release")
 }
 
 #[derive(Default)]
@@ -388,6 +390,15 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
             .is_some_and(|session| !session.is_closed())
     }
 
+    fn close_registered_session(&mut self) -> Result<(), Failure> {
+        if matches!(self.policy, OpenPolicy::Registered { .. })
+            && let Some(session) = &mut self.session
+        {
+            session.close()?;
+        }
+        Ok(())
+    }
+
     fn dispatch(
         &mut self,
         command: HelperCommand,
@@ -450,6 +461,9 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         }
         if self.has_active_session() {
             return busy();
+        }
+        if let Err(error) = self.close_registered_session() {
+            return HelperReply::Error { error };
         }
         let mut backend = match self.candidate.take().map_or_else(&mut self.connect, Ok) {
             Ok(backend) => backend,
@@ -721,6 +735,7 @@ mod tests {
     struct FixtureBackend {
         started: mpsc::Sender<()>,
         releases: Arc<AtomicUsize>,
+        release_fails: Arc<AtomicBool>,
         authorized: Arc<AtomicBool>,
         block_input: bool,
         native: Option<(TargetKind, bool)>,
@@ -826,6 +841,10 @@ mod tests {
 
         fn release(&mut self) -> Result<()> {
             self.releases.fetch_add(1, Ordering::Relaxed);
+            anyhow::ensure!(
+                !self.release_fails.load(Ordering::Acquire),
+                "fixture did not release input"
+            );
             Ok(())
         }
     }
@@ -837,6 +856,7 @@ mod tests {
         started: Receiver<()>,
         connections: Arc<AtomicUsize>,
         releases: Arc<AtomicUsize>,
+        release_fails: Arc<AtomicBool>,
         authorized: Arc<AtomicBool>,
     }
 
@@ -863,10 +883,12 @@ mod tests {
             let (start_tx, started) = mpsc::channel();
             let connections = Arc::new(AtomicUsize::new(0));
             let releases = Arc::new(AtomicUsize::new(0));
+            let release_fails = Arc::new(AtomicBool::new(false));
             let authorized = Arc::new(AtomicBool::new(true));
             let helper = thread::spawn({
                 let connections = connections.clone();
                 let releases = releases.clone();
+                let release_fails = release_fails.clone();
                 let authorized = authorized.clone();
                 move || {
                     run_connection(
@@ -877,6 +899,7 @@ mod tests {
                             Ok(Box::new(FixtureBackend {
                                 started: start_tx.clone(),
                                 releases: releases.clone(),
+                                release_fails: release_fails.clone(),
                                 authorized: authorized.clone(),
                                 block_input,
                                 native,
@@ -894,6 +917,7 @@ mod tests {
                 started,
                 connections,
                 releases,
+                release_fails,
                 authorized,
             }
         }
@@ -953,9 +977,13 @@ mod tests {
             self.started.recv_timeout(Duration::from_secs(2)).unwrap();
         }
 
-        fn finish(mut self) {
+        fn close_input_and_wait(mut self) -> Result<()> {
             drop(self.writer.take());
-            self.helper.join().unwrap().unwrap();
+            self.helper.join().unwrap()
+        }
+
+        fn finish(self) {
+            self.close_input_and_wait().unwrap();
         }
     }
 
@@ -1390,6 +1418,70 @@ mod tests {
         assert_cancelled_action(connection.receive(3));
         assert!(connection.releases.load(Ordering::Relaxed) >= 1);
         connection.finish();
+    }
+
+    #[test]
+    fn registered_helper_reports_unconfirmed_release_on_eof_even_after_hard_cancel() {
+        let mut connection = TestConnection::start_with_policy(
+            true,
+            None,
+            OpenPolicy::Registered {
+                allow_control: true,
+                allow_clipboard_write: false,
+            },
+        );
+        connection.open_and_begin_action();
+        connection.release_fails.store(true, Ordering::Release);
+        drop(connection.writer.take());
+        assert_cancelled_action(connection.receive(3));
+        let error = connection.close_input_and_wait().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Failure>().unwrap().code,
+            ErrorCode::BackendUnavailable
+        );
+    }
+
+    #[test]
+    fn registered_helper_retries_input_release_before_replacing_a_closed_session() {
+        let mut connection = TestConnection::start_with_policy(
+            false,
+            None,
+            OpenPolicy::Registered {
+                allow_control: true,
+                allow_clipboard_write: false,
+            },
+        );
+        connection.hello(1);
+        connection.open(2);
+        connection.release_fails.store(true, Ordering::Release);
+        connection.send(3, cancel("desktop"));
+        assert_error(connection.receive(3), ErrorCode::BackendUnavailable);
+        connection.send(
+            4,
+            HelperCommand::Execute {
+                request: Request::Status {
+                    desktop_session_id: "desktop".to_owned(),
+                },
+                operation_id: None,
+            },
+        );
+        assert!(matches!(
+            connection.receive(4),
+            HelperReply::Result { result: Reply::Session { session, frame: None } }
+                if session.state == SessionState::Closed
+        ));
+        connection.send(5, HelperCommand::Open { grant: grant() });
+        assert_error(connection.receive(5), ErrorCode::BackendUnavailable);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
+        assert_eq!(connection.releases.load(Ordering::Relaxed), 2);
+
+        connection.release_fails.store(false, Ordering::Release);
+        connection.open(6);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(connection.releases.load(Ordering::Relaxed), 3);
+        let releases = connection.releases.clone();
+        connection.finish();
+        assert_eq!(releases.load(Ordering::Relaxed), 4);
     }
 
     #[test]
