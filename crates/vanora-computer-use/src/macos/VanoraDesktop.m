@@ -1005,10 +1005,8 @@ static NSDictionary *CheckKeyboardTarget(NSString *target, NSDictionary *targetW
         || (currentTarget && currentFocus != currentTarget)) {
         return Failure(@"target_unsafe", focusError, NO);
     }
-    CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
-    if (!currentTarget && !(pasteWindow ? CGRectContainsRect(savedRect, bounds)
-            : CGRectContainsPoint(savedRect, center))) {
-        return Failure(@"target_unsafe", @"The focused window is outside the selected display.", NO);
+    if (!currentTarget && !CGRectContainsRect(savedRect, bounds)) {
+        return Failure(@"target_unsafe", @"The focused window extends beyond the selected display.", NO);
     }
     if (!AXWindowFocused(app, focus, pid, deadline) || !AXTimeRemaining(deadline)) {
         return Failure(@"target_unsafe", focusError, NO);

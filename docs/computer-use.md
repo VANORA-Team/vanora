@@ -77,7 +77,7 @@ KDE's RemoteDesktop portal can deliver wheel steps as smooth pointer-axis moveme
 
 On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions. With the bundled helper, `computer-use status` distinguishes an unavailable login session from missing Screen Recording access. Vanora checks idle helpers for revocation so the preview and any desktop-bound process sessions are cleared even while the model is waiting.
 
-The macOS helper verifies the focused window through Accessibility before typing or sending a shortcut. If focus moves outside the selected target, or the helper cannot confirm which window would receive the input, it returns `target_unsafe`.
+The macOS helper verifies the focused window through Accessibility before sending keyboard input or pasting. For a display grant, the focused window must fit entirely within the selected display. If the helper cannot confirm the focus or its scope, it returns `target_unsafe`.
 
 On macOS and Windows, the `accessibility` action reads control roles, labels, and visible static text in the authorized window. For a display grant, the focused window must fit entirely within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots provide the pixels and coordinate frame for visual verification and pointer input. On macOS, grant Accessibility to the bundled helper to enable this action. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
 
