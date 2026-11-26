@@ -77,7 +77,6 @@ pub trait Backend {
     fn select_native_target(
         &mut self,
         _access: Access,
-        _clipboard_write: bool,
         _cancelled: &AtomicBool,
     ) -> Result<Target, Failure> {
         Err(Failure::new(

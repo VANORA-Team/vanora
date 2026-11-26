@@ -421,7 +421,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 if let Err(error) = validate_clipboard_access(access, clipboard_write) {
                     return HelperReply::Error { error };
                 }
-                let selected = backend.select_native_target(access, clipboard_write, cancelled);
+                let selected = backend.select_native_target(access, cancelled);
                 if cancelled.load(Ordering::Acquire) {
                     return cancelled_reply();
                 }
@@ -670,7 +670,6 @@ mod tests {
         fn select_native_target(
             &mut self,
             _: Access,
-            _: bool,
             cancelled: &AtomicBool,
         ) -> Result<Target, Failure> {
             let Some((kind, block)) = self.native else {

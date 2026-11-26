@@ -125,7 +125,6 @@ impl Backend for WindowsDesktop {
     fn select_native_target(
         &mut self,
         access: Access,
-        _clipboard_write: bool,
         cancelled: &AtomicBool,
     ) -> Result<Target, Failure> {
         if self.session_watch.is_some() {
