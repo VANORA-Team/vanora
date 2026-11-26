@@ -18,6 +18,7 @@ pub(crate) enum SavedSessionMutation {
 }
 
 pub(crate) enum UiEvent {
+    BrowserCommandFinished(String),
     ComputerUsePreviewChanged,
     HistorySearchReady,
     TuiPluginResult(Box<tui_plugins::ClientResult>),

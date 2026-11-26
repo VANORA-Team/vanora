@@ -694,6 +694,19 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .arguments(Values(&["on", "off", "status", "set"])),
     Command::new(
+        "browser",
+        "Start, inspect, or stop the local session's browser",
+        "[status|start <chromium|firefox> [--headless]|stop]",
+        Session(|ctx, prompt, arguments| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            crate::browser::command(&mut tab.app, tab.id, ctx.event_tx, prompt, arguments)
+        }),
+    )
+    .arguments(Values(&["status", "start", "stop"]))
+    .nested_arguments(&[("start", &["chromium", "firefox"])])
+    .suggest_during(Both)
+    .local_only(),
+    Command::new(
         "computer",
         "Inspect, pause, resume, or stop Computer Use",
         "[status|preview|pause|resume|stop]",

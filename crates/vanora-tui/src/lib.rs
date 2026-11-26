@@ -5,6 +5,7 @@
 //! conversation open until the user closes the screen.
 
 mod app;
+mod browser;
 mod cli;
 mod commands;
 mod computer_use;

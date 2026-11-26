@@ -152,7 +152,9 @@ impl App {
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }
-            UiEvent::SessionRuntimeError(error) => self.status = sanitize_terminal_text(&error),
+            UiEvent::SessionRuntimeError(status) | UiEvent::BrowserCommandFinished(status) => {
+                self.status = sanitize_terminal_text(&status);
+            }
             UiEvent::TeamSnapshot(team) => self.apply_team_snapshot(team),
             UiEvent::SubagentRuns(runs) => {
                 let was_running = self
