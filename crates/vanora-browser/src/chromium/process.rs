@@ -21,11 +21,11 @@ pub(super) struct Launched {
     pub write: File,
 }
 
-pub(super) fn launch(path: &Path, args: &[OsString]) -> io::Result<Launched> {
+pub(super) fn launch(path: &Path, args: &[OsString], owner: &File) -> io::Result<Launched> {
     #[cfg(unix)]
-    let launched = unix::launch(path, args);
+    let launched = unix::launch(path, args, owner);
     #[cfg(windows)]
-    let launched = windows::launch(path, args);
+    let launched = windows::launch(path, args, owner);
     launched
 }
 

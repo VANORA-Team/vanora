@@ -12,12 +12,14 @@ use std::{
 
 use super::Launched;
 
-pub(super) fn launch(path: &Path, args: &[OsString]) -> io::Result<Launched> {
+pub(super) fn launch(path: &Path, args: &[OsString], owner: &File) -> io::Result<Launched> {
     let (child_read, parent_write) = io::pipe()?;
     let (parent_read, child_write) = io::pipe()?;
     // Set both source descriptors above CDP's destinations so swapping or reusing FDs is safe.
     let source_read = duplicate(child_read.as_raw_fd())?;
     let source_write = duplicate(child_write.as_raw_fd())?;
+    let owner = duplicate(owner.as_raw_fd())?;
+    let controller = std::process::id();
     drop(child_read);
     drop(child_write);
 
@@ -28,14 +30,26 @@ pub(super) fn launch(path: &Path, args: &[OsString]) -> io::Result<Launched> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    // SAFETY: The child uses only async-signal-safe dup2 calls before exec. Source handles
-    // are valid, distinct, and close-on-exec, while dup2 creates inheritable destinations.
+    // SAFETY: The child only uses async-signal-safe system calls before exec. The pipes and
+    // ownership file are distinct, valid descriptors. dup2 creates inheritable CDP endpoints.
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(source_read.as_raw_fd(), 3) == -1
                 || libc::dup2(source_write.as_raw_fd(), 4) == -1
             {
                 return Err(io::Error::last_os_error());
+            }
+            // Record the child before Chromium can create data inside the temporary profile.
+            let pid = (libc::getpid() as u32).to_le_bytes();
+            if libc::pwrite(owner.as_raw_fd(), pid.as_ptr().cast(), pid.len(), 0)
+                != pid.len() as isize
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Reclaimers may delete incomplete records after the controller is gone.
+            // If it died before the PID was recorded, abort rather than recreating its profile.
+            if libc::getppid() as u32 != controller {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
             }
             Ok(())
         });

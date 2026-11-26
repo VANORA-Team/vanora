@@ -2,18 +2,18 @@
 
 mod input;
 mod process;
+mod profile;
 mod transport;
 
 use std::{collections::HashMap, ffi::OsString, time::Duration};
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 use vanora_protocol::browser::{
     Delivery, Element, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 
-use self::{process::Process, transport::Cdp};
+use self::{process::Process, profile::Profile, transport::Cdp};
 
 const MAX_ELEMENTS: usize = 256;
 const TEXT_LIMIT: usize = 16 * 1024;
@@ -21,7 +21,7 @@ const TEXT_LIMIT: usize = 16 * 1024;
 pub(crate) struct Chromium {
     cdp: Option<Cdp>,
     process: Process,
-    _profile: TempDir,
+    _profile: Profile,
     version: String,
     tabs: HashMap<String, AttachedTab>,
     next_snapshot: u64,
@@ -54,17 +54,14 @@ impl Chromium {
                 "Install Chrome or Chromium, or configure its executable path.",
             )
         })?;
-        let profile = tempfile::Builder::new()
-            .prefix("vanora-chromium-")
-            .tempdir()
-            .map_err(|error| {
-                Failure::new(
-                    ErrorCode::LaunchFailed,
-                    format!("Could not create the Chromium profile: {error}"),
-                )
-            })?;
+        let profile = Profile::create().map_err(|error| {
+            Failure::new(
+                ErrorCode::LaunchFailed,
+                format!("Could not create the Chromium profile: {error}"),
+            )
+        })?;
         let mut data_dir = OsString::from("--user-data-dir=");
-        data_dir.push(profile.path());
+        data_dir.push(&profile.path);
         let mut args = vec![
             data_dir,
             "--remote-debugging-pipe".into(),
@@ -80,7 +77,7 @@ impl Chromium {
             args.push("--headless".into());
         }
         args.push("about:blank".into());
-        let launched = process::launch(&path, &args).map_err(|error| {
+        let launched = process::launch(&path, &args, &profile.owner).map_err(|error| {
             Failure::new(
                 ErrorCode::LaunchFailed,
                 format!("Could not start Chromium: {error}"),
@@ -113,6 +110,15 @@ impl Chromium {
                 )
             })?;
         browser.version = required_string(&version, "product")?.to_owned();
+        browser
+            .cdp()
+            .query(
+                None,
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "deny"}),
+                ErrorCode::LaunchFailed,
+            )
+            .await?;
         Ok(browser)
     }
 
