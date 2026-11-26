@@ -163,6 +163,16 @@ VANORA_DESKTOP_SMOKE_BINARY=/path/to/install/vanora \
   cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture
 ```
 
+### Screenshot delivery to the model
+
+On a dedicated graphical test login, configure a test desktop that uses the unpacked Vanora executable as its helper. Open a visible native test window with a unique title. From the repository root, run the following with Python 3, substituting the installation path, configured workspace, environment ID and window title.
+
+```sh
+python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py --vanora /path/to/install/vanora --workspace /path/to/project --environment gui-tests --window "Native test window" --evidence-dir /path/to/evidence
+```
+
+The installed CLI opens an observation grant and sends the selected window's image to a loopback Responses fixture. The fixture checks the PNG dimensions against the frame metadata and verifies that subsequent model input contains no images once the grant closes. The evidence directory receives `provider-frame.png` and `provider-receipt.json` with the executable and image hashes.
+
 ### Native terminal preview
 
 Use a dedicated graphical login with a true-color terminal, such as Windows Terminal, iTerm2, or Kitty. Run the preview source in a separate graphical session from the terminal window so both desktop grants can stay open. On a configured Linux test desktop with GTK 4 and PyGObject, use a desktop-bound `process.start` to launch `python3 crates/vanora-core/src/computer_use_transport/fixtures/terminal_preview.py`. Select **Vanora Terminal Preview Fixture** and observe it. Keep the desktop grant active and attach the installed Vanora TUI to the same server session with owner access.
