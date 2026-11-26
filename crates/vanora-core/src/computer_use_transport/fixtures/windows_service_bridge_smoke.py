@@ -9,6 +9,8 @@ test desktop with windowsPipe matching the fixture's name, SID and session ID.
 Before verify, start the disposable service with its unique service SID enabled.
 An SCM-aware wrapper starts the unpacked 'vanora serve' as its session 0 child.
 The operator provisions the service settings, owner token, and workspace.
+When verify prints the focus prompt, bring the fixture to the foreground and
+leave it there until the check completes.
 Verify terminates the attested Vanora runtime during a native key hold.
 Use an isolated VM and Python with Tk support. Run each mode with --help for
 its arguments.
@@ -44,6 +46,8 @@ HOLD_MS = 8000
 SWATCHES = ("#e03054", "#34d759", "#3271e2", "#efbc2d")
 CLIENT_ACCESS = 0x00120083
 PIPE_DENIAL = {5, 109, 232, 233}
+FOREGROUND_REQUEST = "foreground-request"
+FOREGROUND_READY = "foreground-ready"
 
 
 def session_id(pid):
@@ -96,13 +100,17 @@ def write_json(path, value):
 
 def run_fixture(args):
     import tkinter
+    from ctypes import wintypes
 
     binary = args.vanora.resolve(strict=True)
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     identity = (args.evidence_dir / "interactive.json").resolve()
     events = args.evidence_dir / "native-key-events.jsonl"
     stop = args.evidence_dir / "close-fixture"
-    require(not any(path.exists() for path in [identity, events, stop]), "Use a fresh evidence directory")
+    focus_request = args.evidence_dir / FOREGROUND_REQUEST
+    focus_ready = args.evidence_dir / FOREGROUND_READY
+    require(not any(path.exists() for path in [identity, events, stop, focus_request, focus_ready]),
+            "Use a fresh evidence directory")
     desktop_session = session_id(os.getpid())
     require(desktop_session != 0, "Run fixture from the unlocked Windows desktop")
     sid_row = subprocess.check_output(
@@ -133,6 +141,11 @@ def run_fixture(args):
                 x, y = (index % 2) * 210, (index // 2) * 160
                 canvas.create_rectangle(x, y, x + 210, y + 160, fill=color, width=0)
             pressed = False
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+            user32.GetAncestor.restype = wintypes.HWND
+            user32.GetForegroundWindow.argtypes = ()
+            user32.GetForegroundWindow.restype = wintypes.HWND
             with events.open("x", encoding="utf-8") as key_log:
                 def on_key(event):
                     nonlocal pressed
@@ -146,12 +159,21 @@ def run_fixture(args):
                 def poll():
                     if stop.exists() or listener.poll() is not None:
                         window.destroy()
-                    else:
-                        window.after(100, poll)
+                        return
+                    if focus_request.is_file():
+                        foreground = user32.GetForegroundWindow() == hwnd
+                        if foreground and not focus_ready.is_file():
+                            focus_ready.touch(exist_ok=False)
+                        elif not foreground:
+                            focus_ready.unlink(missing_ok=True)
+                    window.after(100, poll)
 
                 window.bind("<KeyPress-F2>", on_key)
                 window.bind("<KeyRelease-F2>", on_key)
                 window.update()
+                # Tk's window ID can refer to its client child window.
+                hwnd = user32.GetAncestor(window.winfo_id(), 2)  # GA_ROOT
+                require(hwnd, "Could not identify the fixture's native top-level window")
                 canvas.focus_force()
                 write_json(identity, {
                     "helperPid": listener.pid, "helperSession": session_id(listener.pid),
@@ -166,9 +188,14 @@ def run_fixture(args):
             if listener.poll() is None:
                 listener.terminate()
                 listener.wait(timeout=5)
+            focus_ready.unlink(missing_ok=True)
 
 
 class BridgeSmoke(Smoke):
+    def __init__(self, environment, window, focus_ready):
+        super().__init__(environment, window)
+        self.focus_ready = focus_ready
+
     def respond(self, request):
         # The provider fixture's first turn verifies the schema of the exact runtime.
         if self.turn == 0:
@@ -200,6 +227,7 @@ class BridgeSmoke(Smoke):
             self.png = verify_png(images[0], self.frame)
             require(375 <= self.frame["width"] <= 1000 and 280 <= self.frame["height"] <= 1000,
                     "The captured frame does not have the expected fixture window bounds")
+            require(self.focus_ready.is_file(), "The fixture lost foreground before the F2 hold")
             return {"action": "act", "desktopSessionId": self.lease, "frameId": self.frame["frameId"],
                     "actions": [{"type": "keypress", "key": "F2", "holdMs": HOLD_MS}],
                     "observeAfter": False}
@@ -308,6 +336,14 @@ def wait_for(predicate, seconds, message):
     raise ValueError(message)
 
 
+def wait_for_foreground(directory, title):
+    ready = directory / FOREGROUND_READY
+    require(not ready.exists(), "The foreground ready marker is stale")
+    (directory / FOREGROUND_REQUEST).touch(exist_ok=False)
+    print(f"Bring {title!r} to the foreground and leave it there for the service check.", flush=True)
+    wait_for(ready.is_file, 30, "The interactive fixture did not confirm foreground focus")
+
+
 def key_events(path):
     complete, _, _partial = path.read_text(encoding="utf-8").rpartition("\n")
     return [json.loads(line) for line in complete.splitlines()]
@@ -356,7 +392,7 @@ def run_verify(args):
         with local.open(Request(endpoint + path, encoded, headers, method=method), timeout=5) as response:
             return json.load(response)
 
-    smoke = BridgeSmoke(args.environment, info["title"])
+    smoke = BridgeSmoke(args.environment, info["title"], directory / FOREGROUND_READY)
     task = str(uuid4())
     try:
         # Check the opened process object before sending any request that would
@@ -379,6 +415,7 @@ def run_verify(args):
             attempted_task = False
             try:
                 version = request("GET", "/v2/host-task-version?" + urlencode({"workspace": str(workspace)}))
+                wait_for_foreground(directory, info["title"])
                 attempted_task = True
                 request("PUT", f"/v2/host-tasks/{task}", {
                     "sourceSessionId": str(uuid4()), "sourceHost": "windows-service-bridge-smoke",
