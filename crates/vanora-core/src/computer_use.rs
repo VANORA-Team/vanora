@@ -203,7 +203,7 @@ struct ActiveDesktop {
 
 pub(crate) struct DesktopProcessGrant<'a> {
     pub(crate) id: &'a str,
-    pub(crate) launch: &'a DesktopLaunch,
+    pub(crate) launch: Result<&'a DesktopLaunch, Failure>,
     pub(crate) lifetime: &'a CancellationToken,
     pub(crate) launch_cancellation: CancellationToken,
 }
@@ -393,27 +393,38 @@ impl DesktopTool {
         let environment = self
             .environments
             .get(active.launch_environment.as_deref()?)?;
-        let launch = environment.launch.as_ref()?;
         if !environment.control {
             return None;
         }
-        let supported = match launch {
-            DesktopLaunch::CurrentSession {} => !cfg!(target_os = "linux"),
-            DesktopLaunch::X11 {
-                display,
-                xauthority,
-                ..
-            } => {
-                cfg!(target_os = "linux")
-                    && display
-                        .strip_prefix(':')
-                        .is_some_and(|number| number.parse::<u16>().is_ok())
-                    && xauthority.is_absolute()
+        let launch = match (environment.launch.as_ref(), environment.endpoint()) {
+            (_, Some(HelperEndpoint::WindowsPipe(_))) => Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "The registered Windows desktop has no verified process launcher in its graphical login.",
+            )),
+            (Some(launch @ DesktopLaunch::CurrentSession {}), Some(HelperEndpoint::Process(_)))
+                if !cfg!(target_os = "linux") =>
+            {
+                Ok(launch)
             }
+            (
+                Some(
+                    launch @ DesktopLaunch::X11 {
+                        display,
+                        xauthority,
+                        ..
+                    },
+                ),
+                Some(HelperEndpoint::Process(_)),
+            ) if cfg!(target_os = "linux")
+                && display
+                    .strip_prefix(':')
+                    .is_some_and(|number| number.parse::<u16>().is_ok())
+                && xauthority.is_absolute() =>
+            {
+                Ok(launch)
+            }
+            _ => return None,
         };
-        if !supported {
-            return None;
-        }
         // A permission dialog may have outlasted the last successful desktop operation.
         let status = timeout(
             GRANT_CHECK_TIMEOUT,
@@ -428,19 +439,24 @@ impl DesktopTool {
         if observation.cancellation.is_cancelled() {
             return None;
         }
-        let authorized = match status {
+        let state = match status {
             Ok(Ok(HelperReply::Result {
                 result: Reply::Session { session: state, .. },
-            })) => {
-                state.desktop_session_id == session
-                    && state.access == Access::Control
-                    && state.scope == Scope::TestDesktop
-                    && matches!(state.state, SessionState::Active | SessionState::Paused)
+            })) if state.desktop_session_id == session
+                && state.scope == Scope::TestDesktop
+                && matches!(state.state, SessionState::Active | SessionState::Paused) =>
+            {
+                state
             }
-            _ => false,
+            _ => {
+                self.control.stop_lease(session);
+                return None;
+            }
         };
-        if !authorized {
-            self.control.stop_lease(session);
+        if state.access != Access::Control {
+            if launch.is_ok() {
+                self.control.stop_lease(session);
+            }
             return None;
         }
         Some(DesktopProcessGrant {
@@ -1577,6 +1593,123 @@ while IFS= read -r ignored; do :; done
         assert!(cancellation.is_cancelled());
         assert!(control.snapshot().is_none());
         assert!(active.transport.lock().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registered_windows_launch_refusal_requires_a_live_matching_control_grant() -> Result<()>
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream, duplex};
+        use vanora_protocol::computer_use::{
+            Capabilities, HelperRequest, HelperResponse, PROTOCOL_VERSION, SessionInfo,
+        };
+
+        let control = ComputerUseControl::default();
+        let lease = control.begin().context("create desktop lease")?;
+        let id = lease.id.clone();
+        let (runtime, helper) = duplex(4096);
+        let helper_id = id.clone();
+        let helper = tokio::spawn(async move {
+            let mut helper = BufStream::new(helper);
+            let mut replies = vec![HelperReply::Hello {
+                version: PROTOCOL_VERSION,
+            }];
+            for (access, state) in [
+                (Access::Observe, SessionState::Active),
+                (Access::Control, SessionState::Active),
+                (Access::Control, SessionState::Closed),
+            ] {
+                replies.push(HelperReply::Result {
+                    result: Reply::Session {
+                        session: SessionInfo {
+                            desktop_session_id: helper_id.clone(),
+                            state,
+                            access,
+                            scope: Scope::TestDesktop,
+                            target: None,
+                            capabilities: Capabilities::default(),
+                        },
+                        frame: None,
+                    },
+                });
+            }
+            for reply in replies {
+                let mut line = String::new();
+                helper.read_line(&mut line).await?;
+                let request: HelperRequest = serde_json::from_str(&line)?;
+                match reply {
+                    HelperReply::Hello { version } => {
+                        assert_eq!(request.command, HelperCommand::Hello { version });
+                    }
+                    _ => assert!(matches!(
+                        request.command,
+                        HelperCommand::Execute {
+                            request: Request::Status { desktop_session_id },
+                            ..
+                        } if desktop_session_id == helper_id
+                    )),
+                }
+                let reply = serde_json::to_string(&HelperResponse {
+                    id: request.id,
+                    reply,
+                })?;
+                helper.write_all(format!("{reply}\n").as_bytes()).await?;
+                helper.flush().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let transport = Transport::from_test_stream(runtime, &lease.cancellation).await?;
+        let workspace = tempfile::tempdir()?;
+        let desktop = DesktopTool {
+            environments: BTreeMap::from([(
+                "fixture".to_owned(),
+                Environment {
+                    helper: None,
+                    args: None,
+                    windows_pipe: Some(WindowsPipe {
+                        name: "fixture".to_owned(),
+                        helper_sid: "S-1-5-21-10-20-30-1000".to_owned(),
+                        session_id: 1,
+                    }),
+                    workspace: workspace.path().to_owned(),
+                    control: true,
+                    clipboard_write: false,
+                    launch: None,
+                },
+            )]),
+            personal: None,
+            control,
+            active: Some(ActiveDesktop {
+                lease,
+                transport: Arc::new(Mutex::new(Some(transport))),
+                launch_environment: Some("fixture".to_owned()),
+                clipboard_write: false,
+            }),
+            closed: None,
+            owner_holds: None,
+        };
+        let cancellation = CancellationToken::new();
+        assert!(
+            desktop
+                .process_launch("unrelated", &cancellation)
+                .await
+                .is_none()
+        );
+        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+        assert!(desktop.is_active(), "a live observation grant may continue");
+        let grant = desktop
+            .process_launch(&id, &cancellation)
+            .await
+            .context("identify the live registered Windows grant")?;
+        assert!(matches!(
+            grant.launch,
+            Err(error) if error.code == ErrorCode::CapabilityUnavailable
+                && error.message.contains("graphical login")
+        ));
+        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+        assert!(!desktop.is_active(), "the expired grant must be revoked");
+        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+        helper.await??;
         Ok(())
     }
 

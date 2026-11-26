@@ -70,7 +70,7 @@ The listener grants pipe access to the configured runtime SID and accepts the co
 
 When the runtime disconnects, the listener closes the helper's input and waits for the helper to release desktop input before accepting another connection. The listener exits with an error if the helper cannot confirm release.
 
-Observation is the default. Enable control with `--allow-control` in the graphical login and `control: true` in the runtime configuration. Clipboard writes also require `--allow-clipboard-write` and `clipboardWrite: true`. Start test applications in the graphical login. Desktop-bound `process.start` requires an executor running in that login and its own command authorization.
+Observation is the default. Enable control with `--allow-control` in the graphical login and `control: true` in the runtime configuration. Clipboard writes also require `--allow-clipboard-write` and `clipboardWrite: true`. Start test applications in the graphical login. With an active registered Windows control grant, desktop-bound `process.start` returns `capability_unavailable` because the service has no verified launcher in that login.
 
 ## Expose a test desktop over MCP
 

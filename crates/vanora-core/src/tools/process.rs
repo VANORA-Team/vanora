@@ -105,6 +105,16 @@ pub(super) async fn run_process_with_desktop(
             let sandbox_permissions = sandbox_permissions_arg(input)?;
             validate_escalation(input, sandbox_permissions)?;
             let desktop = desktop.as_ref();
+            let launch = match desktop.map(|grant| grant.launch.as_ref()).transpose() {
+                Ok(launch) => launch.copied(),
+                Err(error) => {
+                    check_launch_cancellation(cancellation, desktop)?;
+                    let details = json!({"error": error});
+                    let mut result = ToolResult::text(format!("tool error: {details}"), true);
+                    result.details = Some(details);
+                    return Ok(result);
+                }
+            };
             let lifetime = desktop.map(|grant| grant.lifetime);
             let launch_cancellation = desktop.map(|grant| &grant.launch_cancellation);
             let working_directory = tokio::select! {
@@ -129,7 +139,7 @@ pub(super) async fn run_process_with_desktop(
                     timeout,
                     tty,
                     sandbox_permissions,
-                }, desktop.map(|grant| (grant.launch, grant.lifetime))) => result?,
+                }, launch.zip(lifetime)) => result?,
             };
             if let Err(error) = check_launch_cancellation(cancellation, desktop) {
                 return match executor.terminate_session(&snapshot.id).await {
@@ -338,20 +348,98 @@ pub(super) fn format_process_snapshot(
     (output, output_for_event, Some(details))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        DesktopLaunch, LocalToolCommandExecutor,
-        tool_command::{ToolCommandFuture, ToolCommandOutput, ToolCommandRequest},
-    };
+    #[cfg(target_os = "linux")]
+    use crate::DesktopLaunch;
+    use crate::tool_command::{ToolCommandFuture, ToolCommandOutput, ToolCommandRequest};
+    #[cfg(target_os = "linux")]
     use std::sync::Mutex;
+    use vanora_protocol::computer_use::{ErrorCode, Failure};
 
+    #[tokio::test]
+    async fn registered_windows_launch_reports_unavailable_without_starting_a_process() -> Result<()>
+    {
+        struct Executor;
+        impl ToolCommandExecutor for Executor {
+            fn execute(&self, _: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+                panic!("an unavailable launch must not execute a command");
+            }
+
+            fn start_session_with_desktop<'a>(
+                &'a self,
+                _: ToolCommandSessionStart,
+                _: Option<(&'a crate::DesktopLaunch, &'a CancellationToken)>,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                panic!("an unavailable launch must not start a process session");
+            }
+        }
+
+        let workspace = tempfile::tempdir()?;
+        let cancellation = CancellationToken::new();
+        let lifetime = CancellationToken::new();
+        let grant = || DesktopProcessGrant {
+            id: "registered",
+            launch: Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "No verified launcher is available in the graphical login.",
+            )),
+            lifetime: &lifetime,
+            launch_cancellation: CancellationToken::new(),
+        };
+        let input = |id| json!({"action":"start","desktopSessionId":id,"command":"fixture"});
+        let denied = run_process_with_desktop(
+            &input("registered"),
+            workspace.path(),
+            &Executor,
+            Some(grant()),
+            &cancellation,
+            "unavailable",
+            &mut |_| panic!("an unavailable launch must not emit process output"),
+        )
+        .await?;
+        assert!(denied.is_error);
+        assert!(denied.content.contains("capability_unavailable"));
+        assert_eq!(
+            denied.details.context("structured launch error")?["error"]["code"],
+            "capability_unavailable"
+        );
+        for (id, grant, message) in [
+            (
+                "unrelated",
+                Some(grant()),
+                "the requested test desktop is not active in this run",
+            ),
+            (
+                "registered",
+                None,
+                "no test desktop launch granted for this run",
+            ),
+        ] {
+            assert!(
+                run_process_with_desktop(
+                    &input(id),
+                    workspace.path(),
+                    &Executor,
+                    grant,
+                    &cancellation,
+                    "invalid",
+                    &mut |_| panic!("an invalid launch must not emit process output"),
+                )
+                .await
+                .is_err_and(|error| error.to_string() == message)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn desktop_launch_rechecks_revocation_and_applies_only_the_granted_display() -> Result<()>
     {
         let workspace = tempfile::tempdir()?;
-        let executor = LocalToolCommandExecutor::default();
+        let executor = crate::LocalToolCommandExecutor::default();
         let lease = CancellationToken::new();
         let cancelled = CancellationToken::new();
         let launch = DesktopLaunch::X11 {
@@ -366,7 +454,7 @@ mod tests {
         });
         let grant = || DesktopProcessGrant {
             id: "granted",
-            launch: &launch,
+            launch: Ok(&launch),
             lifetime: &lease,
             launch_cancellation: CancellationToken::new(),
         };
@@ -400,6 +488,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn desktop_takeover_terminates_only_a_launch_that_raced_pause() -> Result<()> {
         struct Executor {
@@ -469,7 +558,7 @@ mod tests {
             &executor,
             Some(DesktopProcessGrant {
                 id: "granted",
-                launch: &launch,
+                launch: Ok(&launch),
                 lifetime: &lease,
                 launch_cancellation: pause,
             }),
