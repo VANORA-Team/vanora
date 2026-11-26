@@ -135,7 +135,7 @@ flowchart LR
 
 ### Linux
 
-- **Wayland 已登录桌面。** ScreenCast Portal 选择共享源，GStreamer 使用获得授权的 PipeWire 连接取帧。RemoteDesktop Portal 协商键鼠权限，通过 `Notify*` 接口发送输入。鼠标绝对坐标使用所选 stream 的逻辑尺寸。助手按 compositor 提供的捕获和输入能力开放操作。单窗口授权只开放观察，控制需要明确选择显示器。 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) · [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
+- **Wayland 已登录桌面。** ScreenCast Portal 选择共享源，GStreamer 使用获得授权的 PipeWire 连接取帧。RemoteDesktop Portal 协商键鼠权限，通过 `Notify*` 接口发送输入。鼠标绝对坐标使用所选 stream 的逻辑尺寸。键盘事件由桌面会话的焦点决定，助手仅在单输出桌面上开放键盘、文本和剪贴板粘贴。单窗口授权只开放观察，控制需要明确选择显示器。 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) · [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
 - **X11 和无头测试。** 对 X11 应用使用任务专用 Xvfb 加轻量窗口管理器作为首个测试后端。采集 X11 帧，使用 XTEST 发送输入，应用与助手接入同一个授权显示。主机同时支持管理员配置的独立 TigerVNC 桌面。原生 Wayland 应用需要独立 compositor 和经过验收的捕获与输入接口，作为另一种测试环境。 [Xvfb](https://www.x.org/X11R6/) · [XTEST](https://www.x.org/docs/Xext/xtestlib.pdf) · [Weston](https://wayland.pages.freedesktop.org/weston/toc/running-weston.html)
 
 ### macOS

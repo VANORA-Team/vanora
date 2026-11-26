@@ -73,6 +73,8 @@ On Wayland, Vanora applies PipeWire stream orientation metadata before displayin
 
 Wayland control also requires access to the compositor's public output metadata from the helper's graphical session. When an output is rotated, scaled, moved, added, or removed, Vanora ends the control grant. Open a new grant to obtain current pointer coordinates from the portal.
 
+On a Wayland desktop with multiple outputs, Vanora provides pointer control on the chosen stream. Keyboard input and clipboard paste require a single output because the portal routes keyboard events through the desktop session's focus. [Remote Desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
+
 KDE's RemoteDesktop portal can deliver wheel steps as smooth pointer-axis movement. A small scroll may produce no visible change in a control that waits for a whole wheel step. [KDE portal implementation](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.7.5/src/waylandintegration.cpp#L281-L292)
 
 On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Losing Screen Recording closes either kind of grant. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions. With the bundled helper, `computer-use status` distinguishes an unavailable login session from missing Screen Recording access. Vanora checks idle helpers for revocation so the preview and any desktop-bound process sessions are cleared even while the model is waiting.

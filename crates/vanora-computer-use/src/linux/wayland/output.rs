@@ -91,6 +91,10 @@ impl OutputGuard {
         self.check_changed()
     }
 
+    pub(super) fn has_single_output(&self) -> bool {
+        self.state.outputs.len() == 1
+    }
+
     fn check_changed(&self) -> Result<()> {
         ensure!(
             !self.state.changed,

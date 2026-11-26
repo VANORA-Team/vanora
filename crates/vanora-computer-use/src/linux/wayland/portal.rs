@@ -57,6 +57,32 @@ pub(super) struct Source {
     devices: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InputScope {
+    Observe,
+    Pointer,
+    PointerAndKeyboard { clipboard_write: bool },
+}
+
+impl InputScope {
+    fn devices(self) -> u32 {
+        match self {
+            Self::Observe => 0,
+            Self::Pointer => POINTER,
+            Self::PointerAndKeyboard { .. } => POINTER | KEYBOARD,
+        }
+    }
+
+    fn clipboard_write(self) -> bool {
+        matches!(
+            self,
+            Self::PointerAndKeyboard {
+                clipboard_write: true
+            }
+        )
+    }
+}
+
 pub(super) enum Notification {
     Motion { x: f64, y: f64 },
     Button { code: i32, pressed: bool },
@@ -68,10 +94,11 @@ impl Session {
     pub(super) async fn start(
         connection: &Connection,
         kind: TargetKind,
-        control: bool,
-        clipboard_write: bool,
+        input_scope: InputScope,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
+        let requested_devices = input_scope.devices();
+        let control = requested_devices != 0;
         ensure!(
             !control || kind == TargetKind::Display,
             "Wayland window-only sessions can observe"
@@ -118,7 +145,7 @@ impl Session {
                     "SelectDevices",
                     cancelled,
                     |mut options| {
-                        options.insert("types", (KEYBOARD | POINTER).into());
+                        options.insert("types", requested_devices.into());
                         (&path, options)
                     },
                 )
@@ -139,7 +166,7 @@ impl Session {
                 },
             )
             .await?;
-            let clipboard_proxy = if control && clipboard_write {
+            let clipboard_proxy = if input_scope.clipboard_write() {
                 clipboard::request_access(connection, &owner, &path).await
             } else {
                 None
@@ -152,7 +179,7 @@ impl Session {
                 && started
                     .get("clipboard_enabled")
                     .is_some_and(|value| bool::try_from(value).is_ok_and(|enabled| enabled));
-            let source = Source::from_start(kind, control, started)?;
+            let source = Source::from_start(kind, input_scope, started)?;
             let clipboard = if source.capabilities().keyboard && clipboard_granted {
                 Clipboard::new(
                     clipboard_proxy.context("Wayland clipboard proxy is unavailable")?,
@@ -268,13 +295,19 @@ impl Session {
 }
 
 impl Source {
-    fn from_start(kind: TargetKind, control: bool, mut started: Properties) -> Result<Self> {
-        let devices = if control {
+    fn from_start(
+        kind: TargetKind,
+        input_scope: InputScope,
+        mut started: Properties,
+    ) -> Result<Self> {
+        let requested_devices = input_scope.devices();
+        let devices = if requested_devices != 0 {
             started
                 .get("devices")
                 .map(u32::try_from)
                 .transpose()?
                 .unwrap_or(0)
+                & requested_devices
         } else {
             0
         };
@@ -500,27 +533,50 @@ mod tests {
 
     #[test]
     fn only_the_single_approved_portal_source_is_usable() {
+        let scope = InputScope::PointerAndKeyboard {
+            clipboard_write: true,
+        };
         let monitor = portal_response(vec![(7, properties(TargetKind::Display))]);
-        let source = Source::from_start(TargetKind::Display, true, monitor).unwrap();
+        let source = Source::from_start(TargetKind::Display, scope, monitor).unwrap();
         assert_eq!(source.node, 7);
         assert_eq!(source.serial, Some(42));
         assert_eq!(source.logical_size, Some((1280, 800)));
         assert!(source.capabilities().pointer);
+        assert!(source.capabilities().keyboard);
+        assert!(source.capabilities().text);
+        assert!(scope.clipboard_write());
 
         let windows = portal_response(vec![(7, properties(TargetKind::Window))]);
-        assert!(Source::from_start(TargetKind::Display, true, windows).is_err());
+        assert!(Source::from_start(TargetKind::Display, scope, windows).is_err());
 
         let multiple = portal_response(vec![
             (7, properties(TargetKind::Display)),
             (8, properties(TargetKind::Display)),
         ]);
-        assert!(Source::from_start(TargetKind::Display, true, multiple).is_err());
+        assert!(Source::from_start(TargetKind::Display, scope, multiple).is_err());
     }
 
     #[test]
     fn observe_mode_never_uses_device_bits_in_the_response() {
         let response = portal_response(vec![(7, properties(TargetKind::Window))]);
-        let source = Source::from_start(TargetKind::Window, false, response).unwrap();
+        let source = Source::from_start(TargetKind::Window, InputScope::Observe, response).unwrap();
         assert_eq!(source.capabilities(), Capabilities::default());
+    }
+
+    #[test]
+    fn pointer_only_scope_drops_keyboard_even_if_the_portal_grants_it() {
+        let scope = InputScope::Pointer;
+        let mut response = portal_response(vec![(7, properties(TargetKind::Display))]);
+        response.insert("clipboard_enabled".to_owned(), true.into());
+        let source = Source::from_start(TargetKind::Display, scope, response).unwrap();
+        assert_eq!(scope.devices(), POINTER);
+        assert!(!scope.clipboard_write());
+        assert_eq!(
+            source.capabilities(),
+            Capabilities {
+                pointer: true,
+                ..Capabilities::default()
+            },
+        );
     }
 }

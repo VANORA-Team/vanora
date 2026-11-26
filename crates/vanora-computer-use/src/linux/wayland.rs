@@ -25,7 +25,7 @@ use zbus::Connection;
 
 use self::{
     output::OutputGuard,
-    portal::{Notification, Session, Source},
+    portal::{InputScope, Notification, Session, Source},
 };
 use super::x11::keyboard::{char_keysym, keysym};
 use crate::{
@@ -372,11 +372,19 @@ impl Backend for WaylandBackend {
         } else {
             None
         };
+        // Keyboard events follow the seat's focus. Only absolute pointer events
+        // name a capture stream, so a single output is needed to scope keyboard input.
+        let input_scope = match &guard {
+            Some(guard) if guard.has_single_output() => InputScope::PointerAndKeyboard {
+                clipboard_write: grant.clipboard_write,
+            },
+            Some(_) => InputScope::Pointer,
+            None => InputScope::Observe,
+        };
         let source = self.runtime.block_on(Session::start(
             &self.connection,
             kind,
-            control,
-            grant.clipboard_write,
+            input_scope,
             cancelled,
         ))?;
         // The portal reports absolute input coordinates in the logical space at consent time.
@@ -387,7 +395,7 @@ impl Backend for WaylandBackend {
             return Err(error);
         }
         self.output_guard = guard;
-        self.keyboard_needs_priming = control
+        self.keyboard_needs_priming = source.source.capabilities().keyboard
             && env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
                 desktop
                     .split(':')
