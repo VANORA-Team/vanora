@@ -1,6 +1,7 @@
 //! X11 capture and XTEST input on the selected graphical display.
 
 mod accessibility;
+mod clipboard;
 pub(super) mod keyboard;
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,7 @@ use x11rb::{
 use self::keyboard::{Key, Keymap};
 use crate::{
     AccessibilitySnapshot, Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry,
-    Input, Point, Target, TargetKind,
+    Input, Modifier, Point, Target, TargetKind,
 };
 
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -54,6 +55,7 @@ struct Tracked {
 
 pub(super) struct X11Backend {
     connection: RustConnection,
+    display_name: Option<String>,
     screen: usize,
     desktop: Target,
     atoms: Atoms,
@@ -63,6 +65,7 @@ pub(super) struct X11Backend {
     has_xtest: bool,
     held_keys: Vec<u8>,
     held_buttons: Vec<u8>,
+    clipboard: Option<clipboard::Owner>,
     semantic_snapshot: Option<accessibility::LiveSnapshot>,
 }
 
@@ -99,6 +102,7 @@ impl X11Backend {
         };
         Ok(Self {
             connection,
+            display_name: display.map(str::to_owned),
             screen,
             desktop: Target {
                 id: Uuid::new_v4().to_string(),
@@ -112,6 +116,7 @@ impl X11Backend {
             has_xtest,
             held_keys: Vec::new(),
             held_buttons: Vec::new(),
+            clipboard: None,
             semantic_snapshot: None,
         })
     }
@@ -404,11 +409,15 @@ impl X11Backend {
     }
 
     fn check_focus(&self, window: Window) -> Result<()> {
-        let root = self.root();
-        if window == root {
+        if window == self.root() {
             return Ok(());
         }
-        let mut focus = self.connection.get_input_focus()?.reply()?.focus;
+        let focus = self.connection.get_input_focus()?.reply()?.focus;
+        self.check_focus_ancestry(window, focus)
+    }
+
+    fn check_focus_ancestry(&self, window: Window, mut focus: Window) -> Result<()> {
+        let root = self.root();
         for _ in 0..MAX_WINDOW_DEPTH {
             if focus == window {
                 return Ok(());
@@ -419,6 +428,21 @@ impl X11Backend {
             focus = self.connection.query_tree(focus)?.reply()?.parent;
         }
         bail!("X11 target does not have keyboard focus");
+    }
+
+    fn paste_focus(&self, window: Window) -> Result<Window> {
+        let root = self.root();
+        let focused = self.connection.get_input_focus()?.reply()?.focus;
+        ensure!(
+            focused > 1
+                && focused != root
+                && self.connection.query_tree(focused)?.reply()?.root == root,
+            "No window on the authorized X11 display has keyboard focus"
+        );
+        if window != root {
+            self.check_focus_ancestry(window, focused)?;
+        }
+        Ok(focused)
     }
 
     fn motion(&self, (x, y): (i16, i16)) -> Result<()> {
@@ -468,15 +492,21 @@ impl X11Backend {
         Ok(())
     }
 
-    fn check_pressed(&self, keys: &[Key]) -> Result<()> {
+    fn check_pressed(&self, mut codes: impl Iterator<Item = u8>) -> Result<()> {
         let pressed = self.connection.query_keymap()?.reply()?.keys;
         ensure!(
-            keys.iter()
-                .flat_map(Key::codes)
-                .all(|key| pressed[usize::from(key) / 8] & (1 << (key % 8)) == 0),
+            codes.all(|key| pressed[usize::from(key) / 8] & (1 << (key % 8)) == 0),
             "X11 keyboard keys used by the action are already held"
         );
         Ok(())
+    }
+
+    fn check_paste_keys(&self, key: &Key) -> Result<()> {
+        let modifiers = self.connection.get_modifier_mapping()?.reply()?.keycodes;
+        self.check_pressed(
+            key.codes()
+                .chain(modifiers.into_iter().filter(|code| *code != 0)),
+        )
     }
 
     fn press_key(&mut self, key: &Key, delay: u32, cancelled: &AtomicBool) -> Result<()> {
@@ -570,8 +600,7 @@ impl X11Backend {
                 let key = Keymap::read(&self.connection)
                     .and_then(|map| map.key(key, modifiers))
                     .map_err(keyboard_error)?;
-                self.check_pressed(std::slice::from_ref(&key))
-                    .map_err(unsafe_target)?;
+                self.check_pressed(key.codes()).map_err(unsafe_target)?;
                 self.press_key(&key, *hold_ms, cancelled)
             }
             Input::Type { text } => {
@@ -579,7 +608,8 @@ impl X11Backend {
                 let keys = Keymap::read(&self.connection)
                     .and_then(|map| map.text(text))
                     .map_err(keyboard_error)?;
-                self.check_pressed(&keys).map_err(unsafe_target)?;
+                self.check_pressed(keys.iter().flat_map(Key::codes))
+                    .map_err(unsafe_target)?;
                 for key in keys {
                     check_cancelled(cancelled)?;
                     self.check_focus(window)?;
@@ -732,6 +762,89 @@ impl Backend for X11Backend {
         }
     }
 
+    fn clipboard_paste_supported(&self) -> bool {
+        self.has_xtest
+    }
+
+    fn paste(
+        &mut self,
+        target: &Target,
+        expected: Geometry,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let target_changed =
+            |error| input_error(ErrorCode::TargetChanged, Delivery::NotSent, error);
+        let unsafe_target = |error| input_error(ErrorCode::TargetUnsafe, Delivery::NotSent, error);
+        let unavailable =
+            |error| input_error(ErrorCode::CapabilityUnavailable, Delivery::NotSent, error);
+        let target_window = |backend: &mut Self| -> Result<Window> {
+            let (window, revision) = backend.resolve(target)?;
+            backend.viewable(window)?;
+            ensure!(
+                backend.geometry(window, revision)?.0 == expected,
+                "X11 frame geometry changed before paste"
+            );
+            Ok(window)
+        };
+        let window = target_window(self).map_err(target_changed)?;
+        if !self.has_xtest {
+            return Err(unavailable(anyhow::anyhow!(
+                "X11 server does not support XTEST"
+            )));
+        }
+        let focus = self.paste_focus(window).map_err(unsafe_target)?;
+        let key = Keymap::read(&self.connection)
+            .and_then(|keymap| keymap.key("v", &[Modifier::Ctrl]))
+            .map_err(unavailable)?;
+        self.check_paste_keys(&key).map_err(unsafe_target)?;
+        let selection = clipboard::Selection::prepare(self.display_name.as_deref(), text)
+            .map_err(unavailable)?;
+        let window = target_window(self).map_err(target_changed)?;
+        if self.paste_focus(window).map_err(unsafe_target)? != focus {
+            return Err(unsafe_target(anyhow::anyhow!(
+                "X11 keyboard focus changed before paste"
+            )));
+        }
+        check_cancelled(cancelled)
+            .map_err(|error| input_error(ErrorCode::Cancelled, Delivery::NotSent, error))?;
+        let clipboard_changed = |delivery| {
+            input_error(
+                ErrorCode::ClipboardChanged,
+                delivery,
+                anyhow::anyhow!("The X11 clipboard may have changed before paste completed."),
+            )
+        };
+        self.clipboard = Some(
+            selection
+                .claim()
+                .map_err(|_| clipboard_changed(Delivery::NotSent))?,
+        );
+        let mut validate = || -> Result<()> {
+            let current = target_window(self)?;
+            ensure!(current == window, "X11 target changed before paste");
+            ensure!(
+                self.paste_focus(window)? == focus,
+                "X11 keyboard focus changed before paste"
+            );
+            self.check_paste_keys(&key)?;
+            ensure!(
+                self.clipboard
+                    .as_ref()
+                    .context("X11 clipboard owner is missing")?
+                    .owns_selection(&self.connection)?,
+                "X11 clipboard ownership changed before paste"
+            );
+            check_cancelled(cancelled)
+        };
+        validate().map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        if self.press_key(&key, 0, cancelled).is_err() {
+            let _ = self.release();
+            return Err(clipboard_changed(Delivery::Unknown));
+        }
+        Ok(())
+    }
+
     fn release(&mut self) -> Result<()> {
         self.semantic_snapshot = None;
         let mut result = Ok(());
@@ -746,6 +859,11 @@ impl Backend for X11Backend {
             }
         }
         result
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.clipboard = None;
+        self.release()
     }
 }
 

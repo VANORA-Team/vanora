@@ -63,7 +63,7 @@ In an interactive session with file writes enabled, ask Vanora to save the lates
 | Platform | Requirements |
 | --- | --- |
 | Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
-| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Install `gst-launch-1.0` and the GStreamer `pipewiresrc`, `videoconvert`, `videoflip`, `pngenc`, and `fdsink` elements for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
+| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Paste also requires clipboard access from the portal. Install `gst-launch-1.0` and the GStreamer `pipewiresrc`, `videoconvert`, `videoflip`, `pngenc`, and `fdsink` elements for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
 | macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. Grant the helper Screen Recording and, for input, Accessibility in System Settings. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
 

@@ -50,6 +50,7 @@ const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_SETTLE: Duration = Duration::from_millis(50);
 const NO_KEYSYM: i32 = 0;
+const CONTROL_LEFT: i32 = 0xffe3;
 const VIDEO_DIRECTION_ENV: &str = "VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION";
 
 pub(super) struct WaylandBackend {
@@ -69,7 +70,11 @@ pub(super) struct WaylandBackend {
 impl WaylandBackend {
     pub(super) fn connect() -> Result<Self> {
         let video_direction = video_direction(env::var_os(VIDEO_DIRECTION_ENV).as_deref())?;
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+        // Clipboard transfer requests can arrive while the helper is idle.
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
         let connection = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(3), Connection::session()).await
@@ -186,13 +191,7 @@ impl WaylandBackend {
         Ok(())
     }
 
-    fn press(
-        &mut self,
-        symbol: i32,
-        modifiers: &[i32],
-        duration: Duration,
-        cancelled: &AtomicBool,
-    ) -> Result<()> {
+    fn prime_keyboard(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if self.keyboard_needs_priming {
             check_cancelled(cancelled)?;
             // GNOME creates the virtual keyboard on the first press and discards XKB NoSymbol.
@@ -205,6 +204,17 @@ impl WaylandBackend {
             self.check_output_before_input(Delivery::NotSent)?;
             self.keyboard_needs_priming = false;
         }
+        Ok(())
+    }
+
+    fn press(
+        &mut self,
+        symbol: i32,
+        modifiers: &[i32],
+        duration: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        self.prime_keyboard(cancelled)?;
         let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
         for key in keys() {
             check_cancelled(cancelled)?;
@@ -283,7 +293,7 @@ impl WaylandBackend {
                 let mut mapped = Vec::with_capacity(modifiers.len());
                 for modifier in modifiers {
                     let code = match modifier {
-                        Modifier::Ctrl => 0xffe3,
+                        Modifier::Ctrl => CONTROL_LEFT,
                         Modifier::Shift => 0xffe1,
                         Modifier::Alt => 0xffe9,
                         Modifier::Meta => 0xffeb,
@@ -362,9 +372,13 @@ impl Backend for WaylandBackend {
         } else {
             None
         };
-        let source =
-            self.runtime
-                .block_on(Session::start(&self.connection, kind, control, cancelled))?;
+        let source = self.runtime.block_on(Session::start(
+            &self.connection,
+            kind,
+            control,
+            grant.clipboard_write,
+            cancelled,
+        ))?;
         // The portal reports absolute input coordinates in the logical space at consent time.
         if let Some(guard) = &mut guard
             && let Err(error) = guard.verify(&self.runtime)
@@ -472,6 +486,80 @@ impl Backend for WaylandBackend {
             .map_or_else(Capabilities::default, |session| {
                 session.source.capabilities()
             })
+    }
+
+    fn clipboard_paste_supported(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(Session::clipboard_paste_supported)
+    }
+
+    fn paste(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if self.session(target).is_err() || self.frame != Some(geometry) {
+            return Err(input_error(
+                ErrorCode::TargetChanged,
+                Delivery::NotSent,
+                "Wayland portal target or frame changed",
+            ));
+        }
+        if !self.clipboard_paste_supported() {
+            return Err(input_error(
+                ErrorCode::CapabilityUnavailable,
+                Delivery::NotSent,
+                "Wayland portal did not grant clipboard paste",
+            ));
+        }
+        self.check_output_before_input(Delivery::NotSent)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(input_error(
+                ErrorCode::Cancelled,
+                Delivery::NotSent,
+                "Wayland paste was cancelled",
+            ));
+        }
+        let clipboard_changed = |delivery| {
+            input_error(
+                ErrorCode::ClipboardChanged,
+                delivery,
+                "The Wayland clipboard may have changed before paste completed.",
+            )
+        };
+        let session = self
+            .session
+            .as_mut()
+            .context("Wayland portal session is closed")?;
+        self.runtime
+            .block_on(session.set_clipboard_text(text, cancelled))
+            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        self.runtime
+            .block_on(session.validate(&self.connection))
+            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        self.prime_keyboard(cancelled)
+            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        self.check_output_before_input(Delivery::NotSent)
+            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        if !self.session(target)?.owns_clipboard() || cancelled.load(Ordering::Acquire) {
+            return Err(clipboard_changed(Delivery::NotSent));
+        }
+        if self
+            .press(
+                char_keysym('v') as i32,
+                &[CONTROL_LEFT],
+                Duration::ZERO,
+                cancelled,
+            )
+            .is_err()
+        {
+            let _ = self.release_held();
+            return Err(clipboard_changed(Delivery::Unknown));
+        }
+        Ok(())
     }
 
     fn status(&self) -> Result<Capabilities> {

@@ -681,3 +681,105 @@ fn cancellation_releases_every_key_held_by_the_helper() -> Result<()> {
     assert_eq!(backend.connection.query_keymap()?.reply()?.keys, [0; 32]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Xvfb and Python GTK 3"]
+fn clipboard_paste_replaces_the_selection_only_for_the_focused_gtk_target() -> Result<()> {
+    let (_fixture, display) = start_display()?;
+    let (client, screen) = RustConnection::connect(Some(&display))?;
+    let root = client.setup().roots[screen].root;
+    let other = window(&client, root, b"Other focus", 0x222222, 170)?;
+    let clipboard = client.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    client
+        .set_selection_owner(other, clipboard, x11rb::CURRENT_TIME)?
+        .check()?;
+    let mut app = Xvfb(
+        Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                r#"
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import GdkX11, Gtk
+
+window = Gtk.Window(title="Vanora Clipboard Fixture")
+entry = Gtk.Entry()
+entry.connect("changed", lambda entry: print(entry.get_text(), flush=True))
+window.add(entry)
+window.show_all()
+entry.grab_focus()
+print(window.get_window().get_xid(), flush=True)
+Gtk.main()
+"#,
+            ])
+            .env("DISPLAY", &display)
+            .env("GDK_BACKEND", "x11")
+            .env("GDK_SCALE", "1")
+            .env("NO_AT_BRIDGE", "1")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start the native GTK clipboard fixture")?,
+    );
+    let stdout = app
+        .0
+        .stdout
+        .take()
+        .context("GTK fixture stdout is unavailable")?;
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout)
+            .lines()
+            .map_while(std::io::Result::ok)
+        {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let xid: Window = receive.recv_timeout(Duration::from_secs(5))?.parse()?;
+    let mut backend = X11Backend::connect(Some(&display))?;
+    let target = visible_target(&mut backend, "Vanora Clipboard Fixture")?;
+    let geometry = backend.capture(&target)?.geometry;
+    let cancelled = AtomicBool::new(false);
+    let text = "原生粘贴 café 🚀";
+    client
+        .set_input_focus(InputFocus::PARENT, other, x11rb::CURRENT_TIME)?
+        .check()?;
+    let failure = backend
+        .paste(&target, geometry, text, &cancelled)
+        .unwrap_err();
+    assert_eq!(
+        failure.downcast::<BackendInputFailure>()?.error.code,
+        ErrorCode::TargetUnsafe
+    );
+    assert_eq!(client.get_selection_owner(clipboard)?.reply()?.owner, other);
+    client
+        .set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME)?
+        .check()?;
+    let shift = Keymap::read(&backend.connection)?.key("Shift", &[])?;
+    let shift = shift.codes().next().context("no Shift key")?;
+    xtest::fake_input(&client, xproto::KEY_PRESS_EVENT, shift, 0, root, 0, 0, 0)?.check()?;
+    let failure = backend
+        .paste(&target, geometry, text, &cancelled)
+        .unwrap_err();
+    xtest::fake_input(&client, xproto::KEY_RELEASE_EVENT, shift, 0, root, 0, 0, 0)?.check()?;
+    assert_eq!(
+        failure.downcast::<BackendInputFailure>()?.error.code,
+        ErrorCode::TargetUnsafe
+    );
+    assert_eq!(client.get_selection_owner(clipboard)?.reply()?.owner, other);
+    backend.paste(&target, geometry, text, &cancelled)?;
+    assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, text);
+    assert_eq!(client.query_keymap()?.reply()?.keys, [0; 32]);
+
+    // Closing our helper must preserve a subsequent clipboard copy by the user.
+    client
+        .set_selection_owner(other, clipboard, x11rb::CURRENT_TIME)?
+        .check()?;
+    backend.close()?;
+    assert_eq!(client.get_selection_owner(clipboard)?.reply()?.owner, other);
+    Ok(())
+}

@@ -1,5 +1,7 @@
 //! The ScreenCast and RemoteDesktop portal requests for a single shared source.
 
+mod clipboard;
+
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
@@ -22,6 +24,8 @@ use zbus::{
 
 use crate::{Capabilities, TargetKind};
 
+use self::clipboard::Clipboard;
+
 const DESTINATION: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -42,6 +46,7 @@ pub(super) struct Session {
     pub source: Source,
     owner: OwnedUniqueName,
     closed: SignalStream<'static>,
+    clipboard: Option<Clipboard>,
 }
 
 pub(super) struct Source {
@@ -64,6 +69,7 @@ impl Session {
         connection: &Connection,
         kind: TargetKind,
         control: bool,
+        clipboard_write: bool,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         ensure!(
@@ -133,16 +139,36 @@ impl Session {
                 },
             )
             .await?;
+            let clipboard_proxy = if control && clipboard_write {
+                clipboard::request_access(connection, &owner, &path).await
+            } else {
+                None
+            };
             let started = request(connection, &proxy, "Start", cancelled, |options| {
                 (&path, "", options)
             })
             .await?;
+            let clipboard_granted = clipboard_proxy.is_some()
+                && started
+                    .get("clipboard_enabled")
+                    .is_some_and(|value| bool::try_from(value).is_ok_and(|enabled| enabled));
             let source = Source::from_start(kind, control, started)?;
+            let clipboard = if source.capabilities().keyboard && clipboard_granted {
+                Clipboard::new(
+                    clipboard_proxy.context("Wayland clipboard proxy is unavailable")?,
+                    path.clone(),
+                )
+                .await
+                .ok()
+            } else {
+                None
+            };
             Ok(Self {
                 path: path.clone(),
                 source,
                 owner,
                 closed,
+                clipboard,
             })
         }
         .await;
@@ -171,6 +197,28 @@ impl Session {
         let fd: zbus::zvariant::OwnedFd =
             call(&proxy, "OpenPipeWireRemote", &(&self.path, Options::new())).await?;
         Ok(fd.into())
+    }
+
+    pub(super) fn clipboard_paste_supported(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(Clipboard::is_available)
+    }
+
+    pub(super) async fn set_clipboard_text(
+        &mut self,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        self.clipboard
+            .as_mut()
+            .context("Wayland clipboard access is unavailable")?
+            .set_text(text, cancelled)
+            .await
+    }
+
+    pub(super) fn owns_clipboard(&self) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(Clipboard::owns_selection)
     }
 
     pub(super) async fn notify(&self, connection: &Connection, event: Notification) -> Result<()> {
@@ -213,6 +261,7 @@ impl Session {
     }
 
     pub(super) async fn close(self, connection: &Connection) -> Result<()> {
+        drop(self.clipboard);
         // Dropping the revocation stream schedules cleanup on this runtime.
         close(connection, SESSION, &self.path).await
     }
