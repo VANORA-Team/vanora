@@ -70,4 +70,6 @@ agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanor
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }
 
 [dev-dependencies]
+base64.workspace = true
+image.workspace = true
 portable-pty.workspace = true
