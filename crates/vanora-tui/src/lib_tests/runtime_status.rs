@@ -640,6 +640,27 @@ fn a_failed_turn_keeps_the_last_cache_hit_rate() {
 }
 
 #[test]
+fn a_draft_typed_while_the_agent_works_survives_the_end_of_the_run() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.set_prompt("also check the lexer".to_owned());
+    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    assert_eq!(app.state, RunState::Editing);
+    assert_eq!(app.prompt, "also check the lexer");
+
+    // A remote run that succeeds leaves the draft too.
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
+    assert_eq!(app.prompt, "also check the lexer");
+    // And a failed one.
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::PromptFinished {
+        error: Some("overloaded".to_owned()),
+    });
+    assert_eq!(app.prompt, "also check the lexer");
+}
+
+#[test]
 fn the_working_row_counts_model_turns_since_the_readers_message() {
     widgets::init_test_theme();
     let mut app = test_app();

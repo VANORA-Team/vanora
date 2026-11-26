@@ -1231,8 +1231,8 @@ impl App {
             }
             UiEvent::PromptFinished { error } => {
                 self.finish_turn_interactions();
-                self.clear_prompt_text();
-                self.cursor = 0;
+                // The submitted prompt left the editor when it was sent; what the editor holds now
+                // is a draft the reader typed while the agent worked, which stays for them to send.
                 self.state = RunState::Editing;
                 self.program_outcome = match &error {
                     Some(message) => ProgramOutcome::error(message),
@@ -1413,8 +1413,7 @@ impl App {
                 self.finish_turn_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
-                self.clear_prompt_text();
-                self.cursor = 0;
+                // As for a local prompt: the editor holds only what was typed since sending.
                 self.state = RunState::Editing;
                 self.program_outcome = ProgramOutcome::Done;
                 self.status = self.with_uncertain_session_status(Self::completed_status());
