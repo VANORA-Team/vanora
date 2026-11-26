@@ -31,6 +31,7 @@ use serde_json::Value;
 use std::io;
 
 pub mod ask;
+pub mod browser;
 pub mod commands;
 pub mod computer_use;
 pub mod durable;
