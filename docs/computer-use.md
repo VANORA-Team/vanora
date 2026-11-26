@@ -159,10 +159,12 @@ VANORA_DESKTOP_SMOKE_BINARY=/path/to/install/vanora \
 
 Use a dedicated graphical login with a true-color terminal, such as Windows Terminal, iTerm2, or Kitty. Run the preview source in a separate graphical session from the terminal window so both desktop grants can stay open. On a configured Linux test desktop with GTK 4 and PyGObject, use a desktop-bound `process.start` to launch `python3 crates/vanora-core/src/computer_use_transport/fixtures/terminal_preview.py`. Select **Vanora Terminal Preview Fixture** and observe it. Keep the desktop grant active and attach the installed Vanora TUI to the same server session with owner access.
 
-Give the terminal window a unique title and close its preview before starting the test. Set `VANORA_DESKTOP_SMOKE_BINARY` to the installed executable and `VANORA_DESKTOP_SMOKE_WINDOW` to that exact terminal window title. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Optionally set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the four captured terminal PNGs.
+Give the terminal window a unique title and launch the unpacked Vanora there. On macOS and Linux, write the shell PID (`$$`) to a file before using `exec` to launch Vanora. In Windows Terminal, start Vanora with PowerShell's `Start-Process -NoNewWindow -PassThru`, save the returned object's `Id`, and call `WaitForExit()` on that object so Vanora owns terminal input. Close the preview before starting the test.
+
+Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed executable path, `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title, and `VANORA_TERMINAL_SMOKE_TUI_PID` to the recorded process ID. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the four captured terminal PNGs.
 
 ```sh
 cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture
 ```
 
-Follow the prompts in the test output. It checks that all four colors appear at their intended relative positions, that the complete image remains visible after the terminal shrinks and redraws, and that Escape dismisses the preview.
+Follow the prompts in the test output. The test checks the live process's executable path at every capture stage. It also checks that all four colors appear at their intended relative positions, that the complete image remains visible after the terminal shrinks and redraws, and that Escape dismisses the preview.

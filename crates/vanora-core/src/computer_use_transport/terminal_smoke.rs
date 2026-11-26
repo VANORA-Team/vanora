@@ -1,5 +1,13 @@
 use super::*;
-use std::io::Write as _;
+use std::{io::Write as _, path::Path};
+
+#[cfg(target_os = "macos")]
+#[path = "terminal_smoke/process_image_macos.rs"]
+mod process_image_macos;
+#[cfg(windows)]
+use crate::daemon::process_image_for_smoke as process_image;
+#[cfg(target_os = "macos")]
+use process_image_macos::process_image;
 
 // Keep typical Retina and mixed-DPI terminal windows below the frame's resize limit.
 const WIDTH: u32 = 4096;
@@ -17,6 +25,19 @@ struct Swatches {
 #[ignore = "requires the installed helper, a native true-color terminal, and an active Vanora preview fixture"]
 async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
     let (binary, mut args, title) = installed_fixture()?;
+    let tui_pid: u32 = env::var("VANORA_TERMINAL_SMOKE_TUI_PID")
+        .context("set VANORA_TERMINAL_SMOKE_TUI_PID to the Vanora process in the named terminal")?
+        .parse()
+        .context("parse the terminal Vanora PID")?;
+    ensure!(tui_pid != 0, "the terminal Vanora PID must be positive");
+    let expected_image =
+        dunce::canonicalize(&binary).context("resolve the installed Vanora executable")?;
+    verify_tui_image(tui_pid, &expected_image)?;
+    println!(
+        "Verified installed Vanora image for terminal PID {tui_pid} at {}",
+        expected_image.display()
+    );
+
     args.push(OsString::from("helper"));
     let token = CancellationToken::new();
     let mut helper = Transport::start(&binary, &args, &token).await?;
@@ -48,6 +69,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         !swatches(&decode_pixels(&baseline, WIDTH, HEIGHT)?).visible,
         "close the Computer Use preview before starting the acceptance test"
     );
+    verify_tui_image(tui_pid, &expected_image)?;
     save_frame("terminal-before.png", &baseline)?;
 
     println!("Open /computer preview in the named terminal.");
@@ -63,6 +85,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         |_, swatches| swatches.span,
     )
     .await?;
+    verify_tui_image(tui_pid, &expected_image)?;
     save_frame("terminal-preview.png", &preview)?;
 
     println!(
@@ -82,6 +105,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         },
     )
     .await?;
+    verify_tui_image(tui_pid, &expected_image)?;
     save_frame("terminal-preview-resized.png", &resized)?;
     println!(
         "Preview resized from {}×{} to {}×{}. Press Escape in the named terminal.",
@@ -101,6 +125,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         },
     )
     .await?;
+    verify_tui_image(tui_pid, &expected_image)?;
     save_frame("terminal-dismissed.png", &dismissed)?;
     println!(
         "Captured the terminal before, during, after resizing, and after dismissing its preview. Swatch span changed from {span:?} to {resized_span:?}."
@@ -120,6 +145,46 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
         matches!(closed, Reply::Session { session, .. } if session.state == SessionState::Closed)
     );
     stop(helper).await
+}
+
+fn verify_tui_image(pid: u32, expected: &Path) -> Result<()> {
+    let image =
+        process_image(pid).with_context(|| format!("read the executable of terminal PID {pid}"))?;
+    let image = dunce::canonicalize(&image)
+        .with_context(|| format!("resolve the executable of terminal PID {pid}"))?;
+    ensure!(
+        image == expected,
+        "terminal PID {pid} runs {}, expected the installed executable {}",
+        image.display(),
+        expected.display()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_image(pid: u32) -> Result<PathBuf> {
+    Ok(std::fs::read_link(format!("/proc/{pid}/exe"))?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn process_image(_pid: u32) -> Result<PathBuf> {
+    bail!("terminal process identity is unavailable on this platform")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn terminal_smoke_checks_the_running_executable_path() -> Result<()> {
+    let pid = std::process::id();
+    let image = dunce::canonicalize(env::current_exe()?)?;
+    verify_tui_image(pid, &image)?;
+    let wrong = image.with_extension("different-image");
+    let error = verify_tui_image(pid, &wrong).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected the installed executable")
+    );
+    Ok(())
 }
 
 async fn wait_for_terminal<T>(

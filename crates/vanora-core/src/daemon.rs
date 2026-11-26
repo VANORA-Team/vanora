@@ -241,6 +241,11 @@ pub fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>
     windows::stop_requested()
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn process_image_for_smoke(pid: u32) -> Result<PathBuf> {
+    windows::live_image_path(pid).map(PathBuf::from)
+}
+
 #[cfg(windows)]
 mod windows {
     use std::{
@@ -270,22 +275,12 @@ mod windows {
     }
 
     pub(super) fn runs_this_program(pid: u32) -> bool {
-        // SAFETY: plain call; a null result is checked below.
-        let process = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                pid,
-            )
-        };
-        if process.is_null() {
+        let process = match open_process(pid) {
+            Ok(process) => process,
             // A process of another user exists but cannot be opened.
-            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
-        }
-        // SAFETY: `process` is a new handle that nothing else owns.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        // SAFETY: the handle is open and has PROCESS_SYNCHRONIZE.
-        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+            Err(error) => return error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32),
+        };
+        if !process_is_live(&process) {
             // It has exited; something still holds its handle.
             return false;
         }
@@ -296,6 +291,39 @@ mod windows {
             (Some(image), Some(current)) => image.eq_ignore_ascii_case(current),
             _ => true,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_image_path(pid: u32) -> Result<std::ffi::OsString> {
+        let process = open_process(pid).with_context(|| format!("open Windows process {pid}"))?;
+        let image = image_path(&process)
+            .with_context(|| format!("read the executable path of Windows process {pid}"))?;
+        anyhow::ensure!(
+            process_is_live(&process),
+            "Windows process {pid} is not live"
+        );
+        Ok(image)
+    }
+
+    fn open_process(pid: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: plain call; a null result is checked below.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `process` is a new handle that nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+    }
+
+    fn process_is_live(process: &OwnedHandle) -> bool {
+        // SAFETY: the handle is open and has PROCESS_SYNCHRONIZE.
+        (unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }) == WAIT_TIMEOUT
     }
 
     /// The path of the program `process` runs.
@@ -460,6 +488,12 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!endpoint_is_live(pid), "pid {pid} was reaped");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn smoke_process_lookup_fails_closed_for_an_invalid_pid() {
+        assert!(process_image_for_smoke(0).is_err());
     }
 
     /// Windows reuses process IDs, so a running process of another program
