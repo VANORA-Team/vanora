@@ -1382,6 +1382,8 @@ pub enum RpcWebSocketInput {
 
 pub const COMMAND_COMPUTER_USE_STATUS: &str = "computer_use_status";
 pub const COMMAND_COMPUTER_USE_STOP: &str = "computer_use_stop";
+pub const COMMAND_COMPUTER_USE_PAUSE: &str = "computer_use_pause";
+pub const COMMAND_COMPUTER_USE_RESUME: &str = "computer_use_resume";
 pub const EVENT_COMPUTER_USE_PREVIEW: &str = "computer_use_preview";
 
 /// A live desktop operation for an opted-in owner connection.
@@ -1392,12 +1394,18 @@ pub enum ComputerUseControlRequest {
     Status { id: String },
     #[serde(rename = "computer_use_stop")]
     Stop { id: String },
+    #[serde(rename = "computer_use_pause")]
+    Pause { id: String },
+    #[serde(rename = "computer_use_resume")]
+    Resume { id: String },
 }
 
 impl ComputerUseControlRequest {
     pub fn id(&self) -> &str {
         match self {
-            Self::Status { id } | Self::Stop { id } => id,
+            Self::Status { id } | Self::Stop { id } | Self::Pause { id } | Self::Resume { id } => {
+                id
+            }
         }
     }
 
@@ -1405,6 +1413,8 @@ impl ComputerUseControlRequest {
         match self {
             Self::Status { .. } => COMMAND_COMPUTER_USE_STATUS,
             Self::Stop { .. } => COMMAND_COMPUTER_USE_STOP,
+            Self::Pause { .. } => COMMAND_COMPUTER_USE_PAUSE,
+            Self::Resume { .. } => COMMAND_COMPUTER_USE_RESUME,
         }
     }
 }

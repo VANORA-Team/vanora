@@ -47,6 +47,7 @@ impl DesktopTool {
             .as_ref()
             .filter(|active| active.lease.id == request.desktop_session_id)
             .ok_or_else(closed_export)?;
+        let observation = active.lease.observation().ok_or_else(user_paused)?;
         let lease = &active.lease.cancellation;
         let approval = &context.permissions.approval_lifetime;
         tokio::select! {
@@ -54,7 +55,8 @@ impl DesktopTool {
             _ = context.cancellation.cancelled() => Err(cancelled_export()),
             _ = approval.cancelled() => Err(cancelled_export()),
             _ = lease.cancelled() => Err(closed_export()),
-            result = export_current(self, active, request, &context) => result,
+            _ = observation.cancellation.cancelled() => Err(user_paused()),
+            result = export_current(self, active, request, &context, &observation) => result,
         }
     }
 }
@@ -64,6 +66,7 @@ async fn export_current(
     active: &ActiveDesktop,
     request: ExportRequest,
     context: &ExportContext<'_>,
+    observation: &ObservationPermit,
 ) -> Result<Value, Failure> {
     let latest = desktop.control.subscribe();
     request.frame(latest.borrow().as_ref())?;
@@ -178,6 +181,7 @@ async fn export_current(
                 context.cancellation,
                 &context.permissions.approval_lifetime,
                 &active.lease.cancellation,
+                &observation.cancellation,
             ],
         )
         .await

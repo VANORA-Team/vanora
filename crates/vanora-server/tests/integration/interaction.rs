@@ -79,31 +79,51 @@ async fn live_computer_use_controls_require_owner_opt_in() {
     assert_eq!(preview["preview"], Value::Null);
     assert!(preview.get("cursor").is_none());
 
-    for (connection, expected) in [
+    for (connection, opted_in) in [
         (&mut plain, false),
         (&mut guest, false),
         (&mut control, true),
     ] {
-        let id = "desktop-stop";
-        connection
-            .writer
-            .send_computer_use(ComputerUseControlRequest::Stop { id: id.to_owned() })
-            .await
-            .unwrap();
-        let response = connection
-            .receive(id, |record| match record {
-                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
-                    Some(response)
-                }
-                RpcOutputRecord::Event(event) if event["type"] == EVENT_COMPUTER_USE_PREVIEW => {
-                    panic!("unexpected preview on a control-only or unprivileged connection")
-                }
-                _ => None,
-            })
-            .await;
-        assert_eq!(response.success, expected, "{response:?}");
-        if expected {
-            assert_eq!(response.data, Some(json!({"stopped": false})));
+        for request in [
+            ComputerUseControlRequest::Pause {
+                id: "desktop-pause".to_owned(),
+            },
+            ComputerUseControlRequest::Resume {
+                id: "desktop-resume".to_owned(),
+            },
+            ComputerUseControlRequest::Stop {
+                id: "desktop-stop".to_owned(),
+            },
+        ] {
+            let id = request.id().to_owned();
+            let command = request.command_name();
+            let stop = matches!(request, ComputerUseControlRequest::Stop { .. });
+            connection.writer.send_computer_use(request).await.unwrap();
+            let response = connection
+                .receive(&id, |record| match record {
+                    RpcOutputRecord::Response(response)
+                        if response.id.as_deref() == Some(id.as_str()) =>
+                    {
+                        Some(response)
+                    }
+                    RpcOutputRecord::Event(event)
+                        if event["type"] == EVENT_COMPUTER_USE_PREVIEW =>
+                    {
+                        panic!("unexpected preview on a control-only or unprivileged connection")
+                    }
+                    _ => None,
+                })
+                .await;
+            assert_eq!(response.command, command);
+            assert_eq!(response.success, opted_in && stop, "{response:?}");
+            if response.success {
+                assert_eq!(response.data, Some(json!({"stopped": false})));
+            } else {
+                assert_eq!(
+                    response.error.unwrap().contains("opted-in owner"),
+                    !opted_in,
+                );
+            }
         }
     }
 

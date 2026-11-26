@@ -8,7 +8,9 @@ pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
 /// Latest version offered when negotiating a desktop helper connection.
-pub const PROTOCOL_VERSION: u32 = NATIVE_SELECTION_PROTOCOL_VERSION;
+pub const PROTOCOL_VERSION: u32 = DESKTOP_TAKEOVER_PROTOCOL_VERSION;
+/// This version lets the owner suspend input without releasing the desktop grant.
+pub const DESKTOP_TAKEOVER_PROTOCOL_VERSION: u32 = 6;
 /// This version lets a helper open a source through its native desktop chooser.
 pub const NATIVE_SELECTION_PROTOCOL_VERSION: u32 = 5;
 /// This version allows input through an element from a live accessibility snapshot.
@@ -469,6 +471,7 @@ pub enum ErrorCode {
     PermissionDenied,
     DesktopBusy,
     SessionClosed,
+    UserPaused,
     FrameStale,
     SnapshotStale,
     TargetChanged,
@@ -629,11 +632,20 @@ pub enum HelperCommand {
     Cancel {
         desktop_session_id: String,
     },
+    /// Interrupt input and retain the native desktop grant while the owner takes over.
+    Pause {
+        desktop_session_id: String,
+    },
+    /// Resume a manually paused grant and replace its prior observation.
+    Resume {
+        desktop_session_id: String,
+    },
 }
 
 impl HelperCommand {
     pub const fn minimum_protocol_version(&self) -> u32 {
         match self {
+            Self::Pause { .. } | Self::Resume { .. } => DESKTOP_TAKEOVER_PROTOCOL_VERSION,
             Self::OpenNative { .. } => NATIVE_SELECTION_PROTOCOL_VERSION,
             Self::Execute { request, .. } => request.minimum_protocol_version(),
             _ => LEGACY_PROTOCOL_VERSION,
@@ -662,6 +674,23 @@ mod tests {
     use serde_json::{from_value, json, to_value};
 
     use super::*;
+
+    #[test]
+    fn takeover_is_a_v6_helper_command_and_cannot_be_requested_by_the_model() {
+        for command in ["pause", "resume"] {
+            let wire = json!({"type": command, "desktopSessionId": "fixture"});
+            let decoded: HelperCommand = from_value(wire.clone()).unwrap();
+            assert_eq!(
+                decoded.minimum_protocol_version(),
+                DESKTOP_TAKEOVER_PROTOCOL_VERSION
+            );
+            assert_eq!(to_value(decoded).unwrap(), wire);
+            assert!(
+                from_value::<Request>(json!({"action": command, "desktopSessionId": "fixture"}))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn native_open_does_not_accept_a_caller_selected_target() {

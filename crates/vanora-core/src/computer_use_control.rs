@@ -1,4 +1,8 @@
-//! Out-of-band desktop status, live preview, and revocation.
+//! Out-of-band desktop status, live preview, owner takeover, and revocation.
+
+mod takeover;
+
+pub(crate) use takeover::TakeoverRoute;
 
 use std::{
     future::Future,
@@ -9,7 +13,7 @@ use std::{
 };
 
 use tokio::sync::watch;
-use vanora_protocol::computer_use::{Preview, Reply, SessionInfo};
+use vanora_protocol::computer_use::{Preview, Reply, SessionInfo, SessionState};
 
 use crate::CancellationToken;
 
@@ -34,6 +38,24 @@ struct Active {
     id: String,
     cancellation: CancellationToken,
     session: Option<SessionInfo>,
+    takeover: Option<TakeoverRoute>,
+    phase: TakeoverPhase,
+    observation: ObservationPermit,
+    owner_holds: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TakeoverPhase {
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+}
+
+#[derive(Clone)]
+pub(crate) struct ObservationPermit {
+    pub(crate) generation: u64,
+    pub(crate) cancellation: CancellationToken,
 }
 
 impl ComputerUseControl {
@@ -137,6 +159,7 @@ impl ComputerUseControl {
             return false;
         };
         active.cancellation.cancel();
+        active.observation.cancellation.cancel();
         self.inner.previews.send_replace(None);
         true
     }
@@ -153,17 +176,26 @@ impl ComputerUseControl {
         }
         if let Some(previous) = active.take() {
             previous.cancellation.cancel();
+            previous.observation.cancellation.cancel();
         }
         let lease = ComputerUseLease {
             id: uuid::Uuid::new_v4().to_string(),
             cancellation: CancellationToken::new(),
             control: self.clone(),
+            owner_holds: Arc::new(AtomicBool::new(false)),
         };
         self.inner.previews.send_replace(None);
         *active = Some(Active {
             id: lease.id.clone(),
             cancellation: lease.cancellation.clone(),
             session: None,
+            takeover: None,
+            phase: TakeoverPhase::Running,
+            owner_holds: Arc::clone(&lease.owner_holds),
+            observation: ObservationPermit {
+                generation: 0,
+                cancellation: CancellationToken::new(),
+            },
         });
         Some(lease)
     }
@@ -180,33 +212,73 @@ pub(crate) struct ComputerUseLease {
     pub(crate) id: String,
     pub(crate) cancellation: CancellationToken,
     control: ComputerUseControl,
+    pub(crate) owner_holds: Arc<AtomicBool>,
 }
 
 impl ComputerUseLease {
-    pub(crate) fn publish(&self, reply: &Reply) {
+    pub(crate) fn bind_takeover(&self, route: Option<TakeoverRoute>) {
         let mut guard = self.control.active();
-        let Some(active) = guard.as_mut().filter(|active| active.id == self.id) else {
-            return;
+        if let Some(active) = guard.as_mut().filter(|active| active.id == self.id) {
+            active.takeover = route;
+        }
+    }
+
+    pub(crate) fn observation(&self) -> Option<ObservationPermit> {
+        self.control
+            .active()
+            .as_ref()
+            .filter(|active| {
+                active.id == self.id
+                    && active.phase == TakeoverPhase::Running
+                    && !active.cancellation.is_cancelled()
+            })
+            .map(|active| active.observation.clone())
+    }
+
+    pub(crate) fn publish(&self, reply: &Reply) {
+        if let Some(observation) = self.observation() {
+            self.publish_current(reply, &observation);
+        }
+    }
+
+    pub(crate) fn publish_current(&self, reply: &Reply, observation: &ObservationPermit) -> bool {
+        let mut guard = self.control.active();
+        let Some(active) = guard.as_mut().filter(|active| {
+            active.id == self.id
+                && active.phase == TakeoverPhase::Running
+                && !active.cancellation.is_cancelled()
+                && active.observation.generation == observation.generation
+        }) else {
+            return false;
         };
+        active.publish(reply, &self.control.inner.previews);
+        true
+    }
+}
+
+impl Active {
+    fn publish(&mut self, reply: &Reply, previews: &watch::Sender<Option<Preview>>) {
         let frame = match reply {
             Reply::Session { session, frame } => {
-                active.session = Some(session.clone());
-                if session.state != vanora_protocol::computer_use::SessionState::Active {
-                    self.control.inner.previews.send_replace(None);
+                self.session = Some(session.clone());
+                if session.state != SessionState::Active {
+                    previews.send_replace(None);
+                    None
+                } else {
+                    frame.as_ref()
                 }
-                frame.as_ref()
             }
             Reply::Observation { frame } => Some(frame),
             Reply::Act { result } => result.frame.as_ref(),
             _ => None,
         };
         if let Some(frame) = frame {
-            let target_id = active
+            let target_id = self
                 .session
                 .as_ref()
                 .and_then(|session| session.target.as_ref())
                 .map(|target| target.id.clone());
-            self.control.inner.previews.send_replace(Some(Preview {
+            previews.send_replace(Some(Preview {
                 desktop_session_id: self.id.clone(),
                 target_id,
                 frame: frame.clone(),
@@ -225,7 +297,8 @@ impl Drop for ComputerUseLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_protocol::computer_use::Frame;
+    use tokio::sync::{Notify, mpsc};
+    use vanora_protocol::computer_use::{Access, Capabilities, ErrorCode, Frame, Scope};
 
     fn observation(frame_id: &str) -> Reply {
         Reply::Observation {
@@ -251,6 +324,57 @@ mod tests {
 
         drop(lease);
         assert!(receiver.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_wins_over_a_pause_waiting_for_input_release() {
+        let control = ComputerUseControl::default();
+        let lease = control.begin().unwrap();
+        let window = observation("before");
+        let Reply::Observation { frame } = window else {
+            unreachable!()
+        };
+        lease.publish(&Reply::Session {
+            session: SessionInfo {
+                desktop_session_id: lease.id.clone(),
+                state: SessionState::Active,
+                access: Access::Control,
+                scope: Scope::TestDesktop,
+                target: None,
+                capabilities: Capabilities::default(),
+            },
+            frame: Some(frame),
+        });
+        let preview = control.subscribe();
+        let permit = lease.observation().unwrap();
+        let (pause, mut pause_requests) = mpsc::channel(1);
+        lease.bind_takeover(Some(TakeoverRoute {
+            pause,
+            wake: Arc::new(Notify::new()),
+            transport: std::sync::Weak::new(),
+        }));
+
+        let task = tokio::spawn({
+            let control = control.clone();
+            async move { control.pause().await }
+        });
+        let ticket = pause_requests.recv().await.unwrap();
+        assert!(preview.borrow().is_none());
+        assert!(permit.cancellation.is_cancelled());
+        assert!(!lease.cancellation.is_cancelled());
+        assert_eq!(
+            control.resume().await.unwrap_err().code,
+            ErrorCode::DesktopBusy
+        );
+        assert!(control.stop());
+        drop(ticket);
+        assert_eq!(
+            task.await.unwrap().unwrap_err().code,
+            ErrorCode::SessionClosed
+        );
+        assert!(lease.owner_holds.load(Ordering::Acquire));
+        assert!(!lease.publish_current(&observation("late"), &permit));
+        assert!(preview.borrow().is_none());
     }
 
     #[tokio::test]

@@ -1164,6 +1164,7 @@ async fn run_prompt_inner(
     }
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
+    let mut desktop_context_generation = None;
     if permissions.host_task_checkout.is_some()
         && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask")
     {
@@ -1336,10 +1337,10 @@ async fn run_prompt_inner(
             )
         });
         let mut context_messages = request_view.request_messages(messages);
-        if desktop
+        let desktop_generation = desktop
             .as_ref()
-            .is_some_and(crate::computer_use::DesktopTool::is_active)
-        {
+            .and_then(crate::computer_use::DesktopTool::observation_generation);
+        if desktop_generation.is_some() && desktop_generation == desktop_context_generation {
             for (id, observation) in [&desktop_frame, &desktop_accessibility]
                 .into_iter()
                 .flatten()
@@ -1354,6 +1355,7 @@ async fn run_prompt_inner(
         } else {
             desktop_frame = None;
             desktop_accessibility = None;
+            desktop_context_generation = None;
         }
 
         // Freeze the schema set for this model response. A `tool_search` call
@@ -2232,6 +2234,12 @@ async fn run_prompt_inner(
                     use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
 
                     let started_at = Instant::now();
+                    let generation = if call.input["action"] == "open" {
+                        // Opening a grant always starts a new observation lifetime.
+                        Some(0)
+                    } else {
+                        desktop.observation_generation()
+                    };
                     let (details, observation, is_error) = match tools::authorize(
                         call,
                         tool_dir,
@@ -2286,14 +2294,23 @@ async fn run_prompt_inner(
                         Some("accessibility") => desktop_accessibility = None,
                         _ => {}
                     }
-                    match observation {
-                        Some(frame @ PiInputContent::Image(_)) => {
-                            desktop_frame = Some((call.id.clone(), frame));
+                    if let Some(observation) = observation
+                        && generation.is_some()
+                        && generation == desktop.observation_generation()
+                    {
+                        if desktop_context_generation != generation {
+                            desktop_frame = None;
+                            desktop_accessibility = None;
+                            desktop_context_generation = generation;
                         }
-                        Some(tree @ PiInputContent::Text(_)) => {
-                            desktop_accessibility = Some((call.id.clone(), tree));
+                        match observation {
+                            frame @ PiInputContent::Image(_) => {
+                                desktop_frame = Some((call.id.clone(), frame));
+                            }
+                            tree @ PiInputContent::Text(_) => {
+                                desktop_accessibility = Some((call.id.clone(), tree));
+                            }
                         }
-                        None => {}
                     }
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);

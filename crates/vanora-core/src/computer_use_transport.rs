@@ -6,13 +6,15 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION, ErrorCode, Failure,
-    HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
-    MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
-    framing::FramedWriter,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION,
+    DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode, Failure, HelperCommand, HelperReply,
+    HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, MAX_RECORD_BYTES,
+    NATIVE_SELECTION_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply,
+    Request, framing::FramedWriter,
 };
 
 use crate::{CancellationToken, DesktopLaunch};
@@ -37,9 +39,15 @@ fn unsupported_version(version: u32) -> HelperReply {
 
 pub(crate) struct Transport {
     connection: Option<Connection>,
+    pause: Option<PauseQueue>,
     next_id: u64,
     next_operation_id: u64,
     protocol_version: u32,
+}
+
+struct PauseQueue {
+    desktop_session_id: String,
+    receiver: mpsc::Receiver<oneshot::Sender<HelperReply>>,
 }
 
 struct Connection {
@@ -154,12 +162,14 @@ impl Transport {
                 stdin: Some(stdin),
                 stdout: BufReader::new(stdout),
             }),
+            pause: None,
             next_id: 1,
             next_operation_id: 1,
             protocol_version: PROTOCOL_VERSION,
         };
         for version in [
             PROTOCOL_VERSION,
+            NATIVE_SELECTION_PROTOCOL_VERSION,
             ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
             ACCESSIBILITY_PROTOCOL_VERSION,
             OPERATION_ID_PROTOCOL_VERSION,
@@ -181,6 +191,47 @@ impl Transport {
             }
         }
         bail!("desktop helper rejected the protocol handshake")
+    }
+
+    pub(crate) fn enable_pause(
+        &mut self,
+        desktop_session_id: String,
+    ) -> Option<mpsc::Sender<oneshot::Sender<HelperReply>>> {
+        if self.protocol_version < DESKTOP_TAKEOVER_PROTOCOL_VERSION || self.connection.is_none() {
+            return None;
+        }
+        let (sender, receiver) = mpsc::channel(1);
+        self.pause = Some(PauseQueue {
+            desktop_session_id,
+            receiver,
+        });
+        Some(sender)
+    }
+
+    pub(crate) async fn flush_pause(&mut self, cancellation: &CancellationToken) -> Result<()> {
+        let Some((desktop_session_id, ticket)) = self.pause.as_mut().and_then(|pause| {
+            pause
+                .receiver
+                .try_recv()
+                .ok()
+                .map(|ticket| (pause.desktop_session_id.clone(), ticket))
+        }) else {
+            return Ok(());
+        };
+        match self
+            .request(HelperCommand::Pause { desktop_session_id }, cancellation)
+            .await
+        {
+            Ok(reply) => {
+                let _ = ticket.send(reply);
+                Ok(())
+            }
+            Err(error) => {
+                self.connection = None;
+                self.pause = None;
+                Err(error)
+            }
+        }
     }
 
     pub(crate) async fn execute(
@@ -247,10 +298,17 @@ impl Transport {
                 OPEN_TIMEOUT,
             ),
             HelperCommand::Cancel { .. } => (ExpectedReply::Result, None, REQUEST_TIMEOUT),
+            HelperCommand::Pause { desktop_session_id }
+            | HelperCommand::Resume { desktop_session_id } => (
+                ExpectedReply::Session,
+                Some(desktop_session_id.clone()),
+                REQUEST_TIMEOUT,
+            ),
         };
         let may_send_input =
             matches!(&command, HelperCommand::Execute { request, .. } if request.sends_input());
-        let id = self.allocate_id()?;
+        let can_pause = !matches!(&command, HelperCommand::Pause { .. });
+        let id = allocate_id(&mut self.next_id)?;
         let record = encode(&HelperRequest { id, command })?;
 
         // Keep exclusive ownership for the whole exchange. Dropping its future can leave a
@@ -259,31 +317,69 @@ impl Transport {
             .connection
             .take()
             .context("desktop helper connection is closed")?;
+        let mut pause = self.pause.take();
         let mut started = false;
-        let mut written = false;
+        let mut record_aligned = false;
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(anyhow!("cancelled")),
             result = timeout(request_timeout, async {
                 started = true;
-                connection.write(&record).await?;
-                written = true;
-                connection.read_reply(id, expected).await
+                Connection::write(&mut connection.stdin, &record).await?;
+                record_aligned = true;
+                let mut pending = None;
+                let reply = {
+                    // A pause must not discard any partial bytes already read for this reply.
+                    let reading = Connection::read_reply(&mut connection.stdout, id, expected);
+                    tokio::pin!(reading);
+                    if let Some(queue) = pause.as_mut().filter(|queue| {
+                        can_pause && cancel_session.as_deref() == Some(&queue.desktop_session_id)
+                    }) {
+                        tokio::select! {
+                            biased;
+                            ticket = queue.receiver.recv() => {
+                                if let Some(ticket) = ticket {
+                                    let id = allocate_id(&mut self.next_id)?;
+                                    let command = HelperCommand::Pause {
+                                        desktop_session_id: queue.desktop_session_id.clone(),
+                                    };
+                                    let record = encode(&HelperRequest { id, command })?;
+                                    record_aligned = false;
+                                    Connection::write(&mut connection.stdin, &record).await?;
+                                    record_aligned = true;
+                                    pending = Some((id, ticket));
+                                }
+                                reading.await
+                            }
+                            reply = &mut reading => reply,
+                        }
+                    } else {
+                        reading.await
+                    }
+                }?;
+                if let Some((id, ticket)) = pending {
+                    let reply = Connection::read_reply(&mut connection.stdout, id, ExpectedReply::Session).await?;
+                    let _ = ticket.send(reply);
+                }
+                Ok(reply)
             }) => result.unwrap_or_else(|_| Err(anyhow!("desktop helper request timed out"))),
         };
         match result {
             Ok(reply) => {
                 self.connection = Some(connection);
+                self.pause = pause;
                 Ok(reply)
             }
             Err(error) => {
-                if written && let Some(desktop_session_id) = cancel_session {
+                if record_aligned && let Some(desktop_session_id) = cancel_session {
                     let _ = timeout(CANCEL_WRITE_TIMEOUT, async {
-                        let id = self.allocate_id()?;
+                        let id = allocate_id(&mut self.next_id)?;
                         let command = HelperCommand::Cancel { desktop_session_id };
-                        connection
-                            .write(&encode(&HelperRequest { id, command })?)
-                            .await
+                        Connection::write(
+                            &mut connection.stdin,
+                            &encode(&HelperRequest { id, command })?,
+                        )
+                        .await
                     })
                     .await;
                 }
@@ -294,14 +390,14 @@ impl Transport {
             }
         }
     }
+}
 
-    fn allocate_id(&mut self) -> Result<u64> {
-        let id = self.next_id;
-        self.next_id = id
-            .checked_add(1)
-            .context("desktop helper request IDs exhausted")?;
-        Ok(id)
-    }
+fn allocate_id(next: &mut u64) -> Result<u64> {
+    let id = *next;
+    *next = id
+        .checked_add(1)
+        .context("desktop helper request IDs exhausted")?;
+    Ok(id)
 }
 
 #[derive(Clone, Copy)]
@@ -309,15 +405,13 @@ enum ExpectedReply {
     Hello,
     Targets,
     Result,
+    Session,
     Accessibility { interactive: bool },
 }
 
 impl Connection {
-    async fn write(&mut self, record: &[u8]) -> Result<()> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .context("desktop helper stdin was closed")?;
+    async fn write(stdin: &mut Option<ChildStdin>, record: &[u8]) -> Result<()> {
+        let stdin = stdin.as_mut().context("desktop helper stdin was closed")?;
         stdin
             .write_all(record)
             .await
@@ -325,8 +419,12 @@ impl Connection {
         stdin.flush().await.context("flush desktop helper request")
     }
 
-    async fn read_reply(&mut self, id: u64, expected: ExpectedReply) -> Result<HelperReply> {
-        let record = read_record(&mut self.stdout, MAX_RECORD_BYTES).await?;
+    async fn read_reply(
+        stdout: &mut BufReader<ChildStdout>,
+        id: u64,
+        expected: ExpectedReply,
+    ) -> Result<HelperReply> {
+        let record = read_record(stdout, MAX_RECORD_BYTES).await?;
         let response = serde_json::from_slice::<HelperResponse>(&record)
             .map_err(|_| anyhow!("invalid desktop helper response"))?;
         ensure!(
@@ -337,6 +435,12 @@ impl Connection {
             (_, HelperReply::Error { .. })
             | (ExpectedReply::Hello, HelperReply::Hello { .. })
             | (ExpectedReply::Targets, HelperReply::Targets { .. })
+            | (
+                ExpectedReply::Session,
+                HelperReply::Result {
+                    result: Reply::Session { .. } | Reply::Error { .. },
+                },
+            )
             | (
                 ExpectedReply::Accessibility { .. },
                 HelperReply::Result {
@@ -437,16 +541,30 @@ mod tests {
         }
 
         fn fixture(script: &str) -> (tempfile::TempDir, PathBuf) {
-            let hello = serde_json::to_string(&HelperResponse {
-                id: 1,
-                reply: HelperReply::Hello {
-                    version: PROTOCOL_VERSION,
-                },
-            })
-            .unwrap();
-            helper_script(&format!(
-                "IFS= read -r hello\nprintf '%s\\n' '{hello}'\n{script}"
-            ))
+            fixture_at_version(PROTOCOL_VERSION, script)
+        }
+
+        fn fixture_at_version(version: u32, script: &str) -> (tempfile::TempDir, PathBuf) {
+            let mut source = String::new();
+            for offered in (version..=PROTOCOL_VERSION).rev() {
+                let reply = if offered == version {
+                    HelperReply::Hello { version }
+                } else {
+                    HelperReply::Error {
+                        error: Failure::new(ErrorCode::InvalidRequest, "unsupported version"),
+                    }
+                };
+                let response = serde_json::to_string(&HelperResponse {
+                    id: u64::from(PROTOCOL_VERSION - offered) + 1,
+                    reply,
+                })
+                .unwrap();
+                source.push_str(&format!(
+                    "IFS= read -r hello\nprintf '%s\\n' \"$hello\" > hello-{offered}\nprintf '%s\\n' '{response}'\n"
+                ));
+            }
+            source.push_str(script);
+            helper_script(&source)
         }
 
         fn action() -> Request {
@@ -541,6 +659,7 @@ mod tests {
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
+            let pause = transport.enable_pause("desktop".into()).unwrap();
             let mut operation = Box::pin(transport.execute(action(), &token));
             tokio::select! {
                 result = &mut operation => panic!("unexpected early reply: {result:?}"),
@@ -557,9 +676,12 @@ mod tests {
                     },
                 }
             );
+            let (ticket, result) = oneshot::channel();
+            pause.try_send(ticket).unwrap();
             token.cancel();
             let error = operation.await.unwrap_err();
             assert_eq!(error.to_string(), "delivery_unknown");
+            assert!(result.await.is_err());
             wait_for_file(directory.path().join("released")).await;
             let line = fs::read(directory.path().join("cancel-record")).unwrap();
             let request: HelperRequest = serde_json::from_slice(&line).unwrap();
@@ -575,27 +697,158 @@ mod tests {
             assert!(transport.connection.is_none());
         }
 
+        fn desktop_state(
+            id: u64,
+            state: vanora_protocol::computer_use::SessionState,
+        ) -> HelperResponse {
+            HelperResponse {
+                id,
+                reply: HelperReply::Result {
+                    result: Reply::Session {
+                        session: vanora_protocol::computer_use::SessionInfo {
+                            desktop_session_id: "desktop".into(),
+                            state,
+                            access: vanora_protocol::computer_use::Access::Control,
+                            scope: vanora_protocol::computer_use::Scope::TestDesktop,
+                            target: None,
+                            capabilities: Default::default(),
+                        },
+                        frame: None,
+                    },
+                },
+            }
+        }
+
+        #[tokio::test]
+        async fn pause_interleaves_with_an_action_without_losing_partial_response_bytes() {
+            use vanora_protocol::computer_use::SessionState;
+
+            let paused = desktop_state(3, SessionState::Paused);
+            let serialized = serde_json::to_string(&paused).unwrap();
+            let (directory, path) = fixture(&format!(
+                r#"IFS= read -r action
+printf '%s' '{{"id":2,"reply":{{"type":'
+: > partial
+IFS= read -r pause
+printf '%s\n' "$pause" > pause-record
+printf '%s\n' '"error","error":{{"code":"user_paused","message":"fixture paused"}}}}}}'
+printf '%s\n' '{serialized}'"#
+            ));
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let pause = transport.enable_pause("desktop".into()).unwrap();
+            let mut operation = Box::pin(transport.execute(action(), &token));
+            tokio::select! {
+                biased;
+                result = &mut operation => panic!("unexpected early reply: {result:?}"),
+                () = wait_for_file(directory.path().join("partial")) => {}
+            }
+            let (ticket, response) = oneshot::channel();
+            pause.try_send(ticket).unwrap();
+            assert!(matches!(
+                operation.await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::UserPaused
+            ));
+            assert_eq!(response.await.unwrap(), paused.reply);
+            let request: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("pause-record")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                request,
+                HelperRequest {
+                    id: 3,
+                    command: HelperCommand::Pause {
+                        desktop_session_id: "desktop".into()
+                    },
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn idle_flush_delivers_the_helper_pause_and_accepts_resume() {
+            use vanora_protocol::computer_use::SessionState;
+
+            let paused = desktop_state(2, SessionState::Paused);
+            let active = desktop_state(3, SessionState::Active);
+            let (directory, path) = fixture(&format!(
+                r#"IFS= read -r pause
+printf '%s\n' "$pause" > pause-record
+printf '%s\n' '{}'
+IFS= read -r resume
+printf '%s\n' "$resume" > resume-record
+printf '%s\n' '{}'"#,
+                serde_json::to_string(&paused).unwrap(),
+                serde_json::to_string(&active).unwrap(),
+            ));
+            let token = CancellationToken::new();
+            let desktop_session_id = "desktop".to_owned();
+            let mut transport = start_fixture(&path, &token).await;
+            let pause = transport.enable_pause(desktop_session_id.clone()).unwrap();
+            transport.flush_pause(&token).await.unwrap();
+            assert!(!directory.path().join("pause-record").exists());
+            let (ticket, response) = oneshot::channel();
+            pause.try_send(ticket).unwrap();
+            transport.flush_pause(&token).await.unwrap();
+            assert_eq!(response.await.unwrap(), paused.reply);
+            assert_eq!(
+                transport
+                    .request(HelperCommand::Resume { desktop_session_id }, &token)
+                    .await
+                    .unwrap(),
+                active.reply
+            );
+        }
+
+        #[tokio::test]
+        async fn unmatched_pause_response_closes_the_connection_and_drops_the_ticket() {
+            let (directory, path) = fixture(
+                r#"IFS= read -r action
+: > received
+IFS= read -r pause
+printf '%s\n' '{"id":2,"reply":{"type":"error","error":{"code":"user_paused","message":"fixture paused"}}}'
+printf '%s\n' '{"id":9,"reply":{"type":"error","error":{"code":"session_closed","message":"wrong request"}}}'
+IFS= read -r cancel
+printf '%s\n' "$cancel" > cancel-record
+if ! IFS= read -r unused; then : > released; fi"#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let pause = transport.enable_pause("desktop".into()).unwrap();
+            let mut operation = Box::pin(transport.execute(action(), &token));
+            tokio::select! {
+                result = &mut operation => panic!("unexpected early reply: {result:?}"),
+                () = wait_for_file(directory.path().join("received")) => {}
+            }
+            let (ticket, response) = oneshot::channel();
+            pause.try_send(ticket).unwrap();
+            let error = operation.await.unwrap_err();
+            assert_eq!(error.to_string(), "delivery_unknown");
+            assert!(format!("{error:#}").contains("response ID did not match"));
+            assert!(response.await.is_err());
+            assert!(pause.is_closed());
+            assert!(transport.connection.is_none());
+            wait_for_file(directory.path().join("released")).await;
+            let request: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("cancel-record")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                request,
+                HelperRequest {
+                    id: 4,
+                    command: HelperCommand::Cancel {
+                        desktop_session_id: "desktop".into(),
+                    },
+                }
+            );
+        }
+
         #[tokio::test]
         async fn legacy_handshake_omits_operation_ids_before_sending_any_input() {
-            let (directory, path) = helper_script(
-                "IFS= read -r latest\n\
-                 printf '%s\\n' \"$latest\" > latest\n\
-                 printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r accessibility_actions\n\
-                 printf '%s\\n' \"$accessibility_actions\" > accessibility-actions\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' \"$previous\" > previous\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r operation_ids\n\
-                 printf '%s\\n' \"$operation_ids\" > operation-ids\n\
-                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r legacy\n\
-                 printf '%s\\n' \"$legacy\" > legacy\n\
-                 printf '%s\\n' '{\"id\":5,\"reply\":{\"type\":\"hello\",\"version\":1}}'\n\
-                 IFS= read -r request\n\
-                 printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":6,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+            let (directory, path) = fixture_at_version(
+                LEGACY_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '%s\n' '{"id":7,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}'"#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -603,40 +856,24 @@ mod tests {
                 transport.execute(action(), &token).await.unwrap(),
                 HelperReply::Error { error } if error.code == ErrorCode::SessionClosed
             ));
-            for (file, version) in [
-                ("latest", PROTOCOL_VERSION),
-                (
-                    "accessibility-actions",
-                    ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
-                ),
-                ("previous", ACCESSIBILITY_PROTOCOL_VERSION),
-                ("operation-ids", OPERATION_ID_PROTOCOL_VERSION),
-                ("legacy", LEGACY_PROTOCOL_VERSION),
-            ] {
-                let bytes = fs::read(directory.path().join(file)).unwrap();
+            for version in LEGACY_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+                let bytes = fs::read(directory.path().join(format!("hello-{version}"))).unwrap();
                 let hello = serde_json::from_slice::<HelperRequest>(&bytes).unwrap();
                 assert_eq!(hello.command, HelperCommand::Hello { version });
             }
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 6);
+            assert_eq!(request["id"], 7);
             assert!(request["command"].get("operationId").is_none());
         }
 
         #[tokio::test]
         async fn version_two_refuses_accessibility_and_preserves_operation_ids() {
-            let (directory, path) = helper_script(
-                "IFS= read -r newest\n\
-                 printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"hello\",\"version\":2}}'\n\
-                 IFS= read -r request\n\
-                 printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":5,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"session_closed\",\"message\":\"fixture request matched\"}}}'",
+            let (directory, path) = fixture_at_version(
+                OPERATION_ID_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '%s\n' '{"id":6,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}'"#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -650,22 +887,17 @@ mod tests {
             transport.execute(action(), &token).await.unwrap();
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 5);
+            assert_eq!(request["id"], 6);
             assert_eq!(request["command"]["operationId"], 1);
         }
 
         #[tokio::test]
         async fn version_three_reads_accessibility_and_refuses_invocation() {
-            let (directory, path) = helper_script(
-                "IFS= read -r newest\n\
-                 printf '%s\\n' '{\"id\":1,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":2,\"reply\":{\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"unsupported version\"}}}'\n\
-                 IFS= read -r previous\n\
-                 printf '%s\\n' '{\"id\":3,\"reply\":{\"type\":\"hello\",\"version\":3}}'\n\
-                 IFS= read -r request\n\
-                 printf '%s\\n' \"$request\" > request\n\
-                 printf '%s\\n' '{\"id\":4,\"reply\":{\"type\":\"result\",\"result\":{\"type\":\"accessibility\",\"snapshotId\":\"scoped\",\"tree\":{\"nodes\":[],\"truncated\":false}}}}'",
+            let (directory, path) = fixture_at_version(
+                ACCESSIBILITY_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '%s\n' '{"id":5,"reply":{"type":"result","result":{"type":"accessibility","snapshotId":"scoped","tree":{"nodes":[],"truncated":false}}}}'"#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -697,14 +929,11 @@ mod tests {
 
         #[tokio::test]
         async fn version_four_keeps_interactive_snapshots_but_does_not_open_a_picker() {
-            let (directory, path) = helper_script(
-                r#"IFS= read -r newest
-printf '%s\n' '{"id":1,"reply":{"type":"error","error":{"code":"invalid_request","message":"unsupported version"}}}'
-IFS= read -r previous
-printf '%s\n' '{"id":2,"reply":{"type":"hello","version":4}}'
-IFS= read -r request
+            let (directory, path) = fixture_at_version(
+                ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
+                r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":3,"reply":{"type":"result","result":{"type":"accessibility_interactive","snapshotId":"scoped","tree":{"nodes":[],"truncated":false},"invokable":[]}}}'"#,
+printf '%s\n' '{"id":4,"reply":{"type":"result","result":{"type":"accessibility_interactive","snapshotId":"scoped","tree":{"nodes":[],"truncated":false},"invokable":[]}}}'"#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -736,13 +965,46 @@ printf '%s\n' '{"id":3,"reply":{"type":"result","result":{"type":"accessibility_
             assert_eq!(
                 record,
                 HelperRequest {
-                    id: 3,
+                    id: 4,
                     command: HelperCommand::Execute {
                         request: accessibility,
                         operation_id: None
                     },
                 }
             );
+        }
+
+        #[tokio::test]
+        async fn version_five_refuses_takeover_without_spending_a_request_id() {
+            let (directory, path) = fixture_at_version(
+                NATIVE_SELECTION_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '%s\n' '{"id":3,"reply":{"type":"targets","targets":[]}}'"#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let desktop_session_id = "desktop".to_owned();
+            assert!(transport.enable_pause(desktop_session_id.clone()).is_none());
+            assert!(matches!(
+                transport
+                    .request(HelperCommand::Pause { desktop_session_id }, &token)
+                    .await
+                    .unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            assert!(matches!(
+                transport
+                    .request(HelperCommand::AvailableTargets, &token)
+                    .await
+                    .unwrap(),
+                HelperReply::Targets { .. }
+            ));
+            let request: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("request")).unwrap())
+                    .unwrap();
+            assert_eq!(request.id, 3);
+            assert_eq!(request.command, HelperCommand::AvailableTargets);
         }
 
         #[tokio::test]

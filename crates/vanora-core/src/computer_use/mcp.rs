@@ -524,6 +524,7 @@ mod tests {
             control: ComputerUseControl::default(),
             active: None,
             closed: None,
+            owner_holds: None,
         }
     }
 

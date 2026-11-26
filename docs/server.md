@@ -1535,6 +1535,14 @@ when shared session access restricts Computer Use. Stop replies contain
 `data.stopped` indicating whether the server found and revoked an active grant.
 Stop takes effect while a model tool call is in progress.
 
+With desktop helper protocol v6, an opted-in owner can send raw
+`computer_use_pause` and `computer_use_resume` records with unique `id` values.
+Pause clears the preview, interrupts input, and returns `data.session` after
+the helper releases held input. Resume returns `data.session` after validating
+the retained grant and taking a fresh frame. A stop or disconnect of the owner
+connection that submitted the prompt still revokes the grant. Pause and resume
+apply within that foreground run.
+
 To receive live frames, also set `computerUsePreview=true`. The server sends
 `computer_use_preview` records with `sessionId` and the latest `preview`, or
 `null` when the preview is cleared. These records carry no history cursor and

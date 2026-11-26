@@ -15,12 +15,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
     ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION, Access, ErrorCode,
     Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
-    LEGACY_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
-    Scope, TargetKind,
+    LEGACY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION,
+    Observation, PROTOCOL_VERSION, Reply, Request, Scope, TargetKind,
     framing::{FramedReader, FramedWriter},
 };
 
-use crate::{Backend, DesktopSession, session::validate_grant_parameters};
+use crate::{
+    Backend, DesktopSession,
+    session::{OperationCancellation, user_paused_failure, validate_grant_parameters},
+};
 
 const QUEUE_CAPACITY: usize = 8;
 
@@ -55,6 +58,7 @@ fn run_connection(
         connect,
         candidate: None,
         session: None,
+        newest_operation_id: 0,
         last_operation: None,
     };
     let mut writer = FramedWriter::new(output);
@@ -62,10 +66,10 @@ fn run_connection(
         let (reply, processed) = match work.command {
             WorkCommand::Dispatch {
                 command,
-                cancelled,
+                interruption,
                 version,
             } => {
-                let reply = worker.dispatch(command, &cancelled, version);
+                let reply = worker.dispatch(command, interruption.cancellation(), version);
                 (reply, true)
             }
             WorkCommand::Reply(reply) => (reply, false),
@@ -94,27 +98,68 @@ struct Signals {
 
 struct Pending {
     desktop_session_id: Option<String>,
-    cancelled: Arc<AtomicBool>,
+    pausable: bool,
+    interruption: Arc<Interruption>,
+}
+
+#[derive(Default)]
+struct Interruption {
+    interrupted: AtomicBool,
+    hard: AtomicBool,
+}
+
+impl Interruption {
+    fn cancel(&self) {
+        self.hard.store(true, Ordering::Release);
+        self.interrupted.store(true, Ordering::Release);
+    }
+
+    fn cancellation(&self) -> OperationCancellation<'_> {
+        OperationCancellation {
+            interrupted: &self.interrupted,
+            hard: &self.hard,
+        }
+    }
 }
 
 impl Signals {
-    fn register(&self, id: u64, desktop_session_id: Option<String>) -> Arc<AtomicBool> {
+    fn register(
+        &self,
+        id: u64,
+        desktop_session_id: Option<String>,
+        pausable: bool,
+    ) -> Arc<Interruption> {
         let mut pending = self.pending.lock().unwrap();
-        let cancelled = Arc::new(AtomicBool::new(self.disconnected.load(Ordering::Acquire)));
+        let interruption = Arc::new(Interruption::default());
+        if self.disconnected.load(Ordering::Acquire) {
+            interruption.cancel();
+        }
         pending.insert(
             id,
             Pending {
                 desktop_session_id,
-                cancelled: cancelled.clone(),
+                pausable,
+                interruption: interruption.clone(),
             },
         );
-        cancelled
+        interruption
     }
 
     fn cancel(&self, target: &str) {
         for pending in self.pending.lock().unwrap().values() {
             if pending.desktop_session_id.as_deref() == Some(target) {
-                pending.cancelled.store(true, Ordering::Release);
+                pending.interruption.cancel();
+            }
+        }
+    }
+
+    fn pause(&self, target: &str) {
+        for pending in self.pending.lock().unwrap().values() {
+            if pending.pausable && pending.desktop_session_id.as_deref() == Some(target) {
+                pending
+                    .interruption
+                    .interrupted
+                    .store(true, Ordering::Release);
             }
         }
     }
@@ -126,7 +171,7 @@ impl Signals {
     fn disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
         for pending in self.pending.lock().unwrap().values() {
-            pending.cancelled.store(true, Ordering::Release);
+            pending.interruption.cancel();
         }
     }
 }
@@ -139,7 +184,7 @@ struct Work {
 enum WorkCommand {
     Dispatch {
         command: HelperCommand,
-        cancelled: Arc<AtomicBool>,
+        interruption: Arc<Interruption>,
         version: u32,
     },
     Reply(HelperReply),
@@ -164,6 +209,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     if negotiated.is_none()
                         && [
                             PROTOCOL_VERSION,
+                            NATIVE_SELECTION_PROTOCOL_VERSION,
                             ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
                             ACCESSIBILITY_PROTOCOL_VERSION,
                             OPERATION_ID_PROTOCOL_VERSION,
@@ -213,6 +259,13 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                     ))
                 }
                 command => {
+                    let pausable = match &command {
+                        HelperCommand::Execute { request, .. } => {
+                            !matches!(request, Request::Status { .. } | Request::Close { .. })
+                        }
+                        HelperCommand::Resume { .. } => true,
+                        _ => false,
+                    };
                     let desktop_session_id = match &command {
                         HelperCommand::Open { grant } => Some(grant.desktop_session_id.clone()),
                         HelperCommand::OpenNative {
@@ -225,12 +278,19 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
                             signals.cancel(desktop_session_id);
                             None
                         }
+                        HelperCommand::Pause { desktop_session_id } => {
+                            signals.pause(desktop_session_id);
+                            Some(desktop_session_id.clone())
+                        }
+                        HelperCommand::Resume { desktop_session_id } => {
+                            Some(desktop_session_id.clone())
+                        }
                         HelperCommand::AvailableTargets => None,
                         HelperCommand::Hello { .. } => unreachable!(),
                     };
                     WorkCommand::Dispatch {
                         command,
-                        cancelled: signals.register(id, desktop_session_id),
+                        interruption: signals.register(id, desktop_session_id, pausable),
                         version: negotiated.expect("negotiated desktop helper version"),
                     }
                 }
@@ -249,7 +309,8 @@ struct Worker<F> {
     connect: F,
     candidate: Option<Box<dyn Backend>>,
     session: Option<DesktopSession>,
-    // The newest ID is also the high-water mark for discarded older results.
+    // Takeover discards the old result while retaining its operation ID.
+    newest_operation_id: u64,
     last_operation: Option<RecordedOperation>,
 }
 
@@ -284,23 +345,29 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
     fn dispatch(
         &mut self,
         command: HelperCommand,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
         version: u32,
     ) -> HelperReply {
         match command {
             HelperCommand::Cancel { desktop_session_id } => self.execute(
                 Request::Close { desktop_session_id },
                 None,
-                cancelled,
+                cancellation,
                 version,
             ),
             HelperCommand::Execute {
                 request,
                 operation_id,
-            } => self.execute(request, operation_id, cancelled, version),
-            _ if cancelled.load(Ordering::Acquire) => cancelled_reply(),
+            } => self.execute(request, operation_id, cancellation, version),
+            HelperCommand::Pause { desktop_session_id } => {
+                self.takeover(&desktop_session_id, cancellation, DesktopSession::pause)
+            }
+            HelperCommand::Resume { desktop_session_id } => {
+                self.takeover(&desktop_session_id, cancellation, DesktopSession::resume)
+            }
+            _ if cancellation.interrupted.load(Ordering::Acquire) => cancelled_reply(),
             HelperCommand::Open { .. } | HelperCommand::OpenNative { .. } => {
-                self.open(command, cancelled)
+                self.open(command, cancellation.interrupted)
             }
             HelperCommand::AvailableTargets => self.available_targets(),
             HelperCommand::Hello { .. } => unreachable!(),
@@ -405,6 +472,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 cancelled_reply()
             }
             Ok((session, result)) => {
+                self.newest_operation_id = 0;
                 self.last_operation = None;
                 self.session = Some(session);
                 HelperReply::Result { result }
@@ -417,7 +485,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         &mut self,
         request: Request,
         operation_id: Option<u64>,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
         version: u32,
     ) -> HelperReply {
         let Some(desktop_session_id) = request.desktop_session_id() else {
@@ -437,44 +505,110 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         }
 
         let closing = matches!(request, Request::Close { .. });
-        if cancelled.load(Ordering::Acquire) && !closing {
+        if cancellation.hard.load(Ordering::Acquire) && !closing {
             let _ = session.close();
+            self.newest_operation_id = 0;
             self.last_operation = None;
             return cancelled_reply();
         }
 
-        let previous = operation_id
-            .zip(self.last_operation.as_ref())
-            .filter(|(id, previous)| *id <= previous.id);
-        let replayed = previous.is_some();
-        let result = if let Some((id, previous)) = previous {
+        let pausing = cancellation.interrupted.load(Ordering::Acquire) || session.is_user_paused();
+        let previous_id = operation_id
+            .filter(|id| !pausing && !session.is_closed() && *id <= self.newest_operation_id);
+        let replayed = previous_id.is_some();
+        let mut result = if let Some(id) = previous_id {
             match session.validate_grant() {
-                Ok(()) => previous.replay(id, &request),
+                Ok(()) => match &self.last_operation {
+                    Some(previous) => previous.replay(id, &request),
+                    None => Reply::Error {
+                        error: Failure::new(
+                            ErrorCode::InvalidRequest,
+                            "The desktop operation result is no longer retained.",
+                        ),
+                    },
+                },
                 Err(error) => Reply::Error { error },
             }
         } else if let Some(id) = operation_id {
-            let result = session.execute_with_protocol_version(request.clone(), cancelled, version);
-            self.last_operation = Some(RecordedOperation {
+            let result = session.execute_with_cancellation(request.clone(), cancellation, version);
+            self.newest_operation_id = self.newest_operation_id.max(id);
+            self.last_operation = (!pausing).then(|| RecordedOperation {
                 id,
                 request,
                 result: result.clone(),
             });
             result
         } else {
-            session.execute_with_protocol_version(request, cancelled, version)
+            session.execute_with_cancellation(request, cancellation, version)
         };
 
-        if !closing && cancelled.load(Ordering::Acquire) {
-            let _ = session.close();
+        let hard = cancellation.hard.load(Ordering::Acquire);
+        if !closing && (hard || cancellation.interrupted.load(Ordering::Acquire)) {
             self.last_operation = None;
-            if replayed || !matches!(&result, Reply::Act { .. }) {
-                return cancelled_reply();
+            if hard {
+                let _ = session.close();
+                self.newest_operation_id = 0;
+            }
+            match &mut result {
+                Reply::Act { result } if !replayed => {
+                    if result.frame.take().is_some() {
+                        result.observation = Observation::Unavailable;
+                    }
+                }
+                _ if hard => return cancelled_reply(),
+                _ => {
+                    result = Reply::Error {
+                        error: user_paused_failure(),
+                    };
+                }
             }
         }
         if session.is_closed() {
+            self.newest_operation_id = 0;
             self.last_operation = None;
         }
         HelperReply::Result { result }
+    }
+
+    fn takeover(
+        &mut self,
+        desktop_session_id: &str,
+        cancellation: OperationCancellation<'_>,
+        transition: impl FnOnce(
+            &mut DesktopSession,
+            OperationCancellation<'_>,
+        ) -> Result<Reply, Failure>,
+    ) -> HelperReply {
+        let Some(session) = self.session.as_mut() else {
+            return error(ErrorCode::SessionClosed, "There is no desktop session.");
+        };
+        if session.desktop_session_id() != desktop_session_id {
+            return error(
+                ErrorCode::PermissionDenied,
+                "Desktop session ID does not match this grant.",
+            );
+        }
+        let result = transition(session, cancellation);
+        if cancellation.hard.load(Ordering::Acquire) {
+            let _ = session.close();
+            self.newest_operation_id = 0;
+            self.last_operation = None;
+            return cancelled_reply();
+        }
+        if result.is_ok() || session.is_user_paused() || session.is_closed() {
+            self.last_operation = None;
+        }
+        if session.is_closed() {
+            self.newest_operation_id = 0;
+        } else if cancellation.interrupted.load(Ordering::Acquire) {
+            return HelperReply::Error {
+                error: user_paused_failure(),
+            };
+        }
+        match result {
+            Ok(result) => HelperReply::Result { result },
+            Err(error) => HelperReply::Error { error },
+        }
     }
 }
 
@@ -964,6 +1098,153 @@ mod tests {
     }
 
     #[test]
+    fn pause_interrupts_input_and_releases_it_before_acknowledging() {
+        let mut connection = TestConnection::start();
+        connection.open_and_begin_action();
+        connection.send(
+            4,
+            HelperCommand::Pause {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        let HelperReply::Result {
+            result: Reply::Act { result },
+        } = connection.receive(3)
+        else {
+            panic!("the interrupted input should return its own result");
+        };
+        assert_eq!(result.completed_actions, 0);
+        assert_eq!(result.error.unwrap().code, ErrorCode::UserPaused);
+        assert!(result.frame.is_none());
+
+        let HelperReply::Result {
+            result: Reply::Session { session, frame },
+        } = connection.receive(4)
+        else {
+            panic!("pause should acknowledge the retained session");
+        };
+        assert_eq!(session.state, SessionState::Paused);
+        assert_eq!(session.capabilities, Capabilities::default());
+        assert!(frame.is_none());
+        assert_eq!(connection.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
+        connection.finish();
+    }
+
+    #[test]
+    fn takeover_rejects_model_recovery_and_discards_replay_before_resuming_with_a_fresh_frame() {
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello(1);
+        let frame_id = connection.open(2);
+        let first = act(&frame_id, Some(1), 0);
+        connection.send(3, first.clone());
+        let first_result = connection.receive(3);
+        let latest = successful_action(&first_result);
+        connection.send(
+            4,
+            HelperCommand::Pause {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        assert!(matches!(
+            connection.receive(4),
+            HelperReply::Result { result: Reply::Session { session, frame: None } }
+                if session.state == SessionState::Paused
+        ));
+        let observe = HelperCommand::Execute {
+            request: Request::Observe {
+                desktop_session_id: "desktop".to_owned(),
+                crop: None,
+            },
+            operation_id: None,
+        };
+        connection.send(5, observe);
+        assert_error(connection.receive(5), ErrorCode::UserPaused);
+        connection.send(6, first.clone());
+        assert_error(connection.receive(6), ErrorCode::UserPaused);
+
+        connection.send(
+            7,
+            HelperCommand::Resume {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        let HelperReply::Result {
+            result:
+                Reply::Session {
+                    session,
+                    frame: Some(new_frame),
+                },
+        } = connection.receive(7)
+        else {
+            panic!("resume should return a fresh frame");
+        };
+        assert_eq!(session.state, SessionState::Active);
+        assert_eq!(session.desktop_session_id, "desktop");
+        assert_ne!(new_frame.frame_id, latest);
+        connection.send(8, first);
+        assert_error(connection.receive(8), ErrorCode::InvalidRequest);
+        connection.send(9, act(latest, Some(2), 0));
+        let HelperReply::Result {
+            result: Reply::Act { result },
+        } = connection.receive(9)
+        else {
+            panic!("input using a pre-pause frame should fail");
+        };
+        assert_eq!(result.error.unwrap().code, ErrorCode::FrameStale);
+        connection.send(10, act(&new_frame.frame_id, Some(3), 0));
+        successful_action(&connection.receive(10));
+        assert_eq!(connection.started.try_iter().count(), 2);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
+        connection.finish();
+    }
+
+    #[test]
+    fn resume_rechecks_the_native_grant_after_takeover() {
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello(1);
+        connection.open(2);
+        connection.send(
+            3,
+            HelperCommand::Pause {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        assert!(matches!(
+            connection.receive(3),
+            HelperReply::Result { result: Reply::Session { session, frame: None } }
+                if session.state == SessionState::Paused
+        ));
+        connection.authorized.store(false, Ordering::Release);
+        connection.send(
+            4,
+            HelperCommand::Resume {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        assert_error(connection.receive(4), ErrorCode::SessionClosed);
+        assert_eq!(connection.releases.load(Ordering::Relaxed), 2);
+        connection.finish();
+    }
+
+    #[test]
+    fn version_five_still_negotiates_and_preserves_its_session_when_pause_is_requested() {
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello_version(1, NATIVE_SELECTION_PROTOCOL_VERSION);
+        let frame_id = connection.open(2);
+        connection.send(
+            3,
+            HelperCommand::Pause {
+                desktop_session_id: "desktop".to_owned(),
+            },
+        );
+        assert_error(connection.receive(3), ErrorCode::CapabilityUnavailable);
+        connection.send(4, act(&frame_id, Some(1), 0));
+        successful_action(&connection.receive(4));
+        connection.finish();
+    }
+
+    #[test]
     fn stdin_eof_cancels_a_running_action_and_releases_its_input() {
         let mut connection = TestConnection::start();
         connection.open_and_begin_action();
@@ -1088,7 +1369,7 @@ mod tests {
             work.next().unwrap().command,
             WorkCommand::Reply(HelperReply::Hello { .. })
         ));
-        let WorkCommand::Dispatch { cancelled, .. } = work.next().unwrap().command else {
+        let WorkCommand::Dispatch { interruption, .. } = work.next().unwrap().command else {
             panic!("authorized Open must reach the worker");
         };
         assert!(matches!(
@@ -1099,6 +1380,6 @@ mod tests {
             work.next().unwrap().command,
             WorkCommand::Dispatch { .. }
         ));
-        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(!interruption.interrupted.load(Ordering::Acquire));
     }
 }

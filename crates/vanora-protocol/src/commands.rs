@@ -96,6 +96,8 @@ pub fn is_known_websocket_record_type(record_type: &str) -> bool {
         RPC_REQUEST_RECORD_TYPE
             | crate::COMMAND_COMPUTER_USE_STATUS
             | crate::COMMAND_COMPUTER_USE_STOP
+            | crate::COMMAND_COMPUTER_USE_PAUSE
+            | crate::COMMAND_COMPUTER_USE_RESUME
     ) || is_known_input_record_type(record_type)
 }
 

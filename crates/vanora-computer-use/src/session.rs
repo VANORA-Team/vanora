@@ -65,9 +65,26 @@ pub struct DesktopSession {
     backend: Box<dyn Backend>,
     grant: Grant,
     state: SessionState,
+    user_paused: bool,
     target: Option<Target>,
     captured: Option<ObservedCapture>,
     accessibility_snapshot: Option<InteractiveSnapshot>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OperationCancellation<'a> {
+    pub(crate) interrupted: &'a AtomicBool,
+    pub(crate) hard: &'a AtomicBool,
+}
+
+impl OperationCancellation<'_> {
+    fn hard_cancelled(self) -> bool {
+        self.hard.load(Ordering::Acquire)
+    }
+
+    fn interrupted(self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
 }
 
 struct InteractiveSnapshot {
@@ -90,6 +107,7 @@ impl DesktopSession {
             backend,
             grant,
             state: SessionState::Active,
+            user_paused: false,
             target: None,
             captured: None,
             accessibility_snapshot: None,
@@ -137,6 +155,10 @@ impl DesktopSession {
         self.state == SessionState::Closed
     }
 
+    pub(crate) fn is_user_paused(&self) -> bool {
+        self.user_paused && !self.is_closed()
+    }
+
     /// Checks the scope and session identity again at the point of use.
     pub fn execute(&mut self, request: Request, cancelled: &AtomicBool) -> Reply {
         self.execute_with_protocol_version(request, cancelled, PROTOCOL_VERSION)
@@ -148,14 +170,30 @@ impl DesktopSession {
         cancelled: &AtomicBool,
         protocol_version: u32,
     ) -> Reply {
-        self.execute_request(request, cancelled, protocol_version)
+        self.execute_with_cancellation(
+            request,
+            OperationCancellation {
+                interrupted: cancelled,
+                hard: cancelled,
+            },
+            protocol_version,
+        )
+    }
+
+    pub(crate) fn execute_with_cancellation(
+        &mut self,
+        request: Request,
+        cancellation: OperationCancellation<'_>,
+        protocol_version: u32,
+    ) -> Reply {
+        self.execute_request(request, cancellation, protocol_version)
             .unwrap_or_else(|error| Reply::Error { error })
     }
 
     fn execute_request(
         &mut self,
         request: Request,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
         protocol_version: u32,
     ) -> Result<Reply, Failure> {
         let desktop_session_id = request
@@ -169,28 +207,17 @@ impl DesktopSession {
         }
         if matches!(request, Request::Close { .. }) {
             self.close()?;
-            return Ok(Reply::Session {
-                session: self.session_info(),
-                frame: None,
-            });
+            return Ok(self.session_reply(None));
         }
-        if cancelled.load(Ordering::Acquire) {
-            self.close()?;
-            return Err(cancelled_failure());
-        }
+        self.check_cancellation(cancellation)?;
         let authorization = self.validate_grant();
         if matches!(request, Request::Status { .. }) {
-            return Ok(Reply::Session {
-                session: self.session_info(),
-                frame: None,
-            });
+            return Ok(self.session_reply(None));
         }
         authorization?;
-        if self.is_closed() {
-            return Err(Failure::new(
-                ErrorCode::SessionClosed,
-                "Desktop session is closed.",
-            ));
+        self.require_open()?;
+        if self.user_paused {
+            return Err(user_paused_failure());
         }
 
         if protocol_version < request.minimum_protocol_version() {
@@ -219,22 +246,21 @@ impl DesktopSession {
                 self.invalidate_accessibility_snapshot();
                 self.target = Some(target);
                 let frame = self.observe(None)?;
-                Ok(Reply::Session {
-                    session: self.session_info(),
-                    frame: Some(frame),
-                })
+                Ok(self.session_reply(Some(frame)))
             }
             Request::Observe { crop, .. } => Ok(Reply::Observation {
                 frame: self.observe(crop.as_ref())?,
             }),
-            Request::Accessibility { .. } => self.accessibility(cancelled, protocol_version),
+            Request::Accessibility { .. } => {
+                self.accessibility(cancellation.interrupted, protocol_version)
+            }
             Request::Act {
                 frame_id,
                 actions,
                 observe_after,
                 ..
             } => Ok(Reply::Act {
-                result: self.act(&frame_id, actions, observe_after, cancelled),
+                result: self.act(&frame_id, actions, observe_after, cancellation),
             }),
             Request::Invoke {
                 snapshot_id,
@@ -242,15 +268,88 @@ impl DesktopSession {
                 observe_after,
                 ..
             } => Ok(Reply::Act {
-                result: self.invoke(&snapshot_id, &element_id, observe_after, cancelled),
+                result: self.invoke(&snapshot_id, &element_id, observe_after, cancellation),
             }),
             Request::Open { .. } | Request::Status { .. } | Request::Close { .. } => unreachable!(),
         };
-        if !may_send_input && cancelled.load(Ordering::Acquire) {
+        if !may_send_input {
+            self.check_cancellation(cancellation)?;
+        }
+        reply
+    }
+
+    pub(crate) fn pause(
+        &mut self,
+        cancellation: OperationCancellation<'_>,
+    ) -> Result<Reply, Failure> {
+        self.check_cancellation(cancellation)?;
+        self.require_open()?;
+        self.validate_grant()?;
+        if self.user_paused {
+            return Ok(self.session_reply(None));
+        }
+        if self.backend.release().is_err() {
+            let _ = self.close();
+            return Err(Failure::new(
+                ErrorCode::SessionClosed,
+                "The desktop session closed because input release could not be confirmed.",
+            ));
+        }
+        self.check_cancellation(cancellation)?;
+        self.validate_grant()?;
+        self.clear_observation();
+        self.user_paused = true;
+        self.state = SessionState::Paused;
+        Ok(self.session_reply(None))
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        cancellation: OperationCancellation<'_>,
+    ) -> Result<Reply, Failure> {
+        self.check_cancellation(cancellation)?;
+        self.require_open()?;
+        self.validate_grant()?;
+        if !self.user_paused {
+            return Err(invalid_action(
+                "The user has not paused this desktop session.",
+            ));
+        }
+        let frame = self.observe(None)?;
+        self.validate_grant()?;
+        if let Err(error) = self.check_cancellation(cancellation) {
+            if !self.is_closed() {
+                self.clear_observation();
+                self.state = SessionState::Paused;
+            }
+            return Err(error);
+        }
+        self.user_paused = false;
+        Ok(self.session_reply(Some(frame)))
+    }
+
+    fn check_cancellation(
+        &mut self,
+        cancellation: OperationCancellation<'_>,
+    ) -> Result<(), Failure> {
+        if cancellation.hard_cancelled() {
             self.close()?;
             return Err(cancelled_failure());
         }
-        reply
+        if cancellation.interrupted() {
+            return Err(user_paused_failure());
+        }
+        Ok(())
+    }
+
+    fn require_open(&self) -> Result<(), Failure> {
+        if self.is_closed() {
+            return Err(Failure::new(
+                ErrorCode::SessionClosed,
+                "Desktop session is closed.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_grant(&mut self) -> Result<(), Failure> {
@@ -282,8 +381,7 @@ impl DesktopSession {
             return Ok(());
         }
         self.state = SessionState::Closed;
-        self.captured = None;
-        self.invalidate_accessibility_snapshot();
+        self.clear_observation();
         self.target = None;
         self.backend.close().map_err(|_| {
             Failure::new(
@@ -291,6 +389,18 @@ impl DesktopSession {
                 "Desktop backend could not confirm input release.",
             )
         })
+    }
+
+    fn clear_observation(&mut self) {
+        self.captured = None;
+        self.invalidate_accessibility_snapshot();
+    }
+
+    fn session_reply(&self, frame: Option<Frame>) -> Reply {
+        Reply::Session {
+            session: self.session_info(),
+            frame,
+        }
     }
 
     fn session_info(&self) -> SessionInfo {
@@ -305,7 +415,10 @@ impl DesktopSession {
     }
 
     fn capabilities(&self) -> Capabilities {
-        if self.grant.access == Access::Observe || self.state == SessionState::Closed {
+        if self.grant.access == Access::Observe
+            || self.state == SessionState::Closed
+            || self.user_paused
+        {
             return Capabilities::default();
         }
         let mut capabilities = self.backend.capabilities();
@@ -469,7 +582,7 @@ impl DesktopSession {
         frame_id: &str,
         actions: Vec<Action>,
         observe_after: bool,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
     ) -> ActResult {
         let (target, geometry, actions) = match self.prepare_actions(frame_id, actions) {
             Ok(prepared) => prepared,
@@ -478,8 +591,8 @@ impl DesktopSession {
 
         // A frame used for input may no longer represent the UI, even if the backend
         // loses its reply after delivering an event.
-        self.captured = None;
-        self.invalidate_accessibility_snapshot();
+        self.clear_observation();
+        let cancelled = cancellation.interrupted;
         let deadline = Instant::now() + Duration::from_millis(u64::from(MAX_BATCH_MS));
         let batch_cancelled = AtomicBool::new(cancelled.load(Ordering::Acquire));
         let result = thread::scope(|scope| {
@@ -504,7 +617,7 @@ impl DesktopSession {
             drop(done);
             result
         });
-        self.finish_action(result, observe_after, cancelled)
+        self.finish_action(result, observe_after, cancellation)
     }
 
     fn invoke(
@@ -512,7 +625,7 @@ impl DesktopSession {
         snapshot_id: &str,
         element_id: &str,
         observe_after: bool,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
     ) -> ActResult {
         if self.grant.access != Access::Control {
             return action_not_sent(Failure::new(
@@ -522,6 +635,9 @@ impl DesktopSession {
         }
         if !self.can_invoke_accessibility() {
             return action_not_sent(snapshot_stale());
+        }
+        if let Err(error) = self.check_cancellation(cancellation) {
+            return action_not_sent(error);
         }
         let Some(target) = &self.target else {
             return action_not_sent(snapshot_stale());
@@ -541,18 +657,14 @@ impl DesktopSession {
             return action_not_sent(snapshot_stale());
         };
         let node_index = element.node_index;
-        if cancelled.load(Ordering::Acquire) {
-            let _ = self.close();
-            return action_not_sent(cancelled_failure());
-        }
 
         // Consume the model's reference before dispatch while keeping the backend's native handle
         // alive for this call. Both must be discarded even if dispatch is uncertain.
         self.accessibility_snapshot = None;
         self.captured = None;
-        let dispatch = self
-            .backend
-            .invoke_accessibility(target, node_index, cancelled);
+        let dispatch =
+            self.backend
+                .invoke_accessibility(target, node_index, cancellation.interrupted);
         self.backend.discard_accessibility_snapshot();
         let result = match dispatch {
             Ok(()) => ActResult {
@@ -572,17 +684,17 @@ impl DesktopSession {
                 result
             }
         };
-        self.finish_action(result, observe_after, cancelled)
+        self.finish_action(result, observe_after, cancellation)
     }
 
     fn finish_action(
         &mut self,
         mut result: ActResult,
         observe_after: bool,
-        cancelled: &AtomicBool,
+        cancellation: OperationCancellation<'_>,
     ) -> ActResult {
-        if cancelled.load(Ordering::Acquire) {
-            let _ = self.close();
+        if cancellation.hard_cancelled() || cancellation.interrupted() {
+            self.finish_interrupted_action(&mut result, observe_after, cancellation);
         } else if let Err(error) = self.validate_grant() {
             if observe_after {
                 result.observation = Observation::Unavailable;
@@ -598,8 +710,8 @@ impl DesktopSession {
             );
         } else if observe_after {
             let observation = self.observe(None);
-            if cancelled.load(Ordering::Acquire) {
-                let _ = self.close();
+            if cancellation.hard_cancelled() || cancellation.interrupted() {
+                self.finish_interrupted_action(&mut result, observe_after, cancellation);
             } else {
                 match observation {
                     Ok(frame) => {
@@ -616,6 +728,29 @@ impl DesktopSession {
             }
         }
         result
+    }
+
+    fn finish_interrupted_action(
+        &mut self,
+        result: &mut ActResult,
+        observe_after: bool,
+        cancellation: OperationCancellation<'_>,
+    ) {
+        if cancellation.hard_cancelled() {
+            let _ = self.close();
+            return;
+        }
+        self.clear_observation();
+        if observe_after {
+            result.observation = Observation::Unavailable;
+        }
+        if result
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == ErrorCode::Cancelled)
+        {
+            result.error = Some(user_paused_failure());
+        }
     }
 
     fn dispatch_batch(
@@ -874,6 +1009,13 @@ fn invalid_action(message: &'static str) -> Failure {
 
 fn cancelled_failure() -> Failure {
     Failure::new(ErrorCode::Cancelled, "Desktop session was cancelled.")
+}
+
+pub(crate) fn user_paused_failure() -> Failure {
+    Failure::new(
+        ErrorCode::UserPaused,
+        "The user paused this desktop session. Wait for the user to resume it.",
+    )
 }
 
 fn check_active(cancelled: &AtomicBool, deadline: Instant) -> Result<(), Failure> {

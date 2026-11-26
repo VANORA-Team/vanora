@@ -38,7 +38,7 @@ use crate::http::attach_http_session;
 use crate::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
 use crate::session_worker::{is_host_coordination_reply, wait_for_worker_shutdown};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
@@ -769,6 +769,7 @@ async fn websocket_connection(
 
     let (received_frame, frame_activity) = watch::channel(tokio::time::Instant::now());
     let read_socket = async {
+        let mut desktop_transitions = FuturesUnordered::new();
         loop {
             tokio::select! {
                 revocation = revocations.recv(), if grant_id.is_some() => {
@@ -815,6 +816,11 @@ async fn websocket_connection(
                         }
                     }
                 }
+                Some(response) = desktop_transitions.next(), if !desktop_transitions.is_empty() => {
+                    if outbound.send(SocketOutput::Record(RpcOutputRecord::Response(response))).await.is_err() {
+                        break;
+                    }
+                }
                 result = socket_receiver.next() => {
                     let Some(Ok(message)) = result else {
                         break;
@@ -830,7 +836,26 @@ async fn websocket_connection(
                                     ),
                                     RpcWebSocketInput::Record(record) => (record, None),
                                     RpcWebSocketInput::ComputerUse(request) => {
-                                        let response = desktop_control_reply(&computer_use, desktop_opt_in, request);
+                                        let response = if let Some(response) = immediate_desktop_control_reply(&computer_use, desktop_opt_in, &request) {
+                                            response
+                                        } else if !desktop_transitions.is_empty() {
+                                            RpcResponse::failure(
+                                                Some(request.id().to_owned()),
+                                                request.command_name(),
+                                                "A Computer Use pause or resume is already in progress",
+                                            )
+                                        } else {
+                                            let mut transition = Box::pin(desktop_takeover_reply(&computer_use, request));
+                                            // Start the request against the current lease before reading another record.
+                                            // Poll its acknowledgement beside the socket so stop stays responsive.
+                                            match transition.as_mut().now_or_never() {
+                                                Some(response) => response,
+                                                None => {
+                                                    desktop_transitions.push(transition);
+                                                    continue;
+                                                }
+                                            }
+                                        };
                                         if outbound.send(SocketOutput::Record(RpcOutputRecord::Response(response))).await.is_err() {
                                             break;
                                         }
@@ -1013,22 +1038,26 @@ async fn switch_websocket_session(
     true
 }
 
-fn desktop_control_reply(
+fn immediate_desktop_control_reply(
     control: &vanora_core::ComputerUseControl,
     opted_in: bool,
-    request: ComputerUseControlRequest,
-) -> RpcResponse {
+    request: &ComputerUseControlRequest,
+) -> Option<RpcResponse> {
     let id = Some(request.id().to_owned());
     let command = request.command_name();
     if request.id().trim().is_empty() || request.id().len() > MAX_RPC_REQUEST_ID_BYTES {
-        return RpcResponse::failure(id, command, "Invalid Computer Use correlation ID");
+        return Some(RpcResponse::failure(
+            id,
+            command,
+            "Invalid Computer Use correlation ID",
+        ));
     }
     if !opted_in {
-        return RpcResponse::failure(
+        return Some(RpcResponse::failure(
             id,
             command,
             "Computer Use requires an opted-in owner connection",
-        );
+        ));
     }
     let data = match request {
         ComputerUseControlRequest::Status { .. } => serde_json::json!({
@@ -1036,8 +1065,30 @@ fn desktop_control_reply(
             "restrictedBySharing": !control.is_available(),
         }),
         ComputerUseControlRequest::Stop { .. } => serde_json::json!({"stopped": control.stop()}),
+        ComputerUseControlRequest::Pause { .. } | ComputerUseControlRequest::Resume { .. } => {
+            return None;
+        }
     };
-    RpcResponse::success(id, command, Some(data))
+    Some(RpcResponse::success(id, command, Some(data)))
+}
+
+async fn desktop_takeover_reply(
+    control: &vanora_core::ComputerUseControl,
+    request: ComputerUseControlRequest,
+) -> RpcResponse {
+    let id = Some(request.id().to_owned());
+    let command = request.command_name();
+    let result = match request {
+        ComputerUseControlRequest::Pause { .. } => control.pause().await,
+        ComputerUseControlRequest::Resume { .. } => control.resume().await,
+        _ => unreachable!("status and stop complete synchronously"),
+    };
+    match result {
+        Ok(session) => {
+            RpcResponse::success(id, command, Some(serde_json::json!({"session": session})))
+        }
+        Err(error) => RpcResponse::failure(id, command, error.message),
+    }
 }
 
 async fn dispatch_requests(

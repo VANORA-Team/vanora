@@ -12,7 +12,10 @@ use std::{
     future::Future,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,18 +23,19 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Notify},
     time::{sleep, timeout},
 };
 use vanora_protocol::computer_use::{
     Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
-    InvokableElement, Reply, Request, Scope, SessionInfo, SessionState, Source, TargetKind,
+    InvokableElement, Observation, Reply, Request, Scope, SessionInfo, SessionState, Source,
+    TargetKind,
 };
 
 use crate::{
     CancellationToken, ComputerUseControl, DesktopLaunch, InteractionClient, InteractionKind,
     InteractionResponse, PermissionDecision,
-    computer_use_control::ComputerUseLease,
+    computer_use_control::{ComputerUseLease, ObservationPermit, TakeoverRoute},
     computer_use_transport::Transport,
     model::{
         PiAssistantContent, PiImageContent, PiInputContent, PiTextContent, ToolCall, ToolSpec,
@@ -116,6 +120,7 @@ pub(crate) struct DesktopTool {
     control: ComputerUseControl,
     active: Option<ActiveDesktop>,
     closed: Option<Reply>,
+    owner_holds: Option<Arc<AtomicBool>>,
 }
 
 struct ActiveDesktop {
@@ -124,15 +129,29 @@ struct ActiveDesktop {
     launch_environment: Option<String>,
 }
 
+pub(crate) struct DesktopProcessGrant<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) launch: &'a DesktopLaunch,
+    pub(crate) lifetime: &'a CancellationToken,
+    pub(crate) launch_cancellation: CancellationToken,
+}
+
 impl ActiveDesktop {
     fn new(
-        transport: Transport,
+        mut transport: Transport,
         lease: ComputerUseLease,
         launch_environment: Option<String>,
         control: ComputerUseControl,
     ) -> Self {
+        let wake = Arc::new(Notify::new());
+        let pause = transport.enable_pause(lease.id.clone());
         let transport = Arc::new(Mutex::new(Some(transport)));
         let close = Arc::downgrade(&transport);
+        lease.bind_takeover(pause.map(|pause| TakeoverRoute {
+            pause,
+            wake: Arc::clone(&wake),
+            transport: close.clone(),
+        }));
         let cancellation = lease.cancellation.clone();
         let session_id = lease.id.clone();
         tokio::spawn(async move {
@@ -140,6 +159,7 @@ impl ActiveDesktop {
                 tokio::select! {
                     biased;
                     () = cancellation.cancelled() => break,
+                    () = wake.notified() => {}
                     () = sleep(GRANT_CHECK_INTERVAL) => {}
                 }
                 let Some(slot) = close.upgrade() else { return };
@@ -150,6 +170,11 @@ impl ActiveDesktop {
                 let Some(transport) = slot.as_mut() else {
                     return;
                 };
+                if transport.flush_pause(&cancellation).await.is_err() {
+                    control.stop_lease(&session_id);
+                    slot.take();
+                    return;
+                }
                 let status = timeout(
                     GRANT_CHECK_TIMEOUT,
                     transport.execute(
@@ -185,9 +210,23 @@ impl ActiveDesktop {
         request: Request,
         cancellation: &CancellationToken,
     ) -> Result<HelperReply> {
+        self.request_observed(request, cancellation, None).await
+    }
+
+    async fn request_observed(
+        &self,
+        request: Request,
+        cancellation: &CancellationToken,
+        observation: Option<&ObservationPermit>,
+    ) -> Result<HelperReply> {
         let lease_cancel = &self.lease.cancellation;
         with_cancellation(cancellation, lease_cancel, async {
             let mut transport = self.transport.lock().await;
+            if observation.is_some_and(|permit| permit.cancellation.is_cancelled()) {
+                return Ok(HelperReply::Error {
+                    error: user_paused(),
+                });
+            }
             let transport = transport
                 .as_mut()
                 .context("The desktop session is closed.")?;
@@ -223,6 +262,7 @@ impl DesktopTool {
                 control,
                 active: None,
                 closed: None,
+                owner_holds: None,
             }),
         )
     }
@@ -239,10 +279,11 @@ impl DesktopTool {
         &self,
         desktop_session_id: &str,
         cancellation: &CancellationToken,
-    ) -> Option<(&str, &DesktopLaunch, &CancellationToken)> {
+    ) -> Option<DesktopProcessGrant<'_>> {
         let active = self.active.as_ref().filter(|active| {
             active.lease.id == desktop_session_id && !active.lease.cancellation.is_cancelled()
         })?;
+        let observation = active.lease.observation()?;
         let session = active.lease.id.as_str();
         let environment = self
             .environments
@@ -279,6 +320,9 @@ impl DesktopTool {
             ),
         )
         .await;
+        if observation.cancellation.is_cancelled() {
+            return None;
+        }
         let authorized = match status {
             Ok(Ok(HelperReply::Result {
                 result: Reply::Session { session: state, .. },
@@ -294,13 +338,26 @@ impl DesktopTool {
             self.control.stop_lease(session);
             return None;
         }
-        Some((session, launch, &active.lease.cancellation))
+        Some(DesktopProcessGrant {
+            id: session,
+            launch,
+            lifetime: &active.lease.cancellation,
+            launch_cancellation: observation.cancellation,
+        })
     }
 
     pub(crate) fn is_active(&self) -> bool {
         self.active
             .as_ref()
             .is_some_and(|active| !active.lease.cancellation.is_cancelled())
+    }
+
+    pub(crate) fn observation_generation(&self) -> Option<u64> {
+        self.active
+            .as_ref()?
+            .lease
+            .observation()
+            .map(|permit| permit.generation)
     }
 
     pub(crate) async fn execute(
@@ -343,9 +400,36 @@ impl DesktopTool {
             }
             return failure(ErrorCode::SessionClosed, "The desktop session is closed.");
         };
+        let status_command = matches!(request, Request::Status { .. });
+        let observation = active.lease.observation();
+        if observation.is_none() && !status_command {
+            return Reply::Error {
+                error: user_paused(),
+            };
+        }
         let input_command = request.sends_input();
-        let result = active.request(request, cancellation).await;
+        let result = active
+            .request_observed(
+                request,
+                cancellation,
+                observation.as_ref().filter(|_| !status_command),
+            )
+            .await;
         let reply = match result {
+            Ok(HelperReply::Result {
+                result: Reply::Session { session, .. },
+            }) if status_command => Reply::Session {
+                session,
+                frame: None,
+            },
+            Ok(HelperReply::Result { result })
+                if status_command && !matches!(result, Reply::Error { .. }) =>
+            {
+                return failure(
+                    ErrorCode::BackendUnavailable,
+                    "The desktop helper returned an invalid status reply.",
+                );
+            }
             Ok(HelperReply::Result { result }) => result,
             Ok(HelperReply::Error { error }) => Reply::Error { error },
             Ok(_) | Err(_) => {
@@ -363,6 +447,13 @@ impl DesktopTool {
                 };
             }
         };
+        if observation
+            .as_ref()
+            .is_some_and(|permit| permit.cancellation.is_cancelled())
+            && !status_command
+        {
+            return hide_interrupted_observation(reply);
+        }
         if matches!(&reply, Reply::Error { .. })
             || matches!(&reply, Reply::Act { result } if result.error.is_some())
             || matches!(&reply, Reply::Observation { .. })
@@ -386,7 +477,9 @@ impl DesktopTool {
                 self.active = None;
                 return reply;
             };
-            active.lease.publish(&status);
+            if let Some(permit) = &observation {
+                active.lease.publish_current(&status, permit);
+            }
             if matches!(&status, Reply::Session { session, .. } if session.state == SessionState::Closed)
             {
                 self.closed = Some(status);
@@ -394,7 +487,12 @@ impl DesktopTool {
                 return reply;
             }
         }
-        active.lease.publish(&reply);
+        if let Some(permit) = &observation
+            && !active.lease.publish_current(&reply, permit)
+            && !status_command
+        {
+            return hide_interrupted_observation(reply);
+        }
         if matches!(&reply, Reply::Session { session, .. } if session.state == SessionState::Closed)
         {
             self.closed = Some(reply.clone());
@@ -412,6 +510,15 @@ impl DesktopTool {
         interaction: Option<&InteractionClient>,
         image_limits: Option<&crate::ModelImageResizeOptions>,
     ) -> Reply {
+        if self
+            .owner_holds
+            .as_ref()
+            .is_some_and(|hold| hold.load(Ordering::Acquire))
+        {
+            return Reply::Error {
+                error: user_paused(),
+            };
+        }
         if self.is_active() {
             return failure(
                 ErrorCode::DesktopBusy,
@@ -496,6 +603,7 @@ impl DesktopTool {
             let launch_environment = environment_id
                 .filter(|_| access == Access::Control)
                 .map(str::to_owned);
+            self.owner_holds = Some(Arc::clone(&lease.owner_holds));
             self.active = Some(ActiveDesktop::new(
                 transport,
                 lease,
@@ -753,6 +861,28 @@ fn image_dimension(limit: Option<u64>) -> u32 {
 fn failure(code: ErrorCode, message: impl Into<String>) -> Reply {
     Reply::Error {
         error: Failure::new(code, message),
+    }
+}
+
+fn user_paused() -> Failure {
+    Failure::new(
+        ErrorCode::UserPaused,
+        "The owner paused Computer Use. Wait for the owner to resume it.",
+    )
+}
+
+fn hide_interrupted_observation(reply: Reply) -> Reply {
+    match reply {
+        Reply::Act { mut result } => {
+            if result.frame.take().is_some() {
+                result.observation = Observation::Skipped;
+            }
+            Reply::Act { result }
+        }
+        Reply::Error { .. } => reply,
+        _ => Reply::Error {
+            error: user_paused(),
+        },
     }
 }
 
@@ -1108,6 +1238,7 @@ while IFS= read -r ignored; do :; done
                 launch_environment: Some("fixture".into()),
             }),
             closed: None,
+            owner_holds: None,
         };
         assert!(desktop.is_active());
         assert!(
