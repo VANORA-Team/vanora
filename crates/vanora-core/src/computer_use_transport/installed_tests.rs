@@ -18,6 +18,8 @@ use crate::CancellationToken;
 
 #[path = "terminal_smoke.rs"]
 mod terminal_smoke;
+#[path = "windows_takeover_smoke.rs"]
+mod windows_takeover_smoke;
 
 const MAX_WIDTH: u32 = 320;
 const MAX_HEIGHT: u32 = 240;

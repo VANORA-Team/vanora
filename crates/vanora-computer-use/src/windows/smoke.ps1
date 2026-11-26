@@ -81,9 +81,12 @@ function Invoke-SmokeFixture {
             if ($fixture.HasExited) {
                 throw "The Windows desktop fixture exited early. $($fixture.StandardError.ReadToEnd())"
             }
-            $pasteEvents = $env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS
-            $editorReady = -not $pasteEvents -or [System.IO.FileInfo]::new($pasteEvents).Length -gt 0
-            if ($fixture.MainWindowTitle -ceq $env:VANORA_DESKTOP_SMOKE_WINDOW -and $editorReady) {
+            $focusEvents = $env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS
+            if (-not $focusEvents) {
+                $focusEvents = $env:VANORA_DESKTOP_SMOKE_KEY_EVENTS
+            }
+            $focusReady = -not $focusEvents -or [System.IO.FileInfo]::new($focusEvents).Length -gt 0
+            if ($fixture.MainWindowTitle -ceq $env:VANORA_DESKTOP_SMOKE_WINDOW -and $focusReady) {
                 break
             }
             if ($timer.Elapsed.TotalSeconds -ge 15) {
@@ -154,12 +157,36 @@ try {
             $sender.Text = '{0} {1}' -f $env:VANORA_DESKTOP_SMOKE_INITIAL_LABEL, $sender.Tag
         })
         $form.Controls.Add($button)
+        $form.ActiveControl = $button
+        if ($env:VANORA_DESKTOP_SMOKE_KEY_EVENTS) {
+            $form.KeyPreview = $true
+            $form.Add_KeyDown({
+                param($sender, $eventArgs)
+                if ([string]$eventArgs.KeyCode -ceq 'F2') {
+                    [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_KEY_EVENTS, "f2-down`n")
+                    $eventArgs.Handled = $true
+                }
+            })
+            $form.Add_KeyUp({
+                param($sender, $eventArgs)
+                if ([string]$eventArgs.KeyCode -ceq 'F2') {
+                    [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_KEY_EVENTS, "f2-up`n")
+                    $eventArgs.Handled = $true
+                }
+            })
+        }
     }
     $form.Add_Shown({
         param($sender, $eventArgs)
         $sender.Activate()
-        if ($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS -and $sender.ActiveControl.Focus()) {
-            [System.IO.File]::AppendAllText($env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS, "paste-ready`n")
+        $focusEvents = $env:VANORA_DESKTOP_SMOKE_PASTE_EVENTS
+        $ready = 'paste-ready'
+        if (-not $focusEvents) {
+            $focusEvents = $env:VANORA_DESKTOP_SMOKE_KEY_EVENTS
+            $ready = 'keys-ready'
+        }
+        if ($focusEvents -and $sender.ActiveControl.Focus()) {
+            [System.IO.File]::AppendAllText($focusEvents, $ready + "`n")
         }
     })
     [void]$form.ShowDialog()
@@ -174,6 +201,7 @@ $smokeEnvironment = @{
     VANORA_DESKTOP_SMOKE_INITIAL_LABEL = 'Vanora press fixture'
     VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL = 'Vanora press fixture 1'
     VANORA_DESKTOP_SMOKE_POINTER_EVENTS = $null
+    VANORA_DESKTOP_SMOKE_KEY_EVENTS = $null
     VANORA_DESKTOP_SMOKE_PASTE_EVENTS = $null
     VANORA_DESKTOP_SMOKE_X11_DISPLAY = $null
 }
@@ -193,10 +221,12 @@ try {
     if ($NativePickerDisplayControl) {
         $smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS = [System.IO.Path]::GetTempFileName()
     }
+    $smokeEnvironment.VANORA_DESKTOP_SMOKE_KEY_EVENTS = [System.IO.Path]::GetTempFileName()
     Set-SmokeEnvironment $smokeEnvironment
 
     Invoke-SmokeFixture -Source $fixtureScript -Test {
         Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
+        Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::windows_takeover_smoke::installed_windows_takeover_releases_the_native_key' -ExpectedTests 1 -Exact
         if ($NativePicker) {
             Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_the_selected_window' -ExpectedTests 1 -Exact
         }
@@ -235,6 +265,9 @@ try {
     Set-SmokeEnvironment $previousEnvironment
     if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS) {
         Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_POINTER_EVENTS
+    }
+    if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_KEY_EVENTS) {
+        Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_KEY_EVENTS
     }
     if ($smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS) {
         Remove-Item -LiteralPath $smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS
