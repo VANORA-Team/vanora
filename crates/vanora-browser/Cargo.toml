@@ -8,7 +8,8 @@ version.workspace = true
 base64.workspace = true
 futures-util.workspace = true
 image.workspace = true
-reqwest.workspace = true
+# The local WebDriver bootstrap needs only JSON requests and bounded response streams.
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs"] }
