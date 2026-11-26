@@ -62,6 +62,8 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         helper,
         input_allowed: permissions.input,
         accessibility_actions: permissions.accessibility_actions,
+        clipboard_paste: permissions.clipboard_paste,
+        clipboard_write: false,
         target_ids: TargetIds::default(),
     }))
 }
@@ -70,6 +72,8 @@ struct MacDesktop {
     helper: Helper,
     input_allowed: bool,
     accessibility_actions: bool,
+    clipboard_paste: bool,
+    clipboard_write: bool,
     target_ids: TargetIds,
 }
 
@@ -82,6 +86,8 @@ struct Permissions {
     session_active: Option<bool>,
     #[serde(default, rename = "accessibilityActions")]
     accessibility_actions: bool,
+    #[serde(default, rename = "clipboardPaste")]
+    clipboard_paste: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +129,7 @@ struct Screenshot {
 
 impl Backend for MacDesktop {
     fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
+        self.clipboard_write = false;
         let permissions: Permissions = self.helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
         let session_active = permissions.session_active != Some(false);
         self.input_allowed = session_active && permissions.screen && permissions.input;
@@ -135,6 +142,9 @@ impl Backend for MacDesktop {
             grant.access == Access::Observe || permissions.input,
             "A macOS control grant requires Accessibility and event posting access"
         );
+        self.clipboard_write = grant.clipboard_write
+            && grant.access == Access::Control
+            && self.clipboard_paste_supported();
         Ok(())
     }
 
@@ -357,8 +367,57 @@ impl Backend for MacDesktop {
             pointer: self.input_allowed,
             keyboard: self.input_allowed,
             text: self.input_allowed,
-            clipboard_write: false,
             window_control: false,
+            clipboard_write: false,
+        }
+    }
+
+    fn clipboard_paste_supported(&self) -> bool {
+        self.input_allowed && self.clipboard_paste
+    }
+
+    fn paste(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(cancelled_input(Delivery::NotSent));
+        }
+        if !self.clipboard_write {
+            return Err(BackendInputFailure {
+                error: Failure::new(
+                    ErrorCode::PermissionDenied,
+                    "The macOS desktop grant does not permit clipboard writes.",
+                ),
+                delivery: Delivery::NotSent,
+            }
+            .into());
+        }
+        let target = self
+            .target_ids
+            .resolve(target)
+            .map_err(|error| BackendInputFailure {
+                error: Failure::new(ErrorCode::TargetChanged, error.to_string()),
+                delivery: Delivery::NotSent,
+            })?;
+        match self.command(
+            &target,
+            geometry,
+            json!({"kind":"paste", "clipboardWrite":true, "text":text}),
+        ) {
+            Ok(()) if !cancelled.load(Ordering::Acquire) => Ok(()),
+            Err(error) if error.is::<BackendInputFailure>() => Err(error),
+            _ => Err(BackendInputFailure {
+                error: Failure::new(
+                    ErrorCode::ClipboardChanged,
+                    "The clipboard may have changed. The macOS helper did not confirm paste delivery.",
+                ),
+                delivery: Delivery::Unknown,
+            }
+            .into()),
         }
     }
 
@@ -367,6 +426,7 @@ impl Backend for MacDesktop {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.clipboard_write = false;
         self.target_ids.clear();
         self.release()
     }
@@ -592,7 +652,7 @@ mod tests {
     use crate::DesktopSession;
     use vanora_protocol::computer_use::{
         ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
-        Scope, TargetKind,
+        Scope, TargetKind, TypeMethod,
     };
 
     #[test]
@@ -609,6 +669,8 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
             ]))?,
             input_allowed: false,
             accessibility_actions: false,
+            clipboard_paste: false,
+            clipboard_write: false,
             target_ids: TargetIds::default(),
         };
         let native = Target {
@@ -652,6 +714,8 @@ printf '%s\n' '{"result":null}'
             ]))?,
             input_allowed: true,
             accessibility_actions: true,
+            clipboard_paste: false,
+            clipboard_write: false,
             target_ids: TargetIds::default(),
         };
         let target = desktop
@@ -697,6 +761,8 @@ done
             ]))?,
             input_allowed: true,
             accessibility_actions: false,
+            clipboard_paste: false,
+            clipboard_write: false,
             target_ids: TargetIds::default(),
         };
         let mut grant = Grant {
@@ -720,6 +786,83 @@ done
         assert!(error.to_string().contains("Screen Recording"));
         let error = desktop.validate_grant(&grant).unwrap_err();
         assert_eq!(error.to_string(), "The macOS desktop session ended");
+        Ok(())
+    }
+
+    #[test]
+    fn paste_wire_requires_an_authorized_grant_and_distinguishes_clipboard_changes() -> Result<()> {
+        let mut desktop = MacDesktop {
+            helper: Helper::spawn(Command::new("/bin/sh").args([
+                "-eu", "-c", r#"
+for step in denied granted; do
+    IFS= read -r request
+    test "$request" = '{"op":"probe"}'
+    printf '%s\n' '{"result":{"screen":true,"input":true,"clipboardPaste":true}}'
+done
+IFS= read -r request
+for field in '"clipboardWrite":true' '"kind":"paste"' '"text":"Vanora 粘贴 👩‍🚀"' '"revision":3' '"target":"window:39:10:0.000000"'; do
+    case "$request" in
+        *"$field"*) ;;
+        *) exit 1 ;;
+    esac
+done
+printf '%s\n' '{"error":{"code":"clipboard_changed","message":"focus was lost after the write","delivery":"not_sent"}}'
+IFS= read -r lost_reply
+"#,
+            ]))?,
+            input_allowed: true,
+            accessibility_actions: false,
+            clipboard_paste: true,
+            clipboard_write: false,
+            target_ids: TargetIds::default(),
+        };
+        let target = desktop
+            .target_ids
+            .refresh(vec![Target {
+                id: "window:39:10:0.000000".into(),
+                kind: TargetKind::Window,
+                title: "fixture".into(),
+            }])
+            .remove(0);
+        let geometry = Geometry {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 40,
+            revision: 3,
+        };
+        let mut grant = Grant {
+            desktop_session_id: "paste-fixture".into(),
+            scope: Scope::TestDesktop,
+            access: Access::Control,
+            clipboard_write: false,
+            max_image_width: 100,
+            max_image_height: 100,
+        };
+        let text = "Vanora 粘贴 👩‍🚀";
+        let cancelled = AtomicBool::new(false);
+        desktop.validate_grant(&grant)?;
+        let denied = desktop
+            .paste(&target, geometry, text, &cancelled)
+            .unwrap_err()
+            .downcast::<BackendInputFailure>()?;
+        assert_eq!(denied.error.code, ErrorCode::PermissionDenied);
+        assert_eq!(denied.delivery, Delivery::NotSent);
+
+        grant.clipboard_write = true;
+        desktop.validate_grant(&grant)?;
+        let changed = desktop
+            .paste(&target, geometry, text, &cancelled)
+            .unwrap_err()
+            .downcast::<BackendInputFailure>()?;
+        assert_eq!(changed.error.code, ErrorCode::ClipboardChanged);
+        assert_eq!(changed.delivery, Delivery::NotSent);
+        let unknown = desktop
+            .paste(&target, geometry, text, &cancelled)
+            .unwrap_err()
+            .downcast::<BackendInputFailure>()?;
+        assert_eq!(unknown.error.code, ErrorCode::ClipboardChanged);
+        assert_eq!(unknown.delivery, Delivery::Unknown);
         Ok(())
     }
 
@@ -789,6 +932,89 @@ done
             );
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive macOS desktop and authorization to replace its clipboard"]
+    fn native_desktop_clipboard_paste() -> Result<()> {
+        let (mut fixture, title, events) = launch_fixture()?;
+        let commands = fixture
+            .0
+            .stdin
+            .as_mut()
+            .context("fixture stdin unavailable")?;
+        writeln!(commands, "focus-paste")?;
+        commands.flush()?;
+        await_fixture_event(&events, "paste-focused")?;
+        let mut backend = connect()?;
+        let target = fixture_target(&mut *backend, &title)?;
+        let session_id = "macos-clipboard-fixture";
+        let (mut desktop, initial) = DesktopSession::open(
+            backend,
+            Grant {
+                desktop_session_id: session_id.into(),
+                scope: Scope::TestDesktop,
+                access: Access::Control,
+                clipboard_write: true,
+                max_image_width: 512,
+                max_image_height: 512,
+            },
+        )?;
+        assert!(
+            matches!(initial, Reply::Session {session, ..} if session.capabilities.clipboard_write)
+        );
+        let token = AtomicBool::new(false);
+        let Reply::Session {
+            frame: Some(before),
+            ..
+        } = desktop.execute(
+            Request::Select {
+                desktop_session_id: session_id.into(),
+                target_id: target.id,
+            },
+            &token,
+        )
+        else {
+            anyhow::bail!("fixture window was not captured before paste");
+        };
+        let Reply::Act { result } = desktop.execute(
+            Request::Act {
+                desktop_session_id: session_id.into(),
+                frame_id: before.frame_id.clone(),
+                actions: vec![Action::Type {
+                    text: "Vanora 粘贴 👩‍🚀".into(),
+                    method: TypeMethod::Paste,
+                }],
+                observe_after: true,
+            },
+            &token,
+        ) else {
+            anyhow::bail!("the desktop did not return a paste result");
+        };
+        assert_eq!(
+            result.outcome,
+            ActionOutcome::Completed,
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.delivery, Delivery::Sent);
+        await_fixture_event(&events, "paste-text")?;
+        assert!(result.frame.is_some());
+        let Reply::Observation { frame: after } = desktop.execute(
+            Request::Observe {
+                desktop_session_id: session_id.into(),
+                crop: None,
+            },
+            &token,
+        ) else {
+            anyhow::bail!("fixture window was not captured after paste");
+        };
+        ensure!(
+            after.data != before.data,
+            "the native fixture did not repaint after paste"
+        );
+        desktop.close()?;
+        Ok(())
     }
 
     #[test]

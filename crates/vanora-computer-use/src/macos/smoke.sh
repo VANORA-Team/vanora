@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ($# -eq 2 && ${2:-} != --verify-revocation) ]]; then
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation]\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 || ($# -eq 2 && ${2:-} != --verify-revocation && ${2:-} != --verify-clipboard) ]]; then
+  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation|--verify-clipboard]\n' "$0" >&2
   exit 2
 fi
 
@@ -102,6 +102,17 @@ if [[ ${2:-} == --verify-revocation ]]; then
     | tee "$temporary/revocation-tests.log"
   if ! grep -Fxq 'running 1 test' "$temporary/revocation-tests.log"; then
     printf 'Expected the native macOS permission revocation test.\n' >&2
+    exit 1
+  fi
+fi
+
+if [[ ${2:-} == --verify-clipboard ]]; then
+  printf 'Testing clipboard paste replaces the current clipboard with fixture text.\n' >&2
+  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
+    cargo test -p vanora-computer-use --lib --locked macos::tests::native_desktop_clipboard_paste -- --ignored --exact --nocapture \
+    | tee "$temporary/clipboard-tests.log"
+  if ! grep -Fxq 'running 1 test' "$temporary/clipboard-tests.log"; then
+    printf 'Expected the native macOS clipboard paste test.\n' >&2
     exit 1
   fi
 fi

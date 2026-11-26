@@ -146,6 +146,37 @@ static FocusFixturePanel *ShowFocusPanel(NSWindow *window) {
 }
 @end
 
+@interface PasteFixtureView : NSTextView
+@end
+
+@implementation PasteFixtureView
+- (void)paste:(id)sender {
+    [super paste:sender];
+    if ([self.string isEqualToString:@"Vanora 粘贴 👩‍🚀"]) Signal("paste-text");
+}
+@end
+
+static void FocusPasteFixture(NSWindow *window, PasteFixtureView *view) {
+    NSMenu *bar = [[NSMenu alloc] init];
+    NSMenuItem *application = [[NSMenuItem alloc] init];
+    application.submenu = [[NSMenu alloc] init];
+    [bar addItem:application];
+    NSMenuItem *edit = [[NSMenuItem alloc] init];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [menu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    edit.submenu = menu;
+    [bar addItem:edit];
+    NSApplication.sharedApplication.mainMenu = bar;
+    view.hidden = NO;
+    [window makeFirstResponder:view];
+    [NSTimer scheduledTimerWithTimeInterval:0.02 repeats:YES block:^(NSTimer *timer) {
+        if (window.isKeyWindow && window.firstResponder == view) {
+            [timer invalidate];
+            Signal("paste-focused");
+        }
+    }];
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 2) return 2;
     @autoreleasepool {
@@ -171,6 +202,10 @@ int main(int argc, const char *argv[]) {
         disabled.frame = NSMakeRect(14, 57, 188, 26);
         disabled.enabled = NO;
         [view addSubview:disabled];
+        PasteFixtureView *paste = [[PasteFixtureView alloc] initWithFrame:NSMakeRect(14, 94, 210, 27)];
+        paste.hidden = YES;
+        paste.richText = NO;
+        [view addSubview:paste];
         [window center];
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];
@@ -185,6 +220,8 @@ int main(int argc, const char *argv[]) {
                     dispatch_async(dispatch_get_main_queue(), ^{ MiniaturizeFixture(window); });
                 } else if (strcmp(command, "focus-panel\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{ panel = ShowFocusPanel(window); });
+                } else if (strcmp(command, "focus-paste\n") == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ FocusPasteFixture(window, paste); });
                 } else if (strcmp(command, "focus-main\n") == 0) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [panel orderOut:nil];

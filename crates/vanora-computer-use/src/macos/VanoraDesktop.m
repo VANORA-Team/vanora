@@ -422,7 +422,7 @@ static BOOL ReleaseInput(void) {
     return !heldMouse && !heldKey;
 }
 
-static BOOL KeyCode(NSString *key, CGKeyCode *result, CGEventFlags *mods) {
+static BOOL KeyCode(NSString *key, CGKeyCode *result, CGEventFlags *mods, BOOL pasteShortcut) {
     NSDictionary *special = @{@"Enter": @(kVK_Return), @"Tab": @(kVK_Tab),
         @"Backspace": @(kVK_Delete), @"Delete": @(kVK_ForwardDelete), @"Escape": @(kVK_Escape),
         @"Space": @(kVK_Space), @"Home": @(kVK_Home), @"End": @(kVK_End),
@@ -447,12 +447,15 @@ static BOOL KeyCode(NSString *key, CGKeyCode *result, CGEventFlags *mods) {
     CFDataRef data = TISGetInputSourceProperty(layout, kTISPropertyUnicodeKeyLayoutData);
     const UCKeyboardLayout *table = data ? (const UCKeyboardLayout *)CFDataGetBytePtr(data) : NULL;
     BOOL found = NO;
-    for (unsigned pass = 0; table && !found && pass < 2; pass++) {
+    // A layout can change its mapping when Command is held.
+    const unsigned passes = pasteShortcut ? 1 : 2;
+    for (unsigned pass = 0; table && !found && pass < passes; pass++) {
+        const UInt32 modifiers = pasteShortcut ? (cmdKey >> 8) : pass ? (shiftKey >> 8) : 0;
         for (CGKeyCode candidate = 0; candidate < 128; candidate++) {
             UInt32 dead = 0;
             UniChar chars[4];
             UniCharCount count = 0;
-            if (UCKeyTranslate(table, candidate, kUCKeyActionDown, pass ? (shiftKey >> 8) : 0,
+            if (UCKeyTranslate(table, candidate, kUCKeyActionDown, modifiers,
                 LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &count, chars) != noErr || count != 1) {
                 continue;
             }
@@ -963,7 +966,7 @@ static NSDictionary *InvokeAccessibility(NSString *target, NSNumber *index) {
 }
 
 static NSDictionary *CheckKeyboardTarget(NSString *target, NSDictionary *targetWindow,
-    NSArray<NSDictionary *> *windows, pid_t pid) {
+    NSArray<NSDictionary *> *windows, pid_t pid, NSNumber **pasteWindow) {
     NSString *focusError = @"The target window does not have confirmed keyboard focus.";
     const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.0;
     if (!AXSystemWithTimeout()) return Failure(@"target_unsafe", focusError, NO);
@@ -1003,7 +1006,8 @@ static NSDictionary *CheckKeyboardTarget(NSString *target, NSDictionary *targetW
         return Failure(@"target_unsafe", focusError, NO);
     }
     CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
-    if (!currentTarget && !CGRectContainsPoint(savedRect, center)) {
+    if (!currentTarget && !(pasteWindow ? CGRectContainsRect(savedRect, bounds)
+            : CGRectContainsPoint(savedRect, center))) {
         return Failure(@"target_unsafe", @"The focused window is outside the selected display.", NO);
     }
     if (!AXWindowFocused(app, focus, pid, deadline) || !AXTimeRemaining(deadline)) {
@@ -1012,7 +1016,73 @@ static NSDictionary *CheckKeyboardTarget(NSString *target, NSDictionary *targetW
     if (!ScreenAuthorized() || !InputAuthorized()) {
         return Failure(@"permission_denied", @"Desktop or Accessibility input access has ended.", NO);
     }
+    if (pasteWindow) *pasteWindow = windowNumber;
     return nil;
+}
+
+static NSDictionary *Paste(NSString *target, NSDictionary *targetWindow,
+    NSArray<NSDictionary *> *windows, pid_t pid, NSDictionary *input) {
+    if (input[@"clipboardWrite"] != (__bridge id)kCFBooleanTrue) {
+        return Failure(@"permission_denied", @"This desktop grant does not permit clipboard writes.", NO);
+    }
+    NSString *text = [input[@"text"] isKindOfClass:NSString.class] ? input[@"text"] : nil;
+    const NSUInteger byteLength = [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (byteLength == 0 || byteLength > 4096) {
+        return Failure(@"invalid_request", @"Clipboard paste requires bounded Unicode text.", NO);
+    }
+    for (NSUInteger index = 0; index < text.length; index++) {
+        const unichar character = [text characterAtIndex:index];
+        if (character < 32 || (character >= 0x7f && character <= 0x9f)) {
+            return Failure(@"invalid_request", @"Clipboard paste text contains a control character.", NO);
+        }
+    }
+
+    NSNumber *windowNumber = nil;
+    NSDictionary *focusFailure = CheckKeyboardTarget(target, targetWindow, windows, pid, &windowNumber);
+    if (focusFailure) return focusFailure;
+    CGKeyCode code = 0;
+    CGEventFlags modifiers = kCGEventFlagMaskCommand;
+    if (!KeyCode(@"v", &code, &modifiers, YES)) {
+        return Failure(@"capability_unavailable", @"Command-V is unavailable on the current macOS keyboard layout.", NO);
+    }
+    __attribute__((objc_precise_lifetime)) id downObject = CFBridgingRelease(CGEventCreateKeyboardEvent(NULL, code, true));
+    __attribute__((objc_precise_lifetime)) id upObject = CFBridgingRelease(CGEventCreateKeyboardEvent(NULL, code, false));
+    CGEventRef down = (__bridge CGEventRef)downObject;
+    CGEventRef up = (__bridge CGEventRef)upObject;
+    if (!down || !up) {
+        return Failure(@"backend_unavailable", @"Could not create clipboard paste key events.", NO);
+    }
+    CGEventSetFlags(down, modifiers);
+    CGEventSetFlags(up, modifiers);
+
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    if (!pasteboard) {
+        return Failure(@"backend_unavailable", @"The macOS pasteboard is unavailable.", NO);
+    }
+    @try {
+        // Ownership protects the write from racing a subsequent clipboard owner.
+        NSInteger change = [pasteboard declareTypes:@[NSPasteboardTypeString] owner:nil];
+        if (pasteboard.changeCount != change || ![pasteboard setString:text forType:NSPasteboardTypeString]) {
+            return Failure(@"clipboard_changed", @"The clipboard changed before the paste shortcut could be sent.", NO);
+        }
+        NSArray<NSDictionary *> *currentWindows = WindowInfo();
+        NSDictionary *currentTarget = nil;
+        if (!currentWindows || !MatchesFrame(target, currentWindows, &currentTarget)) {
+            return Failure(@"clipboard_changed", @"The clipboard was written, but the desktop target changed before pasting.", NO);
+        }
+        NSNumber *currentWindow = nil;
+        if (CheckKeyboardTarget(target, currentTarget, currentWindows, pid, &currentWindow)
+            || ![windowNumber isEqual:currentWindow] || pasteboard.changeCount != change) {
+            return Failure(@"clipboard_changed", @"The paste shortcut was withheld after a clipboard or focus change.", NO);
+        }
+        // Limit delivery to the process whose focused window was just verified.
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
+        return Result(nil);
+    } @catch (NSException *exception) {
+        (void)exception;
+        return Failure(@"clipboard_changed", @"The clipboard may have changed. macOS did not confirm the paste operation.", YES);
+    }
 }
 
 static NSDictionary *Input(NSDictionary *request) {
@@ -1123,7 +1193,10 @@ static NSDictionary *Input(NSDictionary *request) {
             return Result(nil);
         }
     } else {
-        NSDictionary *targetFailure = CheckKeyboardTarget(target, targetWindow, windows, frontmost.processIdentifier);
+        if ([kind isEqualToString:@"paste"]) {
+            return Paste(target, targetWindow, windows, frontmost.processIdentifier, input);
+        }
+        NSDictionary *targetFailure = CheckKeyboardTarget(target, targetWindow, windows, frontmost.processIdentifier, NULL);
         if (targetFailure) return targetFailure;
         if ([kind isEqualToString:@"type"]) {
             NSString *text = input[@"text"];
@@ -1148,7 +1221,7 @@ static NSDictionary *Input(NSDictionary *request) {
                 if ([modifier isEqualToString:@"Alt"]) mods |= kCGEventFlagMaskAlternate;
                 if ([modifier isEqualToString:@"Meta"]) mods |= kCGEventFlagMaskCommand;
             }
-            if (!KeyCode(input[@"key"], &code, &mods)) {
+            if (!KeyCode(input[@"key"], &code, &mods, NO)) {
                 return Failure(@"capability_unavailable", @"The key is unavailable on the current macOS keyboard layout.", NO);
             }
             if (!PostKey(code, mods, YES, nil)) {
@@ -1174,7 +1247,7 @@ static NSDictionary *Handle(NSDictionary *request) {
         BOOL input = screen && InputAuthorized();
         BOOL sessionActive = !desktopSessionEnded;
         return Result(@{@"screen": @(screen), @"input": @(input), @"sessionActive": @(sessionActive),
-            @"accessibilityActions": @YES});
+            @"accessibilityActions": @YES, @"clipboardPaste": @YES});
     }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
