@@ -2456,7 +2456,8 @@ async fn run_prompt_inner(
                 let mut tool_execution_started_at = None;
                 let settles_before_cancel = settles_before_cancel(call);
                 let result = {
-                    let tool_execution = tools::execute(tools::ToolExecuteContext {
+                    // Keep the combined tool future off the worker's already deep prompt stack.
+                    let mut tool_execution = Box::pin(tools::execute(tools::ToolExecuteContext {
                         call,
                         root: tool_dir,
                         workspace: tool_workspace,
@@ -2488,8 +2489,7 @@ async fn run_prompt_inner(
                         session_id,
                         session_search,
                         plugin_actions: plugin_actions.cloned(),
-                    });
-                    tokio::pin!(tool_execution);
+                    }));
                     if settles_before_cancel {
                         // Bash returns output collected before Abort. File mutations
                         // wait for an in-flight write to settle so their per-path lock
