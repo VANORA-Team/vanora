@@ -8,7 +8,9 @@ param(
     [switch]$VerifyClipboard,
     [switch]$VerifyMixedDpi,
     [ValidateNotNullOrEmpty()]
-    [string]$VerifyProvider
+    [string]$VerifyProvider,
+    [ValidateNotNullOrEmpty()]
+    [string]$VerifyInput
 )
 
 Set-StrictMode -Version Latest
@@ -27,13 +29,19 @@ if ($binary.PSIsContainer -or $binary.Name -ne 'vanora.exe') {
 }
 
 $providerEvidence = $null
-if ($PSBoundParameters.ContainsKey('VerifyProvider')) {
+$inputEvidence = $null
+if ($PSBoundParameters.ContainsKey('VerifyProvider') -or $PSBoundParameters.ContainsKey('VerifyInput')) {
     $providerPython = Get-Command -Name python, python3 -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
     if (-not $providerPython) {
         throw 'Install Python 3 to run the packaged desktop provider smoke test.'
     }
+}
+if ($PSBoundParameters.ContainsKey('VerifyProvider')) {
     $providerEvidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VerifyProvider)
+}
+if ($PSBoundParameters.ContainsKey('VerifyInput')) {
+    $inputEvidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VerifyInput)
 }
 
 function Invoke-DesktopSmoke {
@@ -223,6 +231,7 @@ foreach ($name in $smokeEnvironment.Keys) {
 }
 
 $repository = Join-Path $PSScriptRoot '..\..\..\..'
+$providerScript = Join-Path $repository 'crates\vanora-core\src\computer_use_transport\fixtures\installed_provider_smoke.py'
 Push-Location -LiteralPath $repository
 try {
     & cargo test --locked -p vanora-core --lib --no-run
@@ -238,7 +247,6 @@ try {
 
     Invoke-SmokeFixture -Source $fixtureScript -Test {
         if ($providerEvidence) {
-            $providerScript = Join-Path $repository 'crates\vanora-core\src\computer_use_transport\fixtures\installed_provider_smoke.py'
             $providerArgs = @(
                 $providerScript
                 '--ephemeral'
@@ -258,6 +266,13 @@ try {
         }
         if ($NativePickerDisplayControl) {
             Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_display_control' -ExpectedTests 1 -Exact
+        }
+    }
+
+    if ($inputEvidence) {
+        & $providerPython.Source $providerScript --ephemeral --verify-input --vanora $binary.FullName --evidence-dir $inputEvidence
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Packaged desktop input smoke test failed.'
         }
     }
 

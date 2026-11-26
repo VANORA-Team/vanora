@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>]\n' "$0" >&2
+  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
   exit 2
 }
 
@@ -13,6 +13,7 @@ verify_revocation=false
 verify_clipboard=false
 negative_origin=0
 provider_evidence=
+input_evidence=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --verify-revocation) verify_revocation=true ;;
@@ -23,12 +24,18 @@ while [[ $# -gt 0 ]]; do
       provider_evidence=$2
       shift
       ;;
+    --verify-input)
+      [[ -z $input_evidence && -n ${2:-} && ${2:-} != --* ]] || usage
+      input_evidence=$2
+      shift
+      ;;
     *) usage ;;
   esac
   shift
 done
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
 bundle_dir=$(cd -- "$installation" && pwd)
 vanora="$bundle_dir/vanora"
 bundle="$bundle_dir/VanoraDesktop.app"
@@ -111,11 +118,15 @@ if ! grep -Fxq 'running 2 tests' "$temporary/installed-tests.log"; then
   exit 1
 fi
 if [[ -n $provider_evidence ]]; then
-  provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
   env -u VANORA_MACOS_DESKTOP_HELPER \
     python3 "$provider_smoke" --ephemeral --vanora "$vanora" --window "$title" --evidence-dir "$provider_evidence"
 fi
 stop_fixture
+
+if [[ -n $input_evidence ]]; then
+  env -u VANORA_MACOS_DESKTOP_HELPER \
+    python3 "$provider_smoke" --ephemeral --verify-input --vanora "$vanora" --evidence-dir "$input_evidence"
+fi
 
 if (( negative_origin )); then
   printf 'Testing a negative Quartz origin and the fixture display backing scale.\n' >&2

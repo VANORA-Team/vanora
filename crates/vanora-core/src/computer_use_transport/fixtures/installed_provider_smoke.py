@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify observation through an unpacked Vanora and a loopback Responses provider."""
+"""Verify native desktop observation and optional input through an unpacked Vanora."""
 
 import argparse
 import base64
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zlib
 
 
@@ -84,10 +85,54 @@ def desktop_configuration(args, binary):
             "helper": str(binary),
             "args": helper_args,
             "workspace": str(workspace),
-            "control": False,
+            "control": args.verify_input,
         }}}
         config_path.write_text(json.dumps(config), encoding="utf-8")
         yield workspace, EPHEMERAL_ENVIRONMENT, config_path
+
+
+def input_records(path):
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines(keepends=True)
+            if line.endswith("\n")]
+
+
+@contextmanager
+def smoke_window(args, workspace):
+    if not args.verify_input:
+        yield args.window, None
+        return
+
+    title = f"Vanora input smoke {workspace.parent.name}"
+    events = workspace.parent / "input-events.jsonl"
+    log_path = workspace.parent / "input-fixture.log"
+    fixture = Path(__file__).resolve().with_name("installed_input_fixture.py")
+    env = os.environ.copy()
+    if args.display is not None:
+        env["DISPLAY"] = args.display
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(
+            [sys.executable, str(fixture), "--window", title, "--events", str(events)],
+            cwd=workspace, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+        )
+        try:
+            deadline = time.monotonic() + 20
+            while not any(event["event"] == "ready" for event in input_records(events)):
+                if process.poll() is not None:
+                    error = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                    raise ValueError(f"Native input fixture exited: {error}")
+                require(time.monotonic() < deadline, f"Focus the native input fixture window {title!r}")
+                time.sleep(0.05)
+            yield title, events
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
 
 def responses_event_stream(turn, action):
@@ -295,13 +340,23 @@ def run(args):
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     screenshot = args.evidence_dir / "provider-frame.png"
     receipt = args.evidence_dir / "provider-receipt.json"
-    require(not screenshot.exists() and not receipt.exists(), "Provider evidence files already exist")
+    artifacts = [screenshot, receipt]
+    if args.verify_input:
+        after = args.evidence_dir / "provider-after.png"
+        input_evidence = args.evidence_dir / "native-input-events.jsonl"
+        artifacts.extend([after, input_evidence])
+    require(not any(path.exists() for path in artifacts), "Provider evidence files already exist")
 
-    with desktop_configuration(args, binary) as desktop, ThreadingHTTPServer(
-        ("127.0.0.1", 0), ProviderHandler
-    ) as server:
-        workspace, environment, config_override = desktop
-        smoke = Smoke(environment, args.window)
+    with (
+        desktop_configuration(args, binary) as (workspace, environment, config_override),
+        smoke_window(args, workspace) as (window, event_path),
+        ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler) as server,
+    ):
+        if args.verify_input:
+            from installed_input_smoke import InputSmoke
+            smoke = InputSmoke(environment, window)
+        else:
+            smoke = Smoke(environment, window)
         server.smoke = smoke
         port = server.server_address[1]
         endpoint = f"http://127.0.0.1:{port}"
@@ -319,40 +374,65 @@ def run(args):
                 child_env[CONFIG_PATH_ENV] = str(config_override)
             child_env.update(HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint,
                              ALL_PROXY=endpoint, NO_PROXY="127.0.0.1")
+            permission_args = (["--sandbox-mode", "workspace-write"] if args.verify_input
+                               else ["--permission-preset", "read-only"])
             completed = subprocess.run(
                 [str(binary), "--print", "--no-session", "--no-context-files", "--no-prompt-templates",
                  "--no-plugins", "--no-skills", "--tool-dir", str(workspace),
-                 "--permission-preset", "read-only", "--approval-policy", "never",
+                 *permission_args, "--approval-policy", "never",
                  "--provider", "openai", "--api", "openai-responses", "--model", MODEL,
                  "--api-key", FIXTURE_KEY, "--base-url", f"{endpoint}/v1",
-                 "Run the configured test desktop's observation smoke."],
+                 "Run the configured test desktop's input smoke." if args.verify_input
+                 else "Run the configured test desktop's observation smoke."],
                 cwd=workspace, stdin=subprocess.DEVNULL, capture_output=True,
                 env=child_env, timeout=60, encoding="utf-8", errors="replace", check=False,
             )
         finally:
             server.shutdown()
             thread.join()
+        native_events = input_records(event_path) if event_path is not None else []
 
     require(smoke.failure is None, smoke.failure)
     require(completed.returncode == 0 and COMPLETED in completed.stdout,
             f"Installed Vanora did not complete the provider smoke (exit {completed.returncode})\n"
             f"{completed.stderr.strip()[-2000:]}\n{completed.stdout.strip()[-1000:]}")
-    require(smoke.turn == 5 and smoke.png is not None, "Provider did not complete all five requests")
+    if args.verify_input:
+        from installed_input_fixture import EXPECTED_EVENTS, EXPECTED_TEXT
+        require(smoke.closed and smoke.png is not None and smoke.after_png is not None,
+                "Provider did not finish and close the native input scenario")
+        require(tuple(event["event"] for event in native_events) == EXPECTED_EVENTS,
+                f"Unexpected native input events: {native_events}")
+        require(next(event for event in native_events if event["event"] == "text")["text"] == EXPECTED_TEXT,
+                "The native input fixture did not receive the expected text")
+    else:
+        require(smoke.turn == 5 and smoke.png is not None, "Provider did not complete all five requests")
 
     with binary.open("rb") as executable:
         digest = hashlib.sha256()
         for chunk in iter(lambda: executable.read(1024 * 1024), b""):
             digest.update(chunk)
     result = {"binary": str(binary), "binarySha256": digest.hexdigest(), "environment": environment,
-              "window": args.window, "frame": smoke.frame, "pngSha256": hashlib.sha256(smoke.png).hexdigest(),
+              "window": window, "frame": smoke.frame, "pngSha256": hashlib.sha256(smoke.png).hexdigest(),
               "providerRequests": smoke.turn, "modelImagesAfterClose": 0,
               "blockedCatalogRequests": smoke.blocked_catalog_calls}
+    if args.verify_input:
+        result.update(completedActions=smoke.completed_actions, actionPoints=smoke.action_points,
+                      afterFrame=smoke.after_frame, afterPngSha256=hashlib.sha256(smoke.after_png).hexdigest(),
+                      nativeInputEvents=[event["event"] for event in native_events])
+        with after.open("xb") as output:
+            output.write(smoke.after_png)
+        with input_evidence.open("x", encoding="utf-8") as output:
+            for event in native_events:
+                output.write(json.dumps(event) + "\n")
     with screenshot.open("xb") as output:
         output.write(smoke.png)
     with receipt.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2)
         output.write("\n")
-    print(f"Provider accepted the installed native screenshot and dropped it after close.\n{receipt}")
+    if args.verify_input:
+        print(f"Provider verified native input, observed the repaint, and closed the grant.\n{receipt}")
+    else:
+        print(f"Provider accepted the installed native screenshot and dropped it after close.\n{receipt}")
 
 
 def main():
@@ -362,9 +442,13 @@ def main():
     parser.add_argument("--workspace", type=Path, help="Configured workspace")
     parser.add_argument("--environment", help="Configured test desktop ID")
     parser.add_argument("--display", help="Private X11 display in ephemeral mode, such as :91")
-    parser.add_argument("--window", required=True, help="Exact visible native window title")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--window", help="Exact visible native window title for observation")
+    mode.add_argument("--verify-input", action="store_true", help="Launch and control a native Tk test window")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="Directory for the PNG and receipt")
     args = parser.parse_args()
+    if args.verify_input and not args.ephemeral:
+        parser.error("--verify-input requires --ephemeral and an isolated graphical test login")
     if args.ephemeral:
         if args.workspace is not None or args.environment is not None:
             parser.error("--ephemeral cannot be combined with --workspace or --environment")
@@ -386,4 +470,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     sys.exit(main())

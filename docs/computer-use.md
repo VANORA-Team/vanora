@@ -166,6 +166,8 @@ powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -Va
 
 Add `--verify-provider /path/to/evidence` on macOS or `-VerifyProvider C:\path\to\evidence` on Windows to save the fixture screenshot that reaches the model and its verification receipt. Python 3 runs the loopback provider check with a temporary observation-only desktop configuration.
 
+Add `--verify-input /path/to/input-evidence` on macOS or `-VerifyInput C:\path\to\input-evidence` on Windows to run the model-driven input scenario. Python 3 with Tk launches a native window in the dedicated graphical login. The loopback provider finds the controls in the actual PNG and issues a click, a held drag, pointer movement, scrolling, F5, and text entry. The fixture records native input, and the provider verifies the repaint and the closed grant. Use separate evidence directories when enabling both provider checks.
+
 The macOS smoke cancels a native key hold after the fixture reports key-down, checks for key-up, and verifies that the fixture can receive another key. The Windows smoke pauses the installed helper during a native key hold, verifies key-up, and checks that resume requires a fresh frame for input.
 
 Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Windows script to verify that the unpacked CLI and helper paste exact Unicode into a native editor and capture its repaint. This opt-in test replaces the test desktop's current clipboard with fixture text.
@@ -216,6 +218,14 @@ python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provide
 ```
 
 The installed CLI opens an observation grant and sends the selected window's image to a loopback Responses fixture. The fixture checks the PNG dimensions against the frame metadata and verifies that subsequent model input contains no images once the grant closes. The evidence directory receives `provider-frame.png` and `provider-receipt.json` with the executable and image hashes.
+
+To run the input scenario directly on a private X11 display, pass an absolute path to the unpacked executable.
+
+```sh
+python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py --ephemeral --verify-input --vanora /path/to/install/vanora --display :91 --evidence-dir /path/to/input-evidence
+```
+
+The input scenario also saves `provider-after.png` and `native-input-events.jsonl` with the repaint and the verified event order.
 
 ### Native terminal preview
 
