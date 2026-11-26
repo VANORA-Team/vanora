@@ -1361,6 +1361,14 @@ async fn run_prompt_inner(
             .as_ref()
             .and_then(crate::computer_use::DesktopTool::observation_generation);
         if desktop_generation.is_some() && desktop_generation == desktop_context_generation {
+            // A failed capture can clear the frame while keeping the desktop grant open.
+            if desktop_frame.is_some()
+                && !desktop
+                    .as_ref()
+                    .is_some_and(crate::computer_use::DesktopTool::has_live_frame)
+            {
+                desktop_frame = None;
+            }
             for (id, observation) in [&desktop_frame, &desktop_accessibility]
                 .into_iter()
                 .flatten()

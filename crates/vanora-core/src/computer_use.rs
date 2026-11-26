@@ -481,6 +481,17 @@ impl DesktopTool {
             .map(|permit| permit.generation)
     }
 
+    pub(crate) fn has_live_frame(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        self.control
+            .subscribe()
+            .borrow()
+            .as_ref()
+            .is_some_and(|preview| preview.desktop_session_id == active.lease.id)
+    }
+
     pub(crate) async fn execute(
         &mut self,
         arguments: &Value,

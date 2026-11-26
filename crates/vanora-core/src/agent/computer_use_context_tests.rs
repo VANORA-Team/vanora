@@ -13,8 +13,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use vanora_protocol::computer_use::{
-    Access, Capabilities, Frame, HelperReply, HelperResponse, PROTOCOL_VERSION, Reply, Scope,
-    SessionInfo, SessionState, Target, TargetKind,
+    Access, Capabilities, ErrorCode, Failure, Frame, HelperReply, HelperResponse, PROTOCOL_VERSION,
+    Reply, Scope, SessionInfo, SessionState, Target, TargetKind,
 };
 
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
 };
 
 const FRAME_ID: &str = "desktop-context-test-frame";
+const RECOVERED_FRAME_ID: &str = "desktop-context-recovered-frame";
 const TOOL_CALL_ID: &str = "call_desktop_context";
 const PRIVATE_PURPOSE: &str = "private desktop purpose for this test";
 const COMPLETION_TEXT: &str = "Desktop frame inspected.";
@@ -104,6 +105,51 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
             "private arguments leaked into the transcript"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_capture_removes_the_old_model_frame_until_observation_recovers() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    let png = screenshot_png()?;
+    let desktop_config = desktop_helper_with_script(&root, &png, &capture_recovery_script(&png)?)?;
+    let provider = Arc::new(DesktopProvider {
+        capture_recovery: true,
+        ..DesktopProvider::default()
+    });
+    let mut config = run_config(&root);
+    config.request_options.http_transport = Some(provider.clone());
+    let mut session = AgentSession::new(config)?;
+    session
+        .computer_use_control()
+        .install_test_config(desktop_config);
+    session
+        .prompt(
+            "Inspect and recover the fixture capture.".to_owned(),
+            &mut |_| Ok(()),
+        )
+        .await?;
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let inputs = requests
+        .iter()
+        .map(|request| request["input"].to_string())
+        .collect::<Vec<_>>();
+    assert!(inputs[1].contains(&png));
+    assert!(inputs[2].contains("invalid_request"));
+    assert!(
+        inputs[2].contains(&png),
+        "an invalid crop preserves the current full capture"
+    );
+    assert!(inputs[3].contains("capture_unavailable"));
+    assert!(
+        !inputs[3].contains(&png),
+        "a failed capture must invalidate the previous PNG"
+    );
+    assert!(inputs[4].contains(&png));
+    assert!(inputs[4].contains(RECOVERED_FRAME_ID));
     Ok(())
 }
 
@@ -237,6 +283,10 @@ fn screenshot_png() -> Result<String> {
 }
 
 fn desktop_helper(root: &Path, png: &str) -> Result<std::path::PathBuf> {
+    desktop_helper_with_script(root, png, "")
+}
+
+fn desktop_helper_with_script(root: &Path, png: &str, script: &str) -> Result<std::path::PathBuf> {
     let helper = root.join("desktop-fixture");
     let hello = serde_json::to_string(&HelperResponse {
         id: 1,
@@ -282,6 +332,7 @@ case "$record" in *'"type":"open"'*'"desktopSessionId":"'*) ;; *) exit 2 ;; esac
 lease=${{record#*'"desktopSessionId":"'}}
 lease=${{lease%%'"'*}}
 printf '%s%s%s\n' '{before}' "$lease" '{after}'
+{script}
 while IFS= read -r record; do :; done
 "#
     );
@@ -298,10 +349,75 @@ while IFS= read -r record; do :; done
     Ok(path)
 }
 
+fn capture_recovery_script(png: &str) -> Result<String> {
+    let error = |code, message| {
+        serde_json::to_string(&HelperReply::Error {
+            error: Failure::new(code, message),
+        })
+    };
+    let crop = error(ErrorCode::InvalidRequest, "Crop outside the frame.")?;
+    let capture = error(ErrorCode::CaptureUnavailable, "Window not visible.")?;
+    let recovered = serde_json::to_string(&HelperReply::Result {
+        result: Reply::Observation {
+            frame: Frame {
+                frame_id: RECOVERED_FRAME_ID.to_owned(),
+                width: 11,
+                height: 7,
+                mime_type: "image/png".to_owned(),
+                data: png.to_owned(),
+            },
+        },
+    })?;
+    let status = serde_json::to_string(&HelperReply::Result {
+        result: Reply::Session {
+            session: SessionInfo {
+                desktop_session_id: "fixture-session-placeholder".to_owned(),
+                state: SessionState::Active,
+                access: Access::Observe,
+                scope: Scope::TestDesktop,
+                target: None,
+                capabilities: Capabilities::default(),
+            },
+            frame: None,
+        },
+    })?;
+    let (status_start, status_tail) = status.split_once("fixture-session-placeholder").unwrap();
+    let (status_middle, status_end) = status_tail.split_once("active").unwrap();
+    Ok(format!(
+        r#"
+state=active
+capture_count=0
+while IFS= read -r record
+do
+    id=${{record#*'"id":'}}
+    id=${{id%%,*}}
+    case "$record" in
+        *'"action":"observe"'*'"crop":{{'*)
+            printf '{{"id":%s,"reply":%s}}\n' "$id" '{crop}' ;;
+        *'"action":"observe"'*)
+            if [ "$capture_count" = 0 ]; then
+                state=paused
+                capture_count=1
+                printf '{{"id":%s,"reply":%s}}\n' "$id" '{capture}'
+            else
+                state=active
+                printf '{{"id":%s,"reply":%s}}\n' "$id" '{recovered}'
+            fi ;;
+        *'"action":"status"'*)
+            printf '{{"id":%s,"reply":%s%s%s%s%s}}\n' \
+                "$id" '{status_start}' "$lease" '{status_middle}' "$state" '{status_end}' ;;
+        *) exit 2 ;;
+    esac
+done
+"#
+    ))
+}
+
 #[derive(Default)]
 struct DesktopProvider {
     requests: Mutex<Vec<Value>>,
     source: Option<Value>,
+    capture_recovery: bool,
 }
 
 impl ProviderTransport for DesktopProvider {
@@ -310,15 +426,17 @@ impl ProviderTransport for DesktopProvider {
         request: ProviderHttpRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
         Box::pin(async move {
-            let request =
+            let request: Value =
                 serde_json::from_slice(&request.body.context("missing Responses request body")?)?;
             let turn = {
                 let mut requests = self.requests.lock().unwrap();
-                requests.push(request);
+                requests.push(request.clone());
                 requests.len()
             };
             let reply = match turn {
                 1 => desktop_call(self.source.as_ref()),
+                2..=4 if self.capture_recovery => observe_call(turn, &request)?,
+                5 if self.capture_recovery => desktop_reviewed(),
                 2 => desktop_reviewed(),
                 _ => bail!("unexpected provider request {turn}"),
             };
@@ -346,23 +464,59 @@ fn desktop_call(source: Option<&Value>) -> Vec<u8> {
         "source": source.unwrap_or(&default_source),
         "access": "observe",
         "purpose": PRIVATE_PURPOSE,
-    })
-    .to_string();
+    });
+    desktop_tool_call(TOOL_CALL_ID, arguments)
+}
+
+fn observe_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
+    let open = request["input"]
+        .as_array()
+        .context("missing provider input")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == TOOL_CALL_ID)
+        .context("missing desktop open result")?;
+    let output = &open["output"];
+    let metadata = output
+        .as_str()
+        .or_else(|| {
+            output
+                .as_array()?
+                .iter()
+                .find(|item| item["type"] == "input_text")?["text"]
+                .as_str()
+        })
+        .context("missing desktop open metadata")?;
+    let metadata: Value = serde_json::from_str(metadata)?;
+    let mut arguments = json!({
+        "action":"observe","desktopSessionId":metadata["session"]["desktopSessionId"],
+    });
+    if turn == 2 {
+        arguments["crop"] = json!({"frameId":FRAME_ID,"x":99,"y":0,"width":1,"height":1});
+    }
+    Ok(desktop_tool_call(
+        &format!("call_desktop_observe_{turn}"),
+        arguments,
+    ))
+}
+
+fn desktop_tool_call(call_id: &str, arguments: Value) -> Vec<u8> {
+    let arguments = arguments.to_string();
+    let response_id = format!("resp_{call_id}");
     let item = json!({
         "type": "function_call",
-        "id": "fc_desktop_context",
-        "call_id": TOOL_CALL_ID,
+        "id": format!("fc_{call_id}"),
+        "call_id": call_id,
         "name": "computer_use",
         "arguments": arguments,
     });
     let mut started = item.clone();
     started["arguments"] = json!("");
     sse([
-        json!({"type": "response.created", "response": {"id": "resp_desktop_context", "model": "gpt-4o-mini"}}),
+        json!({"type": "response.created", "response": {"id": response_id, "model": "gpt-4o-mini"}}),
         json!({"type": "response.output_item.added", "output_index": 0, "item": started}),
         json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": arguments}),
         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-        completed("resp_desktop_context"),
+        completed(&response_id),
     ])
 }
 
