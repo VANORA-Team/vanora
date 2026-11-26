@@ -334,12 +334,22 @@ impl App {
     /// Scrolls the visible transcript panel by one wheel event. `fast` is alt+wheel's five-times
     /// multiplier. The wheel never drops a live text selection.
     pub(crate) fn scroll_with_wheel(&mut self, direction: i8, fast: bool) {
-        let target = if self.show_todos {
+        // The wheel scrolls the page the frame shows in place of the transcript, in the order the
+        // frame picks it: an agent's or a team session's page first, then the panels.
+        let target = if self.agent_view.is_some() {
+            TranscriptScroll::Preview
+        } else if self.show_todos {
             TranscriptScroll::Todos
         } else if self.show_info_page {
             TranscriptScroll::InfoPage
         } else if self.show_goal {
             TranscriptScroll::Goal
+        } else if self.show_tasks {
+            TranscriptScroll::Tasks
+        } else if self.show_workflows {
+            TranscriptScroll::Workflows
+        } else if self.show_team {
+            TranscriptScroll::Team
         } else {
             TranscriptScroll::Transcript
         };

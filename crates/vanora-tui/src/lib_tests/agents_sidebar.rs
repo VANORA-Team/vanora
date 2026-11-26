@@ -815,6 +815,47 @@ fn team_sessions_are_entries_with_what_they_work_on() {
 }
 
 #[test]
+fn an_approval_takes_the_keys_from_an_open_page_and_gives_them_back() {
+    let mut app = team_app();
+    app.focus_agents();
+    let reviewer = AgentKey::Team("1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned());
+    app.open_agent(reviewer.clone());
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions
+        .push_back(UiInteractionRequest::Remote {
+            deferred: false,
+            id: 9,
+            kind: InteractionKind::Permission {
+                reason: None,
+                prefix_rule: None,
+                tool_name: "bash".to_owned(),
+                input: serde_json::json!({ "command": "cargo test" }),
+            },
+        });
+    // `a` allows once: the approval answers, though the page has the keys.
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Char('a')), 80),
+        Action::Respond(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce
+        ))
+    ));
+    assert_eq!(app.agent_view, Some(reviewer.clone()));
+    assert!(app.sidebar_focused, "the page keeps the keys for after");
+
+    // Once the session runs again, the page has the keys back.
+    app.pending_interactions.clear();
+    app.state = RunState::Running;
+    handle_key(&mut app, key(KeyCode::Char('e')), 80);
+    assert!(app.agent_page.expand_all, "the page took the key");
+
+    // The wheel over the page scrolls the page, not the conversation under it.
+    let conversation = app.scroll_from_bottom;
+    app.scroll_with_wheel(-1, false);
+    assert!(app.sidebar_preview_scroll_from_bottom > 0);
+    assert_eq!(app.scroll_from_bottom, conversation);
+}
+
+#[test]
 fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
     let mut app = team_app();
     app.focus_agents();

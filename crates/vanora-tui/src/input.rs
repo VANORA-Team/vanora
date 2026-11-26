@@ -2352,8 +2352,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return app.focus_agents().unwrap_or(Action::None);
     }
-    // The sidebar and the agent page take every key while they have the focus.
-    if app.sidebar_focused {
+    // The sidebar, the agent page and the full-screen panels below take every key while they are
+    // open, except while the session waits on the reader: an approval or a question holds the
+    // run, and its panel stays in the dock under any page, so it takes the keys first. Once it is
+    // answered the keys go back to the sidebar or the page the reader was on.
+    let awaiting_reader = app.state == RunState::AwaitingInteraction;
+    if app.sidebar_focused && !awaiting_reader {
         return app.handle_agents_key(key);
     }
     if app.subagent_steer.is_some() && key.code == KeyCode::Esc {
@@ -2365,7 +2369,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         app.status = "Steer cancelled".to_owned();
         return Action::None;
     }
-    if app.show_team {
+    if app.show_team && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -2393,7 +2397,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_tasks {
+    if app.show_tasks && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -2422,7 +2426,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_workflows {
+    if app.show_workflows && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -2454,7 +2458,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_todos {
+    if app.show_todos && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -2482,7 +2486,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_info_page {
+    if app.show_info_page && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -2503,7 +2507,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_goal {
+    if app.show_goal && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
