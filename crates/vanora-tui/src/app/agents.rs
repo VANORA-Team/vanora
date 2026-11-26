@@ -316,6 +316,21 @@ impl App {
         self.team_sessions.iter().find(|session| session.id == id)
     }
 
+    /// Take in the team as the session reads it: its name, its other members and its board. A
+    /// page open on a member that left closes, the way a page on a dropped run does.
+    pub(crate) fn apply_team_snapshot(&mut self, team: vanora_core::TeamSnapshot) {
+        self.team_name = team.team;
+        self.team_member = team.member;
+        self.team_sessions = team.sessions;
+        self.team_tasks = team.tasks;
+        if let Some(AgentKey::Team(id)) = &self.agent_view
+            && self.team_session(id).is_none()
+        {
+            self.agent_view = None;
+            self.status = "That team session left the team".to_owned();
+        }
+    }
+
     /// The selected entry, or the first one when the selection is gone or was never made.
     pub(crate) fn selected_agent(&self) -> Option<AgentKey> {
         self.sidebar_selection

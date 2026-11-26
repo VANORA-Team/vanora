@@ -79,10 +79,7 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
             }
             SessionSettingRequest::Team => {
                 match control.team_snapshot() {
-                    Ok(team) => {
-                        tab.app.team_sessions = team.sessions;
-                        tab.app.team_tasks = team.tasks;
-                    }
+                    Ok(team) => tab.app.apply_team_snapshot(team),
                     Err(error) => {
                         tab.app.status = sanitize_terminal_text(&format!(
                             "The team could not be read: {error:#}"
@@ -96,6 +93,23 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
                     .team_history(&session, known)
                     .map_err(|error| format!("{error:#}"));
                 tab.app.apply_team_history(session, result);
+                return;
+            }
+            SessionSettingRequest::TeamJoin { team } => {
+                if let Err(error) = control.join_team(team.as_deref()) {
+                    tab.app.status =
+                        sanitize_terminal_text(&format!("Could not join a team: {error:#}"));
+                }
+                if let Ok(team) = control.team_snapshot() {
+                    tab.app.apply_team_snapshot(team);
+                }
+                return;
+            }
+            SessionSettingRequest::TeamLeave => {
+                let _ = control.leave_team();
+                if let Ok(team) = control.team_snapshot() {
+                    tab.app.apply_team_snapshot(team);
+                }
                 return;
             }
             request @ (SessionSettingRequest::SubagentMessage { .. }

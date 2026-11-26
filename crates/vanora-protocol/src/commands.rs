@@ -53,6 +53,8 @@ rpc_command_names! {
     SetEntryLabel => COMMAND_SET_ENTRY_LABEL,
     NavigateTree => COMMAND_NAVIGATE_TREE,
     GetTeam => COMMAND_GET_TEAM,
+    JoinTeam => COMMAND_JOIN_TEAM,
+    LeaveTeam => COMMAND_LEAVE_TEAM,
     GetWorkflows => COMMAND_GET_WORKFLOWS,
     SendTeamMessage => COMMAND_SEND_TEAM_MESSAGE,
     SendSubagentMessage => COMMAND_SEND_SUBAGENT_MESSAGE,

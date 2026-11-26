@@ -143,6 +143,7 @@ mod tests {
                 tool_execution_mode: crate::ToolExecutionMode::Sequential,
                 system_prompt: String::new(),
                 origin: None,
+                team: Default::default(),
             };
             Self {
                 _directory: directory,

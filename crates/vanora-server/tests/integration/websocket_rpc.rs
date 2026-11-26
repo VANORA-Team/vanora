@@ -748,24 +748,44 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
     let owner = server.client(OWNER_TOKEN);
     let first = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
     let second = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
-    for id in [&first, &second] {
-        let (mut writer, mut reader) = owner.connect_session(id).await.unwrap().into_parts();
-        writer
-            .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
-            .await
-            .unwrap();
-        let reply = next_success(&mut reader).await;
-        let snapshot: vanora_core::TeamSnapshot =
-            serde_json::from_value(reply.data.unwrap()).unwrap();
-        assert!(snapshot.sessions.iter().any(|session| &session.id == id));
-        if id == &second {
-            assert!(snapshot.sessions.iter().any(|session| session.id == first));
-        }
-        writer.close().await.unwrap();
-    }
+    let team_reply = |data: Option<serde_json::Value>| -> vanora_core::TeamSnapshot {
+        serde_json::from_value(data.expect("the team")).expect("a team snapshot")
+    };
+    // A session in no team sees no team, and reading it joins nothing.
+    let (mut first_writer, mut first_reader) =
+        owner.connect_session(&first).await.unwrap().into_parts();
+    first_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
+        .await
+        .unwrap();
+    let solo = team_reply(next_success(&mut first_reader).await.data);
+    assert!(solo.team.is_none() && solo.sessions.is_empty());
+
+    // Both join the workspace's team; each lists the other, never itself.
+    first_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::JoinTeam {
+            id: None,
+            team: None,
+        }))
+        .await
+        .unwrap();
+    let joined = team_reply(next_success(&mut first_reader).await.data);
+    assert!(joined.team.is_some());
+    assert_eq!(joined.member.as_deref(), Some(first.as_str()));
+    let (mut writer, mut reader) = owner.connect_session(&second).await.unwrap().into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::JoinTeam {
+            id: None,
+            team: None,
+        }))
+        .await
+        .unwrap();
+    let team = team_reply(next_success(&mut reader).await.data);
+    assert_eq!(team.team, joined.team, "the same workspace's team");
+    assert!(team.sessions.iter().any(|session| session.id == first));
+    assert!(team.sessions.iter().all(|session| session.id != second));
 
     // One member reads what another did, from the conversation it saved.
-    let (mut writer, mut reader) = owner.connect_session(&second).await.unwrap().into_parts();
     let read_first = |known| {
         RpcInputRecord::Command(RpcCommand::GetTeamSession {
             id: None,
@@ -785,7 +805,25 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
     let again: vanora_core::TeamSessionHistory =
         serde_json::from_value(next_success(&mut reader).await.data.unwrap()).unwrap();
     assert!(again.unchanged && again.entries.is_empty());
+
+    // Leaving takes the session out of the team the other one reads.
+    first_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::LeaveTeam { id: None }))
+        .await
+        .unwrap();
+    assert!(
+        team_reply(next_success(&mut first_reader).await.data)
+            .team
+            .is_none()
+    );
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
+        .await
+        .unwrap();
+    let left = team_reply(next_success(&mut reader).await.data);
+    assert!(left.sessions.iter().all(|session| session.id != first));
     writer.close().await.unwrap();
+    first_writer.close().await.unwrap();
 
     let grant = owner
         .create_session_grant(&second, RemoteGrantPermission::Full)
@@ -798,6 +836,17 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
         .await
         .unwrap();
     assert!(!next_response(&mut reader).await.success);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::JoinTeam {
+            id: None,
+            team: None,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        !next_response(&mut reader).await.success,
+        "a grant cannot put the host's session in a team"
+    );
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetTeamSession {
             id: None,

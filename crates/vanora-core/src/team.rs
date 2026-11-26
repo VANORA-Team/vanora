@@ -1,28 +1,347 @@
-//! File-backed mailbox for independent local sessions.
+//! Team mode: independent sessions that joined one team, with a file-backed mailbox and a shared
+//! task board.
 //!
-//! Subagents share an in-memory manager; separate sessions need a transport
-//! that survives process boundaries. Each session registers under
-//! `<data>/team/sessions/<id>.json` and receives messages from
-//! `<data>/team/inboxes/<id>.jsonl`.
+//! Subagents share an in-memory manager; separate sessions need a transport that survives
+//! process boundaries. A session is no team member until it joins: the reader joins with
+//! `/team join`, and the agent joins the first time it messages another session or works the
+//! shared task board. Each team keeps its own directory, `<data>/team/teams/<key>/`, where
+//! `sessions/<id>.json` registers a member, `inboxes/<id>.jsonl` holds its mail and `tasks.json`
+//! the shared board. A team is the workspace's unless the reader names one, so sessions in
+//! unrelated projects never see each other, and a session that joined no team sees no team.
+//!
+//! A member's registration lives as long as the member: a heartbeat keeps it fresh, says whether
+//! the session is working, and removes it when the session leaves or closes. A process that dies
+//! without leaving drops out once its registration goes stale.
 
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-const SESSION_TTL_SECS: u64 = 300;
+/// How long a registration stays listed without a refresh: a few missed heartbeats.
+const SESSION_TTL_SECS: u64 = 120;
+
+/// How often a member refreshes its registration.
+const HEARTBEAT_SECS: u64 = 30;
+
+/// Most characters of the first message a member's title keeps.
+const TITLE_CHARS: usize = 60;
+
+/// Whether a member is working on a run or waiting for its next one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamSessionStatus {
+    #[default]
+    Idle,
+    Working,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeamSession {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// What the session is about while it has no name: the start of its first message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The directory the session works in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub status: TeamSessionStatus,
     pub updated_at: u64,
+}
+
+impl TeamSession {
+    /// How the session reads to a person: its name, else its title, else its short id.
+    pub fn label(&self) -> String {
+        self.name
+            .as_deref()
+            .or(self.title.as_deref())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.id.chars().take(8).collect())
+    }
+}
+
+/// The directory every team lives under, beside the user's agent definitions.
+pub(crate) fn base_dir(agent_user_dir: &Path) -> Option<PathBuf> {
+    agent_user_dir.parent().map(|parent| parent.join("team"))
+}
+
+/// A team's name for the workspace at `workspace`: the directory's own name.
+pub(crate) fn workspace_team_name(workspace: &Path) -> String {
+    workspace
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_owned())
+}
+
+/// The directory of the team named `name`. The workspace's own team also carries a hash of the
+/// workspace's path, so two checkouts with the same directory name stay apart; a team the reader
+/// named is the same team from any workspace.
+fn team_dir(base: &Path, name: &str, workspace: Option<&Path>) -> PathBuf {
+    let mut key = slug(name);
+    if let Some(workspace) = workspace {
+        let path = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        key.push_str(&format!(
+            "-{:08x}",
+            fnv1a(path.to_string_lossy().as_bytes()) as u32
+        ));
+    }
+    base.join("teams").join(key)
+}
+
+/// `name` as a directory name: lowercase letters, digits and dashes.
+fn slug(name: &str) -> String {
+    let mut slug = String::new();
+    for character in name.trim().chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "team".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// FNV-1a, which is stable across processes, unlike the standard hasher.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// The start of a first message, on one line, as a member's title.
+pub(crate) fn title_from_message(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    let mut title = line.chars().take(TITLE_CHARS).collect::<String>();
+    if line.chars().count() > TITLE_CHARS {
+        title.push('…');
+    }
+    Some(title)
+}
+
+/// One session's place in a team: whether it joined one, which, and its registration there.
+///
+/// The session owns it, and every handle on the session shares it: the agent loop marks the
+/// member working, the tools join it, and a frontend reads the team through it. It knows the
+/// session's workspace and name, which its registration carries.
+#[derive(Clone, Default)]
+pub struct TeamMembership(Arc<MembershipState>);
+
+#[derive(Default)]
+struct MembershipState {
+    /// Where every team lives; without it the session cannot join one.
+    base: Option<PathBuf>,
+    workspace: PathBuf,
+    name: Option<crate::SessionNameHandle>,
+    member: Mutex<Option<Member>>,
+}
+
+/// A joined team and this session's registration in it.
+struct Member {
+    team: String,
+    root: PathBuf,
+    id: String,
+    title: Option<String>,
+    status: TeamSessionStatus,
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        if let Some(heartbeat) = self.heartbeat.take() {
+            heartbeat.abort();
+        }
+        let _ = fs::remove_file(sessions_dir(&self.root).join(format!("{}.json", self.id)));
+    }
+}
+
+impl TeamMembership {
+    pub(crate) fn new(
+        base: Option<PathBuf>,
+        workspace: PathBuf,
+        name: crate::SessionNameHandle,
+    ) -> Self {
+        Self(Arc::new(MembershipState {
+            base,
+            workspace,
+            name: Some(name),
+            member: Mutex::new(None),
+        }))
+    }
+
+    /// A membership for a session in `workspace` with no name, with teams under `base`.
+    #[cfg(test)]
+    pub(crate) fn for_test(base: &Path, workspace: &Path) -> Self {
+        Self(Arc::new(MembershipState {
+            base: Some(base.to_path_buf()),
+            workspace: workspace.to_path_buf(),
+            name: None,
+            member: Mutex::new(None),
+        }))
+    }
+
+    fn member(&self) -> std::sync::MutexGuard<'_, Option<Member>> {
+        self.0
+            .member
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The team the session `id` belongs to, and its directory. A subagent's loop shares the
+    /// configuration under its own id, and reads as in no team.
+    pub(crate) fn current(&self, id: &str) -> Option<(String, PathBuf)> {
+        self.member()
+            .as_ref()
+            .filter(|member| member.id == id)
+            .map(|member| (member.team.clone(), member.root.clone()))
+    }
+
+    /// Join the team named `team`, or the workspace's team without a name, as the session `id`,
+    /// leaving any team it was in. Returns the team's name and directory.
+    pub(crate) fn join(&self, id: &str, team: Option<&str>) -> Result<(String, PathBuf)> {
+        validate_id(id)?;
+        let base = self
+            .0
+            .base
+            .as_deref()
+            .context("team mode has no data directory")?;
+        let (team, root) = match team.map(str::trim).filter(|team| !team.is_empty()) {
+            Some(name) => (name.to_owned(), team_dir(base, name, None)),
+            None => {
+                let name = workspace_team_name(&self.0.workspace);
+                let root = team_dir(base, &name, Some(&self.0.workspace));
+                (name, root)
+            }
+        };
+        let mut member = self.member();
+        if member
+            .as_ref()
+            .is_some_and(|member| member.id == id && member.root == root)
+        {
+            return Ok((team, root));
+        }
+        let title = member.as_ref().and_then(|member| member.title.clone());
+        *member = Some(Member {
+            team: team.clone(),
+            root: root.clone(),
+            id: id.to_owned(),
+            title,
+            status: TeamSessionStatus::Idle,
+            heartbeat: None,
+        });
+        let record = self.record(member.as_ref().expect("joined just now"));
+        write_registration(&root, &record)?;
+        if let Some(joined) = member.as_mut() {
+            joined.heartbeat = self.heartbeat();
+        }
+        Ok((team, root))
+    }
+
+    /// The team the session `id` is in, joining the workspace's team first when it is in none.
+    pub(crate) fn ensure_joined(&self, id: &str) -> Result<PathBuf> {
+        match self.current(id) {
+            Some((_, root)) => Ok(root),
+            None => self.join(id, None).map(|(_, root)| root),
+        }
+    }
+
+    /// Leave the team, removing the registration. Returns the team left.
+    pub(crate) fn leave(&self) -> Option<String> {
+        self.member().take().map(|member| member.team.clone())
+    }
+
+    /// The directory a session in no team reads the workspace's team from, without joining it.
+    pub(crate) fn workspace_root(&self) -> Option<PathBuf> {
+        let base = self.0.base.as_deref()?;
+        let name = workspace_team_name(&self.0.workspace);
+        Some(team_dir(base, &name, Some(&self.0.workspace)))
+    }
+
+    /// Mark the member `id` working on a run that started from `messages`, until the returned
+    /// guard drops; nothing while the session is in no team.
+    pub(crate) fn begin_run(&self, id: &str, title: Option<String>) -> Option<TeamRun> {
+        self.current(id)?;
+        self.update(|member| {
+            if member.title.is_none() {
+                member.title = title;
+            }
+            member.status = TeamSessionStatus::Working;
+        });
+        Some(TeamRun(self.clone()))
+    }
+
+    /// Change the member's registration and write it at once.
+    fn update(&self, change: impl FnOnce(&mut Member)) {
+        let mut member = self.member();
+        let Some(member) = member.as_mut() else {
+            return;
+        };
+        change(member);
+        let _ = write_registration(&member.root, &self.record(member));
+    }
+
+    /// What the member's registration says now.
+    fn record(&self, member: &Member) -> TeamSession {
+        TeamSession {
+            id: member.id.clone(),
+            name: self.0.name.as_ref().and_then(crate::SessionNameHandle::get),
+            title: member.title.clone(),
+            workspace: Some(self.0.workspace.display().to_string()),
+            status: member.status,
+            updated_at: now(),
+        }
+    }
+
+    /// Refresh the registration for as long as the membership lasts, in the runtime the session
+    /// runs in; without one, the runs refresh it.
+    fn heartbeat(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let state: Weak<MembershipState> = Arc::downgrade(&self.0);
+        Some(runtime.spawn(async move {
+            let every = Duration::from_secs(HEARTBEAT_SECS);
+            let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            loop {
+                refresh.tick().await;
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                TeamMembership(state).update(|_| {});
+            }
+        }))
+    }
+}
+
+/// A member's run: the member reads as working until it drops.
+pub(crate) struct TeamRun(TeamMembership);
+
+impl Drop for TeamRun {
+    fn drop(&mut self) {
+        self.0
+            .update(|member| member.status = TeamSessionStatus::Idle);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,57 +382,47 @@ fn inboxes_dir(root: &Path) -> PathBuf {
     root.join("inboxes")
 }
 
-pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
-    validate_id(id)?;
-    let name = fs::read(sessions_dir(root).join(format!("{id}.json")))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<TeamSession>(&bytes).ok())
-        .and_then(|session| session.name);
-    register_named(root, id, name.as_deref())
-}
-
-pub(crate) struct SessionHeartbeat(tokio::task::JoinHandle<()>);
-
-impl Drop for SessionHeartbeat {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-pub(crate) fn begin_session_run(root: &Path, id: &str) -> SessionHeartbeat {
-    let _ = register(root, id);
-    let root = root.to_path_buf();
-    let id = id.to_owned();
-    SessionHeartbeat(tokio::spawn(async move {
-        let refresh_every = Duration::from_secs(SESSION_TTL_SECS / 3);
-        let mut refresh =
-            tokio::time::interval_at(tokio::time::Instant::now() + refresh_every, refresh_every);
-        loop {
-            refresh.tick().await;
-            let _ = register(&root, &id);
-        }
-    }))
-}
-
-pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Result<()> {
-    validate_id(id)?;
+/// Write `session`'s registration into the team at `root`, replacing the one before.
+fn write_registration(root: &Path, session: &TeamSession) -> Result<()> {
+    validate_id(&session.id)?;
     let directory = sessions_dir(root);
     fs::create_dir_all(&directory)
         .with_context(|| format!("create team sessions {}", directory.display()))?;
-    let path = directory.join(format!("{id}.json"));
+    let path = directory.join(format!("{}.json", session.id));
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)
         .with_context(|| format!("create a registration in {}", directory.display()))?;
-    let session = TeamSession {
-        id: id.to_owned(),
-        name: name.map(str::to_owned),
-        updated_at: now(),
-    };
-    serde_json::to_writer(temporary.as_file_mut(), &session)
+    serde_json::to_writer(temporary.as_file_mut(), session)
         .with_context(|| format!("write team session {}", temporary.path().display()))?;
     temporary
         .persist(&path)
         .with_context(|| format!("publish team session {}", path.display()))?;
     Ok(())
+}
+
+/// Register the session `id` under `name` in the team at `root`, idle and without a title.
+#[cfg(test)]
+pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Result<()> {
+    write_registration(
+        root,
+        &TeamSession {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            title: None,
+            workspace: None,
+            status: TeamSessionStatus::Idle,
+            updated_at: now(),
+        },
+    )
+}
+
+/// Register the session `id` in the team at `root`, keeping the name it registered before.
+#[cfg(test)]
+pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
+    let name = fs::read(sessions_dir(root).join(format!("{id}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<TeamSession>(&bytes).ok())
+        .and_then(|session| session.name);
+    register_named(root, id, name.as_deref())
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
@@ -299,6 +608,121 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_in_no_team_until_it_joins_and_never_lists_itself() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("project");
+        let lead = TeamMembership::for_test(&base, &workspace);
+        let mate = TeamMembership::for_test(&base, &workspace);
+
+        // A solo session sees no team, and registers nowhere.
+        assert!(snapshot(&lead, "lead")?.team.is_none());
+        assert!(snapshot(&lead, "lead")?.sessions.is_empty());
+        assert!(!base.exists(), "nothing was written for a solo session");
+
+        let (team, root) = lead.join("lead", None)?;
+        assert_eq!(team, "project", "the workspace's team is named after it");
+        mate.join("mate", None)?;
+        let seen = snapshot(&lead, "lead")?;
+        assert_eq!(seen.team.as_deref(), Some("project"));
+        assert_eq!(
+            seen.sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mate"],
+            "the team lists the other member, not the session reading it"
+        );
+        assert_eq!(seen.sessions[0].status, TeamSessionStatus::Idle);
+        assert_eq!(
+            seen.sessions[0].workspace.as_deref(),
+            Some(workspace.display().to_string().as_str())
+        );
+
+        // A run marks the member working until it ends, with its first message as its title.
+        let run = mate.begin_run("mate", title_from_message("Review   the\nparser"));
+        assert!(run.is_some());
+        let working = &snapshot(&lead, "lead")?.sessions[0];
+        assert_eq!(working.status, TeamSessionStatus::Working);
+        assert_eq!(working.label(), "Review the parser");
+        drop(run);
+        assert_eq!(
+            snapshot(&lead, "lead")?.sessions[0].status,
+            TeamSessionStatus::Idle
+        );
+        assert!(
+            lead.begin_run("someone-else", None).is_none(),
+            "a subagent's loop under another id is no member"
+        );
+
+        // Leaving removes the registration at once, rather than when it goes stale.
+        assert_eq!(mate.leave().as_deref(), Some("project"));
+        assert!(snapshot(&lead, "lead")?.sessions.is_empty());
+        assert!(list(&root)?.iter().all(|session| session.id != "mate"));
+        // Dropping the last handle on a membership leaves too.
+        drop(lead);
+        assert!(list(&root)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn teams_are_scoped_to_a_workspace_unless_named() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let here = TeamMembership::for_test(&base, &data.path().join("a").join("app"));
+        let there = TeamMembership::for_test(&base, &data.path().join("b").join("app"));
+        here.join("here", None)?;
+        there.join("there", None)?;
+        assert!(
+            snapshot(&here, "here")?.sessions.is_empty(),
+            "two checkouts that share a directory name are different teams"
+        );
+
+        here.join("here", Some("Release crew"))?;
+        there.join("there", Some("Release crew"))?;
+        let seen = snapshot(&here, "here")?;
+        assert_eq!(seen.team.as_deref(), Some("Release crew"));
+        assert_eq!(seen.sessions.len(), 1, "a named team spans workspaces");
+
+        // Messages and tasks stay in the team they were sent in.
+        send(
+            &team_dir(&base, "Release crew", None),
+            "here",
+            "there",
+            "hi",
+            "steer",
+        )?;
+        assert_eq!(
+            drain(&team_dir(&base, "Release crew", None), "there")?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_label_prefers_its_name_then_its_title_then_its_short_id() {
+        let mut session = TeamSession {
+            id: "b758e3d5-0000-4000-8000-000000000000".to_owned(),
+            name: None,
+            title: None,
+            workspace: None,
+            status: TeamSessionStatus::Idle,
+            updated_at: 0,
+        };
+        assert_eq!(session.label(), "b758e3d5");
+        session.title = title_from_message("Fix the flaky retry test");
+        assert_eq!(session.label(), "Fix the flaky retry test");
+        session.name = Some("Retry fixer".to_owned());
+        assert_eq!(session.label(), "Retry fixer");
+        assert_eq!(
+            title_from_message(&"x".repeat(80)).map(|title| title.chars().count()),
+            Some(TITLE_CHARS + 1),
+            "a long first message is cut with an ellipsis"
+        );
+        assert_eq!(title_from_message("  \n "), None);
+    }
+
+    #[test]
     fn unknown_session_is_refused() -> Result<()> {
         let directory = tempfile::tempdir()?;
         register(directory.path(), "session-a")?;
@@ -323,10 +747,36 @@ pub struct TeamTask {
 }
 
 /// The team sessions and task list presented by a frontend.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TeamSnapshot {
+    /// The team the session belongs to; `None` while it joined none, when the rest is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// The ID the session reading the team is a member under, which the board names its tasks'
+    /// owners by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    /// The team's other members: the session reading the team is left out.
     pub sessions: Vec<TeamSession>,
+    /// The team's shared task board, every task on it.
     pub tasks: Vec<TeamTask>,
+}
+
+/// The team the session `id` belongs to through `membership`, as a frontend shows it: the other
+/// members and the board. A session in no team reads as no team at all.
+pub(crate) fn snapshot(membership: &TeamMembership, id: &str) -> Result<TeamSnapshot> {
+    let Some((team, root)) = membership.current(id) else {
+        return Ok(TeamSnapshot::default());
+    };
+    Ok(TeamSnapshot {
+        team: Some(team),
+        member: Some(id.to_owned()),
+        sessions: list(&root)?
+            .into_iter()
+            .filter(|session| session.id != id)
+            .collect(),
+        tasks: list_tasks(&root)?,
+    })
 }
 
 /// Most session entries a team session's history reads from the end of its conversation.

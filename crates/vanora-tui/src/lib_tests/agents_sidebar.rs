@@ -755,30 +755,62 @@ fn the_workflow_cells_are_listed_again_while_one_runs() {
     assert!(app.workflows_due(start + Duration::from_secs(5)));
 }
 
+fn team_task(id: &str, title: &str, status: &str, owner: Option<&str>) -> vanora_core::TeamTask {
+    vanora_core::TeamTask {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        details: String::new(),
+        status: status.to_owned(),
+        owner: owner.map(str::to_owned),
+        depends_on: Vec::new(),
+        created_by: "lead".to_owned(),
+        updated_at: NOW / 1_000,
+    }
+}
+
 fn team_app() -> App {
     let mut app = agents_app();
+    app.workspace_root = Some(std::path::PathBuf::from("/work/vanora"));
+    app.team_name = Some("vanora".to_owned());
+    app.team_member = Some("lead-session".to_owned());
     app.team_sessions = vec![
         vanora_core::TeamSession {
             id: "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned(),
             name: Some("Code reviewer".to_owned()),
+            title: None,
+            workspace: Some("/work/vanora".to_owned()),
+            status: vanora_core::TeamSessionStatus::Working,
             updated_at: NOW / 1_000 - 30,
         },
         vanora_core::TeamSession {
             id: "2a7d0b31-0000-4000-8000-000000000002".to_owned(),
             name: None,
+            title: Some("Fix the flaky retry test".to_owned()),
+            workspace: Some("/work/vanora-retry".to_owned()),
+            status: vanora_core::TeamSessionStatus::Idle,
             updated_at: NOW / 1_000 - 5,
         },
     ];
-    app.team_tasks = vec![vanora_core::TeamTask {
-        id: "team-4".to_owned(),
-        title: "Review the parser change".to_owned(),
-        details: String::new(),
-        status: "in_progress".to_owned(),
-        owner: Some("Code reviewer".to_owned()),
-        depends_on: Vec::new(),
-        created_by: "lead".to_owned(),
-        updated_at: NOW / 1_000,
-    }];
+    let mut waiting = team_task("team-6", "Ship the release", "pending", None);
+    waiting.depends_on = vec!["team-5".to_owned()];
+    app.team_tasks = vec![
+        team_task(
+            "team-4",
+            "Review the parser change",
+            "in_progress",
+            Some("Code reviewer"),
+        ),
+        team_task("team-5", "Write the changelog", "pending", None),
+        waiting,
+        team_task("team-7", "Fix the CI cache", "blocked", None),
+        team_task(
+            "team-8",
+            "Plan the release",
+            "in_progress",
+            Some("lead-session"),
+        ),
+        team_task("team-3", "Bump the version", "completed", None),
+    ];
     app
 }
 
@@ -874,8 +906,12 @@ fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
 
     app.apply_team_history(session.clone(), Ok(reviewer_history(7)));
     let text = page_text(&app, &reviewer, 90);
-    assert!(text.contains("◇ Code reviewer"), "{text}");
-    assert!(text.contains("12 messages · seen 30s ago"), "{text}");
+    assert!(text.contains("● Code reviewer"), "{text}");
+    assert!(
+        text.contains("working · team vanora · 12 messages · id 1f0c9a2e"),
+        "{text}"
+    );
+    assert!(text.contains("in /work/vanora"), "{text}");
     assert!(
         text.contains("▸ Review the parser change · in progress · team-4"),
         "{text}"

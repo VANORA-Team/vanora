@@ -67,15 +67,33 @@ then reviews and integrates their results when the work needs them.
 
 ## Team sessions
 
-`team_session_list` shows independent sessions registered in the shared Team
-mailbox. Use their session IDs with `send_message` and its `session` field.
-Both Team messages and subagent messages default to `steer`. Set `follow_up`
-when the target should finish its current work first. A Team message waits in
-the mailbox until the target can process another turn.
+A session is in no team until it joins one. In the TUI, `/team join` joins the
+workspace's team and `/team join <name>` joins a named team, which sessions in
+other workspaces can join too; `/team leave` leaves. The agent joins its
+workspace's team on its own the first time it messages another session or
+creates, claims or updates a shared task. A session that joined no team
+registers nowhere and sees no team: two sessions in unrelated projects, or two
+checkouts that happen to share a directory name, never see each other.
 
-Team sessions stay registered while running and remain discoverable for five
-minutes after their last refresh. `list_agents` lists subagent definitions.
-`agent_workspaces` lists their worktrees.
+Each team keeps its members, its mailboxes and its task board apart from every
+other team, under `<data>/team/teams/`. A member's registration carries its
+name (or, without one, the start of its first message), its workspace, and
+whether it is working on a run or idle. It is refreshed every 30 seconds for
+as long as the session is open and removed when the session leaves the team,
+starts a new conversation with `/new`, or closes; a session that dies without
+leaving drops out two minutes after its last refresh.
+
+`team_session_list` lists the other members of the session's team, or of the
+workspace's team while it joined none, without joining. Use their session IDs
+with `send_message` and its `session` field. Both Team messages and subagent
+messages default to `steer`. Set `follow_up` when the target should finish its
+current work first. A Team message waits in the mailbox until the target can
+process another turn. A message you send yourself, from `/team message` or the
+sidebar, is not subject to the workspace's file-access policy: the mailbox is
+in Vanora's data directory, not in a project.
+
+`list_agents` lists subagent definitions. `agent_workspaces` lists their
+worktrees.
 
 ## Background tasks
 
@@ -292,7 +310,8 @@ from the live run. What it shows depends on the entry:
   shows its history; `Esc` comes back to the overview on that agent.
 - **A workflow cell**: the runs its script started, then its output with each
   `phase()` marked. Opening a run shows its page; `Esc` comes back.
-- **A team session**: the shared tasks it owns, then what it did, read from
+- **A team session**: whether it is working or idle, its ID and workspace,
+  the shared tasks it owns, then what it did, read from
   the conversation it saved and shown like an agent's history: its messages,
   each assistant message as a turn with its reasoning, text and tool calls,
   and each tool's result. The page reads the latest part of the conversation
@@ -302,7 +321,7 @@ from the live run. What it shows depends on the entry:
   save to the same session store as yours, which every session on a host does
   unless `sessionDir` sends it elsewhere. `s` and `f` send it a Team message,
   as `send_message` does; one sent while your own session runs a turn is
-  posted when that turn ends, since posting checks your session's permissions.
+  posted when that turn ends.
 
 `n` and `p` step through the entries, marking the focused one in the gutter
 and scrolling just enough to show it. `Enter` opens a folded entry in place:

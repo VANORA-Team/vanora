@@ -214,6 +214,8 @@ pub fn is_subagent_control_request(command: &RpcCommand) -> bool {
             | RpcCommand::GetSubagentHistory { .. }
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::GetTeam { .. }
+            | RpcCommand::JoinTeam { .. }
+            | RpcCommand::LeaveTeam { .. }
             | RpcCommand::GetTeamSession { .. }
     )
 }
@@ -242,6 +244,19 @@ pub fn subagent_control_response(
         RpcCommand::GetTeam { .. } => Some(
             control
                 .team_snapshot()
+                .and_then(|team| Ok(serde_json::to_value(team)?)),
+        ),
+        // Joining and leaving answer with the team as the session now reads it.
+        RpcCommand::JoinTeam { team, .. } => Some(
+            control
+                .join_team(team.as_deref())
+                .and_then(|_| control.team_snapshot())
+                .and_then(|team| Ok(serde_json::to_value(team)?)),
+        ),
+        RpcCommand::LeaveTeam { .. } => Some(
+            control
+                .leave_team()
+                .and_then(|_| control.team_snapshot())
                 .and_then(|team| Ok(serde_json::to_value(team)?)),
         ),
         RpcCommand::GetTeamSession { session, known, .. } => Some(
@@ -352,6 +367,8 @@ pub fn session_runtime_response(
         RpcCommand::SendSubagentMessage { .. }
         | RpcCommand::StopSubagent { .. }
         | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::JoinTeam { .. }
+        | RpcCommand::LeaveTeam { .. }
         | RpcCommand::GetTeamSession { .. } => {
             return subagent_control_response(command, &session.subagent_control());
         }

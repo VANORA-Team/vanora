@@ -409,6 +409,49 @@ pub(crate) fn handle_tui_team_command(
         } else {
             app.status = "Team messaging is unavailable in this view.".to_owned();
         }
+    } else if verb.eq_ignore_ascii_case("join") || verb.eq_ignore_ascii_case("leave") {
+        // A session is in no team until it joins one: its workspace's, or a team it names, which
+        // sessions in other workspaces can join too. A local tab joins through the session's own
+        // handle on its team; a remote one asks its Core, which answers with the team.
+        let join = verb.eq_ignore_ascii_case("join");
+        let team = rest.trim();
+        let Some(control) = app.subagent_control.clone() else {
+            let request = if join {
+                SessionSettingRequest::TeamJoin {
+                    team: (!team.is_empty()).then(|| team.to_owned()),
+                }
+            } else {
+                SessionSettingRequest::TeamLeave
+            };
+            let sent = setting_tx.is_some_and(|tx| tx.send(request).is_ok());
+            app.status = match (sent, join) {
+                (true, true) => "Joining the team…".to_owned(),
+                (true, false) => "Leaving the team…".to_owned(),
+                (false, _) => "Team control is unavailable in this view.".to_owned(),
+            };
+            clear_submitted_command(app, prompt);
+            return true;
+        };
+        if join {
+            match control.join_team((!team.is_empty()).then_some(team)) {
+                Ok(team) => {
+                    app.status = sanitize_terminal_text(&format!(
+                        "Joined team {team} · its other sessions show in the sidebar (Ctrl+B)"
+                    ));
+                }
+                Err(error) => {
+                    app.status =
+                        sanitize_terminal_text(&format!("Could not join a team: {error:#}"));
+                }
+            }
+        } else {
+            app.status = match control.leave_team() {
+                Ok(Some(team)) => sanitize_terminal_text(&format!("Left team {team}")),
+                Ok(None) => "This session is in no team".to_owned(),
+                Err(error) => sanitize_terminal_text(&format!("Could not leave: {error:#}")),
+            };
+        }
+        app.team_stale = true;
     } else if argument.eq_ignore_ascii_case("close") {
         app.show_team = false;
         app.team_scroll_from_bottom = 0;
@@ -426,7 +469,8 @@ pub(crate) fn handle_tui_team_command(
             let _ = tx.send(SessionSettingRequest::Team);
         }
     } else {
-        app.status = "Usage: /team or /team close".to_owned();
+        app.status = "Usage: /team [join [name] | leave | message <session> <text> | stop <session> | close]"
+            .to_owned();
     }
     clear_submitted_command(app, prompt);
     true

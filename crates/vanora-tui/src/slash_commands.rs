@@ -849,14 +849,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both),
     Command::new(
         "team",
-        "View or manage team sessions",
-        "[message <session> <text>|stop <session>|close]",
+        "Join a team of sessions, or view and message it",
+        "[join [name]|leave|message <session> <text>|stop <session>|close]",
         Session(|ctx, prompt, arguments| {
             let tab = &mut ctx.tabs[ctx.active_tab];
             handle_tui_team_command(&mut tab.app, Some(&tab.setting_tx), prompt, arguments)
         }),
     )
-    .arguments(Values(&["message", "stop", "close"]))
+    .arguments(Values(&["join", "leave", "message", "stop", "close"]))
     .suggest_during(Both)
     .requires_host_access(),
     Command::new(

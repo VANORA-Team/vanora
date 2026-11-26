@@ -122,8 +122,12 @@ pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 pub const COMMAND_SET_ENTRY_LABEL: &str = "set_entry_label";
 /// Move the active session to another entry without creating a new session.
 pub const COMMAND_NAVIGATE_TREE: &str = "navigate_tree";
-/// Read the connected host's registered team sessions and shared tasks.
+/// Read the team the session joined: its other members and its shared tasks.
 pub const COMMAND_GET_TEAM: &str = "get_team";
+/// Join a team: the workspace's, or one named across workspaces.
+pub const COMMAND_JOIN_TEAM: &str = "join_team";
+/// Leave the team the session joined.
+pub const COMMAND_LEAVE_TEAM: &str = "leave_team";
 /// Read workflow cells owned by the active session.
 pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
 /// Queue a message for another team session on the same host.
@@ -412,6 +416,17 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    JoinTeam {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The team to join; the workspace's when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team: Option<String>,
+    },
+    LeaveTeam {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     GetWorkflows {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -642,6 +657,8 @@ impl RpcCommand {
             | Self::SetEntryLabel { id, .. }
             | Self::NavigateTree { id, .. }
             | Self::GetTeam { id }
+            | Self::JoinTeam { id, .. }
+            | Self::LeaveTeam { id }
             | Self::GetWorkflows { id }
             | Self::SendTeamMessage { id, .. }
             | Self::SendSubagentMessage { id, .. }

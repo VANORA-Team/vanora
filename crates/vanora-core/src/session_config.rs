@@ -447,6 +447,9 @@ pub(crate) struct SubagentConfig {
     /// this configuration, recorded with the runs it starts so frontends can
     /// show them under it.
     pub origin: Option<String>,
+    /// The session's place in a team, which the agent loop marks working and the team tools
+    /// join; a configuration built without a session belongs to no team.
+    pub team: crate::team::TeamMembership,
 }
 
 impl SubagentConfig {
@@ -476,6 +479,7 @@ impl SubagentConfig {
             tool_execution_mode: config.tool_execution_mode,
             system_prompt: agent::default_system_prompt().to_owned(),
             origin: None,
+            team: crate::team::TeamMembership::default(),
         }
     }
 

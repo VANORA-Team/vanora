@@ -114,10 +114,8 @@ pub(crate) enum UiEvent {
         session: String,
         result: Result<vanora_core::TeamSessionHistory, String>,
     },
-    TeamSnapshot {
-        sessions: Vec<TeamSession>,
-        tasks: Vec<TeamTask>,
-    },
+    /// The team the session joined, its other members and its board.
+    TeamSnapshot(vanora_core::TeamSnapshot),
     AgentState {
         goal: GoalState,
         todos: TodoState,
@@ -745,6 +743,12 @@ pub(crate) enum SessionSettingRequest {
     Team,
     /// Record the tokens an automatic title took, once the session is idle.
     RecordSessionTitle(vanora_core::SessionTitle),
+    /// Join a team, the workspace's without a name, and return it as [`Self::Team`] does.
+    TeamJoin {
+        team: Option<String>,
+    },
+    /// Leave the team, and return it as [`Self::Team`] does.
+    TeamLeave,
     /// Send a message to an independent team session.
     TeamMessage {
         session: String,

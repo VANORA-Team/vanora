@@ -874,22 +874,27 @@ fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms
 
 /// A team session: the shared tasks it owns, then what it did, read from the conversation it
 /// saved, the way an agent's history reads.
-fn team_page(page: &mut Page, app: &App, session: &TeamSession, now_ms: u64) {
+fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
+    let working = session.status == vanora_core::TeamSessionStatus::Working;
     page.line(title_line(
-        "◇",
-        "accent",
+        if working { "●" } else { "○" },
+        if working { "accent" } else { "muted" },
         &crate::team_session_label(session),
     ));
     let read = app.team_histories.get(&session.id);
-    let mut facts = vec![format!("team session {}", session.id)];
+    // Whether it works now, where, and the ID `/team message` reaches it by.
+    let mut facts = vec![if working { "working" } else { "idle" }.to_owned()];
+    if let Some(team) = &app.team_name {
+        facts.push(format!("team {team}"));
+    }
     if let Some(read) = read.filter(|read| read.history.loaded) {
         facts.push(plural(read.messages as u64, "message"));
     }
-    facts.push(format!(
-        "seen {} ago",
-        format_elapsed((now_ms / 1_000).saturating_sub(session.updated_at))
-    ));
+    facts.push(format!("id {}", session.id));
     page.line(muted_line(facts.join(" · ")));
+    if let Some(workspace) = &session.workspace {
+        page.line(muted_line(format!("in {workspace}")));
+    }
 
     let owns = |owner: &str| owner == session.id || Some(owner) == session.name.as_deref();
     let tasks = app

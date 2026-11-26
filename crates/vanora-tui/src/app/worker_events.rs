@@ -153,10 +153,7 @@ impl App {
                 self.status = sanitize_terminal_text(&message)
             }
             UiEvent::SessionRuntimeError(error) => self.status = sanitize_terminal_text(&error),
-            UiEvent::TeamSnapshot { sessions, tasks } => {
-                self.team_sessions = sessions;
-                self.team_tasks = tasks;
-            }
+            UiEvent::TeamSnapshot(team) => self.apply_team_snapshot(team),
             UiEvent::SubagentRuns(runs) => {
                 let was_running = self
                     .subagent_runs

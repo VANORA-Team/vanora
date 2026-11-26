@@ -512,6 +512,8 @@ impl AgentSession {
                 "cannot create a new session while {active_background_tasks} background subagent task(s) are active; cancel them and wait for a terminal status first"
             );
         }
+        // The team was the old conversation's; the new one joins its own when asked.
+        self.subagent_config.team.leave();
 
         let defaults = SessionDefaults {
             steering_mode: queue.steering_mode,

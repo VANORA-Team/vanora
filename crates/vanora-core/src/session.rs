@@ -369,6 +369,17 @@ impl AgentSession {
             .then(plugins::global_plugins)
             .flatten()
             .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
+        let session_name = Arc::new(Mutex::new(SessionNameState::default()));
+        // The session joins no team until it is asked to; its registration carries its workspace
+        // and its name.
+        subagent_config.team = crate::team::TeamMembership::new(
+            crate::team::base_dir(&config.agent_user_dir),
+            tool_dir.clone(),
+            SessionNameHandle {
+                state: Arc::clone(&session_name),
+                read_snapshot: Arc::clone(&read_snapshot),
+            },
+        );
         let session = Self {
             provider,
             credential_type,
@@ -402,7 +413,7 @@ impl AgentSession {
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
             codemode_cells: codemode::CellRegistry::default(),
-            session_name: Arc::new(Mutex::new(SessionNameState::default())),
+            session_name,
             session_allowed_tools: std::collections::HashSet::new(),
             tool_allowlist: None,
             subagent_config,
@@ -1597,15 +1608,12 @@ impl AgentSession {
     /// follows the session when it switches with `/new` or a resume.
     pub fn subagent_control(&self) -> crate::subagent_runtime::SubagentControl {
         let snapshot = Arc::clone(&self.read_snapshot);
-        let team = self.subagent_config.agent_user_dir.parent().map(|parent| {
-            crate::subagent_runtime::TeamAccess {
-                root: parent.join("team"),
-                store: self
-                    .persistence
-                    .as_ref()
-                    .map(|persistence| persistence.store.clone()),
-                name: self.session_name_control_handle(),
-            }
+        let team = Some(crate::subagent_runtime::TeamAccess {
+            membership: self.subagent_config.team.clone(),
+            store: self
+                .persistence
+                .as_ref()
+                .map(|persistence| persistence.store.clone()),
         });
         crate::subagent_runtime::SubagentControl::new(
             self.background_subagents.clone(),
@@ -1645,62 +1653,54 @@ impl AgentSession {
         self.background_subagents.subscribe()
     }
 
-    /// List independent sessions registered for team messaging.
+    /// The other members of the team this session joined; none while it joined no team.
     pub fn team_sessions(&self) -> Vec<crate::team::TeamSession> {
-        if let (Some(root), Some(id)) = (
-            self.subagent_config
-                .agent_user_dir
-                .parent()
-                .map(|parent| parent.join("team")),
-            self.session_id(),
-        ) {
-            let name = self.session_name();
-            let _ = crate::team::register_named(&root, &id.to_string(), name.as_deref());
-        }
-        self.subagent_config
-            .agent_user_dir
-            .parent()
-            .map(|parent| parent.join("team"))
-            .and_then(|root| crate::team::list(&root).ok())
-            .unwrap_or_default()
+        self.team_snapshot().sessions
     }
 
-    /// Send a message to another registered team session.
+    /// Send a message to another member of this session's team, joining the workspace's team
+    /// first when the session is in none, so the reply finds its way back.
+    ///
+    /// The reader sends these from the team commands and the sidebar. The mailbox lives in
+    /// Vanora's own data directory, not in a project, so the workspace's file-access policy,
+    /// which governs what the agent may write, does not apply to it.
     pub fn send_team_message(&self, target: &str, message: &str, mode: &str) -> Result<()> {
-        if !self.permission.file_access().write_outside {
-            anyhow::bail!(
-                "team messaging writes outside the workspace; the current permission profile denies outside writes"
-            );
-        }
-        let root = self
-            .subagent_config
-            .agent_user_dir
-            .parent()
-            .map(|parent| parent.join("team"))
-            .context("team messaging has no data directory")?;
         let session_id = self
             .session_id()
             .map(|id| id.to_string())
             .context("team messaging requires a persisted session")?;
+        let root = self.subagent_config.team.ensure_joined(&session_id)?;
         crate::team::send(&root, &session_id, target, message, mode)
     }
 
-    /// List shared team tasks.
+    /// The shared task board of this session's team; empty while it joined no team.
     pub fn team_tasks(&self) -> Vec<crate::team::TeamTask> {
-        self.subagent_config
-            .agent_user_dir
-            .parent()
-            .map(|parent| parent.join("team"))
-            .and_then(|root| crate::team::list_tasks(&root).ok())
+        self.team_snapshot().tasks
+    }
+
+    /// Read the team view for the connected Core host: the team this session joined, its other
+    /// members and its board.
+    pub fn team_snapshot(&self) -> crate::team::TeamSnapshot {
+        self.session_id()
+            .and_then(|id| crate::team::snapshot(&self.subagent_config.team, &id.to_string()).ok())
             .unwrap_or_default()
     }
 
-    /// Read the team view for the connected Core host.
-    pub fn team_snapshot(&self) -> crate::team::TeamSnapshot {
-        crate::team::TeamSnapshot {
-            sessions: self.team_sessions(),
-            tasks: self.team_tasks(),
-        }
+    /// Join the team named `team`, or the workspace's team without a name. Returns its name.
+    pub fn join_team(&self, team: Option<&str>) -> Result<String> {
+        let session_id = self
+            .session_id()
+            .map(|id| id.to_string())
+            .context("joining a team requires a persisted session")?;
+        self.subagent_config
+            .team
+            .join(&session_id, team)
+            .map(|(team, _)| team)
+    }
+
+    /// Leave the team this session is in. Returns the team it left.
+    pub fn leave_team(&self) -> Option<String> {
+        self.subagent_config.team.leave()
     }
 
     /// Queue a team message and return a receipt for the caller.

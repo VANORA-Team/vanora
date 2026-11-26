@@ -951,15 +951,13 @@ struct BackgroundSubagentTask {
 /// The detailed history of each agent in a run, in step order.
 type StepHistories = std::sync::Arc<Vec<Mutex<StepHistory>>>;
 
-/// Read access to the team registry and the sessions its members saved, for frontends.
+/// A frontend's access to the session's team and the sessions its members saved.
 #[derive(Clone)]
 pub(crate) struct TeamAccess {
-    /// The team registry's directory.
-    pub(crate) root: PathBuf,
+    /// The session's place in a team, shared with the session itself.
+    pub(crate) membership: crate::team::TeamMembership,
     /// The store this session saves to, where members on the same host save theirs.
     pub(crate) store: Option<vanora_session::SessionStore>,
-    /// This session's display name, which it registers under when it lists the team.
-    pub(crate) name: crate::SessionNameHandle,
 }
 
 /// Cloneable handle for updating one run's snapshot as it executes.
@@ -1910,26 +1908,32 @@ impl SubagentControl {
             .context("this session has no team registry")
     }
 
-    /// The team's registered sessions and shared tasks. A saved session
-    /// registers itself first, under its current name, so it lists itself.
+    /// The team the session joined: its name, its other members and its shared tasks. A session
+    /// in no team reads as an empty snapshot, so nothing about other sessions leaks into it.
     pub fn team_snapshot(&self) -> Result<crate::TeamSnapshot> {
         let team = self.team()?;
-        if team.store.is_some() {
-            let _ = crate::team::register_named(
-                &team.root,
-                &(self.session_id)(),
-                team.name.get().as_deref(),
-            );
-        }
-        Ok(crate::TeamSnapshot {
-            sessions: crate::team::list(&team.root)?,
-            tasks: crate::team::list_tasks(&team.root)?,
-        })
+        crate::team::snapshot(&team.membership, &(self.session_id)())
     }
 
-    /// What the registered team session `session` did, read from the
-    /// conversation it saved. Pass the revision of the last read as `known`
-    /// to receive no entries when nothing changed since.
+    /// Join the team named `team`, or the workspace's team without a name. Returns its name.
+    pub fn join_team(&self, team: Option<&str>) -> Result<String> {
+        let access = self.team()?;
+        if access.store.is_none() {
+            bail!("joining a team requires a saved session");
+        }
+        access
+            .membership
+            .join(&(self.session_id)(), team)
+            .map(|(team, _)| team)
+    }
+
+    /// Leave the team the session is in. Returns the team it left.
+    pub fn leave_team(&self) -> Result<Option<String>> {
+        Ok(self.team()?.membership.leave())
+    }
+
+    /// What the team member `session` did, read from the conversation it saved. Pass the
+    /// revision of the last read as `known` to receive no entries when nothing changed since.
     pub fn team_history(
         &self,
         session: &str,
@@ -1940,7 +1944,11 @@ impl SubagentControl {
             .store
             .as_ref()
             .context("this session saves no sessions, so it cannot read another one")?;
-        crate::team::session_history(&team.root, store, session, known)
+        let (_, root) = team
+            .membership
+            .current(&(self.session_id)())
+            .context("this session is in no team; join one with /team join")?;
+        crate::team::session_history(&root, store, session, known)
     }
 
     /// Keep the runs this session started, newest first.

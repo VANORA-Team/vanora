@@ -1111,17 +1111,24 @@ async fn run_prompt_inner(
         persist_review_usage,
         mut sink,
     } = callbacks;
-    let team_root = (!session_id.is_empty())
-        .then(|| {
-            subagent_config
-                .agent_user_dir
-                .parent()
-                .map(|parent| parent.join("team"))
-        })
-        .flatten();
-    let _team_heartbeat = team_root
-        .as_deref()
-        .map(|root| crate::team::begin_session_run(root, session_id));
+    // A session in a team reads as working to its teammates for the length of the run, and takes
+    // the mail they sent at each turn. A session that joined no team registers nowhere.
+    let _team_run = (!session_id.is_empty()).then(|| {
+        let first_message = messages
+            .iter()
+            .find_map(|message| match message {
+                Message::User(text)
+                | Message::UserAt { text, .. }
+                | Message::UserWithImages { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .or(prompt.as_ref().map(|prompt| prompt.text.as_str()));
+        subagent_config.team.begin_run(
+            session_id,
+            first_message.and_then(crate::team::title_from_message),
+        )
+    });
+    let _team_run = _team_run.flatten();
     let mut tool_specs = current_model_tool_specs(
         messages,
         mcp,
@@ -1220,10 +1227,12 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
+        // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
-            && let Some(root) = &team_root
+            && !session_id.is_empty()
+            && let Some((_, root)) = subagent_config.team.current(session_id)
         {
-            for message in crate::team::drain(root, session_id).unwrap_or_default() {
+            for message in crate::team::drain(&root, session_id).unwrap_or_default() {
                 match message.mode.as_str() {
                     "steer" => {
                         queue.steer(message.text);

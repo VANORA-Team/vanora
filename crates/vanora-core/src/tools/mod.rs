@@ -1337,18 +1337,17 @@ where
         }
         "send_message" => {
             if let Some(target) = call.input.get("session").and_then(Value::as_str) {
-                let Some(root) = subagent_config
-                    .agent_user_dir
-                    .parent()
-                    .map(|parent| parent.join("team"))
-                else {
-                    return error_result("team messaging has no data directory".to_owned());
-                };
                 if session_id.is_empty() {
                     return error_result(
                         "Team messaging requires an identified session.".to_owned(),
                     );
                 }
+                // Messaging another session makes this one a member of the team, so the reply
+                // has somewhere to arrive.
+                let root = match subagent_config.team.ensure_joined(session_id) {
+                    Ok(root) => root,
+                    Err(error) => return error_result(format!("team message failed: {error:#}")),
+                };
                 if call.input.get("taskId").is_some() {
                     return error_result(
                         "send_message accepts either taskId or session.".to_owned(),
@@ -1444,32 +1443,52 @@ where
             };
         }
         "team_session_list" => {
+            // Listing joins nothing: a session in no team reads the workspace's team.
             let Some(root) = subagent_config
-                .agent_user_dir
-                .parent()
-                .map(|parent| parent.join("team"))
+                .team
+                .current(session_id)
+                .map(|(_, root)| root)
+                .or_else(|| subagent_config.team.workspace_root())
             else {
                 return error_result("team messaging has no data directory".to_owned());
             };
             crate::team::list(&root).map(|sessions| {
-                let mut output = format!("Team sessions ({})", sessions.len());
-                for session in sessions {
+                let others = sessions
+                    .into_iter()
+                    .filter(|session| session.id != session_id)
+                    .collect::<Vec<_>>();
+                let mut output = format!("Team sessions ({})", others.len());
+                for session in others {
                     output.push_str(&format!(
-                        "\n- {}  {}",
+                        "\n- {}  {}  {}",
                         session.id,
-                        session.name.as_deref().unwrap_or("(unnamed)")
+                        session.label(),
+                        match session.status {
+                            crate::team::TeamSessionStatus::Working => "working",
+                            crate::team::TeamSessionStatus::Idle => "idle",
+                        }
                     ));
                 }
                 output
             })
         }
         "team_task_create" | "team_task_update" | "team_task_claim" | "team_task_list" => {
-            let Some(root) = subagent_config
-                .agent_user_dir
-                .parent()
-                .map(|parent| parent.join("team"))
-            else {
-                return error_result("team tasks have no data directory".to_owned());
+            // Working the board makes the session a member of the team; reading it does not.
+            let root = if call.name == "team_task_list" {
+                subagent_config
+                    .team
+                    .current(session_id)
+                    .map(|(_, root)| root)
+                    .or_else(|| subagent_config.team.workspace_root())
+                    .context("team tasks have no data directory")
+            } else if session_id.is_empty() {
+                Err(anyhow::anyhow!("team tasks require an identified session"))
+            } else {
+                subagent_config.team.ensure_joined(session_id)
+            };
+            let root = match root {
+                Ok(root) => root,
+                Err(error) => return error_result(format!("tool error: {error:#}")),
             };
             let result = match call.name.as_str() {
                 "team_task_create" => {
@@ -6175,6 +6194,7 @@ mod subagent_list_tests {
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: String::new(),
             origin: None,
+            team: Default::default(),
         }
     }
 
@@ -6329,6 +6349,7 @@ mod subagent_result_tests {
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: String::new(),
             origin: None,
+            team: Default::default(),
         }
     }
 
@@ -6582,6 +6603,7 @@ mod subagent_sync_tests {
             tool_execution_mode: crate::ToolExecutionMode::Sequential,
             system_prompt: "test system prompt".to_owned(),
             origin: None,
+            team: Default::default(),
         };
         let cancellation = CancellationToken::new();
         let result = super::run_subagents(

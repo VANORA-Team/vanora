@@ -1051,13 +1051,25 @@ sessions. A read-only grant can see the active setting.
 
 ## Team and workflow views
 
-The `get_team`, `get_team_session` and `send_team_message` commands require
-owner or paired-device credentials. Team operations use the registry on the
-connected Core host. `get_workflows` lists workflow cells owned by the attached
-session. These session-scoped commands require write access. `get_team`,
+The `get_team`, `join_team`, `leave_team`, `get_team_session` and
+`send_team_message` commands require owner or paired-device credentials. Team
+operations use the teams on the connected Core host. `get_workflows` lists
+workflow cells owned by the attached session. These session-scoped commands
+require write access. `get_team`, `join_team`, `leave_team`,
 `get_team_session` and `get_workflows` are answered at once, also while a turn
 is running; the Core services `send_team_message` when the current action
 releases the session.
+
+A session is in no team until it joins one (see Team sessions in
+[subagents.md](subagents.md)). `join_team` joins the workspace's team, or the
+team named by its optional `team` field, which sessions in other workspaces can
+join too; `leave_team` leaves it. Both reply with the team as `get_team` does.
+`get_team`'s `data` holds `team` (the team's name, absent while the session is
+in none), `member` (the session's ID in it), `sessions` (the other members, each
+with `id`, `name`, `title`, `workspace`, `status` of `working` or `idle`, and
+`updated_at`) and `tasks` (the shared board). A session in no team reads an
+empty team. `send_team_message` joins the workspace's team first when the
+session is in none, so the reply has somewhere to arrive.
 
 `get_team_session` reads what a registered team session did, from the
 conversation it saved in the host's session store. It takes `session` (the
@@ -1067,8 +1079,8 @@ session ID) and an optional `known` revision. `data` holds `sessionId`, `name`,
 history entries in the shape `get_subagent_history` uses: each assistant
 message is a `turn` with its `thinking`, `reply` and `tool` entries, and each
 tool result fills in its call. When `known` matches the current revision the
-reply sets `unchanged: true` and leaves `entries` empty. A session ID that is
-not registered with the team is refused.
+reply sets `unchanged: true` and leaves `entries` empty. The reading session
+must be in a team, and a session ID that is not a member of it is refused.
 
 `send_subagent_message` sends input to one of the session's running subagent
 runs by `taskId`. `mode` is `steer` (the default), which the run's agents read

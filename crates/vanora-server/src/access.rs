@@ -303,6 +303,8 @@ pub(crate) fn authorize_rpc_input(
         command,
         RpcCommand::ExportHtml { .. }
             | RpcCommand::GetTeam { .. }
+            | RpcCommand::JoinTeam { .. }
+            | RpcCommand::LeaveTeam { .. }
             | RpcCommand::GetTeamSession { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::NewSession { .. }
@@ -361,6 +363,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetEntryLabel { .. }
             | RpcCommand::NavigateTree { .. }
             | RpcCommand::GetTeam { .. }
+            | RpcCommand::JoinTeam { .. }
+            | RpcCommand::LeaveTeam { .. }
             | RpcCommand::GetTeamSession { .. }
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::SendTeamMessage { .. }

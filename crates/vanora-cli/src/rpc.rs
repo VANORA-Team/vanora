@@ -1979,6 +1979,8 @@ async fn handle_idle_command(
         | RpcCommand::SendSubagentMessage { .. }
         | RpcCommand::StopSubagent { .. }
         | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::JoinTeam { .. }
+        | RpcCommand::LeaveTeam { .. }
         | RpcCommand::GetTeamSession { .. }) => write_response(
             output,
             session_runtime_response(&command, agent).expect("matched session runtime command"),
@@ -2511,6 +2513,8 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetSubagentHistory { .. }
         | RpcCommand::GetWorkflows { .. }
         | RpcCommand::GetTeam { .. }
+        | RpcCommand::JoinTeam { .. }
+        | RpcCommand::LeaveTeam { .. }
         | RpcCommand::GetTeamSession { .. }) => write_response(
             output,
             vanora_core::session_rpc::subagent_control_response(&command, subagent_control)

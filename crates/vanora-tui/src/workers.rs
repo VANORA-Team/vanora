@@ -254,6 +254,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         | SessionSettingRequest::RecordSessionTitle(_) => {}
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
+                        | SessionSettingRequest::TeamJoin { .. }
+                        | SessionSettingRequest::TeamLeave
                         | SessionSettingRequest::TeamMessage { .. }
                         | SessionSettingRequest::SubagentMessage { .. }
                         | SessionSettingRequest::StopSubagent { .. } => {
@@ -555,6 +557,11 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
     let id = Some(id);
     Some(match request {
         SessionSettingRequest::Team => RpcCommand::GetTeam { id },
+        SessionSettingRequest::TeamJoin { team } => RpcCommand::JoinTeam {
+            id,
+            team: team.clone(),
+        },
+        SessionSettingRequest::TeamLeave => RpcCommand::LeaveTeam { id },
         SessionSettingRequest::Workflows => RpcCommand::GetWorkflows { id },
         SessionSettingRequest::TeamMessage {
             session,
@@ -604,11 +611,11 @@ fn remote_runtime_event(
     response: vanora_protocol::RpcResponse,
 ) -> UiEvent {
     let result = match request {
-        SessionSettingRequest::Team => remote_response_data::<vanora_core::TeamSnapshot>(response)
-            .map(|team| UiEvent::TeamSnapshot {
-                sessions: team.sessions,
-                tasks: team.tasks,
-            }),
+        SessionSettingRequest::Team
+        | SessionSettingRequest::TeamJoin { .. }
+        | SessionSettingRequest::TeamLeave => {
+            remote_response_data::<vanora_core::TeamSnapshot>(response).map(UiEvent::TeamSnapshot)
+        }
         SessionSettingRequest::Workflows => {
             remote_response_data::<Vec<WorkflowCellSnapshot>>(response).map(UiEvent::WorkflowCells)
         }
@@ -1031,6 +1038,8 @@ pub(crate) async fn run_remote_session_connection(
                         | SessionSettingRequest::RecordSessionTitle(_) => {}
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
+                        | SessionSettingRequest::TeamJoin { .. }
+                        | SessionSettingRequest::TeamLeave
                         | SessionSettingRequest::TeamMessage { .. }
                         | SessionSettingRequest::SubagentMessage { .. }
                         | SessionSettingRequest::StopSubagent { .. }
@@ -3720,10 +3729,25 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         SessionSettingRequest::Team => {
                             let snapshot = session.team_snapshot();
                             event_tx
-                                .send((tab_id, UiEvent::TeamSnapshot {
-                                    sessions: snapshot.sessions,
-                                    tasks: snapshot.tasks,
-                                }))
+                                .send((tab_id, UiEvent::TeamSnapshot(snapshot)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::TeamJoin { team } => {
+                            if let Err(error) = session.join_team(team.as_deref()) {
+                                event_tx
+                                    .send((tab_id, UiEvent::SessionMessageResult(format!(
+                                        "Could not join a team: {error:#}"
+                                    ))))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                            event_tx
+                                .send((tab_id, UiEvent::TeamSnapshot(session.team_snapshot())))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::TeamLeave => {
+                            session.leave_team();
+                            event_tx
+                                .send((tab_id, UiEvent::TeamSnapshot(session.team_snapshot())))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::TeamMessage {

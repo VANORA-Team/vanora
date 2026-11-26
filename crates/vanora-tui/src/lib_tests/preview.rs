@@ -918,21 +918,48 @@ fn preview_gallery() {
         // Another session on the team, the shared task it took, and what it did.
         let member = "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11";
         let mut team = make();
-        team.team_sessions = vec![vanora_core::TeamSession {
-            id: member.to_owned(),
-            name: Some("Code reviewer".to_owned()),
-            updated_at: now / 1_000 - 40,
-        }];
-        team.team_tasks = vec![vanora_core::TeamTask {
-            id: "team-4".to_owned(),
-            title: "Review the status band change".to_owned(),
-            details: String::new(),
-            status: "in_progress".to_owned(),
-            owner: Some(member.to_owned()),
-            depends_on: Vec::new(),
-            created_by: "lead".to_owned(),
-            updated_at: now / 1_000,
-        }];
+        team.team_name = Some("vanora".to_owned());
+        team.team_member = Some("lead".to_owned());
+        team.team_sessions = vec![
+            vanora_core::TeamSession {
+                id: member.to_owned(),
+                name: Some("Code reviewer".to_owned()),
+                title: None,
+                workspace: Some("/home/dev/code/vanora".to_owned()),
+                status: vanora_core::TeamSessionStatus::Working,
+                updated_at: now / 1_000 - 40,
+            },
+            vanora_core::TeamSession {
+                id: "2a7d0b31-0000-4000-8000-000000000002".to_owned(),
+                name: None,
+                title: Some("Fix the flaky retry test".to_owned()),
+                workspace: Some("/home/dev/code/vanora-retry".to_owned()),
+                status: vanora_core::TeamSessionStatus::Idle,
+                updated_at: now / 1_000 - 10,
+            },
+        ];
+        let task =
+            |id: &str, title: &str, status: &str, owner: Option<&str>| vanora_core::TeamTask {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                details: String::new(),
+                status: status.to_owned(),
+                owner: owner.map(str::to_owned),
+                depends_on: Vec::new(),
+                created_by: "lead".to_owned(),
+                updated_at: now / 1_000,
+            };
+        team.team_tasks = vec![
+            task(
+                "team-4",
+                "Review the status band change",
+                "in_progress",
+                Some(member),
+            ),
+            task("team-5", "Write the changelog", "pending", None),
+            task("team-7", "Fix the CI cache", "blocked", None),
+            task("team-3", "Bump the version", "completed", None),
+        ];
         let _ = team.focus_agents();
         team.open_agent(AgentKey::Team(member.to_owned()));
         let mut read = reviewer_history();
