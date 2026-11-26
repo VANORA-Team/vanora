@@ -371,7 +371,9 @@ async fn receive_preview(
                         preview.target_id.clone(),
                     )
                 });
-                if source != next_source {
+                // An empty preview can mark the start or the confirmation of a pause, or a stop.
+                if next_source.is_none() || source != next_source {
+                    requested_source = None;
                     publish_status.send_replace(None);
                 }
                 source = next_source;
@@ -581,6 +583,93 @@ mod tests {
         session.desktop_session_id = preview.desktop_session_id.clone();
         session.state = SessionState::Closed;
         assert_eq!(preview_source_title(Some(&session), &preview), None);
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_previews_refresh_the_desktop_status() -> Result<()> {
+        use axum::{
+            Json, Router,
+            extract::ws::{Message, WebSocketUpgrade},
+            routing::get,
+        };
+        use tokio::{net::TcpListener, sync::Notify};
+        use vanora_protocol::RpcResponse;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client =
+            RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
+        let paused_seen = std::sync::Arc::new(Notify::new());
+        let acknowledged = paused_seen.clone();
+        let app = Router::new().route("/v2/health", get(|| async {
+            Json(serde_json::json!({"status": "ok", "protocolVersion": vanora_protocol::PROTOCOL_VERSION}))
+        })).route(
+            "/v2/sessions/session/ws",
+            get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .protocols(["vanora.v4"])
+                    .on_upgrade(move |mut socket| async move {
+                        let empty_preview = Message::Text(serde_json::json!({
+                    "type": EVENT_COMPUTER_USE_PREVIEW, "sessionId": "session", "preview": null,
+                }).to_string().into());
+                        let status = |state: Option<SessionState>| {
+                            let session = state.map(|state| SessionInfo {
+                                desktop_session_id: "desktop".to_owned(),
+                                state,
+                                access: Access::Control,
+                                scope: Scope::TestDesktop,
+                                target: None,
+                                capabilities: Capabilities::default(),
+                            });
+                            let reply = RpcResponse::success(
+                                Some(PREVIEW_STATUS_ID.to_owned()),
+                                COMMAND_COMPUTER_USE_STATUS,
+                                Some(serde_json::json!({"session": session})),
+                            );
+                            Message::Text(serde_json::to_string(&reply).unwrap().into())
+                        };
+                        for state in [Some(SessionState::Active), Some(SessionState::Paused), None]
+                        {
+                            socket.send(empty_preview.clone()).await.unwrap();
+                            let request = socket.recv().await.unwrap().unwrap();
+                            let request: ComputerUseControlRequest =
+                                serde_json::from_str(request.to_text().unwrap()).unwrap();
+                            assert_eq!(request.command_name(), COMMAND_COMPUTER_USE_STATUS);
+                            socket.send(status(state)).await.unwrap();
+                            if state == Some(SessionState::Paused) {
+                                acknowledged.notified().await;
+                            }
+                        }
+                    })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let (preview, _) = watch::channel(None);
+        let (status, mut desktop) = watch::channel(None::<SessionInfo>);
+        let receiver = tokio::spawn(async move {
+            receive_preview(&client, "session", &preview, &status, 0, &events).await
+        });
+        let result = timeout(Duration::from_secs(3), async {
+            desktop
+                .wait_for(|status| {
+                    status
+                        .as_ref()
+                        .is_some_and(|session| session.state == SessionState::Paused)
+                })
+                .await?;
+            paused_seen.notify_one();
+            desktop.wait_for(Option::is_none).await?;
+            Ok::<_, watch::error::RecvError>(())
+        })
+        .await;
+        server.abort();
+        if !matches!(&result, Ok(Ok(()))) && receiver.is_finished() {
+            receiver.await.context("desktop preview task stopped")??;
+        } else {
+            receiver.abort();
+        }
+        result??;
+        Ok(())
     }
 
     #[tokio::test]
