@@ -82,23 +82,26 @@ pub const INTERACTION_RESPONSE_RECORD_TYPE: &str = "interaction_response";
 /// The `type` of the WebSocket's idempotent [`crate::RpcRequestEnvelope`].
 pub const RPC_REQUEST_RECORD_TYPE: &str = "rpc_request";
 
-/// Whether a JSONL input record type is understood: an RPC command or an
-/// interaction response.
+/// Whether this type is a session RPC command or interaction response.
 pub fn is_known_input_record_type(record_type: &str) -> bool {
     record_type == INTERACTION_RESPONSE_RECORD_TYPE || RPC_COMMAND_TYPES.contains(&record_type)
+}
+
+/// Whether a stdio JSONL record type is understood.
+pub fn is_known_stdio_record_type(record_type: &str) -> bool {
+    matches!(
+        record_type,
+        crate::COMMAND_COMPUTER_USE_STATUS
+            | crate::COMMAND_COMPUTER_USE_STOP
+            | crate::COMMAND_COMPUTER_USE_PAUSE
+            | crate::COMMAND_COMPUTER_USE_RESUME
+    ) || is_known_input_record_type(record_type)
 }
 
 /// Whether a WebSocket input record type is understood: a JSONL input record
 /// or the idempotent request envelope.
 pub fn is_known_websocket_record_type(record_type: &str) -> bool {
-    matches!(
-        record_type,
-        RPC_REQUEST_RECORD_TYPE
-            | crate::COMMAND_COMPUTER_USE_STATUS
-            | crate::COMMAND_COMPUTER_USE_STOP
-            | crate::COMMAND_COMPUTER_USE_PAUSE
-            | crate::COMMAND_COMPUTER_USE_RESUME
-    ) || is_known_input_record_type(record_type)
+    record_type == RPC_REQUEST_RECORD_TYPE || is_known_stdio_record_type(record_type)
 }
 
 /// The `id` and `type` of an input object whose type `is_known` rejects, so

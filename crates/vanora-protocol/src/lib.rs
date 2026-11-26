@@ -1370,6 +1370,14 @@ pub enum RpcInputRecord {
     InteractionResponse(InteractionResponseMessage),
 }
 
+/// An input record for a local stdio RPC process.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum RpcStdioInput {
+    Record(RpcInputRecord),
+    ComputerUse(ComputerUseControlRequest),
+}
+
 /// A WebSocket input record, including the optional retry-safe envelope.
 /// Pi-compatible raw records remain accepted and unwrapped.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1386,7 +1394,7 @@ pub const COMMAND_COMPUTER_USE_PAUSE: &str = "computer_use_pause";
 pub const COMMAND_COMPUTER_USE_RESUME: &str = "computer_use_resume";
 pub const EVENT_COMPUTER_USE_PREVIEW: &str = "computer_use_preview";
 
-/// A live desktop operation for an opted-in owner connection.
+/// A live desktop operation for a local RPC client or an opted-in remote owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ComputerUseControlRequest {
@@ -1416,6 +1424,11 @@ impl ComputerUseControlRequest {
             Self::Pause { .. } => COMMAND_COMPUTER_USE_PAUSE,
             Self::Resume { .. } => COMMAND_COMPUTER_USE_RESUME,
         }
+    }
+
+    pub fn has_valid_id(&self) -> bool {
+        let id = self.id();
+        !id.trim().is_empty() && id.len() <= MAX_RPC_REQUEST_ID_BYTES
     }
 }
 
@@ -1703,10 +1716,53 @@ pub fn parse_input_record(line: &[u8]) -> Result<RpcInputRecord, serde_json::Err
     serde_json::from_slice(line)
 }
 
+/// Parse a bounded JSONL record for a local stdio RPC process.
+pub fn parse_stdio_input(line: &[u8]) -> Result<RpcStdioInput, serde_json::Error> {
+    serde_json::from_slice(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stdio_desktop_control_has_the_same_wire_shape_as_websocket() {
+        for kind in [
+            COMMAND_COMPUTER_USE_STATUS,
+            COMMAND_COMPUTER_USE_STOP,
+            COMMAND_COMPUTER_USE_PAUSE,
+            COMMAND_COMPUTER_USE_RESUME,
+        ] {
+            let line = format!("{{\"type\":\"{kind}\",\"id\":\"desktop-1\"}}\r\n");
+            let RpcStdioInput::ComputerUse(request) = parse_stdio_input(line.as_bytes()).unwrap()
+            else {
+                panic!("expected a desktop control request");
+            };
+            assert_eq!(request.command_name(), kind);
+            assert!(request.has_valid_id());
+            assert_eq!(
+                serde_json::from_str::<RpcWebSocketInput>(&line).unwrap(),
+                RpcWebSocketInput::ComputerUse(request),
+            );
+        }
+        assert!(
+            parse_stdio_input(br#"{"type":"computer_use_stop","id":"s","sessionId":"other"}"#)
+                .is_err()
+        );
+        assert!(parse_stdio_input(br#"{"type":"computer_use_stop"}"#).is_err());
+        assert!(
+            parse_stdio_input(br#"{"type":"rpc_request","id":"s","command":{"type":"get_state"}}"#)
+                .is_err()
+        );
+        assert!(!ComputerUseControlRequest::Status { id: " ".to_owned() }.has_valid_id());
+        assert!(
+            !ComputerUseControlRequest::Status {
+                id: "a".repeat(MAX_RPC_REQUEST_ID_BYTES + 1)
+            }
+            .has_valid_id()
+        );
+    }
 
     fn session_event(event: Value) -> SessionEventEnvelope {
         SessionEventEnvelope {
