@@ -26,7 +26,7 @@ static BOOL heldMouse;
 static CGPoint heldPoint;
 static CGEventType heldMouseUp;
 static CGMouseButton heldButton;
-static BOOL heldKey;
+static NSRunningApplication *heldKeyApplication;
 static CGKeyCode heldKeyCode;
 static CGEventFlags heldFlags;
 static NSString *heldKeyText;
@@ -377,7 +377,7 @@ static BOOL PostMouse(CGEventType type, CGPoint point, CGMouseButton button, int
     return YES;
 }
 
-static BOOL PostKey(CGKeyCode code, CGEventFlags flags, BOOL down, NSString *text) {
+static BOOL PostKey(pid_t pid, CGKeyCode code, CGEventFlags flags, BOOL down, NSString *text) {
     CGEventRef event = CGEventCreateKeyboardEvent(NULL, code, down);
     if (!event) {
         return NO;
@@ -403,23 +403,29 @@ static BOOL PostKey(CGKeyCode code, CGEventFlags flags, BOOL down, NSString *tex
         [text getCharacters:value range:NSMakeRange(0, text.length)];
         CGEventKeyboardSetUnicodeString(event, text.length, value);
     }
-    CGEventPost(kCGHIDEventTap, event);
+    CGEventPostToPid(pid, event);
     CFRelease(event);
     return YES;
 }
 
 static BOOL ReleaseInput(void) {
-    if ((heldMouse || heldKey) && !CGPreflightPostEventAccess()) {
+    if ((heldMouse || heldKeyApplication) && !CGPreflightPostEventAccess()) {
         return NO;
     }
     if (heldMouse && PostMouse(heldMouseUp, heldPoint, heldButton, 0)) {
         heldMouse = NO;
     }
-    if (heldKey && PostKey(heldKeyCode, heldFlags, NO, heldKeyText)) {
-        heldKey = NO;
-        heldKeyText = nil;
+    if (heldKeyApplication) {
+        pid_t pid = heldKeyApplication.processIdentifier;
+        NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        // A late release belongs to the application that received the press.
+        if (heldKeyApplication.terminated || ![heldKeyApplication isEqual:running]
+            || PostKey(pid, heldKeyCode, heldFlags, NO, heldKeyText)) {
+            heldKeyApplication = nil;
+            heldKeyText = nil;
+        }
     }
-    return !heldMouse && !heldKey;
+    return !heldMouse && !heldKeyApplication;
 }
 
 static BOOL KeyCode(NSString *key, CGKeyCode *result, CGEventFlags *mods, BOOL pasteShortcut) {
@@ -1191,28 +1197,19 @@ static NSDictionary *Input(NSDictionary *request) {
             return Result(nil);
         }
     } else {
+        pid_t pid = frontmost.processIdentifier;
         if ([kind isEqualToString:@"paste"]) {
-            return Paste(target, targetWindow, windows, frontmost.processIdentifier, input);
+            return Paste(target, targetWindow, windows, pid, input);
         }
-        NSDictionary *targetFailure = CheckKeyboardTarget(target, targetWindow, windows, frontmost.processIdentifier, NULL);
-        if (targetFailure) return targetFailure;
-        if ([kind isEqualToString:@"type"]) {
-            NSString *text = input[@"text"];
-            if (!PostKey(0, 0, YES, text)) {
-                return Failure(@"backend_unavailable", @"Could not create a Unicode input event.", NO);
-            }
-            heldKey = YES;
-            heldKeyCode = 0;
-            heldFlags = 0;
-            heldKeyText = text;
-            if (!ReleaseInput()) {
-                return Failure(@"delivery_unknown", @"Could not release the Unicode input event.", YES);
-            }
-            return Result(nil);
+        BOOL typing = [kind isEqualToString:@"type"];
+        BOOL hold = [kind isEqualToString:@"key_down"];
+        if (!typing && !hold && ![kind isEqualToString:@"key_press"]) {
+            return Failure(@"invalid_request", @"Unknown macOS input operation.", NO);
         }
-        if ([kind isEqualToString:@"key_press"] || [kind isEqualToString:@"key_down"]) {
-            CGKeyCode code = 0;
-            CGEventFlags mods = 0;
+        NSString *text = typing ? input[@"text"] : nil;
+        CGKeyCode code = 0;
+        CGEventFlags mods = 0;
+        if (!typing) {
             for (NSString *modifier in input[@"modifiers"]) {
                 if ([modifier isEqualToString:@"Ctrl"]) mods |= kCGEventFlagMaskControl;
                 if ([modifier isEqualToString:@"Shift"]) mods |= kCGEventFlagMaskShift;
@@ -1222,18 +1219,24 @@ static NSDictionary *Input(NSDictionary *request) {
             if (!KeyCode(input[@"key"], &code, &mods, NO)) {
                 return Failure(@"capability_unavailable", @"The key is unavailable on the current macOS keyboard layout.", NO);
             }
-            if (!PostKey(code, mods, YES, nil)) {
-                return Failure(@"backend_unavailable", @"Could not create a keyboard event.", NO);
-            }
-            heldKey = YES;
-            heldKeyCode = code;
-            heldFlags = mods;
-            heldKeyText = nil;
-            if ([kind isEqualToString:@"key_press"] && !ReleaseInput()) {
-                return Failure(@"delivery_unknown", @"Could not confirm release of the key.", YES);
-            }
-            return Result(nil);
         }
+        NSDictionary *targetFailure = CheckKeyboardTarget(target, targetWindow, windows, pid, NULL);
+        if (targetFailure) return targetFailure;
+        if (pid <= 0 || frontmost.terminated || ![frontmost isEqual:NSWorkspace.sharedWorkspace.frontmostApplication]) {
+            return Failure(@"target_unsafe", @"The foreground application changed before keyboard input.", NO);
+        }
+        // Route to the application verified by Accessibility even if focus changes again.
+        if (!PostKey(pid, code, mods, YES, text)) {
+            return Failure(@"backend_unavailable", @"Could not create a keyboard event.", NO);
+        }
+        heldKeyApplication = frontmost;
+        heldKeyCode = code;
+        heldFlags = mods;
+        heldKeyText = text;
+        if (!hold && !ReleaseInput()) {
+            return Failure(@"delivery_unknown", @"Could not confirm release of the key.", YES);
+        }
+        return Result(nil);
     }
     return Failure(@"invalid_request", @"Unknown macOS input operation.", NO);
 }
