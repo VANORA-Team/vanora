@@ -16,6 +16,8 @@ use vanora_protocol::computer_use::{
 use super::Transport;
 use crate::CancellationToken;
 
+#[path = "macos_picker_smoke.rs"]
+mod macos_picker_smoke;
 #[path = "terminal_smoke.rs"]
 mod terminal_smoke;
 #[path = "windows_takeover_smoke.rs"]
@@ -584,7 +586,7 @@ async fn installed_windows_native_picker_scopes_the_selected_window() -> Result<
         ),
     ] {
         eprintln!("{instruction}");
-        let error = result(windows_picker_open(&mut helper, id, access, &token).await?)
+        let error = result(picker_open(&mut helper, id, access, &token).await?)
             .expect_err("an unsuccessful picker selection must not open a session");
         assert_eq!(error.downcast::<Failure>()?.code, expected);
         let status = helper
@@ -604,7 +606,7 @@ async fn installed_windows_native_picker_scopes_the_selected_window() -> Result<
     let Reply::Session {
         session,
         frame: Some(frame),
-    } = result(windows_picker_open(&mut helper, id, Access::Observe, &token).await?)?
+    } = result(picker_open(&mut helper, id, Access::Observe, &token).await?)?
     else {
         bail!("the Windows picker did not open the selected window and capture a frame");
     };
@@ -676,7 +678,7 @@ async fn installed_windows_native_picker_scopes_display_control() -> Result<()> 
     let Reply::Session {
         session,
         frame: Some(frame),
-    } = result(windows_picker_open(&mut helper, id, Access::Control, &token).await?)?
+    } = result(picker_open(&mut helper, id, Access::Control, &token).await?)?
     else {
         bail!("the Windows picker did not authorize the selected display");
     };
@@ -750,7 +752,7 @@ async fn installed_windows_native_picker_scopes_display_control() -> Result<()> 
     close_windows_picker(helper, id, &token).await
 }
 
-async fn windows_picker_open(
+async fn picker_open(
     helper: &mut Transport,
     desktop_session_id: &str,
     access: Access,

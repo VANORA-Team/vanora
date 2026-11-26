@@ -17,7 +17,7 @@ arch=${VANORA_MACOS_HELPER_ARCH:-$(uname -m)}
 xcrun --sdk macosx clang -arch "$arch" -O2 -fobjc-arc -fblocks -mmacosx-version-min=14.0 \
   -Wall -Wextra \
   -framework AppKit -framework ApplicationServices -framework Carbon -framework Foundation \
-  -framework ImageIO -framework ScreenCaptureKit \
+  -framework CoreMedia -framework CoreVideo -framework ImageIO -framework ScreenCaptureKit -framework VideoToolbox \
   "$source_dir/VanoraDesktop.m" -o "$temporary"
 chmod 755 "$temporary"
 mv -- "$temporary" "$executable"

@@ -2,14 +2,19 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <CoreFoundation/CFFileDescriptor.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
 
 #include <errno.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,6 +65,7 @@ static BOOL inputAccessLost;
 static VanoraAXSnapshot *accessibilitySnapshot;
 
 static BOOL ReleaseInput(void);
+static void CloseNative(void);
 
 static NSDictionary *Result(id value) {
     return @{@"result": value ?: NSNull.null};
@@ -113,6 +119,7 @@ static void InvalidateDesktop(void) {
 static void EndDesktopSession(void) {
     if (!desktopSessionEnded) {
         desktopSessionEnded = YES;
+        CloseNative();
         InvalidateDesktop();
     }
 }
@@ -211,6 +218,302 @@ static BOOL WaitForCapture(dispatch_semaphore_t completion, CFTimeInterval timeo
     return NO;
 }
 
+static NSData *EncodePNG(CGImageRef image) {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.png"), 1, NULL);
+    if (!destination) return nil;
+    CGImageDestinationAddImage(destination, image, NULL);
+    BOOL written = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    return written && data.length <= 20 * 1024 * 1024 ? data : nil;
+}
+
+static BOOL NativePickerAvailable(void) {
+    return NSClassFromString(@"SCContentSharingPicker") != Nil;
+}
+
+static BOOL DesktopClientClosed(void) {
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    return poll(&input, 1, 0) > 0 && (input.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+
+static void StopNativeStream(SCStream *stream) {
+    [stream stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; }];
+}
+
+@interface VanoraNativeSelection : NSObject <SCContentSharingPickerObserver, SCStreamDelegate, SCStreamOutput>
+@property(atomic, strong) SCStream *stream;
+@property(nonatomic, readonly) BOOL active;
+@property(nonatomic, readonly) BOOL revoked;
+@property(nonatomic, readonly) NSDictionary *failure;
+@property(nonatomic, readonly) id frame;
+- (void)present;
+- (void)stop;
+@end
+
+@implementation VanoraNativeSelection {
+    SCContentSharingPicker *_picker;
+    SCContentFilter *_filter;
+    BOOL _started;
+    // The delegate can revoke a stream during a main-thread PNG encode.
+    atomic_bool _revoked;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        atomic_init(&_revoked, false);
+    }
+    return self;
+}
+
+- (BOOL)revoked {
+    return atomic_load(&_revoked);
+}
+
+- (BOOL)active {
+    return _started && !self.revoked;
+}
+
+- (void)present {
+    (void)NSApplication.sharedApplication;
+    _picker = [SCContentSharingPicker sharedPicker];
+    SCContentSharingPickerConfiguration *configuration = [_picker defaultConfiguration];
+    configuration.allowedPickerModes = SCContentSharingPickerModeSingleWindow | SCContentSharingPickerModeSingleDisplay;
+    configuration.allowsChangingSelectedContent = NO;
+    _picker.defaultConfiguration = configuration;
+    _picker.maximumStreamCount = @1;
+    [_picker addObserver:self];
+    _picker.active = YES;
+    [_picker present];
+}
+
+- (void)stop {
+    atomic_store(&_revoked, true);
+    _started = NO;
+    _frame = nil;
+    _filter = nil;
+    SCStream *stream = self.stream;
+    self.stream = nil;
+    if (_picker) {
+        [_picker removeObserver:self];
+        _picker.active = NO;
+        _picker = nil;
+    }
+    StopNativeStream(stream);
+}
+
+- (void)failWithCode:(NSString *)code message:(NSString *)message {
+    if (self.revoked) return;
+    _failure = Failure(code, message, NO);
+    [self stop];
+}
+
+- (void)startWithFilter:(SCContentFilter *)filter {
+    if (self.revoked || self.stream) return;
+    if (!filter || (filter.style != SCShareableContentStyleWindow && filter.style != SCShareableContentStyleDisplay)) {
+        [self failWithCode:@"capability_unavailable" message:@"Choose one window or display in the macOS sharing picker."];
+        return;
+    }
+    const CGRect content = filter.contentRect;
+    const double scale = filter.pointPixelScale;
+    const double width = content.size.width * scale;
+    const double height = content.size.height * scale;
+    if (!isfinite(width) || !isfinite(height) || width < 1 || height < 1 || !(scale > 0)) {
+        [self failWithCode:@"backend_unavailable" message:@"The selected source has no usable capture size."];
+        return;
+    }
+    const double fit = MIN(1.0, MIN(2048 / width, 2048 / height));
+    SCStreamConfiguration *configuration = [SCStreamConfiguration new];
+    configuration.width = (NSUInteger)MAX(1.0, floor(width * fit));
+    configuration.height = (NSUInteger)MAX(1.0, floor(height * fit));
+    configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+    configuration.minimumFrameInterval = CMTimeMake(1, 2);
+    // Retaining the most recent buffer must leave room for later frames.
+    configuration.queueDepth = 3;
+    configuration.showsCursor = NO;
+    configuration.capturesAudio = NO;
+    _filter = filter;
+    SCStream *stream = [[SCStream alloc] initWithFilter:_filter configuration:configuration delegate:self];
+    self.stream = stream;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_main_queue() error:NULL]) {
+        [self failWithCode:@"backend_unavailable" message:@"Could not attach screen output to the selected macOS source."];
+        return;
+    }
+    __weak VanoraNativeSelection *weakSelection = self;
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            VanoraNativeSelection *selection = weakSelection;
+            if (!selection || selection.revoked || selection.stream != stream) {
+                // The start may complete after close attempted to stop a still-starting stream.
+                if (!error) StopNativeStream(stream);
+                return;
+            }
+            if (error) {
+                [selection failWithCode:@"backend_unavailable" message:@"macOS could not start sharing the selected source."];
+            } else {
+                selection->_started = YES;
+            }
+        });
+    }];
+}
+
+- (void)revokeStream:(SCStream *)stream {
+    if (!stream || stream != self.stream || atomic_exchange(&_revoked, true)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self stop]; });
+}
+
+- (void)contentSharingPicker:(SCContentSharingPicker *)picker didUpdateWithFilter:(SCContentFilter *)filter
+    forStream:(SCStream *)stream {
+    if (stream) {
+        // The OS can apply an updated filter before the callback. End the original grant.
+        [self revokeStream:stream];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (picker == self->_picker) [self startWithFilter:filter];
+    });
+}
+
+- (void)contentSharingPicker:(SCContentSharingPicker *)picker didCancelForStream:(SCStream *)stream {
+    if (stream) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (picker == self->_picker && !self.stream) {
+            [self failWithCode:@"cancelled" message:@"The user canceled the macOS sharing picker."];
+        }
+    });
+}
+
+- (void)contentSharingPickerStartDidFailWithError:(NSError *)error {
+    (void)error;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.stream) {
+            [self failWithCode:@"backend_unavailable" message:@"macOS could not present the sharing picker."];
+        }
+    });
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)error;
+    [self revokeStream:stream];
+}
+
+- (void)userDidStopStream:(SCStream *)stream API_AVAILABLE(macos(14.4)) {
+    [self revokeStream:stream];
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+    if (!stream || stream != self.stream || self.revoked || type != SCStreamOutputTypeScreen) return;
+    NSArray<NSDictionary *> *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
+    if (![status isKindOfClass:NSNumber.class]) {
+        _frame = nil;
+        return;
+    }
+    switch ([status integerValue]) {
+        case SCFrameStatusStopped:
+            [self revokeStream:stream];
+            return;
+        case SCFrameStatusBlank:
+        case SCFrameStatusSuspended:
+            _frame = nil;
+            return;
+        case SCFrameStatusComplete:
+        case SCFrameStatusStarted:
+            break;
+        case SCFrameStatusIdle:
+            return;
+        default:
+            _frame = nil;
+            return;
+    }
+    CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
+    // A static source may send its first usable image with Started, then only Idle.
+    if (buffer && CMSampleBufferDataIsReady(sample) && CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA
+        && CVPixelBufferGetWidth(buffer) > 0 && CVPixelBufferGetWidth(buffer) <= 2048
+        && CVPixelBufferGetHeight(buffer) > 0 && CVPixelBufferGetHeight(buffer) <= 2048) {
+        _frame = (__bridge id)buffer;
+    } else {
+        _frame = nil;
+    }
+}
+@end
+
+static BOOL nativeSelectionAttempted;
+static VanoraNativeSelection *nativeSelection;
+
+static void CloseNative(void) {
+    VanoraNativeSelection *selection = nativeSelection;
+    nativeSelection = nil;
+    [selection stop];
+}
+
+static NSDictionary *SelectNative(void) {
+    if (!NativePickerAvailable()) {
+        return Failure(@"capability_unavailable", @"The macOS sharing picker is unavailable.", NO);
+    }
+    if (nativeSelectionAttempted || !DesktopActive()) {
+        return Failure(@"backend_unavailable", @"Open a new helper in an unlocked macOS desktop to select a source.", NO);
+    }
+    nativeSelectionAttempted = YES;
+    VanoraNativeSelection *selection = [VanoraNativeSelection new];
+    nativeSelection = selection;
+    NSDictionary *failure = nil;
+    BOOL opened = NO;
+    @try {
+        const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 85;
+        [selection present];
+        while ((!selection.active || !selection.frame) && !selection.revoked && DesktopActive() && !DesktopClientClosed()
+            && NSProcessInfo.processInfo.systemUptime < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+        }
+        if (selection.active && selection.frame && DesktopActive() && !DesktopClientClosed()
+            && NSProcessInfo.processInfo.systemUptime < deadline) {
+            NSDictionary *reply = Result(nil);
+            opened = YES;
+            return reply;
+        }
+        failure = selection.failure;
+        if (!failure && selection.active && NSProcessInfo.processInfo.systemUptime >= deadline) {
+            failure = Failure(@"backend_unavailable", @"The selected macOS source did not provide an initial frame.", NO);
+        }
+    } @finally {
+        if (!opened) CloseNative();
+    }
+    return failure ?: Failure(@"cancelled", @"The macOS sharing selection ended before capture started.", NO);
+}
+
+static NSDictionary *CaptureNative(void) {
+    VanoraNativeSelection *selection = nativeSelection;
+    const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 5;
+    while (selection.active && !selection.frame && DesktopActive() && !DesktopClientClosed()
+        && NSProcessInfo.processInfo.systemUptime < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
+    }
+    if (!selection.active || !DesktopActive() || DesktopClientClosed()) {
+        CloseNative();
+        return Failure(@"session_closed", @"The macOS sharing session ended.", NO);
+    }
+    __attribute__((objc_precise_lifetime)) id frame = selection.frame;
+    CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)frame;
+    CGImageRef image = NULL;
+    if (!buffer || VTCreateCGImageFromCVPixelBuffer(buffer, NULL, &image) != noErr || !image) {
+        if (image) CFRelease(image);
+        return Failure(@"capture_unavailable", @"The selected macOS source did not provide a complete frame.", NO);
+    }
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    NSData *png = EncodePNG(image);
+    CFRelease(image);
+    NSString *encoded = [png base64EncodedStringWithOptions:0];
+    if (!selection.active || !DesktopActive() || DesktopClientClosed()) {
+        CloseNative();
+        return Failure(@"session_closed", @"The macOS sharing session ended.", NO);
+    }
+    if (!encoded) return Failure(@"capture_unavailable", @"Could not encode the selected macOS source.", NO);
+    return Result(@{@"png": encoded, @"x": @0, @"y": @0,
+        @"width": @(width), @"height": @(height), @"revision": @(++revision)});
+}
+
 static SCShareableContent *ShareableContent(void) {
     __block SCShareableContent *content;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -287,23 +590,11 @@ static NSData *ScreenshotPNG(SCContentFilter *filter, CGRect rect) {
         completionHandler:^(CGImageRef image, NSError *error) {
             if (image && !error && CGImageGetWidth(image) == configuration.width
                 && CGImageGetHeight(image) == configuration.height) {
-                NSMutableData *data = [NSMutableData data];
-                CGImageDestinationRef destination = CGImageDestinationCreateWithData(
-                    (__bridge CFMutableDataRef)data, CFSTR("public.png"), 1, NULL);
-                if (destination) {
-                    CGImageDestinationAddImage(destination, image, NULL);
-                    if (CGImageDestinationFinalize(destination)) {
-                        png = data;
-                    }
-                    CFRelease(destination);
-                }
+                png = EncodePNG(image);
             }
             dispatch_semaphore_signal(done);
         }];
     if (!WaitForCapture(done, 6)) {
-        return nil;
-    }
-    if (png.length > 20 * 1024 * 1024) {
         return nil;
     }
     savedWidth = configuration.width;
@@ -1273,7 +1564,8 @@ static NSDictionary *Handle(NSDictionary *request) {
         BOOL input = screen && InputAuthorized();
         BOOL sessionActive = !desktopSessionEnded;
         NSMutableDictionary *permissions = [@{@"screen": @(screen), @"input": @(input),
-            @"sessionActive": @(sessionActive), @"accessibilityActions": @YES, @"clipboardPaste": @YES} mutableCopy];
+            @"sessionActive": @(sessionActive), @"accessibilityActions": @YES, @"clipboardPaste": @YES,
+            @"nativePicker": @(NativePickerAvailable()), @"nativeActive": @(nativeSelection.active)} mutableCopy];
         NSString *window = request[@"windowTarget"];
         if (screen && [window isKindOfClass:NSString.class]) {
             NSNumber *present = WindowPresent(window);
@@ -1286,19 +1578,28 @@ static NSDictionary *Handle(NSDictionary *request) {
         }
         return Result(permissions);
     }
+    if ([op isEqualToString:@"selectNative"]) return SelectNative();
+    if ([op isEqualToString:@"captureNative"]) return CaptureNative();
+    if ([op isEqualToString:@"closeNative"]) {
+        CloseNative();
+        return Result(nil);
+    }
+    if ([op isEqualToString:@"discard_accessibility"]) {
+        accessibilitySnapshot = nil;
+        return Result(nil);
+    }
+    if ([op isEqualToString:@"release"]) {
+        return ReleaseInput() ? Result(nil) : Failure(@"delivery_unknown", @"Could not release desktop input.", YES);
+    }
+    if (nativeSelectionAttempted) {
+        return Failure(@"capability_unavailable", @"The macOS sharing-picker grant only allows native screenshot observation.", NO);
+    }
     if ([op isEqualToString:@"targets"]) return Targets();
     if ([op isEqualToString:@"capture"]) return Capture(request[@"target"]);
     if ([op isEqualToString:@"accessibility"]) return ReadAccessibility(request[@"target"], NO);
     if ([op isEqualToString:@"accessibility_snapshot"]) return ReadAccessibility(request[@"target"], YES);
     if ([op isEqualToString:@"invoke_accessibility"]) return InvokeAccessibility(request[@"target"], request[@"nodeIndex"]);
-    if ([op isEqualToString:@"discard_accessibility"]) {
-        accessibilitySnapshot = nil;
-        return Result(nil);
-    }
     if ([op isEqualToString:@"input"]) return Input(request);
-    if ([op isEqualToString:@"release"]) {
-        return ReleaseInput() ? Result(nil) : Failure(@"delivery_unknown", @"Could not release desktop input.", YES);
-    }
     return Failure(@"invalid_request", @"Unknown macOS desktop operation.", NO);
 }
 
@@ -1315,6 +1616,13 @@ static BOOL ReplyToRecord(const char *line, size_t length) {
             reply = Failure(@"delivery_unknown", @"The macOS desktop helper could not complete the request.", YES);
         }
         NSData *bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+        if (reply[@"result"] && [request isKindOfClass:NSDictionary.class]
+            && [request[@"op"] isEqualToString:@"captureNative"]
+            && (!nativeSelection.active || !DesktopActive() || DesktopClientClosed())) {
+            CloseNative();
+            reply = Failure(@"session_closed", @"The macOS sharing session ended.", NO);
+            bytes = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+        }
         return bytes && fwrite(bytes.bytes, 1, bytes.length, stdout) == bytes.length
             && fputc('\n', stdout) != EOF && fflush(stdout) != EOF;
     }
@@ -1403,6 +1711,7 @@ static int ServeRequests(void) {
         }
     }];
     RunRequests(input, &ready);
+    CloseNative();
     [timer invalidate];
     for (id observer in observers) {
         [center removeObserver:observer];

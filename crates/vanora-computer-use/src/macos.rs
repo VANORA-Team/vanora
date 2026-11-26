@@ -32,6 +32,8 @@ const REQUIRES_UNLOCKED_DESKTOP: &str = "A logged-in, unlocked macOS desktop is 
 const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+const NATIVE_SELECTION_TIMEOUT: Duration = Duration::from_secs(115);
+const NATIVE_SELECTION_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
     let path = match env::var_os("VANORA_MACOS_DESKTOP_HELPER") {
@@ -48,25 +50,9 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         path.is_file(),
         "Install {BUNDLE_EXECUTABLE} beside Vanora or configure its absolute executable path with VANORA_MACOS_DESKTOP_HELPER"
     );
-    let mut helper = Helper::spawn(&mut Command::new(path))?;
-    let permissions: Permissions = helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
-    ensure!(
-        permissions.session_active != Some(false),
-        REQUIRES_UNLOCKED_DESKTOP
-    );
-    ensure!(
-        permissions.screen,
-        "Grant Screen Recording to the Vanora desktop helper and restart it"
-    );
-    Ok(Box::new(MacDesktop {
-        helper,
-        input_allowed: permissions.input,
-        accessibility_actions: permissions.accessibility_actions,
-        clipboard_paste: permissions.clipboard_paste,
-        clipboard_write: false,
-        target_ids: TargetIds::default(),
-        scoped_target: None,
-    }))
+    Ok(Box::new(MacDesktop::from_helper(Helper::spawn(
+        &mut Command::new(path),
+    )?)?))
 }
 
 struct MacDesktop {
@@ -77,6 +63,8 @@ struct MacDesktop {
     clipboard_write: bool,
     target_ids: TargetIds,
     scoped_target: Option<ScopedTarget>,
+    native_picker: bool,
+    native_target: Option<Target>,
 }
 
 struct ScopedTarget {
@@ -100,6 +88,10 @@ struct Permissions {
     window_present: Option<bool>,
     #[serde(rename = "displayPresent")]
     display_present: Option<bool>,
+    #[serde(default, rename = "nativePicker")]
+    native_picker: bool,
+    #[serde(default, rename = "nativeActive")]
+    native_active: bool,
 }
 
 #[derive(Deserialize)]
@@ -140,8 +132,76 @@ struct Screenshot {
 }
 
 impl Backend for MacDesktop {
+    fn supports_native_selection(&self, access: Access) -> bool {
+        self.native_picker && access == Access::Observe && self.native_target.is_none()
+    }
+
+    fn select_native_target(
+        &mut self,
+        access: Access,
+        cancelled: &AtomicBool,
+    ) -> Result<Target, Failure> {
+        if self.native_target.is_some() {
+            return Err(Failure::new(
+                ErrorCode::DesktopBusy,
+                "A macOS source is already shared.",
+            ));
+        }
+        if !self.supports_native_selection(access) {
+            return Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "The macOS system picker is available only for observation in a supported graphical session.",
+            ));
+        }
+        self.helper.select_native(cancelled).map_err(|error| {
+            match error.downcast::<Failure>() {
+                Ok(failure) => failure,
+                Err(error) => match error.downcast::<BackendInputFailure>() {
+                    Ok(failure) => failure.error,
+                    Err(_) => Failure::new(
+                        ErrorCode::BackendUnavailable,
+                        "The macOS desktop helper did not confirm the native source selection.",
+                    ),
+                },
+            }
+        })?;
+        // No native window or display identifier is exposed for the picker-owned stream.
+        self.target_ids.clear();
+        self.scoped_target = None;
+        self.clipboard_write = false;
+        let target = self
+            .target_ids
+            .refresh(vec![Target {
+                id: "native-surface".into(),
+                title: "Selected macOS source".into(),
+                kind: TargetKind::Surface,
+            }])
+            .remove(0);
+        self.native_target = Some(target.clone());
+        Ok(target)
+    }
+
     fn validate_grant(&mut self, grant: &Grant) -> Result<()> {
         self.clipboard_write = false;
+        if let Some(target) = &self.native_target {
+            ensure!(
+                grant.access == Access::Observe
+                    && !grant.clipboard_write
+                    && matches!(&grant.scope, Scope::Target { target_id } if *target_id == target.id),
+                "The grant does not match the selected macOS source"
+            );
+            let permissions: Permissions =
+                self.helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
+            ensure!(
+                permissions.session_active == Some(true),
+                "The macOS desktop session ended"
+            );
+            ensure!(
+                permissions.native_active,
+                "The selected macOS source is no longer shared"
+            );
+            return Ok(());
+        }
         let mut probe = json!({"op":"probe"});
         let scoped = match &grant.scope {
             Scope::Target { target_id } => {
@@ -206,6 +266,9 @@ impl Backend for MacDesktop {
     }
 
     fn targets(&mut self) -> Result<Vec<Target>> {
+        if let Some(target) = &self.native_target {
+            return Ok(vec![target.clone()]);
+        }
         let targets = self
             .helper
             .call::<Vec<Target>>(json!({"op":"targets"}), CAPTURE_TIMEOUT)?;
@@ -261,7 +324,11 @@ impl Backend for MacDesktop {
         if cancelled.load(Ordering::Acquire) {
             return Err(accessibility_cancelled(Delivery::NotSent));
         }
-        if !self.accessibility_actions || !self.input_allowed {
+        if target.kind == TargetKind::Surface
+            || self.native_target.is_some()
+            || !self.accessibility_actions
+            || !self.input_allowed
+        {
             return Err(BackendInputFailure {
                 error: Failure::new(
                     ErrorCode::CapabilityUnavailable,
@@ -308,7 +375,7 @@ impl Backend for MacDesktop {
     }
 
     fn discard_accessibility_snapshot(&mut self) {
-        if self.accessibility_actions {
+        if self.native_target.is_none() && self.accessibility_actions {
             let _ = self
                 .helper
                 .call::<()>(json!({"op":"discard_accessibility"}), INPUT_TIMEOUT);
@@ -316,10 +383,28 @@ impl Backend for MacDesktop {
     }
 
     fn capture(&mut self, target: &Target) -> Result<Capture> {
-        let target = self.target_ids.resolve(target)?;
-        let shot: Screenshot = self
-            .helper
-            .call(json!({"op":"capture", "target":target.id}), CAPTURE_TIMEOUT)?;
+        let shot: Screenshot = if let Some(selected) = &self.native_target {
+            ensure!(
+                target.id == selected.id && target.kind == TargetKind::Surface,
+                "The selected macOS source does not match the capture target"
+            );
+            let shot: Screenshot = self
+                .helper
+                .call(json!({"op":"captureNative"}), CAPTURE_TIMEOUT)?;
+            ensure!(
+                (shot.x, shot.y) == (0, 0),
+                "The native capture has an invalid origin"
+            );
+            shot
+        } else {
+            ensure!(
+                target.kind != TargetKind::Surface,
+                "The native macOS source is closed"
+            );
+            let target = self.target_ids.resolve(target)?;
+            self.helper
+                .call(json!({"op":"capture", "target":target.id}), CAPTURE_TIMEOUT)?
+        };
         let png = STANDARD
             .decode(shot.png)
             .context("decode desktop screenshot base64")?;
@@ -358,6 +443,16 @@ impl Backend for MacDesktop {
     ) -> Result<()> {
         if cancelled.load(Ordering::Acquire) {
             return Err(cancelled_input(Delivery::NotSent));
+        }
+        if target.kind == TargetKind::Surface || self.native_target.is_some() {
+            return Err(BackendInputFailure {
+                error: Failure::new(
+                    ErrorCode::CapabilityUnavailable,
+                    "The macOS system picker only grants observation.",
+                ),
+                delivery: Delivery::NotSent,
+            }
+            .into());
         }
         let target = self
             .target_ids
@@ -433,6 +528,9 @@ impl Backend for MacDesktop {
     }
 
     fn capabilities(&self) -> Capabilities {
+        if self.native_target.is_some() {
+            return Capabilities::default();
+        }
         Capabilities {
             pointer: self.input_allowed,
             keyboard: self.input_allowed,
@@ -443,7 +541,7 @@ impl Backend for MacDesktop {
     }
 
     fn clipboard_paste_supported(&self) -> bool {
-        self.input_allowed && self.clipboard_paste
+        self.native_target.is_none() && self.input_allowed && self.clipboard_paste
     }
 
     fn paste(
@@ -456,7 +554,10 @@ impl Backend for MacDesktop {
         if cancelled.load(Ordering::Acquire) {
             return Err(cancelled_input(Delivery::NotSent));
         }
-        if !self.clipboard_write {
+        if target.kind == TargetKind::Surface
+            || self.native_target.is_some()
+            || !self.clipboard_write
+        {
             return Err(BackendInputFailure {
                 error: Failure::new(
                     ErrorCode::PermissionDenied,
@@ -492,6 +593,9 @@ impl Backend for MacDesktop {
     }
 
     fn release(&mut self) -> Result<()> {
+        if self.native_target.is_some() {
+            return Ok(());
+        }
         self.helper.call(json!({"op":"release"}), INPUT_TIMEOUT)
     }
 
@@ -499,11 +603,46 @@ impl Backend for MacDesktop {
         self.clipboard_write = false;
         self.target_ids.clear();
         self.scoped_target = None;
-        self.release()
+        if self.native_target.is_some() {
+            let _ = self
+                .helper
+                .call::<()>(json!({"op":"closeNative"}), INPUT_TIMEOUT);
+            // ScreenCaptureKit stops the stream asynchronously. Reaping its owner ends the grant.
+            self.helper
+                .shutdown()
+                .context("reap the macOS native selection helper")?;
+            self.native_target = None;
+            Ok(())
+        } else {
+            self.release()
+        }
     }
 }
 
 impl MacDesktop {
+    fn from_helper(mut helper: Helper) -> Result<Self> {
+        let permissions: Permissions = helper.call(json!({"op":"probe"}), INPUT_TIMEOUT)?;
+        ensure!(
+            permissions.session_active != Some(false),
+            REQUIRES_UNLOCKED_DESKTOP
+        );
+        ensure!(
+            permissions.screen || permissions.native_picker,
+            "Grant Screen Recording to the Vanora desktop helper and restart it"
+        );
+        Ok(Self {
+            helper,
+            input_allowed: permissions.screen && permissions.input,
+            accessibility_actions: permissions.accessibility_actions,
+            clipboard_paste: permissions.clipboard_paste,
+            clipboard_write: false,
+            target_ids: TargetIds::default(),
+            scoped_target: None,
+            native_picker: permissions.native_picker,
+            native_target: None,
+        })
+    }
+
     fn read_accessibility<T: DeserializeOwned>(
         &mut self,
         target: &Target,
@@ -512,6 +651,12 @@ impl MacDesktop {
     ) -> Result<T, Failure> {
         if cancelled.load(Ordering::Acquire) {
             return Err(accessibility_cancelled(Delivery::NotSent).error);
+        }
+        if target.kind == TargetKind::Surface || self.native_target.is_some() {
+            return Err(Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "The macOS system picker does not grant access to accessibility data.",
+            ));
         }
         let target = self.target_ids.resolve(target).map_err(|_| {
             Failure::new(
@@ -667,20 +812,71 @@ impl Helper {
     }
 
     fn call<T: DeserializeOwned>(&mut self, value: Value, timeout: Duration) -> Result<T> {
+        self.send_request(value)?;
+        let response = self
+            .replies
+            .recv_timeout(timeout)
+            .context("macOS desktop helper reply unavailable")
+            .and_then(|record| record);
+        self.decode_response(response)
+    }
+
+    fn select_native(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        self.check_selection_cancelled(cancelled)?;
+        self.send_request(json!({"op":"selectNative"}))?;
+        let deadline = Instant::now() + NATIVE_SELECTION_TIMEOUT;
+        let response = loop {
+            self.check_selection_cancelled(cancelled)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.shutdown()?;
+                return Err(Failure::new(
+                    ErrorCode::Cancelled,
+                    "The macOS source selection timed out.",
+                )
+                .into());
+            }
+            match self
+                .replies
+                .recv_timeout(remaining.min(NATIVE_SELECTION_POLL))
+            {
+                Ok(response) => break response,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => break Err(error.into()),
+            }
+        };
+        self.check_selection_cancelled(cancelled)?;
+        let selected = self.decode_response(response);
+        self.check_selection_cancelled(cancelled)?;
+        selected
+    }
+
+    fn check_selection_cancelled(&mut self, cancelled: &AtomicBool) -> Result<()> {
+        if cancelled.load(Ordering::Acquire) {
+            self.shutdown()?;
+            return Err(Failure::new(
+                ErrorCode::Cancelled,
+                "The macOS source selection was cancelled.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn send_request(&mut self, value: Value) -> Result<()> {
         let mut request = serde_json::to_vec(&value)?;
         request.push(b'\n');
         self.stdin
             .as_mut()
             .context("macOS desktop helper connection is closed")?
             .write_all(&request)?;
-        let response = self
-            .replies
-            .recv_timeout(timeout)
-            .context("macOS desktop helper reply unavailable")
-            .and_then(|record| record)
-            .and_then(|record| {
-                serde_json::from_slice(&record).context("decode macOS desktop helper response")
-            });
+        Ok(())
+    }
+
+    fn decode_response<T: DeserializeOwned>(&mut self, reply: Result<Vec<u8>>) -> Result<T> {
+        let response = reply.and_then(|record| {
+            serde_json::from_slice(&record).context("decode macOS desktop helper response")
+        });
         match response {
             Ok(Response::Success { result }) => serde_json::from_value(result)
                 .context("decode macOS desktop helper result")
@@ -699,21 +895,25 @@ impl Helper {
             }
         }
     }
-}
 
-impl Drop for Helper {
-    fn drop(&mut self) {
+    fn shutdown(&mut self) -> std::io::Result<()> {
         self.stdin.take();
         // EOF runs the helper's release path before it exits.
         let end = Instant::now() + Duration::from_millis(300);
         while Instant::now() < end {
             if let Ok(Some(_)) = self.child.try_wait() {
-                return;
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(10));
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.wait().map(|_| ())
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -725,6 +925,232 @@ mod tests {
         ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
         SessionState, TypeMethod,
     };
+
+    #[test]
+    fn native_picker_without_screen_recording_uses_only_its_opaque_capture() -> Result<()> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, ImageFormat::Png)?;
+        let png = STANDARD.encode(png.into_inner());
+        let helper = Helper::spawn(Command::new("/bin/sh").args([
+            "-eu", "-c", r#"
+expect() {
+    IFS= read -r request
+    test "$request" = "$1"
+    printf '%s\n' "$2"
+}
+expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativePicker":true}}'
+expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true}}'
+expect '{"op":"selectNative"}' '{"result":null}'
+expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativeActive":true}}'
+IFS= read -r request
+test "$request" = '{"op":"captureNative"}'
+printf '{"result":{"png":"%s","x":0,"y":0,"width":1,"height":1,"revision":8}}\n' "$1"
+expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true}}'
+expect '{"op":"closeNative"}' '{"result":null}'
+"#,
+            "fixture", &png,
+        ]))?;
+        let mut backend = MacDesktop::from_helper(helper)?;
+        assert_eq!(backend.status()?, Capabilities::default());
+        assert!(backend.supports_native_selection(Access::Observe));
+        assert!(!backend.supports_native_selection(Access::Control));
+        let mut grant = Grant {
+            desktop_session_id: "native-fixture".into(),
+            scope: Scope::TestDesktop,
+            access: Access::Observe,
+            clipboard_write: false,
+            max_image_width: 100,
+            max_image_height: 100,
+        };
+        assert!(
+            backend
+                .validate_grant(&grant)
+                .unwrap_err()
+                .to_string()
+                .contains("Screen Recording")
+        );
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            backend
+                .select_native_target(Access::Control, &cancelled)
+                .unwrap_err()
+                .code,
+            ErrorCode::CapabilityUnavailable,
+        );
+        let picked = backend.select_native_target(Access::Observe, &cancelled)?;
+        assert_eq!(picked.kind, TargetKind::Surface);
+        assert_ne!(picked.id, "native-surface");
+        assert_eq!(backend.targets()?.as_slice(), std::slice::from_ref(&picked));
+        assert_eq!(backend.capabilities(), Capabilities::default());
+        assert!(!backend.clipboard_paste_supported());
+        assert!(backend.validate_grant(&grant).is_err());
+        let unrelated = Target {
+            id: "different".into(),
+            ..picked.clone()
+        };
+        assert!(backend.capture(&unrelated).is_err());
+        assert_eq!(
+            backend.accessibility(&picked, &cancelled).unwrap_err().code,
+            ErrorCode::CapabilityUnavailable
+        );
+        grant.scope = Scope::Target {
+            target_id: picked.id.clone(),
+        };
+        for (access, clipboard) in [(Access::Control, false), (Access::Observe, true)] {
+            assert!(
+                backend
+                    .validate_grant(&Grant {
+                        access,
+                        clipboard_write: clipboard,
+                        ..grant.clone()
+                    })
+                    .is_err()
+            );
+        }
+        backend.validate_grant(&grant)?;
+        backend.release()?;
+        let capture = backend.capture(&picked)?;
+        assert_eq!(capture.geometry.revision, 8);
+        assert_eq!(capture.image.dimensions(), (1, 1));
+        assert_eq!(
+            backend
+                .invoke_accessibility(&picked, 0, &cancelled)
+                .unwrap_err()
+                .error
+                .code,
+            ErrorCode::CapabilityUnavailable
+        );
+        let input = backend
+            .perform(
+                &picked,
+                capture.geometry,
+                &Input::Move {
+                    point: Point { x: 0, y: 0 },
+                },
+                &cancelled,
+            )
+            .unwrap_err();
+        assert_eq!(
+            input.downcast::<BackendInputFailure>()?.delivery,
+            Delivery::NotSent
+        );
+        let paste = backend
+            .paste(&picked, capture.geometry, "fixture", &cancelled)
+            .unwrap_err();
+        assert_eq!(
+            paste.downcast::<BackendInputFailure>()?.delivery,
+            Delivery::NotSent
+        );
+        assert!(
+            backend
+                .validate_grant(&grant)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer shared")
+        );
+        backend.close()?;
+        assert!(backend.helper.stdin.is_none());
+        assert!(backend.helper.child.try_wait()?.unwrap().success());
+        assert!(backend.capture(&picked).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_selection_cancellation_reaps_a_stalled_helper() -> Result<()> {
+        let ready = env::temp_dir().join(format!("vanora-picker-{}", uuid::Uuid::new_v4()));
+        let helper = Helper::spawn(Command::new("/bin/sh").args([
+            "-eu",
+            "-c",
+            r#"
+IFS= read -r request
+test "$request" = '{"op":"probe"}'
+printf '%s\n' '{"result":{"screen":false,"input":false,"sessionActive":true,"nativePicker":true}}'
+IFS= read -r request
+test "$request" = '{"op":"selectNative"}'
+: > "$1"
+if IFS= read -r extra; then exit 1; fi
+# Deliberately report success only after the caller has cancelled and closed stdin.
+printf '%s\n' '{"result":null}'
+"#,
+            "fixture",
+            ready.to_str().context("fixture path must be UTF-8")?,
+        ]))?;
+        let mut backend = MacDesktop::from_helper(helper)?;
+        let cancelled = AtomicBool::new(false);
+        let (result, began) = thread::scope(|scope| {
+            let canceller = scope.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(2);
+                while !ready.exists() && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let began = ready.exists();
+                cancelled.store(true, Ordering::Release);
+                began
+            });
+            let result = backend.select_native_target(Access::Observe, &cancelled);
+            (result, canceller.join().unwrap())
+        });
+        let _ = std::fs::remove_file(ready);
+        assert!(began);
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert!(backend.native_target.is_none());
+        assert!(backend.helper.stdin.is_none());
+        assert!(backend.helper.child.try_wait()?.unwrap().success());
+        Ok(())
+    }
+
+    #[test]
+    fn native_close_reaps_the_helper_even_when_it_reports_an_error() -> Result<()> {
+        let helper = Helper::spawn(Command::new("/bin/sh").args([
+            "-eu", "-c", r#"
+IFS= read -r request
+test "$request" = '{"op":"probe"}'
+printf '%s\n' '{"result":{"screen":false,"input":false,"sessionActive":true,"nativePicker":true}}'
+IFS= read -r request
+test "$request" = '{"op":"selectNative"}'
+printf '%s\n' '{"result":null}'
+IFS= read -r request
+test "$request" = '{"op":"closeNative"}'
+printf '%s\n' '{"error":{"code":"backend_unavailable","message":"stop failed","delivery":"not_sent"}}'
+if IFS= read -r extra; then exit 1; fi
+"#,
+        ]))?;
+        let mut backend = MacDesktop::from_helper(helper)?;
+        backend.select_native_target(Access::Observe, &AtomicBool::new(false))?;
+        backend.close()?;
+        assert!(backend.native_target.is_none());
+        assert!(backend.helper.stdin.is_none());
+        assert!(backend.helper.child.try_wait()?.unwrap().success());
+        Ok(())
+    }
+
+    #[test]
+    fn older_helper_without_native_capability_keeps_the_screen_recording_gate() -> Result<()> {
+        fn fixture(screen: &str) -> Result<MacDesktop> {
+            MacDesktop::from_helper(Helper::spawn(Command::new("/bin/sh").args([
+                "-eu",
+                "-c",
+                r#"
+IFS= read -r request
+test "$request" = '{"op":"probe"}'
+printf '{"result":{"screen":%s,"input":1}}\n' "$1"
+"#,
+                "fixture",
+                screen,
+            ]))?)
+        }
+        let legacy = fixture("true")?;
+        assert!(!legacy.supports_native_selection(Access::Observe));
+        assert!(legacy.status()?.keyboard);
+        assert!(
+            fixture("false")
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Screen Recording")
+        );
+        Ok(())
+    }
 
     #[test]
     fn accessibility_uses_the_native_id_of_the_selected_window() -> Result<()> {
@@ -744,6 +1170,8 @@ printf '%s\n' '{"result":{"nodes":[{"depth":0,"role":"AXWindow","label":"fixture
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let native = Target {
             id: "window:39:10:0.000000".into(),
@@ -790,6 +1218,8 @@ printf '%s\n' '{"result":null}'
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let target = desktop
             .target_ids
@@ -838,6 +1268,8 @@ done
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let mut grant = Grant {
             desktop_session_id: "test".into(),
@@ -897,6 +1329,8 @@ probe ',"windowPresent":false'
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let target = desktop.targets()?.remove(0);
         let grant = Grant {
@@ -979,6 +1413,8 @@ printf '%s\n' '{"result":null}'
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let selected = backend.targets()?.remove(0);
         let id = "display-lifetime";
@@ -1049,6 +1485,8 @@ IFS= read -r lost_reply
             clipboard_write: false,
             target_ids: TargetIds::default(),
             scoped_target: None,
+            native_picker: false,
+            native_target: None,
         };
         let target = desktop
             .target_ids

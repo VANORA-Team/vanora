@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage() {
   printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
+  printf '       %s <installation directory> --verify-native-picker\n' "$0" >&2
   exit 2
 }
 
@@ -11,6 +12,7 @@ installation=$1
 shift
 verify_revocation=false
 verify_clipboard=false
+native_picker=false
 negative_origin=0
 provider_evidence=
 input_evidence=
@@ -18,6 +20,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --verify-revocation) verify_revocation=true ;;
     --verify-clipboard) verify_clipboard=true ;;
+    --verify-native-picker) native_picker=true ;;
     --verify-negative-origin) negative_origin=1 ;;
     --verify-provider)
       [[ -z $provider_evidence && -n ${2:-} && ${2:-} != --* ]] || usage
@@ -33,6 +36,9 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+if $native_picker && { $verify_revocation || $verify_clipboard || (( negative_origin )) || [[ -n $provider_evidence || -n $input_evidence ]]; }; then
+  usage
+fi
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
@@ -106,6 +112,19 @@ title="Vanora desktop installed smoke ${temporary##*/}"
 "$fixture" "$title" > "$temporary/events" &
 fixture_pid=$!
 wait_fixture_event "$temporary/events" ready
+
+if $native_picker; then
+  env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
+    VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
+    cargo test -p vanora-core --lib --locked \
+    computer_use_transport::installed_tests::macos_picker_smoke::installed_macos_picker_observes_and_revokes_one_source \
+    -- --ignored --exact --nocapture | tee "$temporary/picker-tests.log"
+  if ! grep -Fxq 'running 1 test' "$temporary/picker-tests.log"; then
+    printf 'Expected the installed macOS system picker test.\n' >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
   VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
