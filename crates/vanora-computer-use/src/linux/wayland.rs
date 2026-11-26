@@ -6,9 +6,9 @@ mod portal;
 use std::{
     env,
     ffi::OsStr,
-    io::{Cursor, Read},
+    io::{self, Cursor, Read},
     os::fd::OwnedFd,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -36,7 +36,16 @@ use crate::{
 const DISPLAY: &str = "wayland-portal-display";
 const WINDOW: &str = "wayland-portal-window";
 const GST_LAUNCH: &str = "gst-launch-1.0";
+const GST_INSPECT: &str = "gst-inspect-1.0";
 const GST_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const GST_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
+const GST_CAPTURE_ELEMENTS: [&str; 5] = [
+    "pipewiresrc",
+    "videoconvert",
+    "videoflip",
+    "pngenc",
+    "fdsink",
+];
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_SETTLE: Duration = Duration::from_millis(50);
@@ -476,10 +485,14 @@ impl Backend for WaylandBackend {
             sources & supported != 0,
             "the Wayland ScreenCast portal offers no display or window capture sources"
         );
-        self.runtime.block_on(check_gstreamer(
-            tokio::process::Command::new(GST_LAUNCH),
-            GST_CHECK_TIMEOUT,
-        ))?;
+        self.runtime.block_on(async {
+            check_gstreamer(tokio::process::Command::new(GST_LAUNCH), GST_CHECK_TIMEOUT).await?;
+            check_capture_elements(
+                || tokio::process::Command::new(GST_INSPECT),
+                GST_INSPECT_TIMEOUT,
+            )
+            .await
+        })?;
         Ok(self.capabilities())
     }
 
@@ -544,14 +557,8 @@ fn video_direction(configured: Option<&OsStr>) -> Result<&'static str> {
 
 async fn check_gstreamer(mut launcher: tokio::process::Command, timeout: Duration) -> Result<()> {
     // The core version option exits before scanning plugins or constructing a pipeline.
-    let check = launcher
-        .arg("--gst-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status();
-    let status = tokio::time::timeout(timeout, check)
+    launcher.arg("--gst-version");
+    let status = tokio::time::timeout(timeout, gstreamer_status(launcher))
         .await
         .with_context(|| format!("timed out checking {GST_LAUNCH} for Wayland capture"))?
         .with_context(|| {
@@ -564,6 +571,48 @@ async fn check_gstreamer(mut launcher: tokio::process::Command, timeout: Duratio
     Ok(())
 }
 
+async fn check_capture_elements(
+    mut inspector: impl FnMut() -> tokio::process::Command,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    for (index, element) in GST_CAPTURE_ELEMENTS.into_iter().enumerate() {
+        let mut check = inspector();
+        // A cold registry scan must stay in the bounded child process.
+        check.args(["--gst-disable-registry-fork", "--exists", element]);
+        let status = tokio::time::timeout_at(deadline, gstreamer_status(check))
+            .await
+            .with_context(|| {
+                format!("timed out checking GStreamer element {element} for Wayland capture")
+            })?;
+        let status = match status {
+            // A minimal installation can still capture with the launcher alone.
+            Err(error) if index == 0 && error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result
+                .with_context(|| format!("could not run {GST_INSPECT} for Wayland capture"))?,
+        };
+        ensure!(
+            status.code() != Some(1),
+            "GStreamer element {element} is missing for Wayland capture"
+        );
+        ensure!(
+            status.success(),
+            "{GST_INSPECT} failed to check {element} for Wayland capture ({status})"
+        );
+    }
+    Ok(())
+}
+
+async fn gstreamer_status(mut command: tokio::process::Command) -> io::Result<ExitStatus> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+}
+
 fn pipewire_frame(fd: OwnedFd, source: &Source, video_direction: &str) -> Result<RgbaImage> {
     // Passing the authorized PipeWire socket as stdin keeps all other PipeWire
     // nodes outside the scope of the GStreamer process.
@@ -571,27 +620,28 @@ fn pipewire_frame(fd: OwnedFd, source: &Source, video_direction: &str) -> Result
         Some(serial) => format!("target-object={serial}"),
         None => format!("path={}", source.node),
     };
+    let [pipewire, convert, orient, encode, output] = GST_CAPTURE_ELEMENTS;
     let mut child = Command::new(GST_LAUNCH)
         .args([
             "-q",
-            "pipewiresrc",
+            pipewire,
             "fd=0",
             &node,
             "num-buffers=1",
             "keepalive-time=250",
             "!",
-            "videoconvert",
+            convert,
             "!",
             "video/x-raw,format=RGBA",
             "!",
             // PipeWire exports stream transforms as GStreamer image orientation tags.
-            "videoflip",
+            orient,
             video_direction,
             "!",
-            "pngenc",
+            encode,
             "snapshot=true",
             "!",
-            "fdsink",
+            output,
             "fd=1",
         ])
         .stdin(Stdio::from(fd))
@@ -752,6 +802,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(timeout.to_string().contains("timed out checking"));
+    }
+
+    #[tokio::test]
+    async fn reports_the_missing_element_from_an_available_inspector() {
+        let missing = check_capture_elements(
+            || {
+                let mut inspector = tokio::process::Command::new("sh");
+                inspector.args([
+                    "-c",
+                    "test \"$1\" = --gst-disable-registry-fork && test \"$2\" = --exists || exit 2; test \"$3\" != pngenc",
+                    "gst-inspect-fixture",
+                ]);
+                inspector
+            },
+            GST_INSPECT_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "GStreamer element pngenc is missing for Wayland capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn permits_capture_status_on_a_launcher_only_installation() {
+        check_capture_elements(
+            || tokio::process::Command::new("/proc/self/nonexistent-vanora-gstreamer-inspector"),
+            GST_INSPECT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wayland_element_check_has_a_timeout() {
+        let timeout = check_capture_elements(
+            || {
+                let mut inspector = tokio::process::Command::new("sh");
+                inspector.args(["-c", "kill -STOP $$"]);
+                inspector
+            },
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            timeout
+                .to_string()
+                .contains("timed out checking GStreamer element pipewiresrc")
+        );
     }
 
     #[test]
