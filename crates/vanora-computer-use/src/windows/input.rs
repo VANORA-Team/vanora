@@ -20,19 +20,25 @@ use windows::Win32::{
             VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
             VK_HOME, VK_INSERT, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NEXT,
             VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-            VkKeyScanExW,
+            VK_V, VkKeyScanExW,
         },
         WindowsAndMessaging::{
-            GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+            GA_ROOT, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+            GetWindowThreadProcessId, WindowFromPoint,
         },
     },
 };
 
 use super::{
-    Geometry, Input, Source, Target, input_cancelled, input_failure, picker::PickedCapture,
-    session_watch, virtual_desktop,
+    Geometry, Input, Source, Target, clipboard, input_cancelled, input_failure,
+    picker::PickedCapture, session_watch, virtual_desktop,
 };
 use crate::{Button, Modifier, Point};
+
+pub(super) enum Action<'a> {
+    Input(&'a Input),
+    Paste(&'a str),
+}
 
 pub(super) fn perform(
     held: &mut HeldInput,
@@ -40,7 +46,7 @@ pub(super) fn perform(
     picked: Option<&PickedCapture>,
     target: &Target,
     geometry: Geometry,
-    action: &Input,
+    action: Action<'_>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let mut context = ActionContext {
@@ -58,6 +64,10 @@ pub(super) fn perform(
             anyhow!("Windows did not confirm release of previous input"),
         ));
     }
+    let action = match action {
+        Action::Input(action) => action,
+        Action::Paste(text) => return context.paste(held, text),
+    };
     match action {
         Input::Move { point } => context.move_to(*point),
         Input::Click {
@@ -214,6 +224,65 @@ impl ActionContext<'_> {
             ));
         }
         Ok(foreground)
+    }
+
+    fn paste_focus(&self) -> Result<(HWND, HWND)> {
+        let foreground = self.keyboard()?;
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(0, &mut gui) }
+            .context("read the Windows foreground keyboard focus")
+            .map_err(|error| self.failure(ErrorCode::TargetUnsafe, error))?;
+        if gui.hwndActive != foreground
+            || gui.hwndFocus.is_invalid()
+            || unsafe { GetAncestor(gui.hwndFocus, GA_ROOT) } != foreground
+            || unsafe { GetForegroundWindow() } != foreground
+        {
+            return Err(self.failure(
+                ErrorCode::TargetUnsafe,
+                anyhow!("Windows keyboard focus is outside the paste target"),
+            ));
+        }
+        Ok((foreground, gui.hwndFocus))
+    }
+
+    fn paste(&mut self, held: &mut HeldInput, text: &str) -> Result<()> {
+        let focus = self.paste_focus()?;
+        let check_focus = || {
+            if self.paste_focus()? != focus {
+                return Err(self.failure(
+                    ErrorCode::TargetUnsafe,
+                    anyhow!("Windows keyboard focus changed during paste"),
+                ));
+            }
+            self.ensure_keys_free(&[VK_V])?;
+            self.check_cancelled()
+        };
+        check_focus()?;
+        let owner = clipboard::write(text, check_focus)?;
+        // Queue the whole shortcut together so other input cannot interleave its events.
+        let events = [
+            keyboard_event(VK_CONTROL, false),
+            keyboard_event(VK_V, false),
+            keyboard_event(VK_V, true),
+            keyboard_event(VK_CONTROL, true),
+        ];
+        if check_focus().is_err() || !owner.is_current() || self.check_cancelled().is_err() {
+            return Err(clipboard::changed(self.delivery));
+        }
+        let sent = send_input(&events);
+        match sent {
+            1 | 3 => held.releases.push(events[3]),
+            2 => held.releases.extend([events[3], events[2]]),
+            _ => (),
+        }
+        if self.check_delivery(events.len(), sent).is_err() {
+            let _ = held.release();
+            return Err(clipboard::changed(self.delivery));
+        }
+        Ok(())
     }
 
     fn move_to(&mut self, point: Point) -> Result<()> {

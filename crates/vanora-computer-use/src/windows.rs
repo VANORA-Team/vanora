@@ -2,6 +2,7 @@
 
 mod accessibility;
 mod capture;
+mod clipboard;
 mod input;
 #[cfg(test)]
 mod native_tests;
@@ -63,6 +64,7 @@ struct WindowsDesktop {
     session_watch: Option<SessionWatch>,
     target_ids: TargetIds,
     action_scope: Option<Scope>,
+    clipboard_write: bool,
     accessibility: Option<accessibility::Snapshot>,
     picked: Option<picker::PickedCapture>,
 }
@@ -75,6 +77,7 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         session_watch: None,
         target_ids: TargetIds::default(),
         action_scope: None,
+        clipboard_write: false,
         accessibility: None,
         picked: None,
     }))
@@ -87,6 +90,34 @@ impl WindowsDesktop {
             picked.validate()?;
         }
         Ok(())
+    }
+
+    fn perform_input(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        action: input::Action<'_>,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
+        let native;
+        let target = if let Some(picked) = &self.picked {
+            picked.input_target(target).map_err(target_unsafe)?
+        } else {
+            native = self.target_ids.resolve(target).map_err(|error| {
+                input_failure(ErrorCode::TargetChanged, error, Delivery::NotSent)
+            })?;
+            &native
+        };
+        input::perform(
+            &mut self.held_input,
+            self.session_watch.as_ref(),
+            self.picked.as_ref(),
+            target,
+            geometry,
+            action,
+            cancelled,
+        )
     }
 }
 
@@ -119,6 +150,7 @@ impl Backend for WindowsDesktop {
 
     fn authorize(&mut self, grant: &Grant, _cancelled: &AtomicBool) -> Result<()> {
         self.action_scope = None;
+        self.clipboard_write = false;
         self.discard_accessibility_snapshot();
         if let Some(picked) = &self.picked {
             if !picked.permits(grant) {
@@ -139,6 +171,7 @@ impl Backend for WindowsDesktop {
         self.validate_desktop()?;
         if grant.access == Access::Control {
             self.action_scope = Some(grant.scope.clone());
+            self.clipboard_write = grant.clipboard_write;
         }
         Ok(())
     }
@@ -221,25 +254,28 @@ impl Backend for WindowsDesktop {
         action: &Input,
         cancelled: &AtomicBool,
     ) -> Result<()> {
-        let _dpi = PhysicalPixels::enter().map_err(target_unsafe)?;
-        let native;
-        let target = if let Some(picked) = &self.picked {
-            picked.input_target(target).map_err(target_unsafe)?
-        } else {
-            native = self.target_ids.resolve(target).map_err(|error| {
-                input_failure(ErrorCode::TargetChanged, error, Delivery::NotSent)
-            })?;
-            &native
-        };
-        input::perform(
-            &mut self.held_input,
-            self.session_watch.as_ref(),
-            self.picked.as_ref(),
-            target,
-            geometry,
-            action,
-            cancelled,
-        )
+        self.perform_input(target, geometry, input::Action::Input(action), cancelled)
+    }
+
+    fn clipboard_paste_supported(&self) -> bool {
+        true
+    }
+
+    fn paste(
+        &mut self,
+        target: &Target,
+        geometry: Geometry,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        if !self.clipboard_write {
+            return Err(input_failure(
+                ErrorCode::PermissionDenied,
+                anyhow!("This Windows desktop grant cannot write to the clipboard."),
+                Delivery::NotSent,
+            ));
+        }
+        self.perform_input(target, geometry, input::Action::Paste(text), cancelled)
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -264,6 +300,7 @@ impl Backend for WindowsDesktop {
         let released = self.release();
         self.discard_accessibility_snapshot();
         self.action_scope = None;
+        self.clipboard_write = false;
         self.picked = None;
         self.session_watch = None;
         self.target_ids.clear();

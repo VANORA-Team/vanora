@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use vanora_protocol::computer_use::{
     Access, ActResult, Action, ActionOutcome, Button, Crop, Delivery, ErrorCode, Frame, Grant,
-    Reply, Request, Scope,
+    Reply, Request, Scope, TypeMethod,
 };
 use windows::{
     Win32::{
@@ -169,6 +169,77 @@ fn captures_and_types_into_a_native_window() {
     window_thread.join().unwrap().unwrap();
 }
 
+#[test]
+#[ignore = "requires an unlocked, dedicated Windows test desktop and overwrites its clipboard"]
+fn pastes_unicode_into_a_native_window() -> Result<()> {
+    let _desktop = NATIVE_DESKTOP.lock().unwrap();
+    let title = format!("Vanora clipboard fixture {}", std::process::id());
+    let (ready, startup) = mpsc::sync_channel(1);
+    let (stop, stopped) = mpsc::channel();
+    let (pointer_messages, _pointer_events) = mpsc::channel();
+    let window_thread = thread::spawn({
+        let title = title.clone();
+        move || run_editor(&title, ready, stopped, pointer_messages)
+    });
+    let handle = HWND(startup.recv_timeout(Duration::from_secs(3))? as _);
+
+    let cancelled = AtomicBool::new(false);
+    let desktop_session_id = "windows-clipboard-fixture".to_owned();
+    let mut backend = connect()?;
+    let grant = Grant {
+        desktop_session_id: desktop_session_id.clone(),
+        access: Access::Control,
+        scope: Scope::TestDesktop,
+        clipboard_write: true,
+        max_image_width: 640,
+        max_image_height: 480,
+    };
+    backend.authorize(&grant, &cancelled)?;
+    let target = backend
+        .targets()?
+        .into_iter()
+        .find(|target| target.kind == TargetKind::Window && target.title == title)
+        .context("native clipboard fixture was not enumerated")?;
+    let (mut desktop, _) = DesktopSession::open(backend, grant)?;
+    let selection = desktop.execute(
+        Request::Select {
+            desktop_session_id: desktop_session_id.clone(),
+            target_id: target.id,
+        },
+        &cancelled,
+    );
+    let Reply::Session {
+        session,
+        frame: Some(frame),
+    } = selection
+    else {
+        bail!("expected a frame of the Windows clipboard fixture, got {selection:?}");
+    };
+    assert!(session.capabilities.clipboard_write);
+    let pasted = "剪贴板粘贴 🧪";
+    let action = desktop.execute(
+        Request::Act {
+            desktop_session_id,
+            frame_id: frame.frame_id,
+            actions: vec![Action::Type {
+                text: pasted.to_owned(),
+                method: TypeMethod::Paste,
+            }],
+            observe_after: false,
+        },
+        &cancelled,
+    );
+    let Reply::Act { result } = action else {
+        bail!("expected a Windows paste result, got {action:?}");
+    };
+    assert_eq!(result.outcome, ActionOutcome::Completed, "{result:?}");
+    assert_eq!(result.delivery, Delivery::Sent);
+    wait_for_editor_text(handle, pasted);
+
+    drop(stop);
+    window_thread.join().unwrap()
+}
+
 fn wait_for_editor_text(window: HWND, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -240,8 +311,8 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
     let grant = Grant {
         desktop_session_id: desktop_session_id.clone(),
         access: Access::Control,
-        clipboard_write: false,
         scope: Scope::TestDesktop,
+        clipboard_write: false,
         max_image_width: 160,
         max_image_height: 120,
     };
@@ -661,10 +732,10 @@ fn reads_only_visible_labels_from_the_authorized_window() -> Result<()> {
     let grant = Grant {
         desktop_session_id: "windows-uia-fixture".to_owned(),
         access: Access::Observe,
-        clipboard_write: false,
         scope: Scope::Target {
             target_id: target.id,
         },
+        clipboard_write: false,
         max_image_width: 700,
         max_image_height: 500,
     };
@@ -730,8 +801,8 @@ fn invokes_a_native_button_once_from_its_scoped_snapshot() -> Result<()> {
     let grant = Grant {
         desktop_session_id: desktop_session_id.clone(),
         access: Access::Control,
-        clipboard_write: false,
         scope: Scope::TestDesktop,
+        clipboard_write: false,
         max_image_width: 700,
         max_image_height: 500,
     };
