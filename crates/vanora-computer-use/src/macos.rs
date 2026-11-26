@@ -1024,7 +1024,7 @@ IFS= read -r lost_reply
         let negative_origin =
             env::var_os("VANORA_MACOS_DESKTOP_NEGATIVE_ORIGIN").is_some_and(|value| value == "1");
         let argument = negative_origin.then_some("--negative-origin");
-        let (mut fixture, title, receive) = launch_fixture(argument.as_slice())?;
+        let (mut fixture, title, mut receive) = launch_fixture(argument.as_slice())?;
         let layout = if negative_origin {
             Some(
                 receive
@@ -1159,7 +1159,56 @@ IFS= read -r lost_reply
         }
         await_event("release")?;
         backend.release()?;
+        verify_held_key_cancellation(&mut *backend, &target, updated.geometry, &mut receive)?;
         verify_frame_coordinates(backend, target, &mut fixture, &receive, &cancelled)
+    }
+
+    fn verify_held_key_cancellation(
+        backend: &mut dyn Backend,
+        target: &Target,
+        geometry: Geometry,
+        events: &mut mpsc::Receiver<String>,
+    ) -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let cancel = &cancelled;
+            let pressed_events = &mut *events;
+            let cancel_after_press = scope.spawn(move || {
+                let pressed = await_fixture_event(pressed_events, "hold-key-down");
+                cancel.store(true, Ordering::Release);
+                pressed
+            });
+            let result = backend.perform(
+                target,
+                geometry,
+                &Input::Keypress {
+                    key: "ArrowLeft".into(),
+                    modifiers: Vec::new(),
+                    hold_ms: 3_000,
+                },
+                &cancelled,
+            );
+            cancel_after_press.join().expect("watch fixture key down")?;
+            Ok::<_, anyhow::Error>(result)
+        })?;
+        let failure = result
+            .expect_err("held key must report cancellation")
+            .downcast::<BackendInputFailure>()?;
+        assert_eq!(failure.error.code, ErrorCode::Cancelled);
+        assert_eq!(failure.delivery, Delivery::Unknown);
+        await_fixture_event(events, "hold-key-up")?;
+
+        backend.perform(
+            target,
+            geometry,
+            &Input::Keypress {
+                key: "ArrowDown".into(),
+                modifiers: Vec::new(),
+                hold_ms: 0,
+            },
+            &AtomicBool::new(false),
+        )?;
+        await_fixture_event(events, "arrow")
     }
 
     #[test]

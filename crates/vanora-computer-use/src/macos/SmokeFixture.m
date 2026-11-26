@@ -159,7 +159,11 @@ static FocusFixturePanel *ShowFocusPanel(NSWindow *window) {
     if (event.keyCode == kVK_DownArrow) {
         Signal(event.modifierFlags & NSEventModifierFlagShift ? "shift-arrow" : "arrow");
     }
+    if (event.keyCode == kVK_LeftArrow) Signal("hold-key-down");
     if ([event.characters isEqualToString:@"视觉"]) Signal("text");
+}
+- (void)keyUp:(NSEvent *)event {
+    if (event.keyCode == kVK_LeftArrow) Signal("hold-key-up");
 }
 - (void)activateFixture:(NSButton *)sender {
     self.activationCount += 1;
