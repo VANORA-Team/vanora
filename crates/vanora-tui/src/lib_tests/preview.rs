@@ -1158,6 +1158,14 @@ fn preview_gallery() {
     );
     sections.push(("Streaming tool call · 110×24", render(&streaming, 110, 24)));
 
+    let mut queued = conversation_app();
+    queued.remote_queue_steering = vec!["Also check the Windows path handling".to_owned()];
+    queued.remote_queue_follow_up = vec!["Then run clippy on the tui crate".to_owned()];
+    sections.push((
+        "Plan with queued messages · 110×34",
+        render(&queued, 110, 34),
+    ));
+
     let mut picker = conversation_app();
     picker.state = RunState::Editing;
     picker.prompt.clear();

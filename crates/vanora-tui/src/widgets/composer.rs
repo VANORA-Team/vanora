@@ -953,17 +953,29 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
     lines
 }
 
-/// The queued-message area above the editor: a blank separator, one dim row per queued steering
-/// message then per queued follow-up message, and the dim dequeue hint.
-///
-/// Every entry collapses to one visual row, so the area keeps the queue visible without
-/// reflowing the editor. An empty queue yields no rows, leaving the layout unchanged.
 /// The message rows the queued block always reserves while the queue is non-empty, so the editor,
 /// the status row and the transcript do not move when the second or third message arrives. The
 /// block never grows past that height either: a longer queue shows its head and folds the rest
 /// into one summary row, so it cannot push the transcript off the dock.
 const PENDING_MESSAGE_ROWS: usize = 3;
 
+/// The columns of a queued message's tag, the longer of `Steering` and `Follow-up`, so the
+/// messages after the tags line up.
+const QUEUE_TAG_COLUMNS: usize = 9;
+
+/// The queued-message block above the working row: what the reader sent while the agent works,
+/// which the agent has not read yet.
+///
+/// The messages are the reader's own words on their way in, so they look like the reader's
+/// messages in the transcript: each sits on the user-message band behind a tag that says when it
+/// goes out (steering at the next turn, before the follow-ups that wait for the run to end). A
+/// heading names the block, counts it and gives the key that takes the messages back into the
+/// editor. That sets them apart from the plan pinned above, whose steps are the agent's own list
+/// in plain marked rows.
+///
+/// Every entry collapses to one row, and the block keeps one height while the queue is non-empty:
+/// a short queue gives its spare rows to the gap above the heading, so the messages stay next to
+/// the editor. An empty queue yields no rows, leaving the layout unchanged.
 pub(crate) fn pending_rows(
     app: &App,
     steering: &[String],
@@ -974,43 +986,100 @@ pub(crate) fn pending_rows(
     if total == 0 {
         return Vec::new();
     }
-    let mut rows = Vec::with_capacity(PENDING_MESSAGE_ROWS + 2);
-    rows.push(text::line(Vec::new()));
     // A queue longer than the block shows one entry per row for all but its last row, which
-    // summarises the entries it could not show.
+    // counts the entries it could not show.
     let summarised = total > PENDING_MESSAGE_ROWS;
     let shown = if summarised {
         PENDING_MESSAGE_ROWS - 1
     } else {
         total
     };
+    let used = shown + usize::from(summarised);
+    let mut rows = Vec::with_capacity(PENDING_MESSAGE_ROWS + 2);
+    // The separator from the rows above, and the rows a short queue leaves free.
+    rows.extend((used..=PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())));
+    rows.push(queue_heading(app, total, width));
     let entries = steering
         .iter()
-        .map(|message| ("Steering", message))
-        .chain(follow_up.iter().map(|message| ("Follow-up", message)));
-    for (label, message) in entries.take(shown) {
-        rows.push(dim_row(
-            format!("{label}: {}", sanitize_single_line(message)),
+        .map(|message| ("Steering", "accent", message))
+        .chain(
+            follow_up
+                .iter()
+                .map(|message| ("Follow-up", "muted", message)),
+        );
+    for (tag, token, message) in entries.take(shown) {
+        rows.push(queued_row(
+            text::span(theme::fg(token), tag),
+            text::span(theme::fg("userMessageText"), sanitize_single_line(message)),
             width,
         ));
     }
     if summarised {
-        rows.push(dim_row(format!("  +{} more queued", total - shown), width));
+        rows.push(queued_row(
+            text::plain(""),
+            text::span(theme::fg("dim"), format!("+{} more queued", total - shown)),
+            width,
+        ));
     }
-    // The block keeps the height it has for a full queue, so a docked message does not resize the
-    // dock and the rows below it.
-    rows.extend(
-        (shown + usize::from(summarised)..PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())),
-    );
-    let keys = app.keymap.current();
-    rows.push(dim_row(
-        format!(
-            "↳ {} to edit all queued messages",
-            keys.display_keys(keymap::MESSAGE_DEQUEUE)
-        ),
-        width,
-    ));
     rows
+}
+
+/// The queued block's heading: its name, how many messages wait, and the key that takes them
+/// back into the editor.
+fn queue_heading(app: &App, total: usize, width: usize) -> Line<'static> {
+    let count = if total == 1 {
+        "1 message".to_owned()
+    } else {
+        format!("{total} messages")
+    };
+    let key = app
+        .keymap
+        .current()
+        .display_keys(keymap::MESSAGE_DEQUEUE)
+        .to_lowercase();
+    // The heading starts in the column the tags below it start in.
+    let heading = text::line(vec![
+        text::plain("  "),
+        text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "Queued"),
+        text::span(
+            theme::fg("muted"),
+            format!(" · {count} waiting for the agent"),
+        ),
+        text::span(theme::fg("dim"), format!(" · {key} to edit")),
+    ]);
+    text::clip(heading, u16::try_from(width).unwrap_or(u16::MAX))
+}
+
+/// One row of the queued block, marked the way the transcript marks the reader's messages (the
+/// bar in the margin and the user-message band): `tag` in the tag column, then `body` cut to the
+/// row with an ellipsis.
+fn queued_row(tag: Span<'static>, body: Span<'static>, width: usize) -> Line<'static> {
+    let width = u16::try_from(width).unwrap_or(u16::MAX);
+    let tag_width = display_width(&tag.content);
+    let mut spans = vec![
+        text::span(
+            text::decoration(theme::fg("accent")),
+            crate::draw::USER_MESSAGE_BAR,
+        ),
+        text::plain(" "),
+        tag,
+    ];
+    spans.push(text::plain(
+        " ".repeat(QUEUE_TAG_COLUMNS.saturating_sub(tag_width) + 2),
+    ));
+    let room = usize::from(width).saturating_sub(text::line_width(&text::line(spans.clone())));
+    let body = if display_width(&body.content) <= room {
+        body
+    } else if room == 0 {
+        text::span(body.style, "")
+    } else {
+        text::span(
+            body.style,
+            format!("{}…", text::clip_text(&body.content, room - 1)),
+        )
+    };
+    spans.push(body);
+    text::user_message_band_row(text::clip(text::line(spans), width), width)
 }
 
 /// The controls row shown while the remote access panel is open.
@@ -1042,22 +1111,6 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
             ..
         } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
     }
-}
-
-/// A `dim` row holding `content` cut to a single visual row of `width`.
-///
-/// `truncate_to_width` leaves style resets inside the string it returns, which a span would paint
-/// as literal text, so the row clips the plain text here and adds the ellipsis itself.
-fn dim_row(content: String, width: usize) -> Line<'static> {
-    if width == 0 {
-        return text::line(Vec::new());
-    }
-    let content = if display_width(&content) <= width {
-        content
-    } else {
-        format!("{}…", text::clip_text(&content, width - 1))
-    };
-    text::line(vec![text::span(theme::fg("dim"), content)])
 }
 
 /// The thinking-coloured style of the editor gutter.
@@ -1278,32 +1331,69 @@ mod tests {
         assert!(pending_rows(&app, &[], &[], 80).is_empty());
     }
 
+    fn dequeue_key(app: &App) -> String {
+        app.keymap
+            .current()
+            .display_keys(keymap::MESSAGE_DEQUEUE)
+            .to_lowercase()
+    }
+
     #[test]
-    fn pending_rows_list_steering_before_follow_ups_under_a_blank_row() {
+    fn pending_rows_head_the_queue_and_list_steering_before_follow_ups() {
         init_test_theme();
         let app = test_app();
         let steering = vec!["check the logs".to_owned()];
         let follow_up = vec!["summarize".to_owned(), "then stop".to_owned()];
         let rows = pending_rows(&app, &steering, &follow_up, 80);
-        let rendered: Vec<String> = rows.iter().map(row_text).collect();
+        let rendered: Vec<String> = rows
+            .iter()
+            .map(|row| row_text(row).trim_end().to_owned())
+            .collect();
         assert_eq!(
             rendered,
             vec![
                 String::new(),
-                "Steering: check the logs".to_owned(),
-                "Follow-up: summarize".to_owned(),
-                "Follow-up: then stop".to_owned(),
                 format!(
-                    "↳ {} to edit all queued messages",
-                    app.keymap.current().display_keys(keymap::MESSAGE_DEQUEUE)
+                    "  Queued · 3 messages waiting for the agent · {} to edit",
+                    dequeue_key(&app)
                 ),
+                "▌ Steering   check the logs".to_owned(),
+                "▌ Follow-up  summarize".to_owned(),
+                "▌ Follow-up  then stop".to_owned(),
             ]
         );
-        for row in &rows {
-            for span in &row.spans {
-                assert_eq!(span.style, theme::fg("dim"));
-            }
+        // The messages sit on the band the transcript paints the reader's messages on, across the
+        // whole row; the heading and the gap above it keep the terminal background.
+        let band = theme::bg("userMessageBg").bg;
+        assert!(band.is_some(), "the test theme paints the band");
+        for row in &rows[2..] {
+            assert_eq!(text::line_width(row), 80, "{:?}", row_text(row));
+            assert!(row.spans.iter().all(|span| span.style.bg == band));
         }
+        for row in &rows[..2] {
+            assert!(row.spans.iter().all(|span| span.style.bg != band));
+        }
+        assert_eq!(
+            rows[2].spans[2].style,
+            theme::fg("accent").bg(band.expect("band")),
+            "the steering tag is accented"
+        );
+    }
+
+    #[test]
+    fn pending_rows_name_a_single_message_once() {
+        init_test_theme();
+        let app = test_app();
+        let rows = pending_rows(&app, &[], &["later".to_owned()], 80);
+        assert!(
+            row_text(&rows[3]).starts_with("  Queued · 1 message waiting for the agent"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[..3].iter().all(|row| row_text(row).is_empty()),
+            "a short queue gives its spare rows to the gap above the heading"
+        );
+        assert_eq!(row_text(&rows[4]).trim_end(), "▌ Follow-up  later");
     }
 
     #[test]
@@ -1322,10 +1412,14 @@ mod tests {
                 );
                 assert!(display_width(&rendered) <= width, "{rendered:?}");
             }
-            assert_eq!(row_text(&rows[1]), "Steering: a b c");
-            assert_eq!(display_width(&row_text(&rows[2])), width);
-            assert!(row_text(&rows[2]).ends_with('…'));
-            for row in &rows[3..=PENDING_MESSAGE_ROWS] {
+            assert_eq!(row_text(&rows[3]).trim_end(), "▌ Steering   a b c");
+            assert_eq!(display_width(&row_text(&rows[4])), width);
+            assert!(
+                row_text(&rows[4]).ends_with('…'),
+                "{:?}",
+                row_text(&rows[4])
+            );
+            for row in &rows[..2] {
                 assert_eq!(row_text(row), "", "the short queue keeps the block height");
             }
         }
@@ -1364,11 +1458,19 @@ mod tests {
                 PENDING_MESSAGE_ROWS + 2,
                 "{label}: the block never grows past its height"
             );
-            assert_eq!(row_text(&rows[3]), "  +4 more queued", "{label}");
+            assert!(
+                row_text(&rows[1]).starts_with("  Queued · 6 messages"),
+                "{label}"
+            );
+            assert_eq!(
+                row_text(&rows[4]).trim_end(),
+                format!("▌{}+4 more queued", " ".repeat(12)),
+                "{label}: the count lines up with the messages"
+            );
         }
         let rows = pending_rows(&app, &long, &[], 80);
-        assert_eq!(row_text(&rows[1]), "Steering: message 1");
-        assert_eq!(row_text(&rows[2]), "Steering: message 2");
+        assert_eq!(row_text(&rows[2]).trim_end(), "▌ Steering   message 1");
+        assert_eq!(row_text(&rows[3]).trim_end(), "▌ Steering   message 2");
     }
 
     fn row_text(line: &Line<'static>) -> String {

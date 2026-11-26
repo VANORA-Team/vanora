@@ -595,9 +595,9 @@ fn remote_queue_texts_fill_the_pending_area() {
         .map(crate::line_text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Steering: first steer"), "{text}");
-    assert!(text.contains("Follow-up: second follow"), "{text}");
-    assert!(text.contains("to edit all queued messages"), "{text}");
+    assert!(text.contains("Steering   first steer"), "{text}");
+    assert!(text.contains("Follow-up  second follow"), "{text}");
+    assert!(text.contains("Queued · 3 messages"), "{text}");
 
     app.handle_worker_event(UiEvent::RemoteQueueTexts {
         steering: Vec::new(),
