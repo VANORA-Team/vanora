@@ -6,6 +6,10 @@ pub(crate) struct StreamingToolCall {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: String,
+    /// Whether the model has finished writing the call. Until it has, the arguments are a prefix
+    /// of the JSON, so the call shows as a one-row placeholder rather than a card that redraws
+    /// with every delta.
+    pub(crate) complete: bool,
 }
 
 pub(crate) struct StreamingTextContent {
@@ -603,6 +607,7 @@ impl App {
                         id,
                         name,
                         arguments,
+                        complete: false,
                     },
                 );
             }
@@ -626,6 +631,7 @@ impl App {
                     call.name = name;
                     call.arguments =
                         serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+                    call.complete = true;
                 }
             }
             AssistantStreamEvent::Error { .. } => {

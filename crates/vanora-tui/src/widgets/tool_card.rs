@@ -1085,7 +1085,7 @@ fn tool_output_notices(details: &Value, shown_lines: usize) -> Vec<String> {
 }
 
 /// pi's size format: `512B`, `50.0KB`, `1.5MB`.
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
     } else if bytes < 1024 * 1024 {

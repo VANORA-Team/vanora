@@ -1153,10 +1153,24 @@ fn preview_gallery() {
         StreamingToolCall {
             id: "t9".to_owned(),
             name: "bash".to_owned(),
-            arguments: "{\"command\"".to_owned(),
+            arguments: "{\"command\":\"cargo clippy -p vanora-tui --all-ta".to_owned(),
+            complete: false,
         },
     );
-    sections.push(("Streaming tool call · 110×24", render(&streaming, 110, 24)));
+    sections.push((
+        "Tool call being written · 110×24",
+        render(&streaming, 110, 24),
+    ));
+    let written = streaming
+        .streaming_tool_calls
+        .get_mut(&7)
+        .expect("the streamed call");
+    written.arguments = "{\"command\":\"cargo clippy -p vanora-tui --all-targets\"}".to_owned();
+    written.complete = true;
+    sections.push((
+        "Tool call written, not yet run · 110×24",
+        render(&streaming, 110, 24),
+    ));
 
     let mut queued = conversation_app();
     queued.remote_queue_steering = vec!["Also check the Windows path handling".to_owned()];

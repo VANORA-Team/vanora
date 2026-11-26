@@ -60,6 +60,13 @@ impl App {
         if len == 0 {
             self.status = if self.streaming_tool_calls.is_empty() {
                 "No tool calls to browse".to_owned()
+            } else if self
+                .streaming_tool_calls
+                .values()
+                .any(|call| !call.complete)
+            {
+                "The model is still writing a tool call · its card shows once the call is complete"
+                    .to_owned()
             } else {
                 format!(
                     "Tool call is still streaming · {} toggles its preview",

@@ -19,14 +19,14 @@ use crate::{
     ModelScope, ModelThinkingLevelChoice, ModelThinkingStage, PermissionPreset,
     PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget,
     SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker,
-    SessionPickerItem, SessionScope, TRUST_PICKER_OPTIONS, ThinkingSelection, ToolCallDetails,
-    display_width, distinct_model_name, filtered_scoped_models_indices, keymap, login,
-    model_picker_identity, model_thinking_level_choices, model_value_label, model_with_provider,
-    permission_preset_description, permission_preset_label, permission_settings_description,
-    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
-    session_picker_item_label, session_picker_item_stats, session_picker_tree_prefixes,
-    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
-    widgets::text,
+    SessionPickerItem, SessionScope, StreamingToolCall, TRUST_PICKER_OPTIONS, ThinkingSelection,
+    ToolCallDetails, display_width, distinct_model_name, filtered_scoped_models_indices, keymap,
+    login, model_picker_identity, model_thinking_level_choices, model_value_label,
+    model_with_provider, permission_preset_description, permission_preset_label,
+    permission_settings_description, sanitize_single_line, sanitize_terminal_text,
+    scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
+    session_picker_tree_prefixes, settings_row_value, streaming_arguments_preview, theme,
+    thinking_selection_label, unix_now_ms, widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -636,9 +636,12 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
         if !rows.is_empty() {
             rows.push(blank_row());
         }
-        // A partial JSON argument cannot be parsed as a value; the card still paints the call's
-        // title and its running frame. The raw arguments stay behind the detail view, so the
-        // collapsed card never prints half-written JSON.
+        if !call.complete {
+            rows.push(tool_call_being_written(call, width));
+            continue;
+        }
+        // The model has written the whole call; the card paints it as it will run, until the
+        // runtime starts it and the transcript takes the card over.
         let input = crate::partial_tool_input(&call.arguments);
         let detail = ToolCallDetails {
             name: call.name.clone(),
@@ -668,6 +671,31 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
         ));
     }
     block(rows)
+}
+
+/// A call the model is still writing: one row with the tool's name and how much of the call has
+/// arrived. Its card waits for the whole call, so a half-written command or file never shows and
+/// the card does not grow and redraw with every delta.
+fn tool_call_being_written(call: &StreamingToolCall, width: u16) -> Line<'static> {
+    let mut spans = vec![
+        text::span(theme::fg("accent"), "◌"),
+        text::plain(" "),
+        text::span(
+            theme::fg("toolTitle").add_modifier(Modifier::BOLD),
+            sanitize_single_line(&call.name),
+        ),
+        text::span(theme::fg("muted"), " · writing the call…"),
+    ];
+    if !call.arguments.is_empty() {
+        spans.push(text::span(
+            theme::fg("dim"),
+            format!(
+                " {}",
+                super::tool_card::format_size(call.arguments.len() as u64)
+            ),
+        ));
+    }
+    text::clip(text::line(spans), width.max(1))
 }
 
 /// pi's one-line description for a thinking level, shown beside the level in the picker.
@@ -3090,11 +3118,21 @@ mod tests {
             .collect()
     }
 
+    /// A call the model has finished writing.
     fn streaming_call(id: &str, name: &str, arguments: &str) -> StreamingToolCall {
         StreamingToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
             arguments: arguments.to_owned(),
+            complete: true,
+        }
+    }
+
+    /// A call the model is still writing.
+    fn partial_call(id: &str, name: &str, arguments: &str) -> StreamingToolCall {
+        StreamingToolCall {
+            complete: false,
+            ..streaming_call(id, name, arguments)
         }
     }
 
@@ -3122,6 +3160,15 @@ mod tests {
         };
         push("streamed tool call collapsed".to_owned(), streamed(false));
         push("streamed tool call expanded".to_owned(), streamed(true));
+        push(
+            "tool call being written".to_owned(),
+            app_with(|app| {
+                app.streaming_tool_calls.insert(
+                    0,
+                    partial_call("call-1", "write_file", "{\"path\":\"src/main.rs\",\"con"),
+                );
+            }),
+        );
 
         for (label, selected) in SELECTIONS {
             push(
@@ -3656,18 +3703,48 @@ mod tests {
     }
 
     #[test]
-    fn a_streaming_tool_call_paints_its_tool_card_without_a_preparing_block() {
+    fn a_tool_call_shows_its_card_only_once_the_model_has_written_all_of_it() {
         init_test_theme();
         let mut app = app_with(|app| {
             app.streaming_tool_calls.insert(
                 0,
-                streaming_call("call-1", "bash", "{\"command\":\"cargo test\"}"),
+                partial_call("call-1", "bash", "{\"command\":\"cargo test --wor"),
             );
+        });
+        for expanded in [false, true] {
+            app.show_streaming_tool_details = expanded;
+            let rows = rows_text(&transcript_document(&app, 80));
+            assert_eq!(
+                rows,
+                ["", "◌ bash · writing the call… 28B", ""],
+                "a call still being written is one row, expanded or not"
+            );
+        }
+        app.show_streaming_tool_details = false;
+
+        // The provider closes the call with its whole arguments, and the card takes the row's
+        // place.
+        app.handle_agent_event(vanora_core::AgentEvent::AssistantStream {
+            event: vanora_core::AssistantStreamEvent::ToolCallEnd {
+                content_index: 0,
+                id: "call-1".to_owned(),
+                name: "bash".to_owned(),
+                arguments: serde_json::json!({"command": "cargo test --workspace"}),
+                arguments_error: None,
+            },
         });
         let collapsed = rows_text(&transcript_document(&app, 80));
         assert!(
-            collapsed.iter().any(|row| row.contains("$ cargo test")),
-            "the streamed call paints the bash card: {collapsed:?}"
+            collapsed
+                .iter()
+                .any(|row| row.contains("$ cargo test --workspace")),
+            "the whole call paints the bash card: {collapsed:?}"
+        );
+        assert!(
+            collapsed
+                .iter()
+                .all(|row| !row.contains("writing the call")),
+            "{collapsed:?}"
         );
         assert!(
             collapsed
@@ -3834,7 +3911,7 @@ mod tests {
     #[test]
     fn every_overlay_state_frames_its_panels_inside_the_width() {
         let cases = overlay_cases();
-        assert_eq!(cases.len(), 54, "every overlay state stays covered");
+        assert_eq!(cases.len(), 55, "every overlay state stays covered");
         for (label, app) in cases {
             for width in WIDTHS {
                 let rows = overlay_lines(&transcript_overlay(&app, frame_width(width)), width);
