@@ -49,6 +49,7 @@ const GST_CAPTURE_ELEMENTS: [&str; 5] = [
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_SETTLE: Duration = Duration::from_millis(50);
+const KEY_HOLD_RECHECK: Duration = Duration::from_millis(100);
 const NO_KEYSYM: i32 = 0;
 const CONTROL_LEFT: i32 = 0xffe3;
 const VIDEO_DIRECTION_ENV: &str = "VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION";
@@ -191,15 +192,15 @@ impl WaylandBackend {
         Ok(())
     }
 
-    fn check_key_down(&mut self, delivery: Delivery, cancelled: &AtomicBool) -> Result<()> {
-        guard_key_down(delivery, cancelled, || {
+    fn check_keyboard_output(&mut self, delivery: Delivery, cancelled: &AtomicBool) -> Result<()> {
+        guard_keyboard_output(delivery, cancelled, || {
             self.check_output_before_input(delivery)
         })
     }
 
     fn prime_keyboard(&mut self, cancelled: &AtomicBool) -> Result<()> {
         if self.keyboard_needs_priming {
-            self.check_key_down(Delivery::NotSent, cancelled)?;
+            self.check_keyboard_output(Delivery::NotSent, cancelled)?;
             // GNOME creates the virtual keyboard on the first press and discards XKB NoSymbol.
             // The seat can announce the new device before the first real keystroke.
             self.notify(Notification::Key {
@@ -229,11 +230,13 @@ impl WaylandBackend {
         self.prime_keyboard(cancelled)?;
         let keys = || modifiers.iter().copied().chain(std::iter::once(symbol));
         for key in keys() {
-            self.check_key_down(delivery, cancelled)?;
+            self.check_keyboard_output(delivery, cancelled)?;
             self.key(key, true)?;
             delivery = Delivery::Unknown;
         }
-        wait(duration, cancelled)?;
+        wait_for_held_key(duration, cancelled, || {
+            self.check_keyboard_output(Delivery::Unknown, cancelled)
+        })?;
         // Releases still go to the virtual seat if the output configuration has changed.
         for key in keys().rev() {
             self.key(key, false)?;
@@ -839,7 +842,7 @@ fn input_failure_delivery(error: &anyhow::Error) -> Delivery {
         .map_or(Delivery::Unknown, |failure| failure.delivery)
 }
 
-fn guard_key_down(
+fn guard_keyboard_output(
     delivery: Delivery,
     cancelled: &AtomicBool,
     verify_output: impl FnOnce() -> Result<()>,
@@ -879,6 +882,22 @@ fn wait(duration: Duration, cancelled: &AtomicBool) -> Result<()> {
     }
 }
 
+fn wait_for_held_key(
+    duration: Duration,
+    cancelled: &AtomicBool,
+    mut verify_output: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        wait(remaining.min(KEY_HOLD_RECHECK), cancelled)?;
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        verify_output()?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,7 +907,7 @@ mod tests {
     fn key_down_rechecks_cancellation_after_output_sync() {
         for delivery in [Delivery::NotSent, Delivery::Unknown] {
             let cancelled = AtomicBool::new(false);
-            let error = guard_key_down(delivery, &cancelled, || {
+            let error = guard_keyboard_output(delivery, &cancelled, || {
                 cancelled.store(true, Ordering::Release);
                 Ok(())
             })
@@ -898,12 +917,43 @@ mod tests {
             assert_eq!(error.error.code, ErrorCode::Cancelled);
             assert_eq!(error.delivery, delivery);
 
-            let error = guard_key_down(delivery, &cancelled, || {
+            let error = guard_keyboard_output(delivery, &cancelled, || {
                 panic!("a cancelled key-down should not wait for output synchronization")
             })
             .unwrap_err();
             assert_eq!(input_failure_delivery(&error), delivery);
         }
+    }
+
+    #[test]
+    fn held_key_stops_on_a_later_grant_check() {
+        let cancelled = AtomicBool::new(false);
+        let mut checks = 0;
+        let error = wait_for_held_key(Duration::from_secs(5), &cancelled, || {
+            checks += 1;
+            if checks == 1 {
+                return Ok(());
+            }
+            Err(input_error(
+                ErrorCode::TargetChanged,
+                Delivery::Unknown,
+                "Wayland output configuration changed",
+            ))
+        })
+        .unwrap_err()
+        .downcast::<BackendInputFailure>()
+        .unwrap();
+        assert_eq!(checks, 2);
+        assert_eq!(error.error.code, ErrorCode::TargetChanged);
+        assert_eq!(error.delivery, Delivery::Unknown);
+    }
+
+    #[test]
+    fn immediate_keypress_does_not_recheck_grant_after_key_down() {
+        wait_for_held_key(Duration::ZERO, &AtomicBool::new(false), || {
+            panic!("an immediate keypress must not wait for an extra grant check")
+        })
+        .unwrap();
     }
 
     #[test]

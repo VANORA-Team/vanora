@@ -117,7 +117,7 @@ On Windows, keyboard input, paste, and wheel input that may follow focus require
 
 On Wayland, Vanora applies PipeWire stream orientation metadata before displaying the frame and mapping pointer coordinates. Some KWin virtual outputs return upside-down images without reporting a transform. For a capture you have confirmed is affected, launch Vanora on the desktop host with `VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION=vert` to flip the frames vertically. The default `auto` uses the stream metadata.
 
-Wayland control also requires access to the compositor's public output metadata from the helper's graphical session. When an output is rotated, scaled, moved, added, or removed, Vanora ends the control grant. The helper checks this layout before each keyboard press in an action, including modifier keys. Open a new grant to obtain current pointer coordinates from the portal.
+Wayland control also requires access to the compositor's public output metadata from the helper's graphical session. When an output is rotated, scaled, moved, added, or removed, Vanora ends the control grant. The helper checks this layout before each keyboard press, including modifier keys, and during a hold. If it detects a change during a hold, it stops the action and releases the held keys. Open a new grant to obtain current pointer coordinates from the portal.
 
 On a Wayland desktop with multiple outputs, Vanora provides pointer control on the chosen stream. Keyboard input and clipboard paste require a single output because the portal routes keyboard events through the desktop session's focus. [Remote Desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
 
