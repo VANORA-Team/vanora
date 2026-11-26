@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/vanora-browser",
     "crates/vanora-cli",
     "crates/vanora-client",
     "crates/vanora-computer-use",
