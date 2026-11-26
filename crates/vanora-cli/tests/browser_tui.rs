@@ -336,10 +336,51 @@ async fn run_browser(engine: &str) {
     } else {
         ""
     };
-    terminal.submit(&format!("/browser start {engine}{flag} "));
+    let start = format!("/browser start {engine}{flag} ");
+    terminal.submit(&start);
     terminal.wait_for("Browser");
+    let profiles = profile_paths(&runtime, engine);
+    assert!(!profiles.is_empty(), "the binary created an owned profile");
+    terminal.submit("Open the fixture page and take a browser screenshot.");
+    tokio::time::timeout(TIMEOUT, fixture)
+        .await
+        .expect("screenshot reached the fixture model")
+        .expect("fixture accepted the screenshot");
+    wait_until("the fixture model completed its turn", || {
+        session_text(&home)
+            .iter()
+            .any(|text| text.contains("Browser image received."))
+    });
+    // A complete slash argument followed by a space bypasses argument completion.
+    terminal.submit("/browser stop ");
+    wait_until("browser stop removed the actual profile", || {
+        profiles.iter().all(|path| !path.exists())
+    });
+    terminal.wait_for("stopped.");
+
+    terminal.submit(&start);
+    terminal.wait_for("Browser");
+    let profiles = profile_paths(&runtime, engine);
+    assert!(!profiles.is_empty());
+    terminal.quit();
+    wait_until(
+        "quitting the TUI removed the active browser profile",
+        || profiles.iter().all(|path| !path.exists()),
+    );
+
+    let persisted = session_text(&home);
+    assert!(!persisted.is_empty(), "the session recorded the turn");
+    assert!(persisted.iter().any(|text| text.contains("screenshot")));
+    assert!(persisted.iter().all(|text| {
+        !text.contains("iVBORw0KGgo")
+            && !text.contains("Vanora image fixture")
+            && !text.contains("Rendered fixture")
+    }));
+}
+
+fn profile_paths(runtime: &Path, engine: &str) -> Vec<std::path::PathBuf> {
     let prefix = format!("vanora-{engine}-");
-    let profiles: Vec<_> = fs::read_dir(&runtime)
+    fs::read_dir(runtime)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
@@ -360,33 +401,7 @@ async fn run_browser(engine: &str) {
                 vec![path]
             }
         })
-        .collect();
-    assert!(!profiles.is_empty(), "the binary created an owned profile");
-    terminal.submit("Open the fixture page and take a browser screenshot.");
-    tokio::time::timeout(TIMEOUT, fixture)
-        .await
-        .expect("screenshot reached the fixture model")
-        .expect("fixture accepted the screenshot");
-    wait_until("the fixture model completed its turn", || {
-        session_text(&home)
-            .iter()
-            .any(|text| text.contains("Browser image received."))
-    });
-    // A complete slash argument followed by a space bypasses argument completion.
-    terminal.submit("/browser stop ");
-    wait_until("browser stop removed the actual profile", || {
-        profiles.iter().all(|path| !path.exists())
-    });
-    terminal.quit();
-
-    let persisted = session_text(&home);
-    assert!(!persisted.is_empty(), "the session recorded the turn");
-    assert!(persisted.iter().any(|text| text.contains("screenshot")));
-    assert!(persisted.iter().all(|text| {
-        !text.contains("iVBORw0KGgo")
-            && !text.contains("Vanora image fixture")
-            && !text.contains("Rendered fixture")
-    }));
+        .collect()
 }
 
 fn session_text(home: &Path) -> Vec<String> {
