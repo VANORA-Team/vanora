@@ -47,6 +47,7 @@ const MAX_CONCURRENT_TASKS: usize = 2;
 const MAX_PARALLEL_INSPECTIONS: usize = 2;
 const MAX_RESULT_CHARS: usize = 16_384;
 const CHANGES_FILE: &str = "changes.json";
+pub(crate) const OWNER_TASK_SUBMITTER: &str = "owner";
 
 #[derive(Clone)]
 pub(crate) struct HostTasks {
@@ -248,7 +249,7 @@ impl HostTasks {
                 &checkout,
                 &working_directory,
                 record.request.trust_workspace,
-                record.submitted_by == "owner",
+                (record.submitted_by == OWNER_TASK_SUBMITTER).then(|| Path::new(&record.workspace)),
             )
             .await
             .context("start task session")?;
@@ -580,7 +581,7 @@ async fn submit(
     Json(request): Json<HostTaskRequest>,
 ) -> std::result::Result<Json<HostTaskRecord>, TaskError> {
     let principal = authenticate_host(&headers, &state)?;
-    let submitted_by = submitter(&principal).unwrap_or_else(|| "owner".to_owned());
+    let submitted_by = submitter(&principal).unwrap_or_else(|| OWNER_TASK_SUBMITTER.to_owned());
     let id = canonical_id(&id)?;
     validate_request(&request)?;
     let fingerprint: [u8; 32] =

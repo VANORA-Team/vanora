@@ -732,7 +732,7 @@ impl Socket {
         }
     }
 
-    async fn connect_computer_use(
+    pub(super) async fn connect_computer_use(
         client: &RemoteServerClient,
         session_id: &str,
         preview: bool,
@@ -750,23 +750,30 @@ impl Socket {
     }
 
     async fn desktop_restricted(&mut self) -> bool {
-        let id = "desktop-status";
-        self.writer
-            .send_computer_use(ComputerUseControlRequest::Status { id: id.to_owned() })
-            .await
-            .unwrap();
         let response = self
-            .receive(id, |record| match record {
-                RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id) => {
-                    Some(response)
-                }
-                _ => None,
+            .desktop_control(ComputerUseControlRequest::Status {
+                id: "desktop-status".to_owned(),
             })
             .await;
         assert!(response.success, "{response:?}");
         response.data.unwrap()["restrictedBySharing"]
             .as_bool()
             .unwrap()
+    }
+
+    pub(super) async fn desktop_control(
+        &mut self,
+        request: ComputerUseControlRequest,
+    ) -> RpcResponse {
+        let id = request.id().to_owned();
+        self.writer.send_computer_use(request).await.unwrap();
+        self.receive(&id, |record| match record {
+            RpcOutputRecord::Response(response) if response.id.as_deref() == Some(id.as_str()) => {
+                Some(response)
+            }
+            _ => None,
+        })
+        .await
     }
 
     async fn connect_after(client: &RemoteServerClient, session_id: &str, cursor: u64) -> Self {
@@ -782,7 +789,7 @@ impl Socket {
         }
     }
 
-    async fn send(&mut self, record: RpcInputRecord) {
+    pub(super) async fn send(&mut self, record: RpcInputRecord) {
         self.writer.send_record(record).await.expect("send RPC");
     }
 
@@ -826,7 +833,7 @@ impl Socket {
         response.data.unwrap_or(Value::Null)
     }
 
-    async fn receive<T>(
+    pub(super) async fn receive<T>(
         &mut self,
         what: &str,
         mut find: impl FnMut(RpcOutputRecord) -> Option<T>,

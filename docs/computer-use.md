@@ -32,6 +32,12 @@ If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBu
 
 A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
 
+### Verify a delegated Host task
+
+On the destination Host, set the test desktop's `workspace` to the project directory selected when submitting the task. A task submitted with the destination's owner credentials can use the matching test desktop during its foreground run. The desktop settings come from the destination Host's user configuration. The model runs project commands from the selected directory inside the verified private checkout, with the destination's command policy in effect.
+
+Open the task details through `/host-task` and press Enter to attach to its session. Use `/computer preview`, `/computer pause`, `/computer resume`, or `/computer stop` to inspect and control its grant. The task run owns the grant. Closing the preview leaves the task running, and completing or cancelling the run closes its grant. [Host tasks](server.md#delegate-work-to-another-host)
+
 ## Expose a test desktop over MCP
 
 An MCP 2025-11-25 client can launch this command as a local stdio server.

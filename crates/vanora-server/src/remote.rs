@@ -29,6 +29,7 @@ use crate::access::{
     grant_recheck_delay,
 };
 use crate::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
+use crate::host_tasks::OWNER_TASK_SUBMITTER;
 use crate::sessions::{
     HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager,
     SessionSubscription, SharedEvent, fork_rpc_response, fork_session_error_text,
@@ -122,20 +123,22 @@ pub(crate) async fn session_websocket(
     let host_tasks = state.host_tasks.clone();
     let host_session = !matches!(principal, AuthenticatedPrincipal::Grant { .. });
     options.computer_use &= matches!(principal, AuthenticatedPrincipal::Owner);
-    let task_session = if !host_session || options.host_coordination || options.computer_use {
+    let task = if !host_session || options.host_coordination || options.computer_use {
         host_tasks
             .for_session(session.session_id())
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .is_some()
     } else {
-        false
+        None
     };
-    if task_session && !host_session {
+    if task.is_some() && !host_session {
         return Err(StatusCode::FORBIDDEN.into());
     }
-    options.host_coordination &= host_session && !task_session;
-    options.computer_use &= !task_session;
+    options.host_coordination &= host_session && task.is_none();
+    // An attached task worker can still be preparing to run or cancelling.
+    options.computer_use &= task
+        .as_ref()
+        .is_none_or(|task| task.submitted_by == OWNER_TASK_SUBMITTER && !task.status.is_terminal());
     options.computer_use_preview &= options.computer_use;
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)

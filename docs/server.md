@@ -251,6 +251,12 @@ commands start in the selected directory within that copy. Trusted tasks can
 read the project instructions and permission rules included in the copy. Task
 sessions disable plugins, MCP and LSP processes.
 
+During an owner-submitted task, an image-capable model can use a test desktop
+whose destination Host configuration matches the selected project directory.
+Commands still start inside the private checkout and follow the Host's
+configured command policy. Open the running task session from its details to
+preview, pause, resume or stop the grant. [Computer Use setup](computer-use.md#verify-a-delegated-host-task)
+
 Host-authorized API clients can inspect a destination fingerprint with
 `GET /v2/host-task-version?workspace=...` and the source session's workspace
 fingerprint with `GET /v2/sessions/{id}/host-task-version`. Submit a task with
@@ -1556,6 +1562,12 @@ lifetime of that connection. When that connection closes, the server releases
 the desktop and clears its preview. The prompt can continue using its other
 tools. Closing a separate preview connection leaves the submitting owner's
 desktop grant active.
+
+For an owner-submitted Host task, `computerUse=true` attaches controls to the
+running task's desktop grant. The task run holds the grant until completion,
+cancellation, or revocation. The owner can reconnect to the running task to
+continue observing it. Eligible test desktops come from the administrator's
+configuration for the task's exact selected workspace.
 
 Creating a Full session grant or accepting a paired-device request that can
 change model input revokes active desktop control and disables Computer Use

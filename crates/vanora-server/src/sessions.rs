@@ -1424,16 +1424,20 @@ impl SessionManager {
         &self,
         session_id: SessionId,
         checkout: &Path,
-        workspace: &Path,
+        working_directory: &Path,
         trusted: bool,
-        owner: bool,
+        desktop_workspace: Option<&Path>,
     ) -> Result<SessionHandle> {
-        let (config, resources) = self.host_task_config(checkout, workspace, trusted).await?;
+        let (config, resources) = self
+            .host_task_config(checkout, working_directory, trusted)
+            .await?;
         self.supervisor.ensure_rpc_request_store()?;
         let mut agent =
             AgentSession::create_with_parent_and_id(config, self.store.clone(), None, session_id)?;
         agent.configure_host_task_tools();
-        if !owner {
+        if let Some(workspace) = desktop_workspace {
+            agent.configure_host_task_computer_use(workspace);
+        } else {
             agent.computer_use_control().disable_for_shared_session();
         }
         self.register_worker(agent, false, Some(resources))
@@ -1502,9 +1506,7 @@ impl SessionManager {
         let mut agent = AgentSession::resume_host_task(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
         agent.configure_host_task_tools();
-        if task.submitted_by != "owner" {
-            agent.computer_use_control().disable_for_shared_session();
-        }
+        agent.computer_use_control().disable_for_shared_session();
         self.register_worker(agent, true, Some(resources))
             .map_err(SessionAccessError::Failed)
     }
