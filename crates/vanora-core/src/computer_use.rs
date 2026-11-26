@@ -197,7 +197,7 @@ pub(crate) struct DesktopTool {
 struct ActiveDesktop {
     lease: ComputerUseLease,
     transport: Arc<Mutex<Option<Transport>>>,
-    launch_environment: Option<String>,
+    control_environment: Option<String>,
     clipboard_write: bool,
 }
 
@@ -212,7 +212,7 @@ impl ActiveDesktop {
     fn new(
         mut transport: Transport,
         lease: ComputerUseLease,
-        launch_environment: Option<String>,
+        test_desktop: Option<(&str, Access)>,
         clipboard_write: bool,
         control: ComputerUseControl,
     ) -> Self {
@@ -274,7 +274,9 @@ impl ActiveDesktop {
         Self {
             lease,
             transport,
-            launch_environment,
+            control_environment: test_desktop
+                .filter(|(_, access)| *access == Access::Control)
+                .map(|(environment_id, _)| environment_id.to_owned()),
             clipboard_write,
         }
     }
@@ -392,7 +394,7 @@ impl DesktopTool {
         let session = active.lease.id.as_str();
         let environment = self
             .environments
-            .get(active.launch_environment.as_deref()?)?;
+            .get(active.control_environment.as_deref()?)?;
         if !environment.control {
             return None;
         }
@@ -791,14 +793,11 @@ impl DesktopTool {
             if cancellation.is_cancelled() || !lease.publish(&reply) {
                 return failure(ErrorCode::Cancelled, "Desktop selection cancelled.");
             }
-            let launch_environment = environment_id
-                .filter(|_| access == Access::Control && environment.launch.is_some())
-                .map(str::to_owned);
             self.owner_holds = Some(Arc::clone(&lease.owner_holds));
             self.active = Some(ActiveDesktop::new(
                 transport,
                 lease,
-                launch_environment,
+                environment_id.map(|id| (id, session.access)),
                 clipboard_write && session.capabilities.clipboard_write,
                 self.control.clone(),
             ));
@@ -1729,13 +1728,14 @@ while IFS= read -r ignored; do :; done
                 },
             )]),
             personal: None,
-            control,
-            active: Some(ActiveDesktop {
+            control: control.clone(),
+            active: Some(ActiveDesktop::new(
+                transport,
                 lease,
-                transport: Arc::new(Mutex::new(Some(transport))),
-                launch_environment: Some("fixture".to_owned()),
-                clipboard_write: false,
-            }),
+                Some(("fixture", Access::Control)),
+                false,
+                control,
+            )),
             closed: None,
             owner_holds: None,
         };
@@ -1799,7 +1799,7 @@ while IFS= read -r ignored; do :; done
             active: Some(ActiveDesktop {
                 lease,
                 transport: Arc::new(Mutex::new(Some(transport))),
-                launch_environment: Some("fixture".into()),
+                control_environment: Some("fixture".into()),
                 clipboard_write: false,
             }),
             closed: None,

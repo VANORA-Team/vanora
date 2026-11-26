@@ -135,7 +135,7 @@ def smoke_window(args, workspace):
                     process.wait()
 
 
-def responses_event_stream(turn, action):
+def responses_event_stream(turn, action, tool="computer_use"):
     response = {"id": f"resp_desktop_smoke_{turn}", "model": MODEL}
     events = [{"type": "response.created", "response": response}]
     if action is None:
@@ -146,7 +146,7 @@ def responses_event_stream(turn, action):
              "content_index": 0, "delta": COMPLETED},
         ]
     else:
-        call = {"type": "function_call", "name": "computer_use",
+        call = {"type": "function_call", "name": tool,
                 "id": f"fc_{turn}", "call_id": f"call_{turn}"}
         arguments = json.dumps(action)
         events += [
@@ -176,21 +176,26 @@ def input_images(value):
             yield from input_images(item)
 
 
-def tool_result(items, call):
+def tool_output(items, call):
     outputs = [item["output"] for item in items
                if item.get("type") == "function_call_output" and item.get("call_id") == f"call_{call}"]
-    require(len(outputs) == 1, f"Expected one result from Computer Use call {call}")
+    require(len(outputs) == 1, f"Expected one result from tool call {call}")
     output = outputs[0]
     if isinstance(output, list):
         texts = [block["text"] for block in output if block.get("type") == "input_text"]
-        require(len(texts) == 1, f"Expected one metadata block in Computer Use call {call}")
+        require(len(texts) == 1, f"Expected one text block in tool call {call}")
         output = texts[0]
+    return output, list(input_images(outputs))
+
+
+def tool_result(items, call):
+    output, images = tool_output(items, call)
     try:
         result = json.loads(output)
     except (TypeError, ValueError) as error:
         raise ValueError(f"Computer Use call {call} returned invalid metadata") from error
     require(result.get("type") != "error", f"Computer Use call {call} failed: {result.get('error')}")
-    return result, list(input_images(outputs))
+    return result, images
 
 
 def verify_png(url, metadata):
@@ -244,6 +249,10 @@ class Smoke:
         self.failure = None
         self.blocked_catalog_calls = 0
         self.lock = threading.Lock()
+
+    def response(self, request):
+        action = self.respond(request)
+        return responses_event_stream(self.turn, action)
 
     def respond(self, request):
         self.turn += 1
@@ -315,8 +324,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
             require(0 < length <= REQUEST_LIMIT, "Unexpected Responses request size")
             request = json.loads(self.rfile.read(length))
             with smoke.lock:
-                action = smoke.respond(request)
-                body = responses_event_stream(smoke.turn, action)
+                body = smoke.response(request)
         except (ValueError, TypeError, KeyError, StopIteration) as error:
             with smoke.lock:
                 if smoke.failure is None:
