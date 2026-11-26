@@ -1154,9 +1154,13 @@ async fn run_prompt_inner(
     } else {
         None
     };
+    let desktop_export = interaction.is_some()
+        && !permissions.plan.is_active()
+        && permissions.effective_sandbox_mode() != crate::permissions::SandboxMode::ReadOnly
+        && allowed_tools.is_none_or(|tools| tools.contains("write"));
     if let Some(desktop) = &desktop {
         tool_specs.retain(|tool| tool.name != crate::computer_use::TOOL_NAME);
-        tool_specs.push(desktop.definition());
+        tool_specs.push(desktop.definition(desktop_export));
     }
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
@@ -2228,7 +2232,7 @@ async fn run_prompt_inner(
                     use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
 
                     let started_at = Instant::now();
-                    let reply = match tools::authorize(
+                    let (details, observation, is_error) = match tools::authorize(
                         call,
                         tool_dir,
                         permissions,
@@ -2239,7 +2243,28 @@ async fn run_prompt_inner(
                     )
                     .await
                     {
-                        Ok(authorized) => {
+                        Ok(authorized) if desktop_export && call.input["action"] == "export" => {
+                            match desktop
+                                .export_frame(
+                                    &authorized.call().input,
+                                    crate::computer_use::ExportContext {
+                                        workspace: tool_workspace,
+                                        workspace_path: tool_dir,
+                                        permissions,
+                                        session_allowed_tools,
+                                        interaction,
+                                        cancellation,
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(details) => (details, None, false),
+                                Err(error) => {
+                                    crate::computer_use::split_reply(Reply::Error { error })?
+                                }
+                            }
+                        }
+                        Ok(authorized) => crate::computer_use::split_reply(
                             desktop
                                 .execute(
                                     &authorized.call().input,
@@ -2247,11 +2272,11 @@ async fn run_prompt_inner(
                                     interaction,
                                     provider.model_image_resize(),
                                 )
-                                .await
-                        }
-                        Err(error) => Reply::Error {
+                                .await,
+                        )?,
+                        Err(error) => crate::computer_use::split_reply(Reply::Error {
                             error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
-                        },
+                        })?,
                     };
                     match call.input["action"].as_str() {
                         Some("open" | "close" | "select" | "act" | "invoke") => {
@@ -2261,7 +2286,6 @@ async fn run_prompt_inner(
                         Some("accessibility") => desktop_accessibility = None,
                         _ => {}
                     }
-                    let (details, observation, is_error) = crate::computer_use::split_reply(reply)?;
                     match observation {
                         Some(frame @ PiInputContent::Image(_)) => {
                             desktop_frame = Some((call.id.clone(), frame));

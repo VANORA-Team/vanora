@@ -71,7 +71,7 @@ pub(crate) async fn run(
 }
 
 fn tool_definition(desktop: &DesktopTool, maximum_access: Access) -> Value {
-    let mut definition = desktop.definition();
+    let mut definition = desktop.definition(false);
     if maximum_access == Access::Observe {
         definition.description = "Observe a configured graphical test desktop. Open the desktop, select a target, then request screenshots or accessibility observations. Close the desktop when finished.".to_owned();
         if let Some(actions) = definition.input_schema["oneOf"].as_array_mut() {
@@ -571,7 +571,7 @@ mod tests {
                 .context("tool action schema")?;
             assert!(actions.iter().all(|action| !matches!(
                 action["properties"]["action"]["const"].as_str(),
-                Some("act" | "invoke")
+                Some("act" | "invoke" | "export")
             )));
             assert_eq!(actions[0]["properties"]["access"]["const"], "observe");
             assert_eq!(
@@ -590,6 +590,8 @@ mod tests {
                 assert_eq!(denied["result"]["structuredContent"]["error"]["code"], "permission_denied");
             }
             write_request(&mut stream, json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"foreign","arguments":{}}})).await?;
+            assert_eq!(read_response(&mut stream).await?["error"]["code"], -32602);
+            write_request(&mut stream, json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":TOOL_NAME,"arguments":{"action":"export","desktopSessionId":"session","frameId":"frame","path":"screenshot.png"}}})).await?;
             assert_eq!(read_response(&mut stream).await?["error"]["code"], -32602);
             stream.shutdown().await?;
             Ok::<(), anyhow::Error>(())

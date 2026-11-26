@@ -48,6 +48,8 @@ On Windows, approve the request in Vanora and choose the source in the system's 
 
 Use `/computer status`, `/computer preview`, or `/computer stop` in the TUI to inspect or revoke the current grant. The preview shows the execution host and the selected source's name when available. Stopping is independent of the model's current call. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
 
+In an interactive session with file writes enabled, ask Vanora to save the latest screenshot to a new workspace-relative `.png` path. Confirm the frame and destination when prompted. The file is created in the execution host's workspace and remains after the desktop grant closes. The tool result records the path. If the screenshot is replaced or the desktop grant closes before the save, request a new screenshot.
+
 ## Platform setup
 
 | Platform | Requirements |

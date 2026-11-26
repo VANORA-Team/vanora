@@ -347,6 +347,17 @@ pub trait ToolFileSystem: Send + Sync {
     /// Replace a file's contents.
     fn write<'a>(&'a self, path: &'a ToolPath, contents: Vec<u8>) -> ToolFileSystemFuture<'a, ()>;
 
+    /// Publish a new file of private bytes without replacing any existing entry.
+    fn create_private<'a>(
+        &'a self,
+        _root: &'a ToolPath,
+        _path: &'a ToolPath,
+        _contents: Vec<u8>,
+        _cancellation: &'a [&'a CancellationToken],
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async { bail!("this workspace does not support creating private artifacts") })
+    }
+
     /// Format a resolved path for a tool result.
     fn display_path(&self, root: &ToolPath, path: &ToolPath) -> String;
 }
@@ -1135,6 +1146,43 @@ impl ToolFileSystem for LocalToolFileSystem {
             fs::write(&path, contents)
                 .await
                 .with_context(|| format!("write {}", path.display()))
+        })
+    }
+
+    fn create_private<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+        contents: Vec<u8>,
+        cancellation: &'a [&'a CancellationToken],
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                self.host_task_checkout.is_none(),
+                "private desktop artifacts require a foreground workspace"
+            );
+            let cancelled = || cancellation.iter().any(|token| token.is_cancelled());
+            anyhow::ensure!(!cancelled(), "Operation aborted");
+            self.prepare_write(root, path).await?;
+            let destination = local_path(path);
+            let parent = destination
+                .parent()
+                .context("artifact path has no parent")?
+                .to_path_buf();
+            let file = tokio::task::spawn_blocking(move || -> Result<_> {
+                use std::io::Write as _;
+
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                file.write_all(&contents)?;
+                Ok(file)
+            })
+            .await
+            .context("prepare desktop artifact file")??;
+            self.verify_write(root, path).await?;
+            anyhow::ensure!(!cancelled(), "Operation aborted");
+            file.persist_noclobber(&destination)
+                .with_context(|| format!("create {}", destination.display()))?;
+            Ok(())
         })
     }
 

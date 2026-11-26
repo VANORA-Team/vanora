@@ -1,6 +1,9 @@
 //! Foreground agent access to explicitly configured graphical test desktops.
 
+mod export;
 mod mcp;
+
+pub(crate) use export::ExportContext;
 
 use std::{
     collections::BTreeMap,
@@ -224,10 +227,11 @@ impl DesktopTool {
         )
     }
 
-    pub(crate) fn definition(&self) -> ToolSpec {
+    pub(crate) fn definition(&self, export: bool) -> ToolSpec {
         definition(
             self.environments.keys().map(String::as_str).collect(),
             self.personal.is_some(),
+            export,
         )
     }
 
@@ -824,6 +828,7 @@ pub(crate) fn redact_input(input: &Value) -> Value {
             "act",
             "invoke",
             "close",
+            "export",
         ]
         .contains(action)
     });
@@ -866,7 +871,7 @@ pub(crate) fn recorded_call(call: &ToolCall) -> (Value, Option<String>) {
     }
 }
 
-fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
+fn definition(environments: Vec<&str>, personal: bool, export: bool) -> ToolSpec {
     let action = |name, mut properties: Value, required: &[&str]| {
         properties["action"] = json!({"const":name});
         let mut required = required.to_vec();
@@ -900,7 +905,7 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
         input("type",json!({"text":{"type":"string"},"method":{"enum":["keyboard","paste"]}}),&["text"]),
         input("wait",json!({"durationMs":pixel}),&["durationMs"])
     ]}});
-    ToolSpec {
+    let mut spec = ToolSpec {
         name: TOOL_NAME.to_owned(),
         description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
@@ -916,7 +921,18 @@ fn definition(environments: Vec<&str>, personal: bool) -> ToolSpec {
         ]}),
         constrained_sampling: None,
         execution_mode: None,
+    };
+    if export {
+        spec.description.push_str(" When the user wants to keep the latest screenshot, export can save it to a new workspace PNG after user confirmation.");
+        if let Some(actions) = spec.input_schema["oneOf"].as_array_mut() {
+            actions.push(action(
+                "export",
+                json!({"desktopSessionId":session,"frameId":frame,"path":{"type":"string","description":"New PNG file path relative to the workspace."}}),
+                &["desktopSessionId", "frameId", "path"],
+            ));
+        }
     }
+    spec
 }
 
 #[cfg(test)]

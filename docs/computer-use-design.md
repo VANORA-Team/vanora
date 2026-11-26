@@ -56,6 +56,7 @@ flowchart LR
 | `accessibility` | `desktopSessionId` | 从当前授权目标读取结构化界面快照。返回 `snapshotId`、按层级排列的控件角色、标签、可读静态文本和截断状态。后端缺少可访问性观察能力时返回 `capability_unavailable`。 |
 | `invoke` | `desktopSessionId`、`snapshotId`、`elementId`，可选 `observeAfter` | 执行快照中列出的控件默认操作。需要控制授权。默认在执行后返回新的截图。 |
 | `act` | `desktopSessionId`、`frameId`、`actions`，可选 `observeAfter` | 按序执行动作。默认回传操作后的最新可用帧。 |
+| `export` | `desktopSessionId`、`frameId`、`path` | 交互式会话中，用户确认后把当前帧保存为执行主机工作区里的新 PNG。Core 检查文件权限并复核当前授权和帧，结果记录工作区相对路径。 |
 | `close` | `desktopSessionId` | 停止当前控制、释放资源。对已关闭的同一会话重复调用时返回关闭状态。 |
 
 `actions` 中的每个动作由 `type` 区分。点坐标使用图片左上角为原点，`x` 向右、`y` 向下。`crop` 的结构为 `{frameId, x, y, width, height}`。
