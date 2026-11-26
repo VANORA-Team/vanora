@@ -18,21 +18,24 @@ use windows::{
             Dwm::DwmFlush,
             Gdi::{
                 BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, EndPaint,
-                EnumDisplayMonitors, FillRect, HDC, HMONITOR, PAINTSTRUCT, UpdateWindow,
+                EnumDisplayMonitors, FillRect, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
+                MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F2},
             WindowsAndMessaging::{
                 BN_CLICKED, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-                DispatchMessageW, ES_PASSWORD, GetClientRect, GetForegroundWindow, GetWindowTextW,
-                HMENU, IsIconic, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW,
-                RegisterClassW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-                UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+                DispatchMessageW, ES_PASSWORD, GetClientRect, GetCursorPos, GetForegroundWindow,
+                GetWindowRect, GetWindowTextW, HMENU, IsIconic, MONITORINFOF_PRIMARY, MSG,
+                PM_REMOVE, PeekMessageW, RegisterClassW, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowTextW,
+                ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                WS_VISIBLE,
             },
         },
     },
@@ -45,6 +48,8 @@ use crate::{Backend, Capture, DesktopSession, Modifier, Point, Target};
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
 const SHORTCUT_LABEL: &str = "Vanora Ctrl+F2 received";
 const COORDINATE_FIXTURE_INSET: i32 = 32;
+const MARKER_WIDTH: i32 = 320;
+const MARKER_HEIGHT: i32 = 240;
 
 thread_local! {
     static FIXTURE_INVOKE: RefCell<Option<(HWND, mpsc::Sender<()>)>> =
@@ -285,6 +290,16 @@ fn wait_for_editor_frame(
 #[test]
 #[ignore = "requires an unlocked, dedicated Windows test desktop and moves and clicks its fixture windows"]
 fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> {
+    exercise_coordinate_fixture(false)
+}
+
+#[test]
+#[ignore = "requires a dedicated unlocked Windows desktop with two monitors at different effective DPI"]
+fn maps_frames_after_moving_between_windows_dpi_scales() -> Result<()> {
+    exercise_coordinate_fixture(true)
+}
+
+fn exercise_coordinate_fixture(verify_mixed_dpi: bool) -> Result<()> {
     let _desktop = NATIVE_DESKTOP.lock().unwrap();
     let _dpi = PhysicalPixels::enter()?;
     let title = format!("Vanora coordinate fixture {}", std::process::id());
@@ -299,6 +314,9 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
     let window = HWND(window as _);
     let other = HWND(other as _);
     focus_fixture(window)?;
+    let mixed_dpi = verify_mixed_dpi
+        .then(|| mixed_dpi_placements(window, origin))
+        .transpose()?;
 
     let desktop_session_id = "windows-coordinate-fixture".to_owned();
     let cancelled = AtomicBool::new(false);
@@ -391,30 +409,34 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
         Ok(())
     };
 
-    assert_eq!((full.width, full.height), (160, 120));
-    assert_frame_pixel(&full, 40, 32, [0xd8, 0x29, 0x23])?;
-    assert_frame_pixel(&full, 116, 83, [0x22, 0x48, 0xd4])?;
-    expect_click(
-        click(&mut desktop, &full, 40, 32)?,
-        (origin.x + 81, origin.y + 65),
-    )?;
-    let full = observation_frame(observe(&mut desktop, None))?;
-    let crop = observation_frame(observe(
-        &mut desktop,
-        Some(Crop {
-            frame_id: full.frame_id,
-            x: 100,
-            y: 65,
-            width: 40,
-            height: 40,
-        }),
-    ))?;
-    assert_eq!((crop.width, crop.height), (120, 120));
-    assert_frame_pixel(&crop, 49, 55, [0x22, 0x48, 0xd4])?;
-    expect_click(
-        click(&mut desktop, &crop, 49, 55)?,
-        (origin.x + 233, origin.y + 167),
-    )?;
+    let verify_scaled_and_cropped_markers =
+        |desktop: &mut DesktopSession, full: Frame, origin: POINT| -> Result<()> {
+            assert_eq!((full.width, full.height), (160, 120));
+            assert_frame_pixel(&full, 40, 32, [0xd8, 0x29, 0x23])?;
+            assert_frame_pixel(&full, 116, 83, [0x22, 0x48, 0xd4])?;
+            expect_click(
+                click(desktop, &full, 40, 32)?,
+                (origin.x + 81, origin.y + 65),
+            )?;
+            let full = observation_frame(observe(desktop, None))?;
+            let crop = observation_frame(observe(
+                desktop,
+                Some(Crop {
+                    frame_id: full.frame_id,
+                    x: 100,
+                    y: 65,
+                    width: 40,
+                    height: 40,
+                }),
+            ))?;
+            assert_eq!((crop.width, crop.height), (120, 120));
+            assert_frame_pixel(&crop, 49, 55, [0x22, 0x48, 0xd4])?;
+            expect_click(
+                click(desktop, &crop, 49, 55)?,
+                (origin.x + 233, origin.y + 167),
+            )
+        };
+    verify_scaled_and_cropped_markers(&mut desktop, full, origin)?;
 
     let old = observation_frame(observe(&mut desktop, None))?;
     let moved = POINT {
@@ -469,6 +491,34 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
         (moved.x + 80, moved.y + 64),
     )?;
 
+    if let Some((source, destination)) = mixed_dpi {
+        assert_eq!(place_marker_fixture(window, source.origin)?, source);
+        let old = observation_frame(observe(&mut desktop, None))?;
+        assert_eq!((old.width, old.height), (160, 120));
+        assert_eq!(
+            place_marker_fixture(window, destination.origin)?,
+            destination
+        );
+        focus_fixture(window)?;
+        let mut before = POINT::default();
+        unsafe { GetCursorPos(&mut before) }?;
+        expect_rejection(click(&mut desktop, &old, 40, 32)?, ErrorCode::FrameStale)?;
+        let mut after = POINT::default();
+        unsafe { GetCursorPos(&mut after) }?;
+        assert_eq!(after, before, "the old frame moved the Windows pointer");
+        let fresh = observation_frame(observe(&mut desktop, None))?;
+        verify_scaled_and_cropped_markers(&mut desktop, fresh, destination.origin)?;
+        eprintln!(
+            "Windows coordinate fixture verified native clicks after moving from {} DPI at ({}, {}) to {} DPI at ({}, {})",
+            source.dpi,
+            source.origin.x,
+            source.origin.y,
+            destination.dpi,
+            destination.origin.x,
+            destination.origin.y,
+        );
+    }
+
     desktop.close()?;
     drop(stop);
     window_thread.join().unwrap()?;
@@ -513,13 +563,99 @@ fn focus_fixture(window: HWND) -> Result<()> {
 fn coordinate_fixture_work_area(areas: impl IntoIterator<Item = (RECT, bool)>) -> Option<RECT> {
     areas
         .into_iter()
-        .filter(|(area, _)| area.right - area.left >= 608 && area.bottom - area.top >= 320)
+        .filter(|(area, _)| fits_coordinate_fixture(area))
         .max_by_key(|(area, primary)| {
             let negative =
                 area.left < -COORDINATE_FIXTURE_INSET || area.top < -COORDINATE_FIXTURE_INSET;
             (negative, *primary)
         })
         .map(|(area, _)| area)
+}
+
+fn fits_coordinate_fixture(area: &RECT) -> bool {
+    area.right - area.left >= 608 && area.bottom - area.top >= 320
+}
+
+fn fixture_origin(area: RECT) -> POINT {
+    POINT {
+        x: area.left + COORDINATE_FIXTURE_INSET,
+        y: area.top + COORDINATE_FIXTURE_INSET,
+    }
+}
+
+fn monitor_work_areas() -> Result<Vec<(RECT, bool)>> {
+    let mut areas = Vec::new();
+    let data = LPARAM(std::ptr::from_mut(&mut areas) as isize);
+    unsafe { EnumDisplayMonitors(None, None, Some(collect_work_area), data) }
+        .ok()
+        .context("enumerate fixture monitor work areas")?;
+    Ok(areas)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MarkerPlacement {
+    origin: POINT,
+    monitor: HMONITOR,
+    dpi: u32,
+}
+
+fn place_marker_fixture(window: HWND, origin: POINT) -> Result<MarkerPlacement> {
+    unsafe {
+        // Keep the marker positions in physical pixels while the window's effective DPI changes.
+        SetWindowPos(
+            window,
+            None,
+            origin.x,
+            origin.y,
+            MARKER_WIDTH,
+            MARKER_HEIGHT,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+        DwmFlush()?;
+    }
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(window, &mut bounds) }.context("read placed Windows fixture bounds")?;
+    ensure!(
+        bounds.left == origin.x
+            && bounds.top == origin.y
+            && bounds.right - bounds.left == MARKER_WIDTH
+            && bounds.bottom - bounds.top == MARKER_HEIGHT,
+        "Windows coordinate fixture did not reach the requested physical bounds: {bounds:?}"
+    );
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let dpi = unsafe { GetDpiForWindow(window) };
+    ensure!(
+        !monitor.is_invalid() && dpi > 0,
+        "Windows coordinate fixture has no active monitor or effective DPI"
+    );
+    Ok(MarkerPlacement {
+        origin,
+        monitor,
+        dpi,
+    })
+}
+
+fn mixed_dpi_placements(window: HWND, origin: POINT) -> Result<(MarkerPlacement, MarkerPlacement)> {
+    let source = place_marker_fixture(window, origin)?;
+    for (area, _) in monitor_work_areas()? {
+        if !fits_coordinate_fixture(&area) {
+            continue;
+        }
+        let candidate = fixture_origin(area);
+        let monitor = unsafe { MonitorFromPoint(candidate, MONITOR_DEFAULTTONULL) };
+        if monitor.is_invalid() || monitor == source.monitor {
+            continue;
+        }
+        // Read effective DPI from the same PerMonitorV2 window on each real display.
+        let destination = place_marker_fixture(window, candidate)?;
+        if destination.monitor == monitor && destination.dpi != source.dpi {
+            assert_eq!(place_marker_fixture(window, origin)?, source);
+            return Ok((source, destination));
+        }
+    }
+    bail!(
+        "the Windows mixed-DPI smoke test requires two monitor work areas of at least 608×320 pixels with different effective DPI"
+    )
 }
 
 #[test]
@@ -576,18 +712,10 @@ fn run_marker_fixture(
     pointer_messages: mpsc::Sender<PointerEvent>,
 ) -> Result<()> {
     let _dpi = PhysicalPixels::enter()?;
-    let mut work_areas: Vec<(RECT, bool)> = Vec::new();
-    let data = LPARAM(std::ptr::from_mut(&mut work_areas) as isize);
-    unsafe { EnumDisplayMonitors(None, None, Some(collect_work_area), data) }
-        .ok()
-        .context("enumerate fixture monitor work areas")?;
-    let work = coordinate_fixture_work_area(work_areas).context(
+    let work = coordinate_fixture_work_area(monitor_work_areas()?).context(
         "native coordinate fixture needs a monitor work area of at least 608×320 pixels",
     )?;
-    let origin = POINT {
-        x: work.left + COORDINATE_FIXTURE_INSET,
-        y: work.top + COORDINATE_FIXTURE_INSET,
-    };
+    let origin = fixture_origin(work);
     eprintln!(
         "Windows coordinate fixture screen origin ({}, {})",
         origin.x, origin.y
@@ -613,8 +741,8 @@ fn run_marker_fixture(
             WS_POPUP | WS_VISIBLE,
             origin.x,
             origin.y,
-            320,
-            240,
+            MARKER_WIDTH,
+            MARKER_HEIGHT,
             None,
             None,
             Some(instance),

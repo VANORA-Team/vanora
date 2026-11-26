@@ -5,7 +5,8 @@ param(
     [switch]$NativePicker,
     [switch]$NativePickerDisplayControl,
     [switch]$VerifySessionLock,
-    [switch]$VerifyClipboard
+    [switch]$VerifyClipboard,
+    [switch]$VerifyMixedDpi
 )
 
 Set-StrictMode -Version Latest
@@ -214,9 +215,13 @@ try {
         }
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
     }
+    $coordinateCase = 'maps_scaled_and_cropped_frames_to_real_windows_pointer_input'
+    if ($VerifyMixedDpi) {
+        $coordinateCase = 'maps_frames_after_moving_between_windows_dpi_scales'
+    }
     foreach ($case in @(
         'captures_and_types_into_a_native_window',
-        'maps_scaled_and_cropped_frames_to_real_windows_pointer_input',
+        $coordinateCase,
         'reads_only_visible_labels_from_the_authorized_window',
         'invokes_a_native_button_once_from_its_scoped_snapshot'
     )) {

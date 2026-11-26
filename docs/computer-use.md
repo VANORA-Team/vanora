@@ -124,6 +124,8 @@ Add `-VerifySessionLock` to exercise actual Windows session notifications. When 
 
 To exercise negative screen coordinates on Windows, arrange a second display to the left of or above the primary display before running the smoke script. The coordinate fixture prefers a suitable display with a negative origin and prints its actual screen origin.
 
+On Windows, add `-VerifyMixedDpi` to move the coordinate fixture between displays with different effective DPI. The test verifies that the old frame cannot send input and checks clicks in a fresh screenshot and crop on the destination display.
+
 To exercise the unpacked CLI and its private helper connection on X11, macOS, or Windows, open a visible test window with a unique title and contrasting content on a dedicated desktop. Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed `vanora` or `vanora.exe` path and `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title. For a private X11 display, set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` to its display number, such as `:91`. On macOS, leave `VANORA_MACOS_DESKTOP_HELPER` unset so the installed CLI finds its bundled helper.
 
 ```sh
