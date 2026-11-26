@@ -180,8 +180,10 @@ impl Firefox {
     }
 
     async fn require_tab(&mut self, tab: &str) -> Result<(), Failure> {
-        if self.contexts(Some(tab)).await?.is_empty() {
-            return Err(target_changed());
+        let contexts = self.contexts(Some(tab)).await?;
+        let (_, url) = contexts.first().ok_or_else(target_changed)?;
+        if !controllable_url(url) {
+            return Err(outside_scope());
         }
         self.bidi.watch(tab);
         Ok(())
@@ -193,19 +195,18 @@ impl Firefox {
             .retain(|id, _| contexts.iter().any(|(context, _)| context == id));
         let mut tabs = Vec::with_capacity(contexts.len());
         for (context, url) in contexts {
-            let title = match self
-                .script(&context, "() => document.title.slice(0, 512)", vec![])
-                .await
-            {
-                Ok(value) => remote_text(&value)?.to_owned(),
-                Err(error) if error.code == ErrorCode::TargetChanged => continue,
+            if !controllable_url(&url) {
+                continue;
+            }
+            match self.tab(&context).await {
+                Ok(tab) => tabs.push(tab),
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::TargetChanged | ErrorCode::PermissionDenied
+                    ) => {}
                 Err(error) => return Err(error),
-            };
-            tabs.push(Tab {
-                id: context,
-                title,
-                url,
-            });
+            }
         }
         Ok(Reply::Tabs { tabs })
     }
@@ -265,9 +266,13 @@ impl Firefox {
     }
 
     fn tab_from(&self, id: &str, data: &Value) -> Result<Tab, Failure> {
+        let url = string_field(data, "url")?;
+        if !controllable_url(url) {
+            return Err(outside_scope());
+        }
         Ok(Tab {
             id: id.to_owned(),
-            url: string_field(data, "url")?.to_owned(),
+            url: url.to_owned(),
             title: string_field(data, "title")?.to_owned(),
         })
     }
@@ -540,8 +545,21 @@ impl Firefox {
         declaration: &str,
         arguments: Vec<Value>,
     ) -> Result<Value, Failure> {
+        // The browser can navigate again after getTree. Check the URL in the
+        // same isolated realm and call that observes or prepares the document.
+        let guarded = format!(
+            "(...args) => {{
+                const url = new URL(location.href);
+                if (url.href !== 'about:blank' &&
+                    (url.protocol !== 'http:' && url.protocol !== 'https:' ||
+                     !url.hostname || url.username || url.password)) {{
+                    throw new Error('Document outside browser tool scope');
+                }}
+                return ({declaration})(...args);
+            }}"
+        );
         let params = json!({
-            "functionDeclaration": declaration,
+            "functionDeclaration": guarded,
             "awaitPromise": false,
             "arguments": arguments,
             "target": {"context": context, "sandbox": "vanora-browser"},
@@ -579,10 +597,18 @@ fn parse_script_json(value: &Value) -> Result<Value, Failure> {
         .map_err(|_| protocol_error("Firefox returned invalid page metadata"))
 }
 
+fn controllable_url(url: &str) -> bool {
+    url == "about:blank"
+        || Url::parse(url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
 fn validate_url(url: &str) -> Result<(), Failure> {
-    if url == "about:blank"
-        || Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-    {
+    if controllable_url(url) {
         return Ok(());
     }
     Err(Failure::new(
@@ -667,6 +693,13 @@ fn protocol_error(message: impl Into<String>) -> Failure {
     Failure::new(ErrorCode::ProtocolError, message)
 }
 
+fn outside_scope() -> Failure {
+    Failure::new(
+        ErrorCode::PermissionDenied,
+        "This Firefox tab is outside the browser tool's web-page scope.",
+    )
+}
+
 fn target_changed() -> Failure {
     Failure::new(
         ErrorCode::TargetChanged,
@@ -685,4 +718,68 @@ fn operation_failed(error: Failure, default: ErrorCode) -> Failure {
         error.code
     };
     Failure::unknown(code, error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use vanora_protocol::browser::Engine;
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires native Firefox and geckodriver"]
+    async fn firefox_rejects_live_navigation_outside_web_scope() {
+        let mut browser = Firefox::launch(&LaunchOptions {
+            engine: Engine::Firefox,
+            headless: true,
+            browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
+            driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
+        })
+        .await
+        .unwrap();
+        let Reply::Tabs { tabs } = browser.execute(Request::Tabs).await.unwrap() else {
+            panic!("Firefox did not list its initial tab");
+        };
+        let tab_id = tabs.first().unwrap().id.clone();
+        // A person using the managed window can change its URL without the tool.
+        browser
+            .bidi
+            .command(
+                "browsingContext.navigate",
+                json!({
+                    "context": tab_id,
+                    "url": "data:text/html,<title>Outside the web scope</title>",
+                    "wait": "interactive",
+                }),
+            )
+            .await
+            .unwrap();
+        let Reply::Tabs { tabs } = browser.execute(Request::Tabs).await.unwrap() else {
+            panic!("Firefox did not list its remaining web tabs");
+        };
+        assert!(!tabs.iter().any(|tab| tab.id == tab_id));
+        for request in [
+            Request::Snapshot {
+                tab_id: tab_id.clone(),
+            },
+            Request::Screenshot {
+                tab_id: tab_id.clone(),
+            },
+            Request::Press {
+                tab_id: tab_id.clone(),
+                key: "Enter".to_owned(),
+            },
+            Request::Click {
+                tab_id,
+                element_ref: "1-1".to_owned(),
+            },
+        ] {
+            let error = browser.execute(request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(error.delivery, Delivery::NotSent);
+        }
+        browser.stop().await.unwrap();
+    }
 }
