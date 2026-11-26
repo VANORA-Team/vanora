@@ -1,11 +1,11 @@
-//! The private stdio connection between the agent and its desktop helper.
+//! The private connection between the agent and its desktop helper.
 
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    process::{Child, Command},
     sync::{mpsc, oneshot},
     time::timeout,
 };
@@ -20,6 +20,9 @@ use crate::{CancellationToken, DesktopLaunch};
 
 #[cfg(test)]
 mod installed_tests;
+
+#[cfg(windows)]
+mod registered_windows;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -51,14 +54,18 @@ struct PauseQueue {
 
 struct Connection {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    writer: Option<HelperWriter>,
+    reader: HelperReader,
 }
+
+type HelperWriter = Box<dyn AsyncWrite + Send + Unpin>;
+type HelperReader = BufReader<Box<dyn AsyncRead + Send + Unpin>>;
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // EOF tells the helper to cancel active operations and release held input.
-        drop(self.stdin.take());
+        // EOF tells the helper to cancel operations and release input. With a named
+        // pipe, dropping the reader also closes the other half of the same handle.
+        drop(self.writer.take());
         if let Some(mut child) = self.child.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
@@ -155,12 +162,32 @@ impl Transport {
             .stdout
             .take()
             .context("desktop helper stdout unavailable")?;
+        Self::negotiate(Connection::new(Some(child), stdout, stdin), cancellation).await
+    }
+
+    pub(crate) async fn connect_windows_pipe(
+        name: &str,
+        helper_sid: &str,
+        session_id: u32,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            ensure!(!cancellation.is_cancelled(), "cancelled");
+            let pipe = registered_windows::connect(name, helper_sid, session_id)?;
+            let (reader, writer) = tokio::io::split(pipe);
+            Self::negotiate(Connection::new(None, reader, writer), cancellation).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (name, helper_sid, session_id, cancellation);
+            bail!("a registered Windows desktop helper is only available on Windows")
+        }
+    }
+
+    async fn negotiate(connection: Connection, cancellation: &CancellationToken) -> Result<Self> {
         let mut transport = Self {
-            connection: Some(Connection {
-                child: Some(child),
-                stdin: Some(stdin),
-                stdout: BufReader::new(stdout),
-            }),
+            connection: Some(connection),
             pause: None,
             next_id: 1,
             next_operation_id: 1,
@@ -317,12 +344,12 @@ impl Transport {
             _ = cancellation.cancelled() => Err(anyhow!("cancelled")),
             result = timeout(request_timeout, async {
                 started = true;
-                Connection::write(&mut connection.stdin, &record).await?;
+                Connection::write(&mut connection.writer, &record).await?;
                 record_aligned = true;
                 let mut pending = None;
                 let reply = {
                     // A pause must not discard any partial bytes already read for this reply.
-                    let reading = Connection::read_reply(&mut connection.stdout, id, expected);
+                    let reading = Connection::read_reply(&mut connection.reader, id, expected);
                     tokio::pin!(reading);
                     if let Some(queue) = pause.as_mut().filter(|queue| {
                         can_pause && cancel_session.as_deref() == Some(&queue.desktop_session_id)
@@ -337,7 +364,7 @@ impl Transport {
                                     };
                                     let record = encode(&HelperRequest { id, command })?;
                                     record_aligned = false;
-                                    Connection::write(&mut connection.stdin, &record).await?;
+                                    Connection::write(&mut connection.writer, &record).await?;
                                     record_aligned = true;
                                     pending = Some((id, ticket));
                                 }
@@ -350,7 +377,7 @@ impl Transport {
                     }
                 }?;
                 if let Some((id, ticket)) = pending {
-                    let reply = Connection::read_reply(&mut connection.stdout, id, ExpectedReply::Session).await?;
+                    let reply = Connection::read_reply(&mut connection.reader, id, ExpectedReply::Session).await?;
                     let _ = ticket.send(reply);
                 }
                 Ok(reply)
@@ -368,7 +395,7 @@ impl Transport {
                         let id = allocate_id(&mut self.next_id)?;
                         let command = HelperCommand::Cancel { desktop_session_id };
                         Connection::write(
-                            &mut connection.stdin,
+                            &mut connection.writer,
                             &encode(&HelperRequest { id, command })?,
                         )
                         .await
@@ -402,21 +429,35 @@ enum ExpectedReply {
 }
 
 impl Connection {
-    async fn write(stdin: &mut Option<ChildStdin>, record: &[u8]) -> Result<()> {
-        let stdin = stdin.as_mut().context("desktop helper stdin was closed")?;
-        stdin
+    fn new(
+        child: Option<Child>,
+        reader: impl AsyncRead + Send + Unpin + 'static,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+    ) -> Self {
+        Self {
+            child,
+            writer: Some(Box::new(writer)),
+            reader: BufReader::new(Box::new(reader)),
+        }
+    }
+
+    async fn write(writer: &mut Option<HelperWriter>, record: &[u8]) -> Result<()> {
+        let writer = writer
+            .as_mut()
+            .context("desktop helper writer was closed")?;
+        writer
             .write_all(record)
             .await
             .context("write desktop helper request")?;
-        stdin.flush().await.context("flush desktop helper request")
+        writer.flush().await.context("flush desktop helper request")
     }
 
     async fn read_reply(
-        stdout: &mut BufReader<ChildStdout>,
+        reader: &mut HelperReader,
         id: u64,
         expected: ExpectedReply,
     ) -> Result<HelperReply> {
-        let record = read_record(stdout, MAX_RECORD_BYTES).await?;
+        let record = read_record(reader, MAX_RECORD_BYTES).await?;
         let response = serde_json::from_slice::<HelperResponse>(&record)
             .map_err(|_| anyhow!("invalid desktop helper response"))?;
         ensure!(
@@ -495,6 +536,44 @@ async fn read_record<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_duplex_helper_handshakes_and_observes_eof_on_drop() -> Result<()> {
+        let (runtime, helper) = tokio::io::duplex(1024);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(helper);
+            let mut reader = BufReader::new(reader);
+            let request: HelperRequest =
+                serde_json::from_slice(&read_record(&mut reader, MAX_RECORD_BYTES).await?)?;
+            assert_eq!(
+                request.command,
+                HelperCommand::Hello {
+                    version: PROTOCOL_VERSION
+                }
+            );
+            let mut reply = serde_json::to_vec(&HelperResponse {
+                id: request.id,
+                reply: HelperReply::Hello {
+                    version: PROTOCOL_VERSION,
+                },
+            })?;
+            reply.push(b'\n');
+            writer.write_all(&reply).await?;
+            assert!(reader.fill_buf().await?.is_empty());
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let (reader, writer) = tokio::io::split(runtime);
+        let transport = Transport::negotiate(
+            Connection::new(None, reader, writer),
+            &CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(transport.protocol_version, PROTOCOL_VERSION);
+        drop(transport);
+        timeout(Duration::from_secs(3), peer).await???;
+        Ok(())
+    }
     #[cfg(unix)]
     use vanora_protocol::computer_use::{
         ACCESSIBILITY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION,

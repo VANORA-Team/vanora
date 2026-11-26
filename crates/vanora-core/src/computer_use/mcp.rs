@@ -512,8 +512,9 @@ mod tests {
             environments: [(
                 "fixture".to_owned(),
                 super::super::Environment {
-                    helper: "unused".into(),
-                    args: Vec::new(),
+                    helper: Some("unused".into()),
+                    args: None,
+                    windows_pipe: None,
                     workspace: "unused".into(),
                     control: true,
                     clipboard_write: false,

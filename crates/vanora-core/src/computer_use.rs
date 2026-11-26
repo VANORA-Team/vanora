@@ -29,7 +29,7 @@ use tokio::{
 use vanora_protocol::computer_use::{
     Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
     InvokableElement, Observation, Reply, Request, Scope, SessionInfo, SessionState, Source,
-    TargetKind,
+    TargetKind, valid_windows_desktop_sid, windows_desktop_pipe_path,
 };
 
 use crate::{
@@ -111,15 +111,46 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Environment {
-    helper: PathBuf,
-    #[serde(default)]
-    args: Vec<String>,
+    helper: Option<PathBuf>,
+    args: Option<Vec<String>>,
+    windows_pipe: Option<WindowsPipe>,
     workspace: PathBuf,
     #[serde(default)]
     control: bool,
     #[serde(default)]
     clipboard_write: bool,
     launch: Option<DesktopLaunch>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WindowsPipe {
+    name: String,
+    helper_sid: String,
+    session_id: u32,
+}
+
+enum HelperEndpoint<'a> {
+    Process(&'a Path),
+    WindowsPipe(&'a WindowsPipe),
+}
+
+impl Environment {
+    fn endpoint(&self) -> Option<HelperEndpoint<'_>> {
+        match (self.helper.as_deref(), self.windows_pipe.as_ref()) {
+            (Some(path), None) if path.is_absolute() => Some(HelperEndpoint::Process(path)),
+            (None, Some(pipe))
+                if self.args.is_none()
+                    && self.launch.is_none()
+                    && pipe.session_id != 0
+                    && windows_desktop_pipe_path(&pipe.name).is_some()
+                    && valid_windows_desktop_sid(&pipe.helper_sid) =>
+            {
+                Some(HelperEndpoint::WindowsPipe(pipe))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Config {
@@ -298,12 +329,12 @@ impl DesktopTool {
             return Ok(None);
         }
         config.test_desktops.retain(|name, environment| {
-            !name.trim().is_empty() && matches_workspace(environment, &root)
+            !name.trim().is_empty() && matches_workspace(environment, &root, true)
         });
         let personal = config.personal_desktop.filter(|environment| {
             !test_only
                 && control.local_target_selection_enabled()
-                && matches_workspace(environment, &root)
+                && matches_workspace(environment, &root, false)
         });
         Ok(
             (!config.test_desktops.is_empty() || personal.is_some()).then_some(Self {
@@ -681,7 +712,7 @@ impl DesktopTool {
         {
             lease.publish(&reply);
             let launch_environment = environment_id
-                .filter(|_| access == Access::Control)
+                .filter(|_| access == Access::Control && environment.launch.is_some())
                 .map(str::to_owned);
             self.owner_holds = Some(Arc::clone(&lease.owner_holds));
             self.active = Some(ActiveDesktop::new(
@@ -696,8 +727,13 @@ impl DesktopTool {
     }
 }
 
-fn matches_workspace(environment: &Environment, root: &Path) -> bool {
-    environment.helper.is_absolute()
+fn matches_workspace(environment: &Environment, root: &Path, test_desktop: bool) -> bool {
+    let available = match environment.endpoint() {
+        Some(HelperEndpoint::Process(_)) => true,
+        Some(HelperEndpoint::WindowsPipe(_)) => cfg!(windows) && test_desktop,
+        None => false,
+    };
+    available
         && environment.workspace.is_absolute()
         && dunce::canonicalize(&environment.workspace).is_ok_and(|workspace| workspace == root)
 }
@@ -841,21 +877,37 @@ async fn start(
     image_limits: Option<&crate::ModelImageResizeOptions>,
 ) -> Result<(Transport, Reply)> {
     let cancellation = &lease.cancellation;
-    let args = environment
-        .args
-        .iter()
-        .map(OsString::from)
-        .collect::<Vec<_>>();
-    let mut transport = if selection.is_none() && environment.launch.is_some() {
-        Transport::start_with_desktop(
-            &environment.helper,
-            &args,
-            cancellation,
-            environment.launch.as_ref(),
-        )
-        .await?
-    } else {
-        Transport::start(&environment.helper, &args, cancellation).await?
+    let mut transport = match environment
+        .endpoint()
+        .context("invalid desktop helper configuration")?
+    {
+        HelperEndpoint::Process(helper) => {
+            let args = environment
+                .args
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            if let Some(launch) = environment.launch.as_ref().filter(|_| selection.is_none()) {
+                Transport::start_with_desktop(helper, &args, cancellation, Some(launch)).await?
+            } else {
+                Transport::start(helper, &args, cancellation).await?
+            }
+        }
+        HelperEndpoint::WindowsPipe(pipe) => {
+            ensure!(
+                selection.is_none(),
+                "a Windows desktop pipe is available only for a configured test desktop"
+            );
+            Transport::connect_windows_pipe(
+                &pipe.name,
+                &pipe.helper_sid,
+                pipe.session_id,
+                cancellation,
+            )
+            .await?
+        }
     };
     let max_image_width = image_dimension(image_limits.and_then(|limits| limits.max_width));
     let max_image_height = image_dimension(image_limits.and_then(|limits| limits.max_height));
@@ -1200,6 +1252,77 @@ fn definition(
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_pipe_is_an_exclusive_test_desktop_endpoint() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = dunce::canonicalize(directory.path())?;
+        let program = std::env::current_exe()?;
+        let pipe = json!({
+            "workspace": workspace,
+            "windowsPipe": {
+                "name": "fixture",
+                "helperSid": "S-1-5-21-10-20-30-1000",
+                "sessionId": 1,
+            },
+        });
+        let endpoint: Environment = serde_json::from_value(pipe.clone())?;
+        assert!(matches!(
+            endpoint.endpoint(),
+            Some(HelperEndpoint::WindowsPipe(_))
+        ));
+        assert_eq!(
+            matches_workspace(&endpoint, &workspace, true),
+            cfg!(windows)
+        );
+        assert!(!matches_workspace(&endpoint, &workspace, false));
+        assert!(endpoint.launch.is_none());
+
+        for (field, value) in [
+            ("helper", json!(program)),
+            ("args", json!([])),
+            ("launch", json!({"kind": "current_session"})),
+        ] {
+            let mut mixed = pipe.clone();
+            mixed[field] = value;
+            let mixed: Environment = serde_json::from_value(mixed)?;
+            assert!(mixed.endpoint().is_none(), "accepted conflicting {field}");
+        }
+        for (field, value) in [
+            ("name", json!(r"\\remote\pipe\fixture")),
+            ("helperSid", json!("invalid-sid")),
+            ("sessionId", json!(0)),
+        ] {
+            let mut invalid = pipe.clone();
+            invalid["windowsPipe"][field] = value;
+            let invalid: Environment = serde_json::from_value(invalid)?;
+            assert!(invalid.endpoint().is_none(), "accepted invalid {field}");
+        }
+
+        let config = directory.path().join(CONFIG_FILENAME);
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "testDesktops": {
+                    "registered": pipe,
+                    "original": {"workspace": workspace, "helper": program, "args": []},
+                },
+                "personalDesktop": pipe,
+            }))?,
+        )?;
+        let control = ComputerUseControl::default();
+        control.install_test_config(config);
+        control.enable_local_target_selection();
+        let desktop =
+            DesktopTool::for_workspace(&workspace, control)?.context("configured desktop")?;
+        assert!(desktop.environments.contains_key("original"));
+        assert_eq!(
+            desktop.environments.contains_key("registered"),
+            cfg!(windows)
+        );
+        assert!(desktop.personal.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn approving_desktop_control_does_not_approve_clipboard_writes() {
         let (interaction, mut frontend) = InteractionClient::channel();
@@ -1397,8 +1520,9 @@ while IFS= read -r ignored; do :; done
             environments: BTreeMap::from([(
                 "fixture".into(),
                 Environment {
-                    helper: "/bin/sh".into(),
-                    args: Vec::new(),
+                    helper: Some("/bin/sh".into()),
+                    args: None,
+                    windows_pipe: None,
                     workspace: "/tmp".into(),
                     control: true,
                     clipboard_write: false,
