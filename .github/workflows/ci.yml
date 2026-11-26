@@ -185,8 +185,10 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             runner: macos-15
+            arch: arm64
           - target: x86_64-apple-darwin
             runner: macos-15-intel
+            arch: x86_64
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -199,6 +201,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
@@ -210,19 +213,34 @@ jobs:
       - name: Build macOS release binary
         run: >-
           cargo build --release --locked
-          --package vanora-cli
+          --package vanora-cli --target ${{ matrix.target }}
 
       - name: Build and verify signed macOS desktop helper
         env:
+          VANORA_MACOS_HELPER_ARCH: ${{ matrix.arch }}
           VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
-        run: bash crates/vanora-computer-use/src/macos/build-helper.sh target/release
+        run: bash crates/vanora-computer-use/src/macos/build-helper.sh "target/${{ matrix.target }}/release"
 
       - name: Package macOS release archive
         env:
           TARGET: ${{ matrix.target }}
-        run: >-
-          tar -czf "target/vanora-${TARGET}.tar.gz"
-          -C target/release vanora VanoraDesktop.app
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          archive="target/vanora-${TARGET}.tar.gz"
+          tar -czf "$archive" -C "target/$TARGET/release" vanora VanoraDesktop.app
+          installed=$(mktemp -d)
+          trap 'rm -rf -- "$installed"' EXIT
+          tar -xzf "$archive" -C "$installed"
+          for executable in vanora VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos; do
+            reported=$(xcrun lipo -archs "$installed/$executable")
+            read -r actual extra <<< "$reported"
+            if [[ $actual != "$ARCH" || -n $extra ]]; then
+              printf '%s has architecture %s, expected %s\n' "$executable" "$reported" "$ARCH" >&2
+              exit 1
+            fi
+          done
+          codesign --verify --strict "$installed/VanoraDesktop.app"
 
       - name: Upload macOS release archive
         uses: actions/upload-artifact@v4
