@@ -235,10 +235,9 @@ impl ComputerUseLease {
             .map(|active| active.observation.clone())
     }
 
-    pub(crate) fn publish(&self, reply: &Reply) {
-        if let Some(observation) = self.observation() {
-            self.publish_current(reply, &observation);
-        }
+    pub(crate) fn publish(&self, reply: &Reply) -> bool {
+        self.observation()
+            .is_some_and(|observation| self.publish_current(reply, &observation))
     }
 
     pub(crate) fn publish_current(&self, reply: &Reply, observation: &ObservationPermit) -> bool {
@@ -316,8 +315,8 @@ mod tests {
     fn late_subscriber_receives_the_latest_frame_until_the_lease_ends() {
         let control = ComputerUseControl::default();
         let lease = control.begin().unwrap();
-        lease.publish(&observation("one"));
-        lease.publish(&observation("two"));
+        assert!(lease.publish(&observation("one")));
+        assert!(lease.publish(&observation("two")));
 
         let receiver = control.subscribe();
         assert_eq!(receiver.borrow().as_ref().unwrap().frame.frame_id, "two");
@@ -420,6 +419,46 @@ mod tests {
         assert_eq!(
             receiver.borrow().as_ref().unwrap().desktop_session_id,
             next.id
+        );
+    }
+
+    #[test]
+    fn a_late_initial_reply_cannot_publish_after_stop_or_replacement() {
+        let open = |lease: &ComputerUseLease, frame_id: &str| {
+            let Reply::Observation { frame } = observation(frame_id) else {
+                unreachable!()
+            };
+            Reply::Session {
+                session: SessionInfo {
+                    desktop_session_id: lease.id.clone(),
+                    state: SessionState::Active,
+                    access: Access::Observe,
+                    scope: Scope::TestDesktop,
+                    target: None,
+                    capabilities: Capabilities::default(),
+                },
+                frame: Some(frame),
+            }
+        };
+        let control = ComputerUseControl::default();
+        let receiver = control.subscribe();
+        let stopped = control.begin().unwrap();
+        assert!(control.stop());
+        assert!(!stopped.publish(&open(&stopped, "stopped")));
+        assert!(control.snapshot().is_none());
+        assert!(receiver.borrow().is_none());
+
+        let replaced = control.begin().unwrap();
+        let current = control.begin().unwrap();
+        assert!(!replaced.publish(&open(&replaced, "replaced")));
+        assert!(control.snapshot().is_none());
+        assert!(receiver.borrow().is_none());
+        assert!(current.publish(&open(&current, "current")));
+        assert!(!replaced.publish(&open(&replaced, "still-replaced")));
+        assert_eq!(control.snapshot().unwrap().desktop_session_id, current.id);
+        assert_eq!(
+            receiver.borrow().as_ref().unwrap().frame.frame_id,
+            "current"
         );
     }
 

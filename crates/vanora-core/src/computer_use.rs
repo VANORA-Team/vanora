@@ -788,7 +788,9 @@ impl DesktopTool {
         if let Reply::Session { session, .. } = &reply
             && session.state == SessionState::Active
         {
-            lease.publish(&reply);
+            if cancellation.is_cancelled() || !lease.publish(&reply) {
+                return failure(ErrorCode::Cancelled, "Desktop selection cancelled.");
+            }
             let launch_environment = environment_id
                 .filter(|_| access == Access::Control && environment.launch.is_some())
                 .map(str::to_owned);
