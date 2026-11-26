@@ -114,6 +114,8 @@ bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install
 powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
 ```
 
+Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Windows script to check Unicode paste in a native editor. This opt-in test replaces the test desktop's current clipboard with fixture text.
+
 On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for `Vanora Desktop`. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
 
 On the dedicated Windows test desktop, add `-NativePicker` to exercise a cancelled chooser, a rejected window control request, and a successful window capture. The script identifies the fixture window at each prompt. On a host where Windows exposes the monitor identity, also add `-NativePickerDisplayControl` and choose the display showing the fixture. The fixture checks that it receives pointer input at the location found in the screenshot.

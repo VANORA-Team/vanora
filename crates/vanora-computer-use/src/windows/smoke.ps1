@@ -4,7 +4,8 @@ param(
     [string]$VanoraPath,
     [switch]$NativePicker,
     [switch]$NativePickerDisplayControl,
-    [switch]$VerifySessionLock
+    [switch]$VerifySessionLock,
+    [switch]$VerifyClipboard
 )
 
 Set-StrictMode -Version Latest
@@ -182,6 +183,10 @@ try {
         'invokes_a_native_button_once_from_its_scoped_snapshot'
     )) {
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter "windows::native_tests::$case" -ExpectedTests 1 -Exact
+    }
+    if ($VerifyClipboard) {
+        Write-Warning 'Testing clipboard paste replaces the current clipboard with fixture text.'
+        Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
     }
     Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
     if ($VerifySessionLock) {
