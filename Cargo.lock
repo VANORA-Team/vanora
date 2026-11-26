@@ -4500,11 +4500,14 @@ name = "vanora-browser"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "image",
  "libc",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "url",
  "vanora-protocol",
  "windows-sys 0.61.2",

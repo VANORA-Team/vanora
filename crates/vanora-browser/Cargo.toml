@@ -6,10 +6,13 @@ version.workspace = true
 
 [dependencies]
 base64.workspace = true
+futures-util.workspace = true
 image.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs"] }
+tokio-tungstenite.workspace = true
 url.workspace = true
 vanora-protocol = { path = "../vanora-protocol" }
 
@@ -17,4 +20,4 @@ vanora-protocol = { path = "../vanora-protocol" }
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }

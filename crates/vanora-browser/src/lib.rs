@@ -1,6 +1,7 @@
 //! Managed Chromium and Firefox browser sessions.
 
 mod chromium;
+mod firefox;
 
 use std::io::Cursor;
 
@@ -16,18 +17,18 @@ pub struct Browser {
 }
 
 enum Backend {
-    Chromium(chromium::Chromium),
+    Chromium(Box<chromium::Chromium>),
+    Firefox(Box<firefox::Firefox>),
 }
 
 impl Browser {
     pub async fn launch(options: LaunchOptions) -> Result<Self, Failure> {
         let backend = match options.engine {
-            Engine::Chromium => Backend::Chromium(chromium::Chromium::launch(&options).await?),
+            Engine::Chromium => {
+                Backend::Chromium(Box::new(chromium::Chromium::launch(&options).await?))
+            }
             Engine::Firefox => {
-                return Err(Failure::new(
-                    ErrorCode::UnsupportedAction,
-                    "Firefox browser control is unavailable.",
-                ));
+                Backend::Firefox(Box::new(firefox::Firefox::launch(&options).await?))
             }
         };
         Ok(Self {
@@ -39,6 +40,7 @@ impl Browser {
         validate(&request)?;
         let result = match self.backend.as_mut() {
             Some(Backend::Chromium(browser)) => browser.execute(request).await,
+            Some(Backend::Firefox(browser)) => browser.execute(request).await,
             None => Err(Failure::new(
                 ErrorCode::NotRunning,
                 "Start a browser with /browser start.",
@@ -61,6 +63,7 @@ impl Browser {
     pub async fn stop(&mut self) -> Result<(), Failure> {
         match self.backend.take() {
             Some(Backend::Chromium(mut browser)) => browser.stop().await,
+            Some(Backend::Firefox(mut browser)) => browser.stop().await,
             None => Ok(()),
         }
     }
@@ -68,6 +71,7 @@ impl Browser {
     pub fn is_running(&mut self) -> bool {
         match self.backend.as_mut() {
             Some(Backend::Chromium(browser)) => browser.is_running(),
+            Some(Backend::Firefox(browser)) => browser.is_running(),
             None => false,
         }
     }
@@ -75,6 +79,7 @@ impl Browser {
     pub fn version(&self) -> &str {
         match self.backend.as_ref() {
             Some(Backend::Chromium(browser)) => browser.version(),
+            Some(Backend::Firefox(browser)) => browser.version(),
             None => "",
         }
     }
