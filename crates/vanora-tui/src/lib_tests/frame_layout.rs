@@ -2432,3 +2432,69 @@ fn a_working_tab_shows_one_spinner_above_the_editor() {
     );
     assert_eq!(spinners(&short), 1, "{short:?}");
 }
+
+#[test]
+fn the_frame_reports_the_editor_caret_on_the_cell_its_block_cursor_covers() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let caret_of = |app: &App| {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let drawn = draw(app, &tabs, 0, &mut frame, ImageProtocol::Off);
+        (frame.buffer_mut().clone(), drawn.caret)
+    };
+
+    // The cursor in the middle of a line, and at its end.
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.set_prompt("hello world".to_owned());
+    for (cursor, under) in [(5, " "), (11, " "), (0, "h")] {
+        app.cursor = cursor;
+        let (buffer, caret) = caret_of(&app);
+        let (column, row) = caret.expect("the editor takes typing");
+        let cell = &buffer[(column, row)];
+        assert!(
+            cell.modifier.contains(Modifier::REVERSED),
+            "the caret is the block cursor's cell at {cursor}"
+        );
+        assert_eq!(cell.symbol(), under, "cursor {cursor}");
+        assert_eq!(
+            crate::run::park_cursor(caret),
+            format!("\x1b[{};{}H", row + 1, column + 1).into_bytes(),
+            "the frame loop parks the hidden cursor there, one-based"
+        );
+    }
+
+    // A wrapped prompt puts the caret on the row of the cursor's line: the last of three, after
+    // the end of the text that wrapped onto it.
+    app.set_prompt(format!("{} tail", "word ".repeat(30)));
+    app.cursor = app.prompt.len();
+    let (buffer, caret) = caret_of(&app);
+    let (column, row) = caret.expect("the editor takes typing");
+    assert!(buffer[(column, row)].modifier.contains(Modifier::REVERSED));
+    let rows = frame_rows(&buffer, 80, 24);
+    assert_eq!(usize::from(row), rows.len() - 1, "{rows:#?}");
+    assert_eq!(buffer[(column - 1, row)].symbol(), "l", "{rows:#?}");
+    assert!(
+        rows[usize::from(row) - 2].starts_with("╰─ word"),
+        "{rows:#?}"
+    );
+
+    // An empty editor's caret is the cursor in front of the placeholder.
+    app.set_prompt(String::new());
+    app.cursor = 0;
+    let (buffer, caret) = caret_of(&app);
+    let (column, row) = caret.expect("the empty editor takes typing");
+    assert!(buffer[(column, row)].modifier.contains(Modifier::REVERSED));
+    assert!(row_symbols(&buffer, row).contains(widgets::composer::PLACEHOLDER));
+
+    // A tab with nothing to type into has no caret, and the cursor is left alone.
+    app.state = RunState::Connecting;
+    assert_eq!(caret_of(&app).1, None);
+    assert!(crate::run::park_cursor(None).is_empty());
+}

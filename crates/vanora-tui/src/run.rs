@@ -183,6 +183,20 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
     cells_moved || read(&tab.app) != before
 }
 
+/// The bytes that move the terminal's hidden cursor onto the editor's caret after a frame.
+///
+/// The full-screen UI hides the hardware cursor and paints its own block cursor, but an input
+/// method still opens its composition window at the hardware cursor, which a frame leaves after the
+/// last cell it changed. On a frame where only the animated mascot moved, that is the mascot, so
+/// the composition jumped up to it. Parking the cursor on the caret after every frame keeps the
+/// composition at the text being typed, whatever else the frame repainted. The cursor stays hidden;
+/// only its position moves. A frame with no caret leaves it alone.
+pub(crate) fn park_cursor(caret: Option<(u16, u16)>) -> Vec<u8> {
+    caret.map_or_else(Vec::new, |(column, row)| {
+        format!("\x1b[{};{}H", u32::from(row) + 1, u32::from(column) + 1).into_bytes()
+    })
+}
+
 /// Appends the prompt a user submitted to the transcript.
 ///
 /// A `/skill:<name>` command becomes a collapsible skill card showing the name and its arguments;
@@ -3533,7 +3547,11 @@ async fn run_with_args(
                     }
                     rows
                 },
-                |rows| image_painter.frame(&rows.images),
+                |rows| {
+                    let mut bytes = image_painter.frame(&rows.images);
+                    bytes.extend(park_cursor(rows.caret));
+                    bytes
+                },
             )? {
                 last_rows = frame_rows;
                 // The sidebar starts the next frame from the row this one scrolled to.

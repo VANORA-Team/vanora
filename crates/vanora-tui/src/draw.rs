@@ -1490,6 +1490,38 @@ pub(crate) fn draw(
             _ => None,
         }
     };
+    // The cell the block cursor covers: the gutter and padding, the question's `? ` label, then the
+    // cursor's column, on the row of the cursor's line within the scrolled input rows. A hint in
+    // place of the input takes no typing and has no caret.
+    let caret = input_rows_painted
+        .as_ref()
+        .filter(|_| widgets::composer::hint_row(app).is_none())
+        .and_then(|_| match app.state {
+            RunState::Editing | RunState::Running => prompt_layout
+                .as_ref()
+                .map(|layout| (layout.cursor_column, layout.cursor_row, prompt_scroll, 0)),
+            RunState::AwaitingInteraction => interaction_layout.as_ref().map(|layout| {
+                let scroll = layout
+                    .cursor_row
+                    .saturating_sub(input_rows.saturating_sub(1));
+                (
+                    layout.cursor_column,
+                    layout.cursor_row,
+                    scroll,
+                    interaction_label_width,
+                )
+            }),
+            _ => None,
+        })
+        .and_then(|(cursor_column, cursor_row, scroll, label)| {
+            let row = cursor_row
+                .checked_sub(scroll)
+                .filter(|row| *row < input_rows)?;
+            Some((
+                u16::try_from(editor_left + label + cursor_column).ok()?,
+                u16::try_from(editor_content_start + row).ok()?,
+            ))
+        });
     if let Some((rows, first_line, below, padding)) = input_rows_painted {
         let rows = widgets::composer::gutter_rows(app, rows, first_line, below, padding);
         for (offset, line) in rows.into_iter().enumerate() {
@@ -1527,6 +1559,7 @@ pub(crate) fn draw(
         tabs: tab_hits,
         picker: picker_hits,
         editor_input: prompt_input,
+        caret,
         autocomplete: autocomplete_hits,
         plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
         side_question: (side_question_rows > 0).then(|| {

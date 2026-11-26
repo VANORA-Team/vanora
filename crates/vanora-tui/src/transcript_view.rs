@@ -24,6 +24,10 @@ pub(crate) struct DrawnRows {
     pub(crate) picker: PickerMouseHits,
     /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
     pub(crate) editor_input: Option<EditorInputHit>,
+    /// The screen cell (column, row) of the editor's caret, the cell its block cursor covers, while
+    /// the editor takes typing. The frame loop parks the terminal's own hidden cursor there, where
+    /// an input method opens its composition window.
+    pub(crate) caret: Option<(u16, u16)>,
     /// The jump-to-latest label the frame composited over the last transcript row.
     pub(crate) jump_to_latest: Option<JumpToLatestHit>,
     /// The navigation buttons the frame painted on the search box's bottom rule.
