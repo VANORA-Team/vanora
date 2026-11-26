@@ -14,13 +14,15 @@ mod windows;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
-pub use helper::run_helper;
+pub use helper::{run_helper, run_registered_helper};
 use image::RgbaImage;
 pub use session::{BackendInputFailure, DesktopSession};
 use vanora_protocol::computer_use::{Access, AccessibilityTree, Delivery, ErrorCode, Failure};
 pub use vanora_protocol::computer_use::{
     Button, Capabilities, Modifier, Point, Target, TargetKind,
 };
+#[cfg(windows)]
+pub use windows::listen_registered_windows_helper;
 
 /// The identity and coordinate space of a particular capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

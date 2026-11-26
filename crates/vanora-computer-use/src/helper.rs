@@ -34,13 +34,64 @@ const QUEUE_CAPACITY: usize = 8;
 /// Backend calls stay on the invocation thread. The stdin reader watches for
 /// cancellation even while a backend is delivering input or waiting for the OS.
 pub fn run_helper(connect: impl FnMut() -> Result<Box<dyn Backend>>) -> Result<()> {
-    run_connection(BufReader::new(io::stdin()), io::stdout().lock(), connect)
+    run_connection(
+        BufReader::new(io::stdin()),
+        io::stdout().lock(),
+        connect,
+        OpenPolicy::Inherited,
+    )
+}
+
+/// Serve a registered runtime whose authority is limited to the configured test desktop.
+pub fn run_registered_helper(
+    connect: impl FnMut() -> Result<Box<dyn Backend>>,
+    allow_control: bool,
+    allow_clipboard_write: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        !allow_clipboard_write || allow_control,
+        "registered clipboard writes require desktop control"
+    );
+    run_connection(
+        BufReader::new(io::stdin()),
+        io::stdout().lock(),
+        connect,
+        OpenPolicy::Registered {
+            allow_control,
+            allow_clipboard_write,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum OpenPolicy {
+    Inherited,
+    Registered {
+        allow_control: bool,
+        allow_clipboard_write: bool,
+    },
+}
+
+impl OpenPolicy {
+    fn permits(self, command: &HelperCommand) -> bool {
+        match self {
+            Self::Inherited => true,
+            Self::Registered {
+                allow_control,
+                allow_clipboard_write,
+            } => matches!(command, HelperCommand::Open { grant }
+                if grant.scope == Scope::TestDesktop
+                    && (grant.access == Access::Observe || allow_control)
+                    && (!grant.clipboard_write || allow_clipboard_write)),
+        }
+    }
 }
 
 fn run_connection(
     input: impl BufRead + Send + 'static,
     output: impl Write,
     connect: impl FnMut() -> Result<Box<dyn Backend>>,
+    policy: OpenPolicy,
 ) -> Result<()> {
     let signals = Arc::new(Signals::default());
     let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -58,6 +109,7 @@ fn run_connection(
 
     let mut worker = Worker {
         connect,
+        policy,
         candidate: None,
         session: None,
         newest_operation_id: 0,
@@ -300,6 +352,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
 
 struct Worker<F> {
     connect: F,
+    policy: OpenPolicy,
     candidate: Option<Box<dyn Backend>>,
     session: Option<DesktopSession>,
     // Takeover discards the old result while retaining its operation ID.
@@ -387,6 +440,14 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
     }
 
     fn open(&mut self, command: HelperCommand, cancelled: &AtomicBool) -> HelperReply {
+        if !self.policy.permits(&command) {
+            return HelperReply::Error {
+                error: Failure::new(
+                    ErrorCode::PermissionDenied,
+                    "This registered desktop does not authorize the requested scope or input permissions.",
+                ),
+            };
+        }
         if self.has_active_session() {
             return busy();
         }
@@ -789,6 +850,14 @@ mod tests {
         }
 
         fn start_with_options(block_input: bool, native: Option<(TargetKind, bool)>) -> Self {
+            Self::start_with_policy(block_input, native, OpenPolicy::Inherited)
+        }
+
+        fn start_with_policy(
+            block_input: bool,
+            native: Option<(TargetKind, bool)>,
+            policy: OpenPolicy,
+        ) -> Self {
             let (command_read, command_write) = io::pipe().unwrap();
             let (response_read, response_write) = io::pipe().unwrap();
             let (start_tx, started) = mpsc::channel();
@@ -800,17 +869,22 @@ mod tests {
                 let releases = releases.clone();
                 let authorized = authorized.clone();
                 move || {
-                    run_connection(BufReader::new(command_read), response_write, || {
-                        connections.fetch_add(1, Ordering::Relaxed);
-                        Ok(Box::new(FixtureBackend {
-                            started: start_tx.clone(),
-                            releases: releases.clone(),
-                            authorized: authorized.clone(),
-                            block_input,
-                            native,
-                            selected: None,
-                        }))
-                    })
+                    run_connection(
+                        BufReader::new(command_read),
+                        response_write,
+                        || {
+                            connections.fetch_add(1, Ordering::Relaxed);
+                            Ok(Box::new(FixtureBackend {
+                                started: start_tx.clone(),
+                                releases: releases.clone(),
+                                authorized: authorized.clone(),
+                                block_input,
+                                native,
+                                selected: None,
+                            }))
+                        },
+                        policy,
+                    )
                 }
             });
             Self {
@@ -893,6 +967,63 @@ mod tests {
             max_image_width: 100,
             max_image_height: 100,
         }
+    }
+
+    #[test]
+    fn registered_helpers_reject_unconfigured_desktop_opens_before_connecting() {
+        let mode = OpenPolicy::Registered {
+            allow_control: false,
+            allow_clipboard_write: false,
+        };
+        let mut connection = TestConnection::start_with_policy(false, None, mode);
+        connection.hello(1);
+        connection.send(2, native_open(Access::Observe));
+        assert_error(connection.receive(2), ErrorCode::PermissionDenied);
+        connection.send(3, HelperCommand::Open { grant: grant() });
+        assert_error(connection.receive(3), ErrorCode::PermissionDenied);
+        let mut observed = grant();
+        observed.access = Access::Observe;
+        connection.send(
+            4,
+            HelperCommand::Open {
+                grant: Grant {
+                    scope: Scope::Target {
+                        target_id: "window".to_owned(),
+                    },
+                    ..observed.clone()
+                },
+            },
+        );
+        assert_error(connection.receive(4), ErrorCode::PermissionDenied);
+        assert_eq!(connection.connections.load(Ordering::Relaxed), 0);
+        connection.send(5, HelperCommand::Open { grant: observed });
+        assert!(matches!(
+            connection.receive(5),
+            HelperReply::Result { result: Reply::Session { session, frame: Some(_) } }
+                if session.access == Access::Observe
+        ));
+        connection.finish();
+
+        let clipboard = HelperCommand::Open {
+            grant: Grant {
+                clipboard_write: true,
+                ..grant()
+            },
+        };
+        assert!(
+            !OpenPolicy::Registered {
+                allow_control: true,
+                allow_clipboard_write: false
+            }
+            .permits(&clipboard)
+        );
+        assert!(
+            OpenPolicy::Registered {
+                allow_control: true,
+                allow_clipboard_write: true
+            }
+            .permits(&clipboard)
+        );
     }
 
     #[test]

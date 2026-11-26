@@ -4,10 +4,13 @@ mod accessibility;
 mod capture;
 mod clipboard;
 mod input;
+mod listener;
 #[cfg(test)]
 mod native_tests;
 mod picker;
 mod session_watch;
+
+pub use listener::listen_registered_windows_helper;
 
 use std::{
     collections::hash_map::DefaultHasher,

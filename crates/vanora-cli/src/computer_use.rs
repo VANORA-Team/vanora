@@ -32,7 +32,33 @@ enum DesktopCommand {
     Status,
     /// Serve Vanora's desktop protocol on private inherited pipes.
     #[command(hide = true)]
-    Helper,
+    Helper {
+        #[arg(long)]
+        registered: bool,
+        #[arg(long, requires = "registered")]
+        allow_control: bool,
+        #[arg(long, requires = "allow_control")]
+        allow_clipboard_write: bool,
+    },
+    /// Listen for an explicitly registered runtime from this Windows graphical login.
+    #[cfg(windows)]
+    Listen {
+        /// Name shared with the registered runtime configuration.
+        #[arg(long)]
+        name: String,
+        /// Account or service SID authorized to connect.
+        #[arg(long)]
+        runtime_sid: String,
+        /// Windows session ID of the registered runtime.
+        #[arg(long, default_value_t = 0)]
+        runtime_session: u32,
+        /// Allow control on this dedicated test desktop.
+        #[arg(long)]
+        allow_control: bool,
+        /// Allow this runtime to request clipboard writes.
+        #[arg(long, requires = "allow_control")]
+        allow_clipboard_write: bool,
+    },
     /// Expose a configured test desktop to an MCP client on stdio.
     Mcp {
         /// Name of the configured test desktop.
@@ -58,19 +84,55 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             let backend = vanora_computer_use::connect(display.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&backend.status()?)?);
         }
-        DesktopCommand::Helper => {
+        DesktopCommand::Helper {
+            registered,
+            allow_control,
+            allow_clipboard_write,
+        } => {
             let key = desktop_key(display.as_deref())?;
             let settings = vanora_core::user_settings_path()?;
             let config = settings
                 .parent()
                 .context("resolve Vanora configuration directory")?;
             let mut desktop_lock = None;
-            vanora_computer_use::run_helper(|| {
+            let connect = || {
                 if desktop_lock.is_none() {
                     desktop_lock = Some(lock_desktop(config, &key)?);
                 }
                 vanora_computer_use::connect(display.as_deref())
-            })?;
+            };
+            if registered {
+                vanora_computer_use::run_registered_helper(
+                    connect,
+                    allow_control,
+                    allow_clipboard_write,
+                )?;
+            } else {
+                vanora_computer_use::run_helper(connect)?;
+            }
+        }
+        #[cfg(windows)]
+        DesktopCommand::Listen {
+            name,
+            runtime_sid,
+            runtime_session,
+            allow_control,
+            allow_clipboard_write,
+        } => {
+            desktop_key(display.as_deref())?;
+            let executable =
+                env::current_exe().context("locate the installed Windows desktop helper")?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(vanora_computer_use::listen_registered_windows_helper(
+                    &executable,
+                    &name,
+                    &runtime_sid,
+                    runtime_session,
+                    allow_control,
+                    allow_clipboard_write,
+                ))?;
         }
         DesktopCommand::Mcp {
             environment,

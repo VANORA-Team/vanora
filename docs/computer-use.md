@@ -38,6 +38,36 @@ On the destination Host, set the test desktop's `workspace` to the project direc
 
 Open the task details through `/host-task` and press Enter to attach to its session. Use `/computer preview`, `/computer pause`, `/computer resume`, or `/computer stop` to inspect and control its grant. The task run owns the grant. Closing the preview leaves the task running, and completing or cancelling the run closes its grant. [Host tasks](server.md#delegate-work-to-another-host)
 
+## Connect a Windows service to a test desktop
+
+Start the helper listener from an unlocked, dedicated graphical login using the unpacked Windows build. Set `$runtimeSid` to the account SID of the service runtime or the enabled SID of that service. A Windows service ordinarily runs in session 0. Set `--runtime-session` for a runtime in a different Windows session.
+
+```powershell
+.\vanora.exe computer-use listen --name gui-tests --runtime-sid $runtimeSid --allow-control
+```
+
+The listener prints the helper account SID and session ID. In the runtime account's `.vanora/computer-use.json`, use a `windowsPipe` entry for each registered test desktop. Replace the workspace, helper SID and session ID below with the values for the actual deployment.
+
+```json
+{
+  "testDesktops": {
+    "gui-tests": {
+      "workspace": "C:/work/project",
+      "windowsPipe": {
+        "name": "gui-tests",
+        "helperSid": "S-1-5-21-100-200-300-1001",
+        "sessionId": 2
+      },
+      "control": true
+    }
+  }
+}
+```
+
+The listener grants pipe access to the configured runtime SID and accepts the configured Windows runtime session. The runtime checks the pipe owner's SID and the helper's Windows session before exchanging desktop messages. The endpoint is local to that machine. Keep the listener running in the test login and update the runtime configuration if that login's session ID changes. [Windows named pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+
+Observation is the default. Enable control with `--allow-control` in the graphical login and `control: true` in the runtime configuration. Clipboard writes also require `--allow-clipboard-write` and `clipboardWrite: true`. Start test applications in the graphical login. Desktop-bound `process.start` requires an executor running in that login and its own command authorization.
+
 ## Expose a test desktop over MCP
 
 An MCP 2025-11-25 client can launch this command as a local stdio server.
