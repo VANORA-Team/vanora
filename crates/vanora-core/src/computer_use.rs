@@ -45,6 +45,7 @@ use crate::{
 pub(crate) const TOOL_NAME: &str = "computer_use";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const CONFIG_FILENAME: &str = "computer-use.json";
+const CONFIG_PATH_ENV: &str = "VANORA_COMPUTER_USE_CONFIG";
 const GRANT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const GRANT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -168,6 +169,18 @@ impl Config {
         );
         serde_json::from_slice(&contents).with_context(|| format!("parse {}", path.display()))
     }
+}
+
+fn desktop_config_path(override_path: Option<OsString>) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        let path = PathBuf::from(path);
+        ensure!(
+            path.is_absolute(),
+            "{CONFIG_PATH_ENV} must be an absolute path"
+        );
+        return Ok(path);
+    }
+    Ok(crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME))
 }
 
 /// Owns the helper connection for a foreground pass. Dropping the connection
@@ -317,9 +330,12 @@ impl DesktopTool {
         if !control.can_acquire_grant() {
             return Ok(None);
         }
-        let path = crate::settings::user_settings_path()?.with_file_name(CONFIG_FILENAME);
         #[cfg(test)]
-        let path = control.test_config().unwrap_or(path);
+        let override_path = control.test_config().map(PathBuf::into_os_string);
+        #[cfg(not(test))]
+        let override_path = None;
+        let path =
+            desktop_config_path(override_path.or_else(|| std::env::var_os(CONFIG_PATH_ENV)))?;
         let mut config = Config::load(&path)?;
         if config.test_desktops.is_empty() && config.personal_desktop.is_none() {
             return Ok(None);
@@ -1251,6 +1267,21 @@ fn definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_configuration_accepts_only_absolute_overrides() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(CONFIG_FILENAME);
+        assert_eq!(desktop_config_path(Some(path.clone().into()))?, path);
+        for invalid in ["", "computer-use.json", "../computer-use.json"] {
+            let error = desktop_config_path(Some(invalid.into())).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "VANORA_COMPUTER_USE_CONFIG must be an absolute path"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_pipe_is_an_exclusive_test_desktop_endpoint() -> Result<()> {

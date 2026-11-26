@@ -6,6 +6,8 @@ Vanora's `computer_use` tool lets an image-capable model inspect and operate a g
 
 Create `~/.vanora/computer-use.json` on the execution host. The user's configuration lists which test desktops are available to a workspace. The helper path, workspace, and any authority file are absolute paths. This example assumes an existing dedicated X11 display `:91` with a valid Xauthority file.
 
+Set `VANORA_COMPUTER_USE_CONFIG` to an absolute configuration file path when launching a Vanora process with its own desktop settings.
+
 ```json
 {
   "testDesktops": {

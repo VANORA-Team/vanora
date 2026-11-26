@@ -3,14 +3,17 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import zlib
 
@@ -20,6 +23,8 @@ FIXTURE_KEY = "vanora-local-desktop-smoke"
 COMPLETED = "The installed Computer Use provider smoke passed."
 CAPTURE_LIMIT = 1536
 REQUEST_LIMIT = 24 * 1024 * 1024
+CONFIG_PATH_ENV = "VANORA_COMPUTER_USE_CONFIG"
+EPHEMERAL_ENVIRONMENT = "installed-provider-smoke"
 
 
 def require(condition, message):
@@ -28,9 +33,14 @@ def require(condition, message):
 
 
 def configured_helper(binary, workspace, environment):
-    home = os.getenv("HOME") or os.getenv("USERPROFILE")
-    require(home, "Cannot locate the Vanora user configuration directory")
-    config_path = Path(home) / ".vanora" / "computer-use.json"
+    override = os.getenv(CONFIG_PATH_ENV)
+    if override is not None:
+        config_path = Path(override)
+        require(config_path.is_absolute(), f"{CONFIG_PATH_ENV} must be an absolute path")
+    else:
+        home = os.getenv("HOME") or os.getenv("USERPROFILE")
+        require(home, "Cannot locate the Vanora user configuration directory")
+        config_path = Path(home) / ".vanora" / "computer-use.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     desktop = config.get("testDesktops", {}).get(environment)
     require(isinstance(desktop, dict), f"No configured test desktop named {environment!r}")
@@ -50,6 +60,34 @@ def configured_helper(binary, workspace, environment):
         and configured_workspace.samefile(workspace),
         "The test desktop configuration must name the passed workspace",
     )
+
+
+@contextmanager
+def desktop_configuration(args, binary):
+    if not args.ephemeral:
+        workspace = args.workspace.resolve(strict=True)
+        require(workspace.is_dir(), "Pass the configured test desktop workspace")
+        configured_helper(binary, workspace, args.environment)
+        yield workspace, args.environment, None
+        return
+
+    with tempfile.TemporaryDirectory(prefix="vanora-provider-smoke-") as directory:
+        root = Path(directory).resolve(strict=True)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        config_path = root / "computer-use.json"
+        helper_args = ["computer-use"]
+        if args.display is not None:
+            helper_args.extend(["--display", args.display])
+        helper_args.append("helper")
+        config = {"testDesktops": {EPHEMERAL_ENVIRONMENT: {
+            "helper": str(binary),
+            "args": helper_args,
+            "workspace": str(workspace),
+            "control": False,
+        }}}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        yield workspace, EPHEMERAL_ENVIRONMENT, config_path
 
 
 def responses_event_stream(turn, action):
@@ -254,16 +292,16 @@ class ProviderHandler(BaseHTTPRequestHandler):
 def run(args):
     binary = args.vanora.resolve(strict=True)
     require(binary.is_file(), "Pass the unpacked Vanora executable")
-    workspace = args.workspace.resolve(strict=True)
-    require(workspace.is_dir(), "Pass the configured test desktop workspace")
-    configured_helper(binary, workspace, args.environment)
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     screenshot = args.evidence_dir / "provider-frame.png"
     receipt = args.evidence_dir / "provider-receipt.json"
     require(not screenshot.exists() and not receipt.exists(), "Provider evidence files already exist")
 
-    smoke = Smoke(args.environment, args.window)
-    with ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler) as server:
+    with desktop_configuration(args, binary) as desktop, ThreadingHTTPServer(
+        ("127.0.0.1", 0), ProviderHandler
+    ) as server:
+        workspace, environment, config_override = desktop
+        smoke = Smoke(environment, args.window)
         server.smoke = smoke
         port = server.server_address[1]
         endpoint = f"http://127.0.0.1:{port}"
@@ -277,6 +315,8 @@ def run(args):
                     del child_env[key]
             # Use the helper bundle shipped beside the unpacked macOS executable.
             child_env.pop("VANORA_MACOS_DESKTOP_HELPER", None)
+            if config_override is not None:
+                child_env[CONFIG_PATH_ENV] = str(config_override)
             child_env.update(HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint,
                              ALL_PROXY=endpoint, NO_PROXY="127.0.0.1")
             completed = subprocess.run(
@@ -303,7 +343,7 @@ def run(args):
         digest = hashlib.sha256()
         for chunk in iter(lambda: executable.read(1024 * 1024), b""):
             digest.update(chunk)
-    result = {"binary": str(binary), "binarySha256": digest.hexdigest(), "environment": args.environment,
+    result = {"binary": str(binary), "binarySha256": digest.hexdigest(), "environment": environment,
               "window": args.window, "frame": smoke.frame, "pngSha256": hashlib.sha256(smoke.png).hexdigest(),
               "providerRequests": smoke.turn, "modelImagesAfterClose": 0,
               "blockedCatalogRequests": smoke.blocked_catalog_calls}
@@ -318,11 +358,25 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vanora", type=Path, required=True, help="Unpacked Vanora executable")
-    parser.add_argument("--workspace", type=Path, required=True, help="Configured workspace")
-    parser.add_argument("--environment", required=True, help="Configured test desktop ID")
+    parser.add_argument("--ephemeral", action="store_true", help="Use an isolated temporary test desktop configuration")
+    parser.add_argument("--workspace", type=Path, help="Configured workspace")
+    parser.add_argument("--environment", help="Configured test desktop ID")
+    parser.add_argument("--display", help="Private X11 display in ephemeral mode, such as :91")
     parser.add_argument("--window", required=True, help="Exact visible native window title")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="Directory for the PNG and receipt")
     args = parser.parse_args()
+    if args.ephemeral:
+        if args.workspace is not None or args.environment is not None:
+            parser.error("--ephemeral cannot be combined with --workspace or --environment")
+        if not args.vanora.is_absolute():
+            parser.error("--ephemeral requires an absolute --vanora path")
+    elif args.workspace is None or args.environment is None:
+        parser.error("pass both --workspace and --environment, or use --ephemeral")
+    if args.display is not None:
+        if not args.ephemeral or sys.platform != "linux":
+            parser.error("--display is only available in ephemeral mode on Linux")
+        if not re.fullmatch(r":[0-9]+", args.display):
+            parser.error("--display must be a local X11 display number, such as :91")
     try:
         run(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
