@@ -295,6 +295,9 @@ impl App {
                 self.finish_session_page(session_name, session_file, stats, error);
             }
             UiEvent::SideQuestionSource(source) => self.side_question_source = Some(source),
+            // The tab takes the title as its name where the event is dispatched, with the tabs
+            // that show the same session.
+            UiEvent::SessionTitled { .. } => {}
             UiEvent::SideQuestionHistory { session, records } => {
                 self.load_side_question_history(session, records);
             }

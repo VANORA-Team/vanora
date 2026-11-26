@@ -925,6 +925,45 @@ impl AgentSession {
         })
     }
 
+    /// What an automatic title is asked for with, while the session wants one: it has no name,
+    /// and the reader has not sent a message yet, so the one about to be sent is the first.
+    pub fn session_title_source(&self) -> Option<crate::SessionTitleSource> {
+        if self.session_name().is_some()
+            || self.messages.iter().any(|message| {
+                matches!(
+                    message,
+                    crate::model::Message::User(_)
+                        | crate::model::Message::UserAt { .. }
+                        | crate::model::Message::UserWithImages { .. }
+                )
+            })
+        {
+            return None;
+        }
+        Some(crate::SessionTitleSource {
+            provider: self.provider.clone(),
+            request_options: self.request_options.clone(),
+            name: self.session_name_control_handle(),
+        })
+    }
+
+    /// Records the tokens an automatic title took beside the conversation, so they count toward
+    /// the session's usage and spend. No request sends it to the model.
+    pub fn record_session_title(&mut self, title: &crate::SessionTitle) -> Result<()> {
+        append_session_entry(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            crate::session_read::MODEL_USAGE_ENTRY_KIND,
+            serde_json::json!({
+                "provider": title.provider,
+                "modelId": title.model,
+                "reason": crate::session_title::SESSION_TITLE_USAGE_REASON,
+                "usage": title.usage,
+            }),
+        )?;
+        Ok(())
+    }
+
     /// Records an answered side question beside the conversation: its tokens count toward the
     /// session's usage and spend, and its text is kept for `/btw`'s history. No request sends it
     /// to the model.

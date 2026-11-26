@@ -53,6 +53,7 @@ mod session_prompt;
 mod session_read;
 pub mod session_rpc;
 mod session_search;
+mod session_title;
 mod session_tree;
 mod settings;
 mod side_question;
@@ -201,6 +202,7 @@ pub use session_search::{
     read_session_history_for_search, search_branch, search_session_history,
     search_session_history_cached, search_session_history_filtered, validate_session_search_query,
 };
+pub use session_title::{SessionTitle, SessionTitleSource};
 pub use session_tree::*;
 pub use settings::{
     CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,

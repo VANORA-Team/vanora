@@ -1982,6 +1982,62 @@ fn remote_updates_only_reach_tabs_on_the_same_host_and_session() {
 }
 
 #[test]
+fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
+    let mut tabs = vec![test_tab(1)];
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tabs[0].setting_tx = setting_tx;
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let title = vanora_core::SessionTitle {
+        title: "Fix the flaky retry test".to_owned(),
+        usage: None,
+        provider: "openai".to_owned(),
+        model: "gpt-5".to_owned(),
+    };
+    dispatch_worker_event_with_notification(
+        &mut tabs,
+        1,
+        UiEvent::SessionTitled {
+            title: title.clone(),
+            applied: true,
+        },
+        false,
+        &event_tx,
+    );
+    assert_eq!(
+        tabs[0].app.session_name.as_deref(),
+        Some("Fix the flaky retry test")
+    );
+    // The tab strip shows the start of it.
+    assert!(
+        tabs[0].title.starts_with("Fix the flaky"),
+        "{}",
+        tabs[0].title
+    );
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::RecordSessionTitle(recorded)) if recorded.title == title.title
+    ));
+
+    // A title the reader's own name beat is still recorded, and names nothing.
+    tabs[0].app.session_name = Some("Mine".to_owned());
+    dispatch_worker_event_with_notification(
+        &mut tabs,
+        1,
+        UiEvent::SessionTitled {
+            title,
+            applied: false,
+        },
+        false,
+        &event_tx,
+    );
+    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::RecordSessionTitle(_))
+    ));
+}
+
+#[test]
 fn session_listings_that_are_stale_or_after_the_picker_opens_are_ignored() {
     let mut app = test_app();
     app.session_picker_request_id = 7;

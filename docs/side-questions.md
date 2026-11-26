@@ -101,3 +101,18 @@ questions that session kept.
   local sessions.
 - One question is answered at a time per tab.
 - The answer cannot be copied with the transcript selection.
+
+## Automatic session titles
+
+A request of the same kind names a session. When you send the first message of
+a session you have not named, the TUI asks the session's model for a short
+title of that message, beside the turn the message starts, so the turn does not
+wait for it. The request carries only the message (its first 2,000 characters)
+and a few instructions: no tools, no conversation, and no reasoning effort. The
+tab reads the start of your message as its title until the answer arrives, then
+takes the model's title, and the session keeps it as its name, as `/name`
+would. A name you set with `/name` before the answer arrives stays, and a
+request that fails or takes longer than a minute leaves the session unnamed.
+The request's tokens are recorded beside the conversation once the session is
+idle, so they count toward its usage and spend. Like `/btw`, this runs in local
+sessions only.

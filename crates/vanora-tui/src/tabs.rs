@@ -410,8 +410,20 @@ fn dispatch_worker_event(
         UiEvent::SessionNameFinished {
             name, error: None, ..
         } => Some(name.clone()),
+        UiEvent::SessionTitled {
+            title,
+            applied: true,
+        } => Some(Some(title.title.clone())),
         _ => None,
     };
+    // An automatic title's tokens are recorded once the session is idle, beside its conversation.
+    if let UiEvent::SessionTitled { title, .. } = &event
+        && let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id)
+    {
+        let _ = tab
+            .setting_tx
+            .send(SessionSettingRequest::RecordSessionTitle(title.clone()));
+    }
     let model_info = match &event {
         UiEvent::ModelInfo(model_info) => Some(model_info.clone()),
         UiEvent::ModelSwitchFinished {

@@ -250,7 +250,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                     match request {
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_)
-                        | SessionSettingRequest::RecordSideQuestion(_) => {}
+                        | SessionSettingRequest::RecordSideQuestion(_)
+                        | SessionSettingRequest::RecordSessionTitle(_) => {}
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamMessage { .. }
@@ -1026,7 +1027,8 @@ pub(crate) async fn run_remote_session_connection(
                     match setting {
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_)
-                        | SessionSettingRequest::RecordSideQuestion(_) => {}
+                        | SessionSettingRequest::RecordSideQuestion(_)
+                        | SessionSettingRequest::RecordSessionTitle(_) => {}
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamMessage { .. }
@@ -3698,6 +3700,17 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             }
                         }
+                        // Likewise for an automatic title, which already named the session.
+                        SessionSettingRequest::RecordSessionTitle(title) => {
+                            if session.record_session_title(&title).is_ok() {
+                                event_tx
+                                    .send((
+                                        tab_id,
+                                        UiEvent::SessionStats(Some(session.session_stats())),
+                                    ))
+                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                        }
                         SessionSettingRequest::Workflows => {
                             let cells = session.workflow_cells();
                             event_tx
@@ -4189,6 +4202,13 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         // The run borrows the session until it ends, so `/btw` asks with what the session holds
         // as the run starts.
         send_side_question_source(tab_id, &session, &event_tx)?;
+        // The first message of an unnamed session names it. The title is asked for beside the
+        // turn, so the turn waits for nothing.
+        if let SessionRun::Prompt(prompt) = &run
+            && let Some(source) = session.session_title_source()
+        {
+            spawn_session_title(tab_id, source, prompt.text.clone(), event_tx.clone());
+        }
         let sink_tx = event_tx.clone();
         let mut sink = move |event| {
             sink_tx
@@ -4587,6 +4607,34 @@ pub(crate) fn clear_local_queue(
     let restore = restore_queue_draft(tracked, &cleared.steering, &cleared.follow_up, reason);
     tracked.clear();
     restore
+}
+
+/// How long an automatic title may take before the session goes without one.
+const SESSION_TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Asks the session's model for a title of `first_message` in a task of its own, names the
+/// session with it, and tells the tab. A request that fails or takes too long leaves the session
+/// as it was: the tab already reads the first message as its title.
+fn spawn_session_title(
+    tab_id: usize,
+    source: vanora_core::SessionTitleSource,
+    first_message: String,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    tokio::spawn(async move {
+        let cancellation = CancellationToken::new();
+        let Ok(Ok(Some(title))) = tokio::time::timeout(
+            SESSION_TITLE_TIMEOUT,
+            source.generate(&first_message, &cancellation),
+        )
+        .await
+        else {
+            cancellation.cancel();
+            return;
+        };
+        let applied = source.apply(&title).unwrap_or(false);
+        let _ = event_tx.send((tab_id, UiEvent::SessionTitled { title, applied }));
+    });
 }
 
 /// Hands the tab what `/btw` asks with. A session that cannot build it (its tools failed to

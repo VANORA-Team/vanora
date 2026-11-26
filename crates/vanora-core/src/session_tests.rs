@@ -2622,4 +2622,40 @@ module.exports = function (vanora) {
         assert_eq!(info["id"], "gpt-4o-mini");
         assert!(info.get("credentialType").is_none());
     }
+
+    #[test]
+    fn an_unnamed_session_is_titled_once_and_never_over_its_own_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let source = session
+            .session_title_source()
+            .expect("a new unnamed session wants a title");
+        let title = crate::SessionTitle {
+            title: "Fix the parser".to_owned(),
+            usage: Some(crate::ProviderUsage {
+                input_tokens: 120,
+                output_tokens: 8,
+                ..Default::default()
+            }),
+            provider: "openai".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+        };
+        assert!(source.apply(&title).unwrap());
+        assert_eq!(session.session_name().as_deref(), Some("Fix the parser"));
+        assert!(
+            session.session_title_source().is_none(),
+            "a named session wants no title"
+        );
+        // The title's tokens count toward the session's usage.
+        let before = session.session_stats().tokens.output;
+        session.record_session_title(&title).unwrap();
+        assert_eq!(session.session_stats().tokens.output, before + 8);
+
+        // A name the reader gave while the title was written stays.
+        let other = AgentSession::new(run_config(directory.path())).unwrap();
+        let source = other.session_title_source().unwrap();
+        other.set_session_name("Mine").unwrap();
+        assert!(!source.apply(&title).unwrap());
+        assert_eq!(other.session_name().as_deref(), Some("Mine"));
+    }
 }
