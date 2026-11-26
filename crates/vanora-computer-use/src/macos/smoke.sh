@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ($# -eq 2 && ${2:-} != --verify-revocation && ${2:-} != --verify-clipboard) ]]; then
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation|--verify-clipboard]\n' "$0" >&2
+if [[ $# -lt 1 || $# -gt 2 ||
+  ($# -eq 2 && ${2:-} != --verify-revocation && ${2:-} != --verify-clipboard && ${2:-} != --verify-negative-origin) ]]; then
+  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation|--verify-clipboard|--verify-negative-origin]\n' "$0" >&2
   exit 2
 fi
 
@@ -90,7 +91,13 @@ if ! grep -Fxq 'running 2 tests' "$temporary/installed-tests.log"; then
 fi
 stop_fixture
 
+negative_origin=0
+if [[ ${2:-} == --verify-negative-origin ]]; then
+  negative_origin=1
+  printf 'Testing a negative Quartz origin and the fixture display backing scale.\n' >&2
+fi
 VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
+  VANORA_MACOS_DESKTOP_NEGATIVE_ORIGIN="$negative_origin" \
   cargo test -p vanora-computer-use --lib --locked macos::tests::native_desktop -- --ignored --exact --nocapture \
   | tee "$temporary/native-tests.log"
 if ! grep -Fxq 'running 1 test' "$temporary/native-tests.log"; then

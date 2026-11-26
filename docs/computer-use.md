@@ -118,6 +118,8 @@ Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Window
 
 On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for `Vanora Desktop`. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
 
+For a negative-origin macOS display, arrange a display to the left of or above the primary display and add `--verify-negative-origin`. The fixture verifies its Quartz origin and actual backing scale, then checks input coordinates against the scaled screenshot and a crop.
+
 On the dedicated Windows test desktop, add `-NativePicker` to exercise a cancelled chooser, a rejected window control request, and a successful window capture. The script identifies the fixture window at each prompt. On a host where Windows exposes the monitor identity, also add `-NativePickerDisplayControl` and choose the display showing the fixture. The fixture checks that it receives pointer input at the location found in the screenshot.
 
 Add `-VerifySessionLock` to exercise actual Windows session notifications. When prompted, press Win+L, keep the desktop locked for at least two seconds, then unlock the same session. The old control grant must remain closed after unlock, and a new grant must capture the display.

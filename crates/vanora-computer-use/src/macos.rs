@@ -875,13 +875,14 @@ IFS= read -r lost_reply
         }
     }
 
-    fn launch_fixture() -> Result<(Fixture, String, mpsc::Receiver<String>)> {
+    fn launch_fixture(arguments: &[&str]) -> Result<(Fixture, String, mpsc::Receiver<String>)> {
         let program = env::var_os("VANORA_MACOS_DESKTOP_FIXTURE")
             .context("run src/macos/smoke.sh to build the native fixture")?;
         let title = format!("Vanora desktop smoke {}", uuid::Uuid::new_v4());
         let mut fixture = Fixture(
             Command::new(program)
                 .arg(&title)
+                .args(arguments)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?,
@@ -937,7 +938,7 @@ IFS= read -r lost_reply
     #[test]
     #[ignore = "requires an interactive macOS desktop and authorization to replace its clipboard"]
     fn native_desktop_clipboard_paste() -> Result<()> {
-        let (mut fixture, title, events) = launch_fixture()?;
+        let (mut fixture, title, events) = launch_fixture(&[])?;
         let commands = fixture
             .0
             .stdin
@@ -1020,7 +1021,19 @@ IFS= read -r lost_reply
     #[test]
     #[ignore = "requires an interactive macOS desktop, an authorized helper, and the native smoke fixture"]
     fn native_desktop() -> Result<()> {
-        let (mut fixture, title, receive) = launch_fixture()?;
+        let negative_origin =
+            env::var_os("VANORA_MACOS_DESKTOP_NEGATIVE_ORIGIN").is_some_and(|value| value == "1");
+        let argument = negative_origin.then_some("--negative-origin");
+        let (mut fixture, title, receive) = launch_fixture(argument.as_slice())?;
+        let layout = if negative_origin {
+            Some(
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .context("the fixture did not report its negative-origin display geometry")?,
+            )
+        } else {
+            None
+        };
         let await_event = |expected| await_fixture_event(&receive, expected);
         let mut backend = connect()?;
         ensure!(
@@ -1065,6 +1078,9 @@ IFS= read -r lost_reply
         assert_eq!(stale.error.code, ErrorCode::SnapshotStale);
         assert_eq!(stale.delivery, Delivery::NotSent);
         let initial = backend.capture(&target)?;
+        if let Some(layout) = layout {
+            verify_negative_origin(&layout, initial.geometry)?;
+        }
         let center = Point {
             x: initial.geometry.width / 2,
             y: initial.geometry.height / 2,
@@ -1149,7 +1165,7 @@ IFS= read -r lost_reply
     #[test]
     #[ignore = "requires an interactive macOS desktop for manual lock, unlock, and permission changes"]
     fn native_permission_revocation() -> Result<()> {
-        let (_fixture, title, _events) = launch_fixture()?;
+        let (_fixture, title, _events) = launch_fixture(&[])?;
         let open = |access, session_id: &str| -> Result<DesktopSession> {
             let mut backend = connect()?;
             let target = fixture_target(&mut *backend, &title)?;
@@ -1268,6 +1284,43 @@ IFS= read -r lost_reply
             );
             thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    fn verify_negative_origin(record: &str, capture: Geometry) -> Result<()> {
+        let values = record
+            .strip_prefix("negative-geometry ")
+            .context("the fixture did not report its negative-origin display geometry")?
+            .split_whitespace()
+            .map(str::parse::<f64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [display_x, display_y, x, y, width, height, scale] = values
+            .try_into()
+            .map_err(|_| anyhow!("incomplete negative-origin fixture geometry"))?;
+        ensure!(
+            [display_x, display_y, x, y, width, height, scale]
+                .into_iter()
+                .all(f64::is_finite)
+                && (display_x < 0.0 || display_y < 0.0)
+                && (capture.x < 0 || capture.y < 0)
+                && width > 0.0
+                && height > 0.0
+                && scale >= 1.0,
+            "fixture capture did not come from a negative Quartz origin with a valid backing scale"
+        );
+        assert_eq!(
+            (f64::from(capture.x), f64::from(capture.y)),
+            (x.floor(), y.floor())
+        );
+        assert_eq!(
+            (f64::from(capture.width), f64::from(capture.height)),
+            ((width * scale).floor(), (height * scale).floor()),
+            "capture dimensions do not match the fixture's {scale}× backing scale"
+        );
+        eprintln!(
+            "Native display origin ({display_x}, {display_y}), window origin ({x}, {y}), backing scale {scale}×, capture {}×{} pixels.",
+            capture.width, capture.height
+        );
+        Ok(())
     }
 
     fn verify_frame_coordinates(

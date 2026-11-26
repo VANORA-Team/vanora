@@ -28,6 +28,34 @@ static CGRect WindowServerBounds(NSWindow *window) {
         ? rect : CGRectNull;
 }
 
+static CGDirectDisplayID ScreenDisplay(NSScreen *screen) {
+    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+}
+
+static CGDirectDisplayID PlaceFixtureOnNegativeDisplay(NSWindow *window) {
+    NSSize size = window.frame.size;
+    for (NSScreen *screen in NSScreen.screens) {
+        const CGDirectDisplayID display = ScreenDisplay(screen);
+        if (display == kCGNullDirectDisplay) continue;
+        const CGRect bounds = CGDisplayBounds(display);
+        const NSRect visible = screen.visibleFrame;
+        const BOOL negativeX = CGRectGetMinX(bounds) < 0;
+        const BOOL negativeY = CGRectGetMinY(bounds) < 0;
+        if ((!negativeX && !negativeY) || NSWidth(visible) < size.width || NSHeight(visible) < size.height) continue;
+
+        NSPoint origin = NSMakePoint(negativeX ? NSMinX(visible) : NSMidX(visible) - size.width / 2,
+            negativeY ? NSMaxY(visible) - size.height : NSMidY(visible) - size.height / 2);
+        // AppKit uses bottom-left origins and Quartz reports them from the top-left.
+        const CGFloat quartzX = CGRectGetMinX(bounds) + origin.x - NSMinX(screen.frame);
+        const CGFloat quartzY = CGRectGetMinY(bounds) + NSMaxY(screen.frame) - origin.y - size.height;
+        if (quartzX < 0 || quartzY < 0) {
+            [window setFrameOrigin:origin];
+            return display;
+        }
+    }
+    return kCGNullDirectDisplay;
+}
+
 static void MoveFixture(NSWindow *window) {
     const CGRect before = WindowServerBounds(window);
     NSScreen *screen = window.screen;
@@ -103,6 +131,7 @@ static FocusFixturePanel *ShowFocusPanel(NSWindow *window) {
 @interface FixtureView : NSView
 @property BOOL clicked;
 @property NSUInteger activationCount;
+@property CGDirectDisplayID expectedDisplay;
 @end
 
 @implementation FixtureView
@@ -140,6 +169,20 @@ static FocusFixturePanel *ShowFocusPanel(NSWindow *window) {
 - (void)signalWhenReady:(NSTimer *)timer {
     NSWindow *window = timer.userInfo;
     if (NSApplication.sharedApplication.isActive && window.isKeyWindow && window.isVisible) {
+        if (self.expectedDisplay != kCGNullDirectDisplay) {
+            const CGRect display = CGDisplayBounds(self.expectedDisplay);
+            const CGRect bounds = WindowServerBounds(window);
+            if (ScreenDisplay(window.screen) != self.expectedDisplay
+                || CGRectIsNull(bounds) || !CGRectContainsRect(display, bounds)
+                || (CGRectGetMinX(bounds) >= 0 && CGRectGetMinY(bounds) >= 0)) return;
+            [timer invalidate];
+            Signal("ready");
+            printf("negative-geometry %.17g %.17g %.17g %.17g %.17g %.17g %.17g\n",
+                CGRectGetMinX(display), CGRectGetMinY(display), CGRectGetMinX(bounds), CGRectGetMinY(bounds),
+                CGRectGetWidth(bounds), CGRectGetHeight(bounds), window.backingScaleFactor);
+            fflush(stdout);
+            return;
+        }
         [timer invalidate];
         Signal("ready");
     }
@@ -178,7 +221,8 @@ static void FocusPasteFixture(NSWindow *window, PasteFixtureView *view) {
 }
 
 int main(int argc, const char *argv[]) {
-    if (argc != 2) return 2;
+    const BOOL negativeOrigin = argc == 3 && strcmp(argv[2], "--negative-origin") == 0;
+    if (argc != 2 && !negativeOrigin) return 2;
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -206,7 +250,15 @@ int main(int argc, const char *argv[]) {
         paste.hidden = YES;
         paste.richText = NO;
         [view addSubview:paste];
-        [window center];
+        if (negativeOrigin) {
+            view.expectedDisplay = PlaceFixtureOnNegativeDisplay(window);
+            if (view.expectedDisplay == kCGNullDirectDisplay) {
+                fputs("The fixture needs an active display with room for a window at a negative Quartz origin.\n", stderr);
+                return 1;
+            }
+        } else {
+            [window center];
+        }
         [window makeKeyAndOrderFront:nil];
         [window makeFirstResponder:view];
         [app activate];
