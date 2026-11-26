@@ -26,6 +26,7 @@ use crate::{
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_REQUEST_ID: &str = "computer-use-control";
 const PREVIEW_STATUS_ID: &str = "computer-use-preview-status";
+const LOCAL_DESKTOP_LABEL: &str = "Local desktop";
 
 #[derive(Clone)]
 enum Endpoint {
@@ -184,23 +185,24 @@ pub(crate) fn command(
             app.status = if stop {
                 stop_message(control.stop())
             } else {
-                status_message(control.snapshot())
+                status_message(LOCAL_DESKTOP_LABEL, control.snapshot())
             };
         }
         Endpoint::Remote {
-            client, session_id, ..
+            client,
+            session_id,
+            host,
         } => {
             app.status = if stop {
-                "Stopping Computer Use…"
+                "Stopping Computer Use…".to_owned()
             } else {
-                "Checking Computer Use status…"
-            }
-            .to_owned();
+                format!("Checking Computer Use status on {host}…")
+            };
             let events = events.clone();
             tokio::spawn(async move {
                 let status = match timeout(
                     CONTROL_TIMEOUT,
-                    remote_control(&client, &session_id, stop),
+                    remote_control(&client, &session_id, &host, stop),
                 )
                 .await
                 {
@@ -215,9 +217,9 @@ pub(crate) fn command(
     true
 }
 
-fn status_message(session: Option<SessionInfo>) -> String {
+fn status_message(host: &str, session: Option<SessionInfo>) -> String {
     let Some(session) = session else {
-        return "No active Computer Use session".to_owned();
+        return format!("No active Computer Use session · {host}");
     };
     let state = match session.state {
         SessionState::Authorizing => "Awaiting authorization",
@@ -233,7 +235,7 @@ fn status_message(session: Option<SessionInfo>) -> String {
         .target
         .map(|target| sanitize_single_line(&target.title))
         .unwrap_or_else(|| "No target selected".to_owned());
-    format!("Computer Use · {state} · {access} · {target}")
+    format!("Computer Use · {host} · {state} · {access} · {target}")
 }
 
 fn stop_message(stopped: bool) -> String {
@@ -248,6 +250,7 @@ fn stop_message(stopped: bool) -> String {
 async fn remote_control(
     client: &RemoteServerClient,
     session_id: &str,
+    host: &str,
     stop: bool,
 ) -> Result<String> {
     let (mut writer, mut reader) = client
@@ -286,9 +289,11 @@ async fn remote_control(
                         .context("invalid Computer Use stop reply")?,
                 ))
             } else if data["restrictedBySharing"].as_bool() == Some(true) {
-                Ok("Computer Use is disabled in this shared session".to_owned())
+                Ok(format!(
+                    "Computer Use is disabled in this shared session · {host}"
+                ))
             } else {
-                Ok(status_message(read_status(&mut data)?))
+                Ok(status_message(host, read_status(&mut data)?))
             };
         }
     }
@@ -427,7 +432,7 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
     let height = area.height.saturating_sub(3).clamp(1, 80);
     let mut thumbnail = view.thumbnail.borrow_mut();
     let (host, session) = match app.computer_use.endpoint.as_ref() {
-        Some(Endpoint::Local(control)) => ("Local desktop", control.snapshot()),
+        Some(Endpoint::Local(control)) => (LOCAL_DESKTOP_LABEL, control.snapshot()),
         Some(Endpoint::Remote { host, .. }) => (
             host.as_str(),
             view.status
@@ -498,18 +503,22 @@ mod tests {
     };
 
     #[test]
-    fn remote_preview_uses_the_profile_name_or_only_the_server_authority() {
+    fn remote_desktop_label_uses_the_profile_name_or_only_the_server_authority() {
         let client =
             RemoteServerClient::new("https://[2001:db8::1]:8420/private-prefix", "token").unwrap();
         for (profile, expected) in [
-            (Some("Build workstation"), "Build workstation"),
+            (Some("Build\nworkstation"), "Build workstation"),
             (None, "[2001:db8::1]:8420"),
         ] {
             let ui = ComputerUseUi::remote(client.clone(), "session".to_owned(), profile);
             let Some(Endpoint::Remote { host, .. }) = ui.endpoint else {
-                panic!("expected a remote preview endpoint");
+                panic!("expected a remote desktop endpoint");
             };
             assert_eq!(host, expected);
+            assert_eq!(
+                status_message(&host, None),
+                format!("No active Computer Use session · {expected}")
+            );
         }
     }
 
