@@ -1082,7 +1082,11 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
             id: Some("workflows".to_owned()),
         }))
         .await
-        .expect("queue workflow view until Bash releases the session");
+        .expect("request workflows while Bash is running");
+    let workflows = next_success(&mut reader).await;
+    assert_eq!(workflows.id.as_deref(), Some("workflows"));
+    assert_eq!(workflows.data, Some(json!([])));
+
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some("state".to_owned()),
@@ -1100,12 +1104,11 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .await
         .expect("abort through the same socket");
     let mut replies = HashMap::new();
-    for _ in 0..4 {
+    for _ in 0..3 {
         let reply = next_success(&mut reader).await;
         replies.insert(reply.id.clone().expect("correlation ID"), reply);
     }
     assert_eq!(replies["abort"].command, "abort_bash");
-    assert_eq!(replies["workflows"].data, Some(json!([])));
     let first_bash = replies["bash-first"].data.as_ref().expect("bash result");
     assert_eq!(first_bash["cancelled"], true);
     assert_eq!(replies["bash-retry"].data.as_ref(), Some(first_bash));
