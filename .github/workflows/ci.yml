@@ -6,9 +6,17 @@ on:
   # trigger only ran each PR a second time.
   push:
   workflow_dispatch:
+    inputs:
+      windows_hosted:
+        description: Build and test on GitHub-hosted Windows
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  VANORA_CI_USE_REPOSITORY_TOKEN: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN != '' }}
 
 concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.ref }}
@@ -21,7 +29,12 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-sandbox
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: ${{ env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true' && 'recursive' || 'false' }}
+      - if: env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true'
+        uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -84,7 +97,12 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-sandbox
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: ${{ env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true' && 'recursive' || 'false' }}
+      - if: env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true'
+        uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -139,12 +157,16 @@ jobs:
 
   windows-checks:
     name: Windows x64 checks and binaries
-    needs: linux-checks
-    runs-on: [self-hosted, windows, x64, windows-2025]
+    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/checkout-sandbox
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
+      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
+        uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -177,7 +199,6 @@ jobs:
 
   macos-checks:
     name: macOS checks and binaries (${{ matrix.target }})
-    needs: linux-checks
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
