@@ -77,6 +77,7 @@ pub trait Backend {
     fn select_native_target(
         &mut self,
         _access: Access,
+        _clipboard_write: bool,
         _cancelled: &AtomicBool,
     ) -> Result<Target, Failure> {
         Err(Failure::new(
@@ -156,6 +157,28 @@ pub trait Backend {
         cancelled: &AtomicBool,
     ) -> Result<()>;
     fn capabilities(&self) -> Capabilities;
+
+    fn clipboard_paste_supported(&self) -> bool {
+        false
+    }
+
+    /// Write only the supplied text to the authorized desktop and send its paste shortcut.
+    fn paste(
+        &mut self,
+        _target: &Target,
+        _geometry: Geometry,
+        _text: &str,
+        _cancelled: &AtomicBool,
+    ) -> Result<()> {
+        Err(BackendInputFailure {
+            error: Failure::new(
+                ErrorCode::CapabilityUnavailable,
+                "This desktop backend cannot paste from the clipboard.",
+            ),
+            delivery: Delivery::NotSent,
+        }
+        .into())
+    }
 
     /// Check backend availability without opening a grant or requesting consent.
     fn status(&self) -> Result<Capabilities> {

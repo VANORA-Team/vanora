@@ -449,6 +449,7 @@ fn maps_scaled_and_cropped_frames_to_real_x11_pointer_input() -> Result<()> {
             desktop_session_id: desktop_session_id.clone(),
             scope: Scope::TestDesktop,
             access: Access::Control,
+            clipboard_write: false,
             max_image_width: 50,
             max_image_height: 50,
         },

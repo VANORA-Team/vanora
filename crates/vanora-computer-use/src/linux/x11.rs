@@ -725,6 +725,7 @@ impl Backend for X11Backend {
             pointer: self.has_xtest,
             keyboard: self.has_xtest,
             text: self.has_xtest,
+            clipboard_write: false,
             // XTEST sends input to the entire display. Hit and focus checks
             // catch stale window state without making a window-only grant safe.
             window_control: false,

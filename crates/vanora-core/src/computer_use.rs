@@ -56,9 +56,29 @@ pub async fn serve_computer_use_mcp(
     input: impl tokio::io::AsyncBufRead + Unpin,
     output: impl tokio::io::AsyncWrite + Unpin,
 ) -> Result<()> {
+    serve_computer_use_mcp_with_clipboard(
+        workspace,
+        environment,
+        allow_control,
+        false,
+        input,
+        output,
+    )
+    .await
+}
+
+/// Expose a configured test desktop with optional clipboard write access.
+pub async fn serve_computer_use_mcp_with_clipboard(
+    workspace: &Path,
+    environment: &str,
+    allow_control: bool,
+    allow_clipboard_write: bool,
+    input: impl tokio::io::AsyncBufRead + Unpin,
+    output: impl tokio::io::AsyncWrite + Unpin,
+) -> Result<()> {
     let mut desktop = DesktopTool::for_workspace(workspace, ComputerUseControl::default())?
         .context("No test desktop is configured for this workspace.")?;
-    let selected = desktop
+    let mut selected = desktop
         .environments
         .remove(environment)
         .context("The requested test desktop is not configured for this workspace.")?;
@@ -66,6 +86,11 @@ pub async fn serve_computer_use_mcp(
         !allow_control || selected.control,
         "The selected test desktop only allows observation."
     );
+    ensure!(
+        !allow_clipboard_write || (allow_control && selected.clipboard_write),
+        "MCP clipboard writes require control and clipboard write access for the test desktop."
+    );
+    selected.clipboard_write = allow_clipboard_write;
     desktop.environments = BTreeMap::from([(environment.to_owned(), selected)]);
     let maximum_access = if allow_control {
         Access::Control
@@ -92,6 +117,8 @@ struct Environment {
     workspace: PathBuf,
     #[serde(default)]
     control: bool,
+    #[serde(default)]
+    clipboard_write: bool,
     launch: Option<DesktopLaunch>,
 }
 
@@ -127,6 +154,7 @@ struct ActiveDesktop {
     lease: ComputerUseLease,
     transport: Arc<Mutex<Option<Transport>>>,
     launch_environment: Option<String>,
+    clipboard_write: bool,
 }
 
 pub(crate) struct DesktopProcessGrant<'a> {
@@ -141,6 +169,7 @@ impl ActiveDesktop {
         mut transport: Transport,
         lease: ComputerUseLease,
         launch_environment: Option<String>,
+        clipboard_write: bool,
         control: ComputerUseControl,
     ) -> Self {
         let wake = Arc::new(Notify::new());
@@ -202,6 +231,7 @@ impl ActiveDesktop {
             lease,
             transport,
             launch_environment,
+            clipboard_write,
         }
     }
 
@@ -272,6 +302,10 @@ impl DesktopTool {
             self.environments.keys().map(String::as_str).collect(),
             self.personal.is_some(),
             export,
+            self.environments
+                .values()
+                .chain(self.personal.iter())
+                .any(|environment| environment.control && environment.clipboard_write),
         )
     }
 
@@ -371,21 +405,9 @@ impl DesktopTool {
             Ok(request) => request,
             Err(_) => return failure(ErrorCode::InvalidRequest, "Invalid computer_use arguments."),
         };
-        if let Request::Open {
-            source,
-            access,
-            purpose,
-        } = request
-        {
+        if matches!(request, Request::Open { .. }) {
             return self
-                .open(
-                    source,
-                    access,
-                    &purpose,
-                    cancellation,
-                    interaction,
-                    image_limits,
-                )
+                .open(request, cancellation, interaction, image_limits)
                 .await;
         }
         let Some(active) = self.active.as_ref().filter(|active| {
@@ -400,6 +422,12 @@ impl DesktopTool {
             }
             return failure(ErrorCode::SessionClosed, "The desktop session is closed.");
         };
+        if request.uses_clipboard() && !active.clipboard_write {
+            return failure(
+                ErrorCode::PermissionDenied,
+                "This desktop grant does not allow clipboard writes.",
+            );
+        }
         let status_command = matches!(request, Request::Status { .. });
         let observation = active.lease.observation();
         if observation.is_none() && !status_command {
@@ -503,13 +531,26 @@ impl DesktopTool {
 
     async fn open(
         &mut self,
-        source: Source,
-        access: Access,
-        purpose: &str,
+        request: Request,
         cancellation: &CancellationToken,
         interaction: Option<&InteractionClient>,
         image_limits: Option<&crate::ModelImageResizeOptions>,
     ) -> Reply {
+        let Request::Open {
+            source,
+            access,
+            purpose,
+            clipboard_write,
+        } = request
+        else {
+            unreachable!("only open requests reach desktop authorization");
+        };
+        if clipboard_write && access != Access::Control {
+            return failure(
+                ErrorCode::InvalidRequest,
+                "Clipboard writes require desktop control access.",
+            );
+        }
         if self
             .owner_holds
             .as_ref()
@@ -552,6 +593,12 @@ impl DesktopTool {
                 "This desktop is configured for observation only.",
             );
         }
+        if clipboard_write && !environment.clipboard_write {
+            return failure(
+                ErrorCode::PermissionDenied,
+                "Clipboard write access is disabled for this desktop.",
+            );
+        }
         let Some(lease) = self.control.begin() else {
             return failure(
                 ErrorCode::PermissionDenied,
@@ -568,7 +615,13 @@ impl DesktopTool {
             if let Err(error) = with_cancellation(
                 cancellation,
                 &lease.cancellation,
-                confirm_local_desktop(interaction, access, purpose, &lease.cancellation),
+                confirm_local_desktop(
+                    interaction,
+                    access,
+                    &purpose,
+                    clipboard_write,
+                    &lease.cancellation,
+                ),
             )
             .await
             {
@@ -581,7 +634,14 @@ impl DesktopTool {
         let (transport, reply) = match with_cancellation(
             cancellation,
             &lease.cancellation,
-            start(environment, selection, access, &lease, image_limits),
+            start(
+                environment,
+                selection,
+                access,
+                clipboard_write,
+                &lease,
+                image_limits,
+            ),
         )
         .await
         {
@@ -608,6 +668,7 @@ impl DesktopTool {
                 transport,
                 lease,
                 launch_environment,
+                clipboard_write && session.capabilities.clipboard_write,
                 self.control.clone(),
             ));
         }
@@ -625,6 +686,7 @@ async fn confirm_local_desktop(
     interaction: &InteractionClient,
     access: Access,
     purpose: &str,
+    clipboard_write: bool,
     cancellation: &CancellationToken,
 ) -> Result<(), Failure> {
     let mut reason = match access {
@@ -635,9 +697,38 @@ async fn confirm_local_desktop(
     if cfg!(windows) {
         reason.push_str(" Choose the source in the Windows sharing dialog on the desktop host.");
     }
+    confirm_desktop_permission(
+        interaction,
+        json!({"access":access,"purpose":purpose}),
+        reason,
+        "The user declined access to the desktop.",
+        cancellation,
+    )
+    .await?;
+    if clipboard_write {
+        confirm_desktop_permission(
+            interaction,
+            json!({"clipboardWrite": true, "purpose": purpose}),
+            "Allow the model to replace the text on this desktop's clipboard during this grant."
+                .to_owned(),
+            "The user declined clipboard write access.",
+            cancellation,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn confirm_desktop_permission(
+    interaction: &InteractionClient,
+    input: Value,
+    reason: String,
+    declined: &'static str,
+    cancellation: &CancellationToken,
+) -> Result<(), Failure> {
     let permission = interaction.request(InteractionKind::Permission {
         tool_name: TOOL_NAME.to_owned(),
-        input: json!({"access":access,"purpose":purpose}),
+        input,
         reason: Some(reason),
         prefix_rule: None,
     });
@@ -646,7 +737,7 @@ async fn confirm_local_desktop(
         _ = cancellation.cancelled() => Err(Failure::new(ErrorCode::Cancelled, "Desktop selection cancelled.")),
         answer = permission => match answer {
             Ok(InteractionResponse::Permission(PermissionDecision::AllowOnce | PermissionDecision::AllowSession)) => Ok(()),
-            _ => Err(Failure::new(ErrorCode::PermissionDenied, "The user declined access to the desktop.")),
+            _ => Err(Failure::new(ErrorCode::PermissionDenied, declined)),
         }
     }
 }
@@ -725,6 +816,7 @@ async fn start(
     environment: &Environment,
     selection: Option<&InteractionClient>,
     access: Access,
+    clipboard_write: bool,
     lease: &ComputerUseLease,
     image_limits: Option<&crate::ModelImageResizeOptions>,
 ) -> Result<(Transport, Reply)> {
@@ -751,6 +843,7 @@ async fn start(
         HelperCommand::OpenNative {
             desktop_session_id: lease.id.clone(),
             access,
+            clipboard_write,
             max_image_width,
             max_image_height,
         }
@@ -773,6 +866,7 @@ async fn start(
                 desktop_session_id: lease.id.clone(),
                 scope,
                 access,
+                clipboard_write,
                 max_image_width,
                 max_image_height,
             },
@@ -804,15 +898,18 @@ fn open_grant_matches(command: &HelperCommand, session: &SessionInfo) -> bool {
             session.desktop_session_id == grant.desktop_session_id
                 && session.access == grant.access
                 && session.scope == grant.scope
+                && (!session.capabilities.clipboard_write || grant.clipboard_write)
         }
         HelperCommand::OpenNative {
             desktop_session_id,
             access,
+            clipboard_write,
             ..
         } => {
             if session.desktop_session_id != *desktop_session_id
                 || session.access != *access
                 || session.state != SessionState::Active
+                || (session.capabilities.clipboard_write && !clipboard_write)
             {
                 return false;
             }
@@ -1001,7 +1098,12 @@ pub(crate) fn recorded_call(call: &ToolCall) -> (Value, Option<String>) {
     }
 }
 
-fn definition(environments: Vec<&str>, personal: bool, export: bool) -> ToolSpec {
+fn definition(
+    environments: Vec<&str>,
+    personal: bool,
+    export: bool,
+    clipboard_write: bool,
+) -> ToolSpec {
     let action = |name, mut properties: Value, required: &[&str]| {
         properties["action"] = json!({"const":name});
         let mut required = required.to_vec();
@@ -1026,20 +1128,29 @@ fn definition(environments: Vec<&str>, personal: bool, export: bool) -> ToolSpec
     if personal {
         sources.push(json!({"type":"object","properties":{"kind":{"const":"user_selected"}},"required":["kind"],"additionalProperties":false}));
     }
+    let methods = if clipboard_write {
+        json!(["keyboard", "paste"])
+    } else {
+        json!(["keyboard"])
+    };
     let inputs = json!({"type":"array","minItems":1,"maxItems":8,"items":{"oneOf":[
         input("move",pointer.clone(),&["x","y"]),
         input("click",json!({"x":pixel,"y":pixel,"button":{"enum":["left","middle","right"]},"count":{"enum":[1,2]}}),&["x","y"]),
         input("drag",json!({"path":{"type":"array","minItems":2,"maxItems":64,"items":point}}),&["path"]),
         input("scroll",json!({"x":pixel,"y":pixel,"deltaX":{"type":"integer"},"deltaY":{"type":"integer"}}),&["x","y","deltaX","deltaY"]),
         input("keypress",json!({"key":{"type":"string"},"modifiers":{"type":"array","items":{"enum":["Ctrl","Shift","Alt","Meta"]}},"holdMs":pixel}),&["key"]),
-        input("type",json!({"text":{"type":"string"},"method":{"enum":["keyboard","paste"]}}),&["text"]),
+        input("type",json!({"text":{"type":"string"},"method":{"enum":methods}}),&["text"]),
         input("wait",json!({"durationMs":pixel}),&["durationMs"])
     ]}});
+    let mut open = json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}});
+    if clipboard_write {
+        open["clipboardWrite"] = json!({"type":"boolean","description":"Request permission to replace the desktop clipboard. Requires control. Use the paste method only if the session advertises clipboardWrite."});
+    }
     let mut spec = ToolSpec {
         name: TOOL_NAME.to_owned(),
         description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
-            action("open",json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}}),&["source","access","purpose"]),
+            action("open",open,&["source","access","purpose"]),
             action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("targets",json!({"desktopSessionId":session}),&["desktopSessionId"]),
             action("select",json!({"desktopSessionId":session,"targetId":{"type":"string"}}),&["desktopSessionId","targetId"]),
@@ -1068,6 +1179,48 @@ fn definition(environments: Vec<&str>, personal: bool, export: bool) -> ToolSpec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn approving_desktop_control_does_not_approve_clipboard_writes() {
+        let (interaction, mut frontend) = InteractionClient::channel();
+        let cancellation = CancellationToken::new();
+        let approval = confirm_local_desktop(
+            &interaction,
+            Access::Control,
+            "Verify application input",
+            true,
+            &cancellation,
+        );
+        let frontend = async {
+            let Some(crate::InteractionEvent::Request(control)) = frontend.recv().await else {
+                panic!("expected desktop control request");
+            };
+            assert!(
+                matches!(control.kind(), InteractionKind::Permission { input, .. }
+                if input["access"] == "control" && input.get("clipboardWrite").is_none())
+            );
+            control
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
+
+            let Some(crate::InteractionEvent::Request(clipboard)) = frontend.recv().await else {
+                panic!("expected clipboard permission request");
+            };
+            assert!(
+                matches!(clipboard.kind(), InteractionKind::Permission { input, reason: Some(reason), .. }
+                if input["clipboardWrite"] == true && reason.contains("replace"))
+            );
+            drop(clipboard);
+        };
+        let (approval, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(approval, frontend)
+        })
+        .await
+        .unwrap();
+        assert_eq!(approval.unwrap_err().code, ErrorCode::PermissionDenied);
+    }
     use vanora_protocol::computer_use::Frame;
 
     #[test]
@@ -1077,6 +1230,7 @@ mod tests {
         let command = |access| HelperCommand::OpenNative {
             desktop_session_id: "native".into(),
             access,
+            clipboard_write: false,
             max_image_width: 120,
             max_image_height: 120,
         };
@@ -1193,7 +1347,7 @@ while IFS= read -r ignored; do :; done
         assert!(previews.borrow_and_update().is_some());
         let cancellation = lease.cancellation.clone();
         let transport = closed_desktop_transport(&lease).await?;
-        let active = ActiveDesktop::new(transport, lease, None, control.clone());
+        let active = ActiveDesktop::new(transport, lease, None, false, control.clone());
         timeout(Duration::from_secs(4), previews.changed()).await??;
         assert!(previews.borrow_and_update().is_none());
         assert!(cancellation.is_cancelled());
@@ -1227,6 +1381,7 @@ while IFS= read -r ignored; do :; done
                     args: Vec::new(),
                     workspace: "/tmp".into(),
                     control: true,
+                    clipboard_write: false,
                     launch: Some(launch),
                 },
             )]),
@@ -1236,6 +1391,7 @@ while IFS= read -r ignored; do :; done
                 lease,
                 transport: Arc::new(Mutex::new(Some(transport))),
                 launch_environment: Some("fixture".into()),
+                clipboard_write: false,
             }),
             closed: None,
             owner_holds: None,

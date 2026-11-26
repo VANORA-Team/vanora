@@ -48,7 +48,7 @@ flowchart LR
 
 | `action` | 参数 | 行为 |
 | --- | --- | --- |
-| `open` | `source`、`access`、`purpose` | `source.kind` 为 `user_selected` 或 `test_desktop`。后者的 `environmentId` 来自主机配置。`access` 为 `observe` 或 `control`。返回 `desktopSessionId`、实际获准范围、能力和首帧。 |
+| `open` | `source`、`access`、`purpose`，可选 `clipboardWrite` | `source.kind` 为 `user_selected` 或 `test_desktop`。后者的 `environmentId` 来自主机配置。`access` 为 `observe` 或 `control`。开启 `clipboardWrite` 需要控制授权。返回 `desktopSessionId`、实际获准范围、能力和首帧。 |
 | `status` | `desktopSessionId` | 返回状态、执行主机、已授权范围、目标和实际能力。 |
 | `targets` | `desktopSessionId` | 列出当前授权范围内可访问的目标。测试桌面可以列举自己的窗口，个人桌面只返回已共享的来源。 |
 | `select` | `desktopSessionId`、`targetId` | 切到当前授权范围内的目标，返回新帧。目标超出范围时需要走新的 `open`。 |
@@ -159,7 +159,7 @@ flowchart LR
 - 将桌面会话和授权状态接入 `SessionToolRuntime`。工具由 Core 串行调度，桌面助手负责跨 Vanora 会话的最终互斥。子 agent、后台脚本及持久运行默认没有个人桌面授权。计划模式复用 Vanora 的权限收紧和撤销机制。 [会话运行时](../crates/vanora-core/src/session.rs) · [工具权限](../crates/vanora-core/src/permissions.rs)
 - 扩展 `InteractionKind` 增加桌面授权请求，包含执行主机、申请来源、候选应用、观察或控制范围及用途。授权响应绑定有权限的连接。增加独立的停止 RPC，并在 TUI 和桌面助手提供停止入口。可无交互运行的配置限于预授权的测试环境。 [交互协议](../crates/vanora-protocol/src/lib.rs) · [Server](server.md)
 - 真实桌面授权限制在单个私有 Vanora 会话。截图中的内容可能进入模型回答，因此在该会话仍包含私有桌面记录时，分享该会话须经过用户单独确认。付款、发布、系统授权和凭证输入等操作由用户接管并确认。屏幕上的文字属于待分析的应用内容，不能授予工具权限。
-- `type` 的 `paste` 方法按独立能力授权，界面提示这会改动该桌面的剪贴板。助手只写入本次提供的文本。专用测试桌面的剪贴板默认留在测试环境中。
+- `type` 的 `paste` 方法需要助手协议 v7 和独立写入授权。主机配置和开桌请求均须启用 `clipboardWrite`。个人桌面还会提示用户单独确认替换剪贴板。助手只写入本次提供的文本，然后向经复核的目标发送原生粘贴快捷键。剪贴板可能已改动而快捷键交付未确认时，结果返回 `clipboard_changed`。专用测试桌面的剪贴板由该图形环境管理。
 
 ### 配置和诊断
 

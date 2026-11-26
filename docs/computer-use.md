@@ -26,6 +26,8 @@ Create `~/.vanora/computer-use.json` on the execution host. The user's configura
 
 `control` defaults to `false`. With control enabled, the model can open the desktop, use `process.start` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
 
+To allow clipboard writes, add `"clipboardWrite": true` alongside `"control": true`. The model requests the same flag when opening a control grant. Paste is available when the resulting session reports `capabilities.clipboardWrite`. An `act` with `{"type":"type","method":"paste","text":"Example"}` replaces the desktop clipboard with that text and sends the platform paste shortcut to the verified target. It accepts up to 4 KiB of printable UTF-8. This requires helper protocol v7 and a backend with clipboard support.
+
 If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBus` to its single local Unix address, such as `unix:path=/path/to/test-display/at-spi-bus`. Vanora passes the address to the helper and sets `AT_SPI_BUS_ADDRESS` for applications launched through that desktop grant. Configure a bus belonging to the dedicated test session.
 
 A `process.start` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
@@ -40,9 +42,13 @@ vanora computer-use mcp --workspace /path/to/project --environment gui-tests
 
 The command exposes the `computer_use` tool for that configured test desktop. The default grants observation. To allow input, start the server with `--allow-control` and enable `control` for the named environment. Use the same `open`, `select`, `observe`, and `accessibility` calls as in Vanora. The MCP response includes the image and any live accessibility data returned by the selected source. Closing the client connection ends the desktop grant. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
+For paste, also pass `--allow-clipboard-write` and enable `clipboardWrite` in the environment configuration. The client requests clipboard access when opening a control grant.
+
 ## Share a local desktop source
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
+
+With `clipboardWrite` enabled for the personal desktop, giving the model control and letting it replace clipboard text are two separate prompts. The clipboard write permission applies to that desktop grant. An action may report `clipboard_changed` if the clipboard was modified but the paste shortcut could not be confirmed. Check the new screenshot before retrying.
 
 On Windows, approve the request in Vanora and choose the source in the system's Windows Graphics Capture dialog. This requires desktop helper protocol v5. Control requires a display whose identity the system provides to Vanora. A picked window or a source with an opaque identity supports observation. Dismissing the dialog cancels the request. A configured test desktop uses its existing authorization and can open without the interactive dialog. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
 

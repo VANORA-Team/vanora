@@ -94,6 +94,7 @@ impl Backend for WindowsDesktop {
     fn select_native_target(
         &mut self,
         access: Access,
+        _clipboard_write: bool,
         cancelled: &AtomicBool,
     ) -> Result<Target, Failure> {
         if self.session_watch.is_some() {
@@ -249,6 +250,7 @@ impl Backend for WindowsDesktop {
             pointer: true,
             keyboard: true,
             text: true,
+            clipboard_write: false,
             // SendInput targets the active desktop even when a window supplies the pixels.
             window_control: false,
         }

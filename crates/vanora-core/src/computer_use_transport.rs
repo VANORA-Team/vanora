@@ -10,11 +10,10 @@ use tokio::{
     time::timeout,
 };
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION,
-    DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode, Failure, HelperCommand, HelperReply,
-    HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, MAX_RECORD_BYTES,
-    NATIVE_SELECTION_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply,
-    Request, framing::FramedWriter,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode, Failure,
+    HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
+    MAX_RECORD_BYTES, OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request,
+    SUPPORTED_PROTOCOL_VERSIONS, framing::FramedWriter,
 };
 
 use crate::{CancellationToken, DesktopLaunch};
@@ -167,14 +166,7 @@ impl Transport {
             next_operation_id: 1,
             protocol_version: PROTOCOL_VERSION,
         };
-        for version in [
-            PROTOCOL_VERSION,
-            NATIVE_SELECTION_PROTOCOL_VERSION,
-            ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
-            ACCESSIBILITY_PROTOCOL_VERSION,
-            OPERATION_ID_PROTOCOL_VERSION,
-            LEGACY_PROTOCOL_VERSION,
-        ] {
+        for version in SUPPORTED_PROTOCOL_VERSIONS {
             let reply = transport
                 .request(HelperCommand::Hello { version }, cancellation)
                 .await?;
@@ -503,6 +495,10 @@ async fn read_record<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use vanora_protocol::computer_use::{
+        ACCESSIBILITY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION,
+    };
 
     #[tokio::test]
     async fn framing_bounds_the_record_without_counting_its_delimiter() {
@@ -544,6 +540,10 @@ mod tests {
             fixture_at_version(PROTOCOL_VERSION, script)
         }
 
+        fn first_request_id(version: u32) -> u64 {
+            u64::from(PROTOCOL_VERSION - version) + 2
+        }
+
         fn fixture_at_version(version: u32, script: &str) -> (tempfile::TempDir, PathBuf) {
             let mut source = String::new();
             for offered in (version..=PROTOCOL_VERSION).rev() {
@@ -563,6 +563,7 @@ mod tests {
                     "IFS= read -r hello\nprintf '%s\\n' \"$hello\" > hello-{offered}\nprintf '%s\\n' '{response}'\n"
                 ));
             }
+            source.push_str(&format!("next_id={}\n", first_request_id(version)));
             source.push_str(script);
             helper_script(&source)
         }
@@ -848,7 +849,7 @@ if ! IFS= read -r unused; then : > released; fi"#,
                 LEGACY_PROTOCOL_VERSION,
                 r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":7,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}'"#,
+printf '{"id":%s,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}\n' "$next_id""#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -863,7 +864,7 @@ printf '%s\n' '{"id":7,"reply":{"type":"error","error":{"code":"session_closed",
             }
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 7);
+            assert_eq!(request["id"], first_request_id(LEGACY_PROTOCOL_VERSION));
             assert!(request["command"].get("operationId").is_none());
         }
 
@@ -873,7 +874,7 @@ printf '%s\n' '{"id":7,"reply":{"type":"error","error":{"code":"session_closed",
                 OPERATION_ID_PROTOCOL_VERSION,
                 r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":6,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}'"#,
+printf '{"id":%s,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}\n' "$next_id""#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -887,7 +888,10 @@ printf '%s\n' '{"id":6,"reply":{"type":"error","error":{"code":"session_closed",
             transport.execute(action(), &token).await.unwrap();
             let bytes = fs::read(directory.path().join("request")).unwrap();
             let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(request["id"], 6);
+            assert_eq!(
+                request["id"],
+                first_request_id(OPERATION_ID_PROTOCOL_VERSION)
+            );
             assert_eq!(request["command"]["operationId"], 1);
         }
 
@@ -897,7 +901,7 @@ printf '%s\n' '{"id":6,"reply":{"type":"error","error":{"code":"session_closed",
                 ACCESSIBILITY_PROTOCOL_VERSION,
                 r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":5,"reply":{"type":"result","result":{"type":"accessibility","snapshotId":"scoped","tree":{"nodes":[],"truncated":false}}}}'"#,
+printf '{"id":%s,"reply":{"type":"result","result":{"type":"accessibility","snapshotId":"scoped","tree":{"nodes":[],"truncated":false}}}}\n' "$next_id""#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -933,13 +937,14 @@ printf '%s\n' '{"id":5,"reply":{"type":"result","result":{"type":"accessibility"
                 ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
                 r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":4,"reply":{"type":"result","result":{"type":"accessibility_interactive","snapshotId":"scoped","tree":{"nodes":[],"truncated":false},"invokable":[]}}}'"#,
+printf '{"id":%s,"reply":{"type":"result","result":{"type":"accessibility_interactive","snapshotId":"scoped","tree":{"nodes":[],"truncated":false},"invokable":[]}}}\n' "$next_id""#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
             let open = HelperCommand::OpenNative {
                 desktop_session_id: "desktop".into(),
                 access: vanora_protocol::computer_use::Access::Observe,
+                clipboard_write: false,
                 max_image_width: 120,
                 max_image_height: 120,
             };
@@ -965,7 +970,7 @@ printf '%s\n' '{"id":4,"reply":{"type":"result","result":{"type":"accessibility_
             assert_eq!(
                 record,
                 HelperRequest {
-                    id: 4,
+                    id: first_request_id(ACCESSIBILITY_ACTION_PROTOCOL_VERSION),
                     command: HelperCommand::Execute {
                         request: accessibility,
                         operation_id: None
@@ -980,7 +985,7 @@ printf '%s\n' '{"id":4,"reply":{"type":"result","result":{"type":"accessibility_
                 NATIVE_SELECTION_PROTOCOL_VERSION,
                 r#"IFS= read -r request
 printf '%s\n' "$request" > request
-printf '%s\n' '{"id":3,"reply":{"type":"targets","targets":[]}}'"#,
+printf '{"id":%s,"reply":{"type":"targets","targets":[]}}\n' "$next_id""#,
             );
             let token = CancellationToken::new();
             let mut transport = start_fixture(&path, &token).await;
@@ -1003,8 +1008,70 @@ printf '%s\n' '{"id":3,"reply":{"type":"targets","targets":[]}}'"#,
             let request: HelperRequest =
                 serde_json::from_slice(&fs::read(directory.path().join("request")).unwrap())
                     .unwrap();
-            assert_eq!(request.id, 3);
+            assert_eq!(
+                request.id,
+                first_request_id(NATIVE_SELECTION_PROTOCOL_VERSION)
+            );
             assert_eq!(request.command, HelperCommand::AvailableTargets);
+        }
+
+        #[tokio::test]
+        async fn version_six_keeps_control_and_rejects_clipboard_requests() {
+            use vanora_protocol::computer_use::{Access, Grant, Scope, TypeMethod};
+
+            let (directory, path) = fixture_at_version(
+                DESKTOP_TAKEOVER_PROTOCOL_VERSION,
+                r#"IFS= read -r request
+printf '%s\n' "$request" > request
+printf '{"id":%s,"reply":{"type":"error","error":{"code":"session_closed","message":"fixture request matched"}}}\n' "$next_id""#,
+            );
+            let token = CancellationToken::new();
+            let mut transport = start_fixture(&path, &token).await;
+            let desktop_session_id = "desktop".to_owned();
+            assert!(transport.enable_pause(desktop_session_id.clone()).is_some());
+            let grant = Grant {
+                desktop_session_id: desktop_session_id.clone(),
+                scope: Scope::TestDesktop,
+                access: Access::Control,
+                clipboard_write: true,
+                max_image_width: 120,
+                max_image_height: 120,
+            };
+            assert!(matches!(
+                transport.request(HelperCommand::Open { grant }, &token).await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            let paste = Request::Act {
+                desktop_session_id,
+                frame_id: "frame".to_owned(),
+                actions: vec![Action::Type {
+                    text: "test".to_owned(),
+                    method: TypeMethod::Paste,
+                }],
+                observe_after: false,
+            };
+            assert!(matches!(
+                transport.execute(paste, &token).await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            assert!(matches!(
+                transport.execute(action(), &token).await.unwrap(),
+                HelperReply::Error { error } if error.code == ErrorCode::SessionClosed
+            ));
+            let request: HelperRequest =
+                serde_json::from_slice(&fs::read(directory.path().join("request")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                request.id,
+                first_request_id(DESKTOP_TAKEOVER_PROTOCOL_VERSION)
+            );
+            assert_eq!(
+                request.command,
+                HelperCommand::Execute {
+                    request: action(),
+                    operation_id: Some(1)
+                }
+            );
         }
 
         #[tokio::test]

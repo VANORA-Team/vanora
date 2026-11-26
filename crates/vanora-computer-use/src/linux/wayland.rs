@@ -879,6 +879,7 @@ mod tests {
                 target_id: WINDOW.to_owned(),
             },
             access: Access::Observe,
+            clipboard_write: false,
             max_image_width: 100,
             max_image_height: 100,
         };

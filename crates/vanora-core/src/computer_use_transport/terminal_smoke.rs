@@ -28,6 +28,7 @@ async fn installed_terminal_renders_computer_use_preview() -> Result<()> {
             target_id: target.id,
         },
         access: Access::Observe,
+        clipboard_write: false,
         max_image_width: WIDTH,
         max_image_height: HEIGHT,
     };

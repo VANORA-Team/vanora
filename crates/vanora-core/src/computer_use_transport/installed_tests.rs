@@ -148,6 +148,7 @@ async fn installed_desktop_helper_observes_the_selected_window() -> Result<()> {
         desktop_session_id: session_id.clone(),
         scope: scope.clone(),
         access: Access::Observe,
+        clipboard_write: false,
         max_image_width: MAX_WIDTH,
         max_image_height: MAX_HEIGHT,
     };
@@ -283,6 +284,7 @@ async fn installed_desktop_helper_invokes_the_selected_control() -> Result<()> {
         desktop_session_id: session_id.clone(),
         scope: Scope::TestDesktop,
         access: Access::Control,
+        clipboard_write: false,
         max_image_width: MAX_WIDTH,
         max_image_height: MAX_HEIGHT,
     };
@@ -604,6 +606,7 @@ async fn windows_picker_open(
             HelperCommand::OpenNative {
                 desktop_session_id: desktop_session_id.into(),
                 access,
+                clipboard_write: false,
                 max_image_width: MAX_WIDTH,
                 max_image_height: MAX_HEIGHT,
             },
@@ -710,6 +713,7 @@ async fn installed_wayland_helper_drags_as_its_first_input() -> Result<()> {
             target_id: "wayland-portal-display".to_owned(),
         },
         access: Access::Control,
+        clipboard_write: false,
         max_image_width: MAX_WIDTH,
         max_image_height: MAX_HEIGHT,
     };

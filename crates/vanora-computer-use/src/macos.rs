@@ -357,6 +357,7 @@ impl Backend for MacDesktop {
             pointer: self.input_allowed,
             keyboard: self.input_allowed,
             text: self.input_allowed,
+            clipboard_write: false,
             window_control: false,
         }
     }
@@ -702,6 +703,7 @@ done
             desktop_session_id: "test".into(),
             scope: Scope::TestDesktop,
             access: Access::Control,
+            clipboard_write: false,
             max_image_width: 100,
             max_image_height: 100,
         };
@@ -937,6 +939,7 @@ done
                     desktop_session_id: session_id.into(),
                     scope,
                     access,
+                    clipboard_write: false,
                     max_image_width: 128,
                     max_image_height: 128,
                 },
@@ -1055,6 +1058,7 @@ done
                 desktop_session_id: session_id.into(),
                 scope: Scope::TestDesktop,
                 access: Access::Control,
+                clipboard_write: false,
                 max_image_width: 128,
                 max_image_height: 128,
             },

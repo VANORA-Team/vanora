@@ -240,6 +240,7 @@ fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> 
     let grant = Grant {
         desktop_session_id: desktop_session_id.clone(),
         access: Access::Control,
+        clipboard_write: false,
         scope: Scope::TestDesktop,
         max_image_width: 160,
         max_image_height: 120,
@@ -660,6 +661,7 @@ fn reads_only_visible_labels_from_the_authorized_window() -> Result<()> {
     let grant = Grant {
         desktop_session_id: "windows-uia-fixture".to_owned(),
         access: Access::Observe,
+        clipboard_write: false,
         scope: Scope::Target {
             target_id: target.id,
         },
@@ -728,6 +730,7 @@ fn invokes_a_native_button_once_from_its_scoped_snapshot() -> Result<()> {
     let grant = Grant {
         desktop_session_id: desktop_session_id.clone(),
         access: Access::Control,
+        clipboard_write: false,
         scope: Scope::TestDesktop,
         max_image_width: 700,
         max_image_height: 500,

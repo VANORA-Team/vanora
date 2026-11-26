@@ -8,7 +8,9 @@ pub mod framing;
 pub use framing::MAX_RECORD_BYTES;
 
 /// Latest version offered when negotiating a desktop helper connection.
-pub const PROTOCOL_VERSION: u32 = DESKTOP_TAKEOVER_PROTOCOL_VERSION;
+pub const PROTOCOL_VERSION: u32 = CLIPBOARD_PROTOCOL_VERSION;
+/// This version can authorize a grant to write text to the desktop clipboard.
+pub const CLIPBOARD_PROTOCOL_VERSION: u32 = 7;
 /// This version lets the owner suspend input without releasing the desktop grant.
 pub const DESKTOP_TAKEOVER_PROTOCOL_VERSION: u32 = 6;
 /// This version lets a helper open a source through its native desktop chooser.
@@ -21,6 +23,15 @@ pub const ACCESSIBILITY_PROTOCOL_VERSION: u32 = 3;
 pub const OPERATION_ID_PROTOCOL_VERSION: u32 = 2;
 /// The initial version uses frame invalidation alone to prevent repeat input.
 pub const LEGACY_PROTOCOL_VERSION: u32 = 1;
+pub const SUPPORTED_PROTOCOL_VERSIONS: [u32; 7] = [
+    PROTOCOL_VERSION,
+    DESKTOP_TAKEOVER_PROTOCOL_VERSION,
+    NATIVE_SELECTION_PROTOCOL_VERSION,
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
+    ACCESSIBILITY_PROTOCOL_VERSION,
+    OPERATION_ID_PROTOCOL_VERSION,
+    LEGACY_PROTOCOL_VERSION,
+];
 pub const MAX_ACTIONS: usize = 8;
 pub const MAX_TEXT_BYTES: usize = 4 * 1024;
 pub const MAX_BATCH_MS: u32 = 10_000;
@@ -59,6 +70,8 @@ pub enum Request {
         source: Source,
         access: Access,
         purpose: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clipboard_write: bool,
     },
     Status {
         desktop_session_id: String,
@@ -124,11 +137,24 @@ impl Request {
     }
 
     /// Oldest helper protocol that can receive this request.
-    pub const fn minimum_protocol_version(&self) -> u32 {
+    pub fn minimum_protocol_version(&self) -> u32 {
+        if self.uses_clipboard() {
+            return CLIPBOARD_PROTOCOL_VERSION;
+        }
         match self {
             Self::Accessibility { .. } => ACCESSIBILITY_PROTOCOL_VERSION,
             Self::Invoke { .. } => ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
             _ => LEGACY_PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn uses_clipboard(&self) -> bool {
+        match self {
+            Self::Open {
+                clipboard_write, ..
+            } => *clipboard_write,
+            Self::Act { actions, .. } => actions.iter().any(Action::uses_clipboard),
+            _ => false,
         }
     }
 
@@ -145,11 +171,13 @@ impl fmt::Debug for Request {
                 source,
                 access,
                 purpose,
+                clipboard_write,
             } => formatter
                 .debug_struct("Open")
                 .field("source", source)
                 .field("access", access)
                 .field("purpose", purpose)
+                .field("clipboard_write", clipboard_write)
                 .finish(),
             Self::Status { desktop_session_id } => formatter
                 .debug_struct("Status")
@@ -188,7 +216,7 @@ impl fmt::Debug for Request {
                 .debug_struct("Act")
                 .field("desktop_session_id", desktop_session_id)
                 .field("frame_id", frame_id)
-                .field("actions", actions)
+                .field("action_count", &actions.len())
                 .field("observe_after", observe_after)
                 .finish(),
             Self::Invoke {
@@ -296,6 +324,18 @@ pub enum Action {
     },
 }
 
+impl Action {
+    fn uses_clipboard(&self) -> bool {
+        matches!(
+            self,
+            Self::Type {
+                method: TypeMethod::Paste,
+                ..
+            }
+        )
+    }
+}
+
 fn click_count_default() -> u8 {
     1
 }
@@ -320,6 +360,8 @@ pub struct Grant {
     pub desktop_session_id: String,
     pub scope: Scope,
     pub access: Access,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard_write: bool,
     pub max_image_width: u32,
     pub max_image_height: u32,
 }
@@ -348,6 +390,8 @@ pub struct Capabilities {
     pub keyboard: bool,
     pub text: bool,
     pub window_control: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard_write: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -478,6 +522,7 @@ pub enum ErrorCode {
     TargetUnsafe,
     CaptureUnavailable,
     DeliveryUnknown,
+    ClipboardChanged,
     Cancelled,
 }
 
@@ -620,6 +665,8 @@ pub enum HelperCommand {
     OpenNative {
         desktop_session_id: String,
         access: Access,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clipboard_write: bool,
         max_image_width: u32,
         max_image_height: u32,
     },
@@ -643,9 +690,14 @@ pub enum HelperCommand {
 }
 
 impl HelperCommand {
-    pub const fn minimum_protocol_version(&self) -> u32 {
+    pub fn minimum_protocol_version(&self) -> u32 {
         match self {
             Self::Pause { .. } | Self::Resume { .. } => DESKTOP_TAKEOVER_PROTOCOL_VERSION,
+            Self::Open { grant } if grant.clipboard_write => CLIPBOARD_PROTOCOL_VERSION,
+            Self::OpenNative {
+                clipboard_write: true,
+                ..
+            } => CLIPBOARD_PROTOCOL_VERSION,
             Self::OpenNative { .. } => NATIVE_SELECTION_PROTOCOL_VERSION,
             Self::Execute { request, .. } => request.minimum_protocol_version(),
             _ => LEGACY_PROTOCOL_VERSION,
@@ -708,6 +760,41 @@ mod tests {
         let mut supplied_target = wire;
         supplied_target["targetId"] = json!("arbitrary");
         assert!(from_value::<HelperCommand>(supplied_target).is_err());
+    }
+
+    #[test]
+    fn clipboard_is_opt_in_and_requires_v7_only_when_used() {
+        let legacy = json!({
+            "type": "open",
+            "grant": {
+                "desktopSessionId": "fixture", "scope": {"kind": "test_desktop"},
+                "access": "control", "maxImageWidth": 100, "maxImageHeight": 120
+            }
+        });
+        let command: HelperCommand = from_value(legacy.clone()).unwrap();
+        assert_eq!(command.minimum_protocol_version(), LEGACY_PROTOCOL_VERSION);
+        assert_eq!(to_value(command).unwrap(), legacy);
+
+        let mut opted_in = legacy;
+        opted_in["grant"]["clipboardWrite"] = json!(true);
+        let command: HelperCommand = from_value(opted_in.clone()).unwrap();
+        assert_eq!(
+            command.minimum_protocol_version(),
+            CLIPBOARD_PROTOCOL_VERSION
+        );
+        assert_eq!(to_value(command).unwrap(), opted_in);
+
+        let paste: Request = from_value(json!({
+            "action": "act", "desktopSessionId": "fixture", "frameId": "image",
+            "actions": [{"type": "type", "method": "paste", "text": "clipboard fixture"}]
+        }))
+        .unwrap();
+        assert_eq!(paste.minimum_protocol_version(), CLIPBOARD_PROTOCOL_VERSION);
+        assert!(!format!("{paste:?}").contains("clipboard fixture"));
+
+        let caps = to_value(Capabilities::default()).unwrap();
+        assert!(caps.get("clipboardWrite").is_none());
+        assert!(!from_value::<Capabilities>(caps).unwrap().clipboard_write);
     }
 
     #[test]

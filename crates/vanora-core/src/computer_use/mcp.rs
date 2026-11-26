@@ -516,6 +516,7 @@ mod tests {
                     args: Vec::new(),
                     workspace: "unused".into(),
                     control: true,
+                    clipboard_write: false,
                     launch: None,
                 },
             )]

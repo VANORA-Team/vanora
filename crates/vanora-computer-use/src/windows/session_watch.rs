@@ -288,6 +288,7 @@ mod tests {
                 desktop_session_id: id.to_owned(),
                 scope: Scope::TestDesktop,
                 access: Access::Control,
+                clipboard_write: false,
                 max_image_width: 320,
                 max_image_height: 320,
             };

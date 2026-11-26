@@ -45,6 +45,19 @@ pub(crate) fn validate_grant_parameters(id: &str, width: u32, height: u32) -> Re
     Ok(())
 }
 
+pub(crate) fn validate_clipboard_access(
+    access: Access,
+    clipboard_write: bool,
+) -> Result<(), Failure> {
+    if clipboard_write && access != Access::Control {
+        return Err(Failure::new(
+            ErrorCode::InvalidRequest,
+            "Clipboard writes require desktop control access.",
+        ));
+    }
+    Ok(())
+}
+
 /// Backends use this when they know whether a failed operation sent input.
 #[derive(Debug)]
 pub struct BackendInputFailure {
@@ -102,6 +115,7 @@ impl DesktopSession {
             grant.max_image_width,
             grant.max_image_height,
         )?;
+        validate_clipboard_access(grant.access, grant.clipboard_write)?;
 
         let mut desktop = Self {
             backend,
@@ -423,8 +437,10 @@ impl DesktopSession {
         }
         let mut capabilities = self.backend.capabilities();
         if matches!(self.grant.scope, Scope::Target { .. }) && !capabilities.window_control {
-            capabilities = Capabilities::default();
+            return Capabilities::default();
         }
+        capabilities.clipboard_write =
+            self.grant.clipboard_write && self.backend.clipboard_paste_supported();
         capabilities
     }
 
@@ -772,25 +788,27 @@ impl DesktopSession {
         };
 
         for (index, action) in actions.iter().enumerate() {
-            let failure = check_active(cancelled, deadline).and_then(|()| match action {
-                PreparedAction::Wait(duration) => wait(*duration, cancelled, deadline),
-                PreparedAction::Input(input) => {
-                    match self.backend.perform(target, geometry, input, cancelled) {
-                        Ok(()) => {
-                            result.delivery = Delivery::Sent;
-                            Ok(())
-                        }
-                        Err(error) => {
-                            let (failure, delivery) = match error.downcast::<BackendInputFailure>() {
-                                Ok(error) => (error.error, error.delivery),
-                                Err(_) => (
-                                    Failure::new(ErrorCode::DeliveryUnknown, "Desktop input delivery could not be confirmed. Take a new screenshot before trying again."),
-                                    Delivery::Unknown,
-                                ),
-                            };
-                            result.delivery = delivery;
-                            Err(failure)
-                        }
+            let failure = check_active(cancelled, deadline).and_then(|()| {
+                let dispatched = match action {
+                    PreparedAction::Wait(duration) => return wait(*duration, cancelled, deadline),
+                    PreparedAction::Input(input) => self.backend.perform(target, geometry, input, cancelled),
+                    PreparedAction::Paste(text) => self.backend.paste(target, geometry, text, cancelled),
+                };
+                match dispatched {
+                    Ok(()) => {
+                        result.delivery = Delivery::Sent;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let (failure, delivery) = match error.downcast::<BackendInputFailure>() {
+                            Ok(error) => (error.error, error.delivery),
+                            Err(_) => (
+                                Failure::new(ErrorCode::DeliveryUnknown, "Desktop input delivery could not be confirmed. Take a new screenshot before trying again."),
+                                Delivery::Unknown,
+                            ),
+                        };
+                        result.delivery = delivery;
+                        Err(failure)
                     }
                 }
             });
@@ -877,6 +895,7 @@ fn snapshot_stale() -> Failure {
 
 enum PreparedAction {
     Input(Input),
+    Paste(String),
     Wait(Duration),
 }
 
@@ -972,13 +991,20 @@ fn prepare_action(
             )
         }
         Action::Type { text, method } => {
-            require_capability(method == TypeMethod::Keyboard, "clipboard input")?;
-            require_capability(capabilities.text, "text input")?;
+            match method {
+                TypeMethod::Keyboard => require_capability(capabilities.text, "text input")?,
+                TypeMethod::Paste => {
+                    require_capability(capabilities.clipboard_write, "clipboard writes")?
+                }
+            }
             if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.chars().any(char::is_control)
             {
                 return Err(invalid_action(
                     "Text input is limited to 4 KiB of printable text. Use keypress for control keys.",
                 ));
+            }
+            if method == TypeMethod::Paste {
+                return Ok((PreparedAction::Paste(text), 0));
             }
             (Input::Type { text }, 0)
         }
@@ -1228,6 +1254,8 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         inputs: Vec<Point>,
+        pastes: Vec<String>,
+        fail_after_paste_write: bool,
         accessibility_reads: Vec<String>,
         accessibility_invocations: Vec<(String, usize)>,
         captures: usize,
@@ -1359,7 +1387,34 @@ mod tests {
                 keyboard: true,
                 text: true,
                 window_control: self.window_control,
+                clipboard_write: false,
             }
+        }
+
+        fn clipboard_paste_supported(&self) -> bool {
+            true
+        }
+
+        fn paste(
+            &mut self,
+            _: &Target,
+            _: Geometry,
+            text: &str,
+            _: &AtomicBool,
+        ) -> anyhow::Result<()> {
+            let mut calls = self.calls.borrow_mut();
+            calls.pastes.push(text.to_owned());
+            if calls.fail_after_paste_write {
+                return Err(BackendInputFailure {
+                    error: Failure::new(
+                        ErrorCode::ClipboardChanged,
+                        "The paste shortcut was not sent.",
+                    ),
+                    delivery: Delivery::NotSent,
+                }
+                .into());
+            }
+            Ok(())
         }
 
         fn release(&mut self) -> anyhow::Result<()> {
@@ -1373,18 +1428,23 @@ mod tests {
             desktop_session_id: "desktop".into(),
             scope,
             access,
+            clipboard_write: false,
             max_image_width: 80,
             max_image_height: 50,
         }
     }
 
     fn open(scope: Scope, access: Access) -> (DesktopSession, Rc<RefCell<Calls>>, Frame) {
+        open_grant(grant(scope, access))
+    }
+
+    fn open_grant(grant: Grant) -> (DesktopSession, Rc<RefCell<Calls>>, Frame) {
         let calls = Rc::new(RefCell::new(Calls::default()));
         let backend = Box::new(Desktop {
             calls: calls.clone(),
             window_control: false,
         });
-        let (desktop, reply) = DesktopSession::open(backend, grant(scope, access)).unwrap();
+        let (desktop, reply) = DesktopSession::open(backend, grant).unwrap();
         let Reply::Session {
             frame: Some(frame), ..
         } = reply
@@ -1392,6 +1452,66 @@ mod tests {
             panic!("expected an opening frame");
         };
         (desktop, calls, frame)
+    }
+
+    #[test]
+    fn clipboard_requires_opt_in_and_validates_the_entire_batch_before_writing() {
+        let paste = |text: &str| Action::Type {
+            text: text.to_owned(),
+            method: TypeMethod::Paste,
+        };
+        let cancelled = AtomicBool::new(false);
+        let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
+        let denied = completed(desktop.execute(act(&frame, vec![paste("猫")], false), &cancelled));
+        assert_eq!(denied.error.unwrap().code, ErrorCode::CapabilityUnavailable);
+        assert!(calls.borrow().pastes.is_empty());
+
+        let grant = Grant {
+            clipboard_write: true,
+            ..grant(Scope::TestDesktop, Access::Control)
+        };
+        let (mut desktop, calls, frame) = open_grant(grant);
+        assert!(desktop.capabilities().clipboard_write);
+        let mixed = completed(desktop.execute(
+            act(&frame, vec![paste("猫"), paste("line\nbreak")], false),
+            &cancelled,
+        ));
+        assert_eq!(mixed.error.unwrap().code, ErrorCode::InvalidRequest);
+        assert!(calls.borrow().pastes.is_empty());
+
+        let result = completed(desktop.execute(act(&frame, vec![paste("猫")], false), &cancelled));
+        assert_eq!(result.outcome, ActionOutcome::Completed);
+        assert_eq!(result.delivery, Delivery::Sent);
+        assert_eq!(calls.borrow().pastes, ["猫"]);
+
+        let stale =
+            completed(desktop.execute(act(&frame, vec![paste("stale")], false), &cancelled));
+        assert_eq!(stale.error.unwrap().code, ErrorCode::FrameStale);
+        assert_eq!(calls.borrow().pastes, ["猫"]);
+    }
+
+    #[test]
+    fn paste_preserves_the_clipboard_side_effect_when_the_shortcut_fails() {
+        let (mut desktop, calls, frame) = open_grant(Grant {
+            clipboard_write: true,
+            ..grant(Scope::TestDesktop, Access::Control)
+        });
+        calls.borrow_mut().fail_after_paste_write = true;
+        let result = completed(desktop.execute(
+            act(
+                &frame,
+                vec![Action::Type {
+                    text: "changed".into(),
+                    method: TypeMethod::Paste,
+                }],
+                false,
+            ),
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(result.outcome, ActionOutcome::Failed);
+        assert_eq!(result.delivery, Delivery::NotSent);
+        assert_eq!(result.error.unwrap().code, ErrorCode::ClipboardChanged);
+        assert_eq!(calls.borrow().pastes, ["changed"]);
     }
 
     #[test]

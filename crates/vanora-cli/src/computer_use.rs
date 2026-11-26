@@ -44,6 +44,9 @@ enum DesktopCommand {
         /// Allow the client to open a control grant for this test desktop.
         #[arg(long)]
         allow_control: bool,
+        /// Let the client request clipboard write access for this test desktop.
+        #[arg(long, requires = "allow_control")]
+        allow_clipboard_write: bool,
     },
 }
 
@@ -73,6 +76,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             environment,
             workspace,
             allow_control,
+            allow_clipboard_write,
         } => {
             if display.is_some() {
                 bail!("The MCP desktop display comes from the test desktop configuration.");
@@ -84,10 +88,11 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let result = runtime.block_on(vanora_core::serve_computer_use_mcp(
+            let result = runtime.block_on(vanora_core::serve_computer_use_mcp_with_clipboard(
                 &workspace,
                 &environment,
                 allow_control,
+                allow_clipboard_write,
                 tokio::io::BufReader::new(tokio::io::stdin()),
                 tokio::io::stdout(),
             ));

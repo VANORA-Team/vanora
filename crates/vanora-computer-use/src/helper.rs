@@ -13,16 +13,18 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use vanora_protocol::computer_use::{
-    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, ACCESSIBILITY_PROTOCOL_VERSION, Access, ErrorCode,
-    Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
-    LEGACY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION, OPERATION_ID_PROTOCOL_VERSION,
-    Observation, PROTOCOL_VERSION, Reply, Request, Scope, TargetKind,
+    Access, ErrorCode, Failure, Grant, HelperCommand, HelperReply, HelperRequest, HelperResponse,
+    OPERATION_ID_PROTOCOL_VERSION, Observation, Reply, Request, SUPPORTED_PROTOCOL_VERSIONS, Scope,
+    TargetKind,
     framing::{FramedReader, FramedWriter},
 };
 
 use crate::{
     Backend, DesktopSession,
-    session::{OperationCancellation, user_paused_failure, validate_grant_parameters},
+    session::{
+        OperationCancellation, user_paused_failure, validate_clipboard_access,
+        validate_grant_parameters,
+    },
 };
 
 const QUEUE_CAPACITY: usize = 8;
@@ -206,16 +208,7 @@ fn read_requests(input: impl BufRead, send: &SyncSender<Work>, signals: &Signals
             last_id = id;
             match command {
                 HelperCommand::Hello { version }
-                    if negotiated.is_none()
-                        && [
-                            PROTOCOL_VERSION,
-                            NATIVE_SELECTION_PROTOCOL_VERSION,
-                            ACCESSIBILITY_ACTION_PROTOCOL_VERSION,
-                            ACCESSIBILITY_PROTOCOL_VERSION,
-                            OPERATION_ID_PROTOCOL_VERSION,
-                            LEGACY_PROTOCOL_VERSION,
-                        ]
-                        .contains(&version) =>
+                    if negotiated.is_none() && SUPPORTED_PROTOCOL_VERSIONS.contains(&version) =>
                 {
                     negotiated = Some(version);
                     WorkCommand::Reply(HelperReply::Hello { version })
@@ -405,10 +398,16 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
             return cancelled_reply();
         }
         let grant = match command {
-            HelperCommand::Open { grant } => grant,
+            HelperCommand::Open { grant } => {
+                if let Err(error) = validate_clipboard_access(grant.access, grant.clipboard_write) {
+                    return HelperReply::Error { error };
+                }
+                grant
+            }
             HelperCommand::OpenNative {
                 desktop_session_id,
                 access,
+                clipboard_write,
                 max_image_width,
                 max_image_height,
             } => {
@@ -419,7 +418,10 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                 ) {
                     return HelperReply::Error { error };
                 }
-                let selected = backend.select_native_target(access, cancelled);
+                if let Err(error) = validate_clipboard_access(access, clipboard_write) {
+                    return HelperReply::Error { error };
+                }
+                let selected = backend.select_native_target(access, clipboard_write, cancelled);
                 if cancelled.load(Ordering::Acquire) {
                     return cancelled_reply();
                 }
@@ -450,6 +452,7 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
                     desktop_session_id,
                     scope,
                     access,
+                    clipboard_write,
                     max_image_width,
                     max_image_height,
                 }
@@ -650,7 +653,8 @@ mod tests {
     };
     use vanora_protocol::computer_use::SessionState;
     use vanora_protocol::computer_use::{
-        Access, Action, Capabilities, Delivery, Scope, Target, TargetKind,
+        Access, Action, Capabilities, Delivery, LEGACY_PROTOCOL_VERSION,
+        NATIVE_SELECTION_PROTOCOL_VERSION, PROTOCOL_VERSION, Scope, Target, TargetKind,
     };
 
     struct FixtureBackend {
@@ -666,6 +670,7 @@ mod tests {
         fn select_native_target(
             &mut self,
             _: Access,
+            _: bool,
             cancelled: &AtomicBool,
         ) -> Result<Target, Failure> {
             let Some((kind, block)) = self.native else {
@@ -885,6 +890,7 @@ mod tests {
         HelperCommand::OpenNative {
             desktop_session_id: "native".to_owned(),
             access,
+            clipboard_write: false,
             max_image_width: 100,
             max_image_height: 100,
         }
@@ -960,6 +966,7 @@ mod tests {
             desktop_session_id: "desktop".to_owned(),
             scope: Scope::TestDesktop,
             access: Access::Control,
+            clipboard_write: false,
             max_image_width: 2,
             max_image_height: 2,
         }
@@ -1041,6 +1048,7 @@ mod tests {
                     source: vanora_protocol::computer_use::Source::UserSelected {},
                     access: Access::Control,
                     purpose: "Fixture".to_owned(),
+                    clipboard_write: false,
                 },
                 operation_id: None,
             },

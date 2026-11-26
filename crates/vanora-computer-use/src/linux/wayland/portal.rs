@@ -271,6 +271,7 @@ impl Source {
             pointer: self.devices & POINTER != 0 && self.logical_size.is_some(),
             keyboard,
             text: keyboard,
+            clipboard_write: false,
             window_control: false,
         }
     }
