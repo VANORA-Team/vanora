@@ -207,6 +207,7 @@ fn a_selected_path_is_highlighted_on_the_band() {
         root: Some(Path::new("/work/vanora")),
         git_branch: None,
         sidebar_visible: false,
+        working_row: false,
     };
     let style_of_path = |app: &App| {
         crate::widgets::status_line::status_band_layout(app, &context, 120)

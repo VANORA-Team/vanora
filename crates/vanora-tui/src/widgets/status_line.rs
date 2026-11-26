@@ -373,9 +373,13 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     Segment::new(SegmentKind::Model, spans)
 }
 
-/// The activity mark: the spinner while the tab works, a question mark while it waits for the
-/// reader, and the band's diamond otherwise.
-fn mark_segment(app: &App, surface: Style) -> Segment {
+/// The activity mark: a question mark while the tab waits for the reader, the accent diamond while
+/// it works, and the band's own diamond otherwise.
+///
+/// The working row above the band carries the spinner while the tab works, so the mark only spins
+/// when that row is off screen (`working_row` is false), on a terminal too short for it; two
+/// spinners on adjacent rows would say the same thing twice.
+fn mark_segment(app: &App, surface: Style, working_row: bool) -> Segment {
     let (glyph, token) = if let Some(request) = app.current_interaction() {
         match request.kind() {
             InteractionKind::Permission { .. }
@@ -387,7 +391,11 @@ fn mark_segment(app: &App, surface: Style) -> Segment {
         app.state,
         RunState::Running | RunState::Connecting | RunState::Cancelling
     ) {
-        (SPINNER[app.spinner_frame % SPINNER.len()], "accent")
+        if working_row {
+            (IDLE_MARK, "accent")
+        } else {
+            (SPINNER[app.spinner_frame % SPINNER.len()], "accent")
+        }
     } else if matches!(app.state, RunState::Uncertain | RunState::Unavailable) {
         ("✗", "error")
     } else {
@@ -507,6 +515,9 @@ pub(crate) struct BandContext<'a> {
     pub(crate) git_branch: Option<&'a str>,
     /// Whether the subagent sidebar is on screen, which shows the runs the band would summarise.
     pub(crate) sidebar_visible: bool,
+    /// Whether the working row is on screen above the band, which spins while the tab works, so
+    /// the band's mark need not.
+    pub(crate) working_row: bool,
 }
 
 /// Lays out one group: ` seg › seg › seg ` on the surface. `separator` joins the segments.
@@ -759,7 +770,7 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     } else {
         surface.patch(theme::fg("text"))
     };
-    let mut left = vec![mark_segment(app, surface)];
+    let mut left = vec![mark_segment(app, surface, context.working_row)];
     let model_index = left.len();
     left.push(model_segment(app, surface, true, width));
     let path_index = left.len();
@@ -1051,6 +1062,7 @@ mod tests {
                 root: Some(Path::new("/work/vanora")),
                 git_branch: Some("main"),
                 sidebar_visible: false,
+                working_row: false,
             },
             width,
         ))
@@ -1094,6 +1106,7 @@ mod tests {
                 root: Some(Path::new("/work/vanora")),
                 git_branch: Some("main"),
                 sidebar_visible: false,
+                working_row: false,
             },
             120,
         );
@@ -1169,6 +1182,7 @@ mod tests {
                 root: Some(Path::new("/work/vanora")),
                 git_branch: None,
                 sidebar_visible: false,
+                working_row: false,
             },
             120,
         );
@@ -1201,6 +1215,7 @@ mod tests {
             root: Some(Path::new("/work/vanora")),
             git_branch: None,
             sidebar_visible: false,
+            working_row: false,
         };
         let band = status_band_layout(&app, &context, 120);
         let (start, end) = band
@@ -1250,6 +1265,7 @@ mod tests {
             root: Some(Path::new("/work/vanora")),
             git_branch: Some("main"),
             sidebar_visible: false,
+            working_row: false,
         };
         let band = status_band_layout(&app, &context, 140);
         let text = crate::line_text(&band.line);
@@ -1390,6 +1406,7 @@ mod tests {
                 root: None,
                 git_branch: None,
                 sidebar_visible: false,
+                working_row: false,
             },
             120,
         );
@@ -1469,6 +1486,7 @@ mod tests {
                 root: Some(Path::new("/work/vanora")),
                 git_branch: Some("main"),
                 sidebar_visible: false,
+                working_row: false,
             },
             120,
         );

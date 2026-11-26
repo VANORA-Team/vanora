@@ -1405,6 +1405,7 @@ pub(crate) fn draw(
                 root: tab.and_then(|tab| tab.autocomplete_root.as_deref()),
                 git_branch: tab.and_then(|tab| tab.git_branch.as_deref()),
                 sidebar_visible,
+                working_row: working_rows > 0,
             },
             safe_width,
         );

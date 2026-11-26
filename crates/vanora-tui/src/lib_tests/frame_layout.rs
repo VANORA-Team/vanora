@@ -2389,3 +2389,46 @@ fn a_card_expands_and_collapses_in_place() {
         "collapsing it again leaves it there too: {rows:?}"
     );
 }
+
+#[test]
+fn a_working_tab_shows_one_spinner_above_the_editor() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Running;
+    // Row 0 is the tab strip, whose tab spins for the session; the rows below it are the tab's.
+    let spinners = |rows: &[String]| {
+        rows[1..]
+            .iter()
+            .map(|row| {
+                widgets::status_line::SPINNER
+                    .iter()
+                    .map(|glyph| row.matches(glyph).count())
+                    .sum::<usize>()
+            })
+            .sum::<usize>()
+    };
+    let (rows, _) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(
+        spinners(&rows),
+        1,
+        "the working row spins and the band's mark holds still: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Working…") && row.trim_start().starts_with('⠋')),
+        "{rows:?}"
+    );
+
+    // A terminal too short for the working row leaves the spinning to the band.
+    let (short, _) = draw_rows(&app, &tabs, 80, 6);
+    assert!(
+        !short.iter().any(|row| row.contains("Working…")),
+        "{short:?}"
+    );
+    assert_eq!(spinners(&short), 1, "{short:?}");
+}
