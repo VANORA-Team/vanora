@@ -46,9 +46,44 @@ pub(crate) struct ComputerUseUi {
 
 struct PreviewView {
     latest: watch::Receiver<Option<Preview>>,
-    status: Option<watch::Receiver<Option<SessionInfo>>>,
+    status: Option<watch::Receiver<PreviewStatus>>,
     task: JoinHandle<()>,
     thumbnail: RefCell<Option<Thumbnail>>,
+}
+
+#[derive(Clone)]
+enum PreviewStatus {
+    Pending,
+    Confirmed(Option<SessionInfo>),
+    Disconnected,
+}
+
+impl PreviewStatus {
+    fn session(&self) -> Option<&SessionInfo> {
+        match self {
+            Self::Confirmed(session) => session.as_ref(),
+            Self::Pending | Self::Disconnected => None,
+        }
+    }
+
+    fn empty_message(&self) -> &'static str {
+        match self {
+            Self::Pending => "Checking Computer Use status…",
+            Self::Disconnected => "Live desktop preview closed. Press Esc to return.",
+            Self::Confirmed(
+                None
+                | Some(SessionInfo {
+                    state: SessionState::Closed,
+                    ..
+                }),
+            ) => "No active Computer Use session.",
+            Self::Confirmed(Some(SessionInfo {
+                state: SessionState::Paused,
+                ..
+            })) => "Desktop paused. Waiting for the session to resume…",
+            Self::Confirmed(Some(_)) => "Waiting for a live desktop frame…",
+        }
+    }
 }
 
 struct Thumbnail {
@@ -119,7 +154,7 @@ impl ComputerUseUi {
                 client, session_id, ..
             } => {
                 let (publish, latest) = watch::channel(None);
-                let (publish_status, status) = watch::channel(None);
+                let (publish_status, status) = watch::channel(PreviewStatus::Pending);
                 let task = tokio::spawn(async move {
                     let result = receive_preview(
                         &client,
@@ -130,6 +165,7 @@ impl ComputerUseUi {
                         &events,
                     )
                     .await;
+                    publish_status.send_replace(PreviewStatus::Disconnected);
                     publish.send_replace(None);
                     let _ = events.send((tab_id, UiEvent::ComputerUsePreviewChanged));
                     if let Err(error) = result {
@@ -328,7 +364,7 @@ async fn receive_preview(
     client: &RemoteServerClient,
     session_id: &str,
     publish: &watch::Sender<Option<Preview>>,
-    publish_status: &watch::Sender<Option<SessionInfo>>,
+    publish_status: &watch::Sender<PreviewStatus>,
     tab_id: usize,
     events: &EventSink,
 ) -> Result<()> {
@@ -374,7 +410,7 @@ async fn receive_preview(
                 // An empty preview can mark the start or the confirmation of a pause, or a stop.
                 if next_source.is_none() || source != next_source {
                     requested_source = None;
-                    publish_status.send_replace(None);
+                    publish_status.send_replace(PreviewStatus::Pending);
                 }
                 source = next_source;
                 publish.send_replace(preview);
@@ -384,13 +420,16 @@ async fn receive_preview(
                     && reply.command == COMMAND_COMPUTER_USE_STATUS =>
             {
                 status_pending = false;
-                let session = reply
-                    .data
-                    .as_mut()
-                    .filter(|_| reply.success)
-                    .and_then(|data| read_status(data).ok().flatten());
                 if requested_source.as_ref() == Some(&source) {
-                    publish_status.send_replace(session);
+                    let status = reply
+                        .data
+                        .as_mut()
+                        .filter(|data| {
+                            reply.success && data["restrictedBySharing"].as_bool() != Some(true)
+                        })
+                        .and_then(|data| read_status(data).ok())
+                        .map_or(PreviewStatus::Pending, PreviewStatus::Confirmed);
+                    publish_status.send_replace(status);
                 }
             }
             _ => continue,
@@ -451,22 +490,27 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
     let width = area.width.clamp(1, 160);
     let height = area.height.saturating_sub(3).clamp(1, 80);
     let mut thumbnail = view.thumbnail.borrow_mut();
-    let (host, session) = match app.computer_use.endpoint.as_ref() {
-        Some(Endpoint::Local(control)) => (LOCAL_DESKTOP_LABEL, control.snapshot()),
+    let (host, preview_status) = match app.computer_use.endpoint.as_ref() {
+        Some(Endpoint::Local(control)) => (
+            LOCAL_DESKTOP_LABEL,
+            PreviewStatus::Confirmed(control.snapshot()),
+        ),
         Some(Endpoint::Remote { host, .. }) => (
             host.as_str(),
             view.status
                 .as_ref()
-                .and_then(|status| status.borrow().clone()),
+                .map_or(PreviewStatus::Pending, |status| status.borrow().clone()),
         ),
-        None => ("Desktop", None),
+        None => ("Desktop", PreviewStatus::Pending),
     };
+    let session = preview_status.session();
+    let show_frame = matches!(preview_status, PreviewStatus::Pending)
+        || session.is_some_and(|session| session.state == SessionState::Active);
     let source_title = {
         let latest = view.latest.borrow();
-        let source_title = latest
-            .as_ref()
-            .and_then(|preview| preview_source_title(session.as_ref(), preview));
-        match latest.as_ref() {
+        let preview = latest.as_ref().filter(|_| show_frame);
+        let source_title = preview.and_then(|preview| preview_source_title(session, preview));
+        match preview {
             Some(preview)
                 if !thumbnail.as_ref().is_some_and(|cached| {
                     cached.width == width
@@ -504,16 +548,8 @@ pub(crate) fn draw(app: &App, frame: &mut Frame) -> bool {
     let mut lines = vec![Line::from(heading), Line::from(status)];
     if let Some(preview) = thumbnail.as_ref() {
         lines.extend_from_slice(&preview.rows);
-    } else if view.task.is_finished() {
-        lines.push(Line::from(
-            "Live desktop preview closed. Press Esc to return.",
-        ));
-    } else if session.is_some_and(|session| session.state == SessionState::Paused) {
-        lines.push(Line::from(
-            "Desktop paused. Waiting for the session to resume…",
-        ));
     } else {
-        lines.push(Line::from("Waiting for a live desktop frame…"));
+        lines.push(Line::from(preview_status.empty_message()));
     }
     frame.render_widget(Paragraph::new(lines), area);
     true
@@ -598,8 +634,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let client =
             RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
-        let paused_seen = std::sync::Arc::new(Notify::new());
-        let acknowledged = paused_seen.clone();
+        let advance = std::sync::Arc::new(Notify::new());
+        let acknowledged = advance.clone();
         let app = Router::new().route("/v2/health", get(|| async {
             Json(serde_json::json!({"status": "ok", "protocolVersion": vanora_protocol::PROTOCOL_VERSION}))
         })).route(
@@ -627,47 +663,68 @@ mod tests {
                             );
                             Message::Text(serde_json::to_string(&reply).unwrap().into())
                         };
-                        for state in [Some(SessionState::Active), Some(SessionState::Paused), None]
-                        {
+                        for state in [
+                            Some(SessionState::Active),
+                            Some(SessionState::Paused),
+                            Some(SessionState::Closed),
+                            None,
+                        ] {
                             socket.send(empty_preview.clone()).await.unwrap();
                             let request = socket.recv().await.unwrap().unwrap();
                             let request: ComputerUseControlRequest =
                                 serde_json::from_str(request.to_text().unwrap()).unwrap();
                             assert_eq!(request.command_name(), COMMAND_COMPUTER_USE_STATUS);
                             socket.send(status(state)).await.unwrap();
-                            if state == Some(SessionState::Paused) {
-                                acknowledged.notified().await;
-                            }
+                            acknowledged.notified().await;
                         }
                     })
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
         let (events, _receiver) = mpsc::unbounded_channel();
-        let (preview, _) = watch::channel(None);
-        let (status, mut desktop) = watch::channel(None::<SessionInfo>);
-        let receiver = tokio::spawn(async move {
-            receive_preview(&client, "session", &preview, &status, 0, &events).await
-        });
+        let mut desktop = ComputerUseUi::remote(client, "session".to_owned(), None);
+        desktop.open_preview(desktop.endpoint.clone().unwrap(), 0, events);
+        let mut status = desktop.preview.as_ref().unwrap().status.clone().unwrap();
+        assert_eq!(
+            status.borrow().empty_message(),
+            "Checking Computer Use status…"
+        );
         let result = timeout(Duration::from_secs(3), async {
-            desktop
-                .wait_for(|status| {
-                    status
-                        .as_ref()
-                        .is_some_and(|session| session.state == SessionState::Paused)
-                })
+            for (state, message) in [
+                (
+                    Some(SessionState::Active),
+                    "Waiting for a live desktop frame…",
+                ),
+                (
+                    Some(SessionState::Paused),
+                    "Desktop paused. Waiting for the session to resume…",
+                ),
+                (
+                    Some(SessionState::Closed),
+                    "No active Computer Use session.",
+                ),
+                (None, "No active Computer Use session."),
+            ] {
+                let reply = status
+                    .wait_for(|status| {
+                        matches!(status, PreviewStatus::Confirmed(session)
+                            if session.as_ref().map(|session| session.state) == state)
+                    })
+                    .await?;
+                assert_eq!(reply.empty_message(), message);
+                advance.notify_one();
+            }
+            let disconnected = status
+                .wait_for(|status| matches!(status, PreviewStatus::Disconnected))
                 .await?;
-            paused_seen.notify_one();
-            desktop.wait_for(Option::is_none).await?;
+            assert_eq!(
+                disconnected.empty_message(),
+                "Live desktop preview closed. Press Esc to return."
+            );
             Ok::<_, watch::error::RecvError>(())
         })
         .await;
         server.abort();
-        if !matches!(&result, Ok(Ok(()))) && receiver.is_finished() {
-            receiver.await.context("desktop preview task stopped")??;
-        } else {
-            receiver.abort();
-        }
         result??;
         Ok(())
     }
@@ -693,6 +750,13 @@ mod tests {
         assert!(!preview_visible(&app));
         app.state = RunState::Running;
         assert!(preview_visible(&app));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 5)).unwrap();
+        terminal.draw(|frame| assert!(draw(&app, frame))).unwrap();
+        let status: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
+            .collect();
+        assert!(status.starts_with("No active Computer Use session."));
 
         for (key, command) in [
             ('p', "/computer pause"),
