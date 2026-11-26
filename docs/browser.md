@@ -67,3 +67,6 @@ system, browser and driver versions, and whether the display is physical or
 virtual. The browser conformance test exercises both tab targets, image pixels,
 trusted input, reference invalidation, and clean shutdown. The TUI test checks
 actual rendered pixels arriving in a loopback model request.
+
+Set `VANORA_BROWSER_TEST_BINARY` to an absolute path to exercise an installed
+or release Vanora binary with the same TUI test.

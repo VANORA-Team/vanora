@@ -37,7 +37,9 @@ impl Terminal {
                 pixel_height: 0,
             })
             .expect("open PTY");
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vanora"));
+        let executable = std::env::var_os("VANORA_BROWSER_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_vanora").into());
+        let mut command = CommandBuilder::new(executable);
         command.args([
             "--provider",
             PROVIDER,
