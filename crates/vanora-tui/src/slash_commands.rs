@@ -384,6 +384,19 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) next_agent_setting_sync_id: &'a mut u64,
 }
 
+impl CommandContext<'_> {
+    pub(crate) fn session_export_source(&self) -> Option<SessionExportSource> {
+        let tab = &self.tabs[self.active_tab];
+        match &*self.mode {
+            SessionMode::Local(_) => tab.session_reader.clone().map(SessionExportSource::Local),
+            SessionMode::Remote(mode) => Some(SessionExportSource::Remote {
+                client: mode.client.clone(),
+                id: tab.remote_session_id.as_deref()?.parse().ok()?,
+            }),
+        }
+    }
+}
+
 use ArgumentCompletion::{Dynamic, Values};
 use Handler::{App as AppHandler, Immediate, OptionalSettings, Session, Settings};
 use SlashCommand as Command;
@@ -519,24 +532,21 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Export the session as standalone HTML or JSONL",
         "[path]",
         Session(|ctx, prompt, _| {
+            let source = ctx.session_export_source();
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let source = match ctx.mode {
-                SessionMode::Local(_) => tab.session_reader.clone().map(SessionExportSource::Local),
-                SessionMode::Remote(mode) => tab
-                    .remote_session_id
-                    .as_deref()
-                    .and_then(|id| id.parse().ok())
-                    .map(|id| SessionExportSource::Remote {
-                        client: mode.client.clone(),
-                        id,
-                    }),
-            };
             handle_tui_export_command(&mut tab.app, tab.id, source, ctx.event_tx, prompt)
         }),
     )
     // The export reads the saved session as it stands.
     .suggest_during(Both)
     .view_only(),
+    Command::new(
+        "share",
+        "Share the current conversation",
+        "",
+        Session(session_share::share),
+    )
+    .requires_host_access(),
     // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
     // and takes the text to look for.
     Command::new(

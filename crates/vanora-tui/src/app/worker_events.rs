@@ -321,6 +321,20 @@ impl App {
                 }
                 self.follow_stream_output();
             }
+            UiEvent::SessionShareFinished { result } => {
+                self.session_share_pending = false;
+                match result {
+                    Ok(link) => {
+                        self.status = "Session shared".to_owned();
+                        self.transcript.push_str(&format!(
+                            "\n[session shared] {}\n",
+                            sanitize_terminal_text(&link)
+                        ));
+                    }
+                    Err(error) => self.status = sanitize_terminal_text(&error),
+                }
+                self.follow_stream_output();
+            }
             UiEvent::HtmlPreviewOpened(result) => {
                 self.status = match result {
                     Ok(()) => "Opened HTML preview in the browser".to_owned(),
@@ -1290,6 +1304,7 @@ impl App {
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
+                    ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::ImSetup(label) => label,
                 };
                 let (status, copied) =

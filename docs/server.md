@@ -1486,6 +1486,10 @@ path. Parent directories must already exist. Session grants cannot export files;
 the owner token is required. Remote clients can download the same standalone
 document using the HTTP attachment route above.
 
+Use [/share](session-sharing.md) in the TUI to share the active conversation.
+For remote sessions, the TUI downloads the selected session with Core owner
+access and uploads through the local Vanora account.
+
 The remote TUI's `/reload` calls `reload_workspace_resources` on the session's
 Core. It refreshes prompt templates, skills, and contextual instructions from
 the session's workspace using its existing discovery options. The response

@@ -40,6 +40,53 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
     );
 }
 
+#[test]
+fn share_confirms_the_current_session_and_blocks_session_grants() {
+    let mut tabs = [test_tab(1)];
+    let session = SessionId::new().to_string();
+    tabs[0].remote_session_id = Some(session.clone());
+    tabs[0].app.state = RunState::Editing;
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut next_tab_id = 2;
+    let mut sync_id = 1;
+    let mut dispatch = |tabs: &mut [Tab], command: &str| {
+        tabs[0].app.set_prompt(command.to_owned());
+        PromptSubmission::new(command.to_owned()).dispatch(CommandContext {
+            tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_tab_id: &mut next_tab_id,
+            next_agent_setting_sync_id: &mut sync_id,
+        })
+    };
+
+    assert_eq!(dispatch(&mut tabs, "/share"), SubmissionOutcome::Handled);
+    assert_eq!(tabs[0].app.prompt, "/share --confirm");
+    assert!(tabs[0].app.status.contains("Anyone with the link"));
+    assert!(!tabs[0].app.session_share_pending);
+    assert!(event_rx.try_recv().is_err());
+
+    tabs[0].app.remote_access = Some(RemoteAccess::Grant {
+        grant_id: "fixture-grant".to_owned(),
+        session_id: session,
+        permission: RemoteGrantPermission::Full,
+        expires_at_ms: None,
+    });
+    assert_eq!(
+        dispatch(&mut tabs, "/share --confirm"),
+        SubmissionOutcome::Blocked
+    );
+}
+
 #[tokio::test]
 async fn registered_slash_arguments_use_the_existing_handlers() {
     let mut tabs = [test_tab(1)];

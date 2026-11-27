@@ -39,6 +39,7 @@ mod selection;
 mod session;
 mod session_info;
 mod session_picker;
+mod session_share;
 mod session_transcript;
 mod slash_commands;
 mod status_band;

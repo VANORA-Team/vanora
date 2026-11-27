@@ -326,6 +326,7 @@ pub(crate) struct App {
     /// The "Compact the context?" confirmation the band's compaction icon opens: the option it
     /// selects, compacting first.
     pub(crate) compact_confirm: Option<usize>,
+    pub(crate) session_share_pending: bool,
     /// When the tab opened: the mascot's poses are timed from it.
     pub(crate) mascot_epoch: Instant,
     pub(crate) next_side_question_id: u64,
@@ -724,6 +725,7 @@ impl App {
             side_question_history_session: None,
             band_path_selection: None,
             compact_confirm: None,
+            session_share_pending: false,
             mascot_epoch: Instant::now(),
             next_side_question_id: 0,
             show_streaming_tool_details: false,
