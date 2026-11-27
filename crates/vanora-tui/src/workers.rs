@@ -957,15 +957,24 @@ pub(crate) async fn run_remote_session_connection(
     let mut latest_commands_id =
         request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
     let mut history_loaded = false;
+    let mut tree_interrupt_pending = false;
+    let mut tree_navigation_after_abort: Option<String> = None;
 
     loop {
         tokio::select! {
-            command = cancel_rx.changed() => {
-                let command = if command.is_ok() {
+            command = async {
+                if tree_interrupt_pending {
+                    match *cancel_rx.borrow_and_update() {
+                        CancelCommand::Shutdown => CancelCommand::Shutdown,
+                        _ => CancelCommand::User,
+                    }
+                } else if cancel_rx.changed().await.is_ok() {
                     *cancel_rx.borrow_and_update()
                 } else {
                     CancelCommand::Shutdown
-                };
+                }
+            } => {
+                tree_interrupt_pending = false;
                 match command {
                     CancelCommand::User => {
                         drain_queued_remote_prompts(prompt_rx);
@@ -1033,7 +1042,12 @@ pub(crate) async fn run_remote_session_connection(
                     streaming_behavior: None,
                 })).await?;
             }
-            setting = setting_rx.recv(), if *setting_channel_open && history_loaded => {
+            setting = async {
+                match tree_navigation_after_abort.take() {
+                    Some(id) => pending_settings.remove(&id),
+                    None => setting_rx.recv().await,
+                }
+            }, if history_loaded && (*setting_channel_open || tree_navigation_after_abort.is_some()) => {
                 if let Some(setting) = setting {
                     let id = format!("t{tab_id}-set-{}", *next_command_id);
                     *next_command_id += 1;
@@ -1100,7 +1114,24 @@ pub(crate) async fn run_remote_session_connection(
                             target,
                             summarize,
                             custom_instructions,
+                            interrupt_running,
                         } => {
+                            if interrupt_running {
+                                // Core acknowledges abort after the running turn settles.
+                                let abort_id = pending_abort_id.get_or_insert_with(|| {
+                                    tree_interrupt_pending = true;
+                                    let id = format!("t{tab_id}-{}", *next_command_id);
+                                    *next_command_id += 1;
+                                    id
+                                });
+                                pending_settings.insert(abort_id.clone(), SessionSettingRequest::NavigateTree {
+                                    target,
+                                    summarize,
+                                    custom_instructions,
+                                    interrupt_running: false,
+                                });
+                                continue;
+                            }
                             let command = RpcCommand::NavigateTree {
                                 id: Some(id.clone()),
                                 entry_id: target.to_string(),
@@ -1114,6 +1145,7 @@ pub(crate) async fn run_remote_session_connection(
                                 target,
                                 summarize,
                                 custom_instructions: None,
+                                interrupt_running: false,
                             });
                             writer.send_record(RpcInputRecord::Command(command)).await?;
                         }
@@ -2780,6 +2812,7 @@ pub(crate) async fn run_remote_session_connection(
                                     && response.id.as_deref() == pending_abort_id.as_deref() =>
                             {
                                 if response.success {
+                                    tree_navigation_after_abort = response.id.filter(|id| pending_settings.contains_key(id));
                                     if let Some(prompt_id) = active_prompt.id.clone() {
                                         ignored_prompt_settlements.insert(prompt_id);
                                         active_prompt.clear();
@@ -2790,14 +2823,19 @@ pub(crate) async fn run_remote_session_connection(
                                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                                     }
                                 } else {
-                                    event_tx
-                                        .send((
-                                            tab_id,
-                                            UiEvent::RemoteProtocolError(format!(
-                                                "server could not abort the remote turn: {}",
-                                                response.error.unwrap_or_else(|| "unknown error".into())
-                                            )),
+                                    let error = response.error.unwrap_or_else(|| "unknown error".into());
+                                    let event = if response.id.as_deref().and_then(|id| pending_settings.remove(id)).is_some() {
+                                        UiEvent::TreeNavigationFinished {
+                                            editor_text: None,
+                                            error: Some(format!("could not interrupt the remote turn: {error}")),
+                                        }
+                                    } else {
+                                        UiEvent::RemoteProtocolError(format!(
+                                            "server could not abort the remote turn: {error}",
                                         ))
+                                    };
+                                    event_tx
+                                        .send((tab_id, event))
                                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                                 }
                                 if *queue_clear_uncertain {
@@ -3965,6 +4003,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             target,
                             summarize,
                             custom_instructions,
+                            ..
                         } => {
                             let result = session
                                 .navigate_tree(
@@ -4376,6 +4415,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 }
                 request = setting_rx.recv(), if setting_channel_open => {
                     match request {
+                        Some(request @ SessionSettingRequest::NavigateTree { .. }) => {
+                            deferred_settings.push_back(request);
+                            user_cancelled = true;
+                            cancellation.cancel();
+                            break None;
+                        }
                         Some(SessionSettingRequest::Undo(request)) if request.is_fresh_undo() => {
                             if let Some(prompt) = prompt_queue.take_undo_prompt() {
                                 let state = prompt_queue.snapshot();

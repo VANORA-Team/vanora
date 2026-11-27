@@ -248,9 +248,10 @@ fn session_tree_hides_bookkeeping_entries_by_default() {
 }
 
 #[test]
-fn tree_enter_opens_the_summary_selector_and_defaults_to_no_summary() {
+fn tree_only_dispatches_navigation_after_confirmation_while_streaming() {
     let (tree, _root, _assistant, sibling) = sample_session_tree();
     let mut app = test_app();
+    app.state = RunState::Running;
     let items = flatten_session_tree(&tree);
     let selected = items
         .iter()
@@ -273,6 +274,7 @@ fn tree_enter_opens_the_summary_selector_and_defaults_to_no_summary() {
         ),
         Action::None
     ));
+    assert_eq!(app.state, RunState::Running);
     assert!(app.branch_picker.is_some(), "the tree waits underneath");
     let picker = app
         .branch_summary_picker

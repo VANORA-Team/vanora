@@ -962,7 +962,7 @@ fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
 }
 
 #[test]
-fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
+fn tree_and_other_live_commands_are_available_while_running() {
     let editing = prompt_command_suggestions("", RunState::Editing, &[]);
     let running = prompt_command_suggestions("", RunState::Running, &[]);
     let mut app = test_app();
@@ -994,6 +994,7 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "think",
         "thinking",
         "todos",
+        "tree",
         "trust",
         "workspace-trust",
     ] {
@@ -1011,7 +1012,6 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "reload",
         "sandbox",
         "scoped-models",
-        "tree",
     ] {
         assert!(editing.iter().any(|item| item.value == name), "/{name}");
         assert!(running.iter().any(|item| item.value == name), "/{name}");

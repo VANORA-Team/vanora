@@ -130,11 +130,15 @@ delivered request, it cancels the active run and waits for tool cleanup before
 moving the session and restoring workspace files. See
 [Undo and redo](json-mode.md#undo-and-redo).
 
+You can browse `/tree` while a response streams. Confirming a jump interrupts
+the active response, returns queued messages to the editor, and then moves the
+session to the selected entry.
+
 These wait for the run to end, because they would change the work in
 progress:
 
-- `/compact`, `/tree` and `/reload` change the context, the position in the
-  session, or the instructions the running task works with.
+- `/compact` and `/reload` change the context or instructions the running
+  task works with.
 - `/clone` copies the whole session, which ends in an unfinished turn while
   the agent works.
 - `/plan` changes the plan mode the running task uses.

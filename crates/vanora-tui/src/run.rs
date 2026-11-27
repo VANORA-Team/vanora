@@ -2208,20 +2208,34 @@ async fn run_with_args(
                             summarize,
                             custom_instructions,
                         } => {
-                            if tabs[active_tab]
+                            let tab = &mut tabs[active_tab];
+                            let interrupt_running = matches!(
+                                tab.app.state,
+                                RunState::Running
+                                    | RunState::AwaitingInteraction
+                                    | RunState::Cancelling
+                            );
+                            if tab
                                 .setting_tx
                                 .send(SessionSettingRequest::NavigateTree {
                                     target,
                                     summarize,
                                     custom_instructions,
+                                    interrupt_running,
                                 })
                                 .is_err()
                             {
-                                tabs[active_tab].app.status =
+                                tab.app.status =
                                     "Session unavailable · tree navigation was not requested"
                                         .to_owned();
+                            } else if interrupt_running {
+                                tab.app.clear_retry_status();
+                                tab.app.abandon_interactions();
+                                tab.app.state = RunState::Cancelling;
+                                tab.app.status =
+                                    "Interrupting current response before navigating…".to_owned();
                             } else {
-                                tabs[active_tab].app.status = if summarize {
+                                tab.app.status = if summarize {
                                     "Summarizing branch and navigating…".to_owned()
                                 } else {
                                     "Navigating session tree…".to_owned()

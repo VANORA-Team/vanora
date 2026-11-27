@@ -989,7 +989,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             ))
         }),
     ),
-    // Navigating the tree moves the session the running task writes to, so it waits for the run.
     Command::new(
         "tree",
         "Open the indented session tree",
@@ -1007,7 +1006,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 prompt,
             )
         }),
-    ),
+    )
+    .suggest_during(Both)
+    .view_only(),
     Command::new(
         "trust",
         "Save project trust decision for future sessions",

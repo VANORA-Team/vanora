@@ -684,6 +684,7 @@ pub(crate) enum SessionSettingRequest {
         target: EntryId,
         summarize: bool,
         custom_instructions: Option<String>,
+        interrupt_running: bool,
     },
     Undo(crate::undo::UndoRequest),
     LoadTree,
