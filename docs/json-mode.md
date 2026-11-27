@@ -153,6 +153,49 @@ An export writes the complete session tree as standalone HTML and prints
 the default is `vanora-session-<session-id>.html` in `<tool-dir>`. An existing
 export is replaced after rendering completes.
 
+## Undo and redo
+
+Undo takes back the latest delivered request and returns its prompt to the client. If a request is still queued, it withdraws that request.
+While an agent is running, undo waits for cancellation and tool cleanup before
+restoring a delivered request. Repeat undo to move farther back. One redo
+restores the whole staged range to the point before the first undo. Starting a
+new request accepts the rewind and continues on a new branch. The earlier
+conversation is still available through session tree reads.
+
+Saved sessions in trusted worktrees use Git with SHA-256 support to capture
+normal files before and after agent steps in a private snapshot repository.
+The snapshots include eligible
+untracked files and file changes from Bash commands. An editor change during
+the same step can also appear in its snapshot. Restoration writes the affected
+workspace paths. Git commits and staging stay under the project's
+control. When a restore would reverse changes included in a Git commit, the
+reply includes a diff and a confirmation token. Target files that changed since the
+checkpoint, conflicting index entries, and a branch switch stop the restore
+before the session cursor moves.
+
+File history follows Git ignore rules for untracked files and the tool
+workspace's boundaries. Protected paths and submodule worktrees are excluded.
+Changes detected on symlinks, hard-linked files, or oversized files require a conversation-only
+restore. Sessions without a usable file checkpoint can also undo conversation
+history. Snapshot storage is bounded, so older checkpoints may expire. A
+pending file restore has a recovery log under the Core's session storage and
+is checked on reopen. If external edits prevent recovery, the Core reports the
+paths that need attention.
+
+In JSONL RPC mode, the commands are `undo` and `redo`.
+
+```json
+{"type":"undo","id":"u1"}
+{"type":"undo","id":"u2","options":{"conversationOnly":true}}
+{"type":"redo","id":"r1"}
+```
+
+The reply's `data.status` is `applied`, `queued_prompt`, `confirm`, `conflict`,
+or `unavailable`. On `confirm`, resend the same command with the returned
+token in `options.confirmation` and set `options.conversationOnly` to the value
+in the reply. Conflicts include a list of paths. An applied restore emits
+`session_history_changed`, after which clients can reload the active history.
+
 ## Pi event mapping
 
 JSON mode and RPC event output share one mapper based on Pi's

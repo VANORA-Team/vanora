@@ -1802,7 +1802,10 @@ async fn handle_idle_command(
         command if is_session_runtime_request(&command) => Ok(Some(RpcOutputRecord::Response(
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ))),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => {
             let response = session_tree_mutation_response(&command, agent)
                 .await
                 .expect("matched session tree mutation");
@@ -2127,14 +2130,28 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         prompt_cancellation.cancel();
                         continue;
                     };
-                    let Some(WorkerRpcRequest { record, response, .. }) =
-                        request.handle_snapshot(session_reader, queue, events)
+                    let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| handle_live_permissions(request, &permission_control))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
+                    if let RpcInputRecord::Command(command) = &request.record
+                        && vanora_core::session_rpc::is_fresh_undo(command)
+                    {
+                        if let Some(reply) = vanora_core::session_rpc::undo_queued_prompt_response(command, queue) {
+                            events.publish_queue_state(queue.status());
+                            send_response(request.response, reply);
+                        } else if deferred_runtime.len() == MAX_DEFERRED_RUNTIME_REQUESTS {
+                            reject_worker_request(WorkerRequest::Rpc(request), "too many queued session requests");
+                        } else if !request.response.is_closed() {
+                            deferred_runtime.push_back(request);
+                            prompt_cancellation.cancel();
+                        }
+                        continue;
+                    }
+                    let WorkerRpcRequest { record, response, .. } = request;
                     match record {
                         RpcInputRecord::InteractionResponse(message) => {
                             resolve_interaction(message.id, message.response, pending, events);
@@ -2372,14 +2389,15 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             }
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
-            send_failure(
-                response,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "session tree changes require an idle session",
-            )
-        }
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => send_failure(
+            response,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "session tree changes require an idle session",
+        ),
         RpcCommand::SetGoal { id, .. } => send_failure(
             response,
             id,

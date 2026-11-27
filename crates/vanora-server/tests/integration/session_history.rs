@@ -460,6 +460,85 @@ async fn assert_recovery_and_live_event(
 }
 
 #[tokio::test]
+async fn websocket_undo_request_is_idempotent_and_redo_restores_the_original_leaf() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let session = create_session(&store, "Undo fixture");
+    let first = append_message(&store, session, "first");
+    let last = append_message(&store, session, "second");
+    let server = TestServer::start(directory.path()).await;
+    let owner = server.client(OWNER_TOKEN);
+    let (mut writer, mut reader) = owner
+        .connect_session(&session.to_string())
+        .await
+        .unwrap()
+        .into_parts();
+    let undo = |id: &str| RpcCommand::Undo {
+        id: Some(id.to_owned()),
+        options: vanora_protocol::UndoOptions {
+            conversation_only: true,
+            ..Default::default()
+        },
+    };
+    for id in ["undo-one", "retry-the-same-undo"] {
+        writer
+            .send_request("undo-operation", undo(id))
+            .await
+            .unwrap();
+        let reply = timeout(WAIT, async {
+            loop {
+                let record = reader
+                    .receive_record()
+                    .await
+                    .unwrap()
+                    .expect("open WebSocket");
+                if let RpcOutputRecord::Response(reply) = record
+                    && reply.id.as_deref() == Some(id)
+                {
+                    break reply;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data.unwrap()["prompt"]["text"], "second");
+        assert_eq!(store.load(session).unwrap().active_leaf, Some(first));
+    }
+    writer
+        .send_request(
+            "redo-operation",
+            RpcCommand::Redo {
+                id: Some("redo".to_owned()),
+                options: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    let reply = timeout(WAIT, async {
+        loop {
+            let record = reader
+                .receive_record()
+                .await
+                .unwrap()
+                .expect("open WebSocket");
+            if let RpcOutputRecord::Response(reply) = record
+                && reply.id.as_deref() == Some("redo")
+            {
+                break reply;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(reply.data.unwrap()["status"], "applied");
+    assert_eq!(store.load(session).unwrap().active_leaf, Some(last));
+    writer.close().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn older_history_pages_reload_after_an_append_invalidates_the_parsed_cache() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let store = SessionStore::project(directory.path());

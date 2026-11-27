@@ -1824,6 +1824,13 @@ the change to the existing session. A label change emits
 `session_entry_label_changed`. Navigation that changes the active branch
 emits `session_history_changed` so observing clients can reload history.
 
+Clients with session write access can also send `undo` and `redo`. The Core
+that owns the worktree applies any file changes and emits the same history
+event. Use the request envelope with a stable `requestId` for safe retries.
+A preview confirmation is a new command and needs its own request ID.
+See [Undo and redo](json-mode.md#undo-and-redo) for command options and
+response statuses.
+
 `get_entries` returns entries in append order, and `get_tree` returns the
 parent-linked entry tree and active leaf, with sibling entries ordered by their
 timestamps. If the tree exceeds the JSON nesting

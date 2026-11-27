@@ -1985,7 +1985,10 @@ async fn handle_idle_command(
             output,
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => {
             let response = session_tree_mutation_response(&command, agent)
                 .await
                 .expect("matched session tree mutation");
@@ -2214,6 +2217,7 @@ async fn run_turn(
     model_snapshot.remember_model(agent.model_info().ok());
     let desktop_control = agent.computer_use_control();
     let cancellation = CancellationToken::new();
+    let mut pending_undo = Vec::new();
     let mut abort_ids = Vec::new();
     let pending_switch = agent.pending_switch_handle();
     let subagent_control = agent.subagent_control();
@@ -2302,6 +2306,16 @@ async fn run_turn(
                                 handle_interaction_response(message.id, message.response, &pending, &output)?;
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                                if vanora_core::session_rpc::is_fresh_undo(&command) {
+                                    if let Some(reply) = vanora_core::session_rpc::undo_queued_prompt_response(&command, &queue) {
+                                        queue_updates.emit_if_changed(&output, false)?;
+                                        write_response(&output, reply)?;
+                                    } else {
+                                        pending_undo.push(command);
+                                        cancellation.cancel();
+                                    }
+                                    continue;
+                                }
                                 let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
                                 let is_session_switch = matches!(&command, RpcCommand::SwitchSession { .. });
                                 handle_running_command(CliHandleRunningCommandParams {
@@ -2400,6 +2414,17 @@ async fn run_turn(
     // Reply for this run before the input loop can start another prompt.
     for id in abort_ids {
         write_response(&output, RpcResponse::success(id, "abort", None))?;
+    }
+    for command in pending_undo {
+        let reply = session_tree_mutation_response(&command, agent)
+            .await
+            .expect("matched undo command");
+        let event = session_tree_change_event(&reply);
+        queue_updates.emit_if_changed(&output, false)?;
+        write_response(&output, reply)?;
+        if let Some(event) = event {
+            write_record(&output, &RpcOutputRecord::Event(event))?;
+        }
     }
     Ok((eof, new_session, manual_compaction, pending_session_switch))
 }
@@ -2655,14 +2680,15 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             command.command_name(),
             "finish the current turn before requesting session runtime data",
         ),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
-            write_failure(
-                output,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "session tree changes require an idle session",
-            )
-        }
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => write_failure(
+            output,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "session tree changes require an idle session",
+        ),
         RpcCommand::SetGoal { id, .. } => write_failure(
             output,
             id,

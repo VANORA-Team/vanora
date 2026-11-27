@@ -853,6 +853,43 @@ async fn rpc_get_messages_returns_pi_agent_messages() {
 }
 
 #[tokio::test]
+async fn rpc_undo_and_redo_move_the_saved_session_cursor() {
+    let project = TestProject::new();
+    let store = project.store();
+    let session = create_session(&store, None);
+    let first = append_message(&store, session.id, "first");
+    let last = append_message(&store, session.id, "second");
+    let input = format!(
+        "{{\"type\":\"undo\",\"id\":\"undo\",\"options\":{{\"conversationOnly\":true}}}}\n{}\n{{\"type\":\"redo\",\"id\":\"redo\"}}\n{}\n",
+        json!({"type":"get_entries","id":"undone"}),
+        json!({"type":"get_entries","id":"redone"}),
+    );
+    let records = project
+        .rpc_records(&["--session", &session.id.to_string()], input.as_bytes())
+        .await;
+    assert_eq!(
+        rpc_response_with_id(&records, "undo")["data"]["prompt"]["text"],
+        "second"
+    );
+    assert_eq!(
+        rpc_response_with_id(&records, "undo")["data"]["status"],
+        "applied"
+    );
+    assert_eq!(
+        rpc_response_with_id(&records, "undone")["data"]["leafId"],
+        first.to_string()
+    );
+    assert_eq!(
+        rpc_response_with_id(&records, "redo")["data"]["status"],
+        "applied"
+    );
+    assert_eq!(
+        rpc_response_with_id(&records, "redone")["data"]["leafId"],
+        last.to_string()
+    );
+}
+
+#[tokio::test]
 async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
     let project = TestProject::new();
     let response = project

@@ -123,6 +123,8 @@ pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 pub const COMMAND_SET_ENTRY_LABEL: &str = "set_entry_label";
 /// Move the active session to another entry without creating a new session.
 pub const COMMAND_NAVIGATE_TREE: &str = "navigate_tree";
+pub const COMMAND_UNDO: &str = "undo";
+pub const COMMAND_REDO: &str = "redo";
 /// Read the team the session joined: its other members and its shared tasks.
 pub const COMMAND_GET_TEAM: &str = "get_team";
 /// Join a team: the workspace's, or one named across workspaces.
@@ -475,6 +477,18 @@ pub enum RpcCommand {
         #[serde(default)]
         options: NavigateTreeOptions,
     },
+    Undo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default)]
+        options: UndoOptions,
+    },
+    Redo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default)]
+        options: UndoOptions,
+    },
     GetTeam {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -719,6 +733,8 @@ impl RpcCommand {
             | Self::SetSessionName { id, .. }
             | Self::SetEntryLabel { id, .. }
             | Self::NavigateTree { id, .. }
+            | Self::Undo { id, .. }
+            | Self::Redo { id, .. }
             | Self::GetTeam { id }
             | Self::JoinTeam { id, .. }
             | Self::LeaveTeam { id }

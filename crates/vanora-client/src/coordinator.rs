@@ -959,7 +959,8 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                 // the socket first. Other observers can refresh immediately.
                 if history_refresh_pending
                     && !outstanding.keys().any(|(command, _)| {
-                        command == vanora_protocol::COMMAND_NAVIGATE_TREE
+                        matches!(command.as_str(),
+                            vanora_protocol::COMMAND_NAVIGATE_TREE | vanora_protocol::COMMAND_UNDO | vanora_protocol::COMMAND_REDO)
                     })
                 {
                     return ActorExit::Resync { stable: stream_ready };

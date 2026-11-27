@@ -1450,6 +1450,8 @@ fn can_influence_prompt(record: &RpcInputRecord) -> bool {
                     | RpcCommand::SetPlan { .. }
                     | RpcCommand::Bash { .. }
                     | RpcCommand::NavigateTree { .. }
+                    | RpcCommand::Undo { .. }
+                    | RpcCommand::Redo { .. }
             )
     )
 }
