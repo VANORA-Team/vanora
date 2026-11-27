@@ -42,6 +42,148 @@ mod session_initialization_tests {
         }
     }
 
+    #[tokio::test]
+    async fn compact_tools_load_for_the_next_request_and_survive_resume() -> Result<()> {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        fn response(blocks: &[Value], stop_reason: &str) -> MockResponse {
+            fn event(kind: &str, value: Value) -> String {
+                format!("event: {kind}\ndata: {value}\n\n")
+            }
+            let mut body = event(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {"id": "fixture", "type": "message", "role": "assistant",
+                        "content": [], "model": "fixture", "stop_reason": null,
+                        "usage": {"input_tokens": 10, "output_tokens": 0}},
+                }),
+            );
+            for (index, block) in blocks.iter().enumerate() {
+                body.push_str(&event(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start", "index": index, "content_block": block,
+                    }),
+                ));
+                body.push_str(&event(
+                    "content_block_stop",
+                    json!({
+                        "type": "content_block_stop", "index": index,
+                    }),
+                ));
+            }
+            body.push_str(&event(
+                "message_delta",
+                json!({
+                    "type": "message_delta", "delta": {"stop_reason": stop_reason},
+                    "usage": {"output_tokens": 10},
+                }),
+            ));
+            body.push_str(&event("message_stop", json!({"type": "message_stop"})));
+            MockResponse::new(200, body)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let answers = MockTransport::with_responses(vec![
+            response(
+                &[
+                    json!({"type":"tool_use","id":"search","name":"tool_search","input":{"query":"todo"}}),
+                    json!({"type":"tool_use","id":"early","name":"todo","input":{"todos":[]}}),
+                ],
+                "tool_use",
+            ),
+            response(
+                &[json!({"type":"tool_use","id":"checklist","name":"todo","input":{"todos":[]}})],
+                "tool_use",
+            ),
+            response(&[json!({"type":"text","text":"Done."})], "end_turn"),
+            response(&[json!({"type":"text","text":"Found it."})], "end_turn"),
+        ]);
+        let mut config = run_config(directory.path());
+        config.provider = "anthropic".parse()?;
+        config.api = Some(ProviderApi::AnthropicMessages);
+        config.model = "claude-sonnet-4-6".into();
+        config.request_options.http_transport = Some(answers.clone());
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().context("saved session ID")?;
+        let mut early_rejected = false;
+        let mut checklist_executed = false;
+        session
+            .prompt("Find the checklist tool.".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    is_error,
+                    content,
+                    ..
+                } = event
+                {
+                    match id.as_str() {
+                        "early" => early_rejected = is_error && content.contains("not found"),
+                        "checklist" => checklist_executed = !is_error,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(early_rejected);
+        assert!(checklist_executed);
+        assert_eq!(answers.request_count(), 3);
+        let tool_names = |request: &Value| {
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let first_request = answers.request_body(0);
+        assert_eq!(
+            tool_names(&first_request),
+            [
+                "read",
+                "bash",
+                "edit",
+                "write",
+                "grep",
+                "find",
+                "tool_search"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let search = first_request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "tool_search")
+            .context("first request includes tool_search")?;
+        let guide = search["description"].as_str().context("search guide")?;
+        for use_case in [
+            "lsp — resolve symbol definitions",
+            "todo — track progress",
+            "agent — delegate independent work",
+            "codemode — combine tool calls",
+        ] {
+            assert!(guide.contains(use_case), "{guide}");
+        }
+        assert!(tool_names(&answers.request_body(1)).contains("todo"));
+        assert!(!first_request["system"].to_string().contains("Use todo"));
+        assert!(
+            answers.request_body(1)["system"]
+                .to_string()
+                .contains("Use todo")
+        );
+
+        let mut resumed = AgentSession::resume(config, store, id)?;
+        resumed.prompt("Continue.".into(), &mut |_| Ok(())).await?;
+        assert!(tool_names(&answers.request_body(3)).contains("todo"));
+        Ok(())
+    }
+
     #[test]
     fn saving_a_host_task_origin_preserves_concurrent_draft_writes() -> Result<()> {
         let directory = tempfile::tempdir()?;

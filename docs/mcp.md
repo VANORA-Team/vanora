@@ -129,6 +129,28 @@ MCP tool annotations are not yet mapped to Vanora permissions.
 
 ## Tool exposure
 
+Normal CLI, TUI, and server sessions start with seven direct built-in tools:
+`read`, `bash`, `edit`, `write`, `grep`, `find`, and `tool_search`.
+Use `tool_search` to load advanced built-ins such as LSP, previews, delegation,
+workflows, and CodeMode. Searching by exact name loads just that tool. The
+schema becomes callable on the next model request and follows the active
+conversation branch when resumed or forked.
+
+The search tool description lists available advanced capabilities by name
+with short examples of when to use them. It also lists connected MCP sources
+that can be searched, so the model can choose a tool before seeing its full
+schema. Language-server tools are discoverable when the session has a trusted
+local workspace with language servers enabled.
+
+Vanora automatically offers `write_stdin` when a `bash` session has output to
+collect, `exit_plan_mode` in plan mode, and `goal` while a goal is active.
+Tool discovery changes the model's tool list. Calls still go through the usual
+permission checks.
+
+Set `"toolExposure": "full"` in user or project settings to show all available
+built-in tools. Set it to `"compact"` to restore the default. Explicit tool
+allowlists and CodeMode-only sessions continue to select their own tools.
+
 The server-level `exposure` field sets the default for how MCP tool schemas
 reach the model. `toolExposure` can override it for individual tools, keyed by
 the tool name returned by that MCP server or a `*` wildcard pattern. An exact
@@ -164,20 +186,18 @@ Each tool uses its exact `toolExposure` entry when present, then the first
 matching wildcard pattern, otherwise it inherits the server's `exposure`; if
 that field is omitted, the default is `codemode`.
 Hidden tools are omitted from model definitions, CodeMode discovery, and call
-routing. Tools with effective `deferred` exposure enable `tool_search`; tools
-with effective `direct` exposure are included in each model request. Tools
-with effective `codemode` or `deferred` exposure are searchable by the
-corresponding discovery path.
+routing. Tools with effective `direct` exposure are included in each model
+request. MCP tool discovery through `tool_search` activates when a connected
+tool uses `deferred` exposure. It can then load tools with `deferred` or
+`codemode` exposure.
 
-Vanora always declares its built-in `codemode` tool. A top-level
-`autoEnableCodemode: false` is parsed and reported during MCP startup, but it
-cannot disable that tool; use tool exposure to limit which MCP tools scripts
-can reach.
+Compact sessions can find `codemode` through `tool_search`. Full exposure and
+`codemode.mode: "only"` declare it immediately. Use MCP exposure settings to
+control which MCP tools scripts can reach.
 
 CodeMode and tool search use the same BM25 search over tool names,
-descriptions, and JSON Schema property names/descriptions. Tool search is
-automatically offered when at least one connected tool has effective
-`deferred` exposure. Loaded tool names are persisted in the `tool_search`
+descriptions, and JSON Schema property names/descriptions. Loaded tool names
+are persisted in the `tool_search`
 result details so resume, fork, and compaction retain the loadout on the active
 branch. A tool loaded during a response cannot be called in that same
 tool-call batch; it is available starting with the next model request.

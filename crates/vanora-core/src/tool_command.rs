@@ -335,6 +335,12 @@ pub trait ToolCommandExecutor: Send + Sync {
         Box::pin(async { bail!("this command executor cannot launch on a test desktop") })
     }
 
+    /// Whether a previously advertised session can still supply input or output.
+    /// Backends that cannot inspect their registry use the last reported status.
+    fn session_available(&self, _id: &str) -> bool {
+        true
+    }
+
     /// Read output produced since the previous read, waiting at most `wait`.
     fn read_session<'a>(
         &'a self,
@@ -605,6 +611,13 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
             start_guard.disarm();
             Ok(snapshot)
         })
+    }
+
+    fn session_available(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id)
     }
 
     fn read_session<'a>(

@@ -6,6 +6,11 @@ against the built-in tool set. It follows the basic call shape used by Pi's
 script runs in QuickJS, nested tool results stay inside the script, and only
 the script's output and return value become the outer tool result.
 
+In a compact session, load `codemode` with `tool_search` before calling it.
+Use `"toolExposure": "full"` or `codemode.mode: "only"` to expose it immediately.
+The related `codemode_wait` and `codemode_terminate` controls become available
+through tool discovery as well.
+
 ```js
 const source = await tools.read({ path: "Cargo.toml" });
 text(source.slice(0, 300));

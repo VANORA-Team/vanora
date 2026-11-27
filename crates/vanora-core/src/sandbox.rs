@@ -534,6 +534,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         })
     }
 
+    fn session_available(&self, id: &str) -> bool {
+        if id.starts_with("sbx-") {
+            self.session(id).is_ok()
+        } else {
+            self.local.session_available(id)
+        }
+    }
+
     fn read_session<'a>(
         &'a self,
         id: &'a str,

@@ -242,8 +242,8 @@ impl Runtime {
             false,
         )?;
 
-        let system_prompt =
-            active_system_prompt(&self.system_prompt, &state.tool_runtime.permissions);
+        let base = agent::model_system_prompt(&self.system_prompt, &tool_specs);
+        let system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
         let mut cancellation = request.cancellation.clone();
         let started = Instant::now();
         let mut streamed_text = String::new();

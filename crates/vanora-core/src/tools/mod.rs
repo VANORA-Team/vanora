@@ -474,7 +474,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "For large tasks, delegate useful independent work before editing while you advance the critical path. Use agent for one assignment, tasks for one independent batch with separate write scopes, or chain for ordered handoffs. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
-                "Background runs return a taskId for task_get, send_message, and task_stop. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
+                "Background runs return a taskId for task_get, send_message, and task_stop. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
                 "Keep working on independent steps while they run, then review and integrate the results. ",
                 "Set cwd and isolation: direct for in-place work, including outside Git. Set isolation: worktree to isolate the target repository. Omitted isolation preserves the legacy agent role behavior. ",
                 "Project-defined roles require confirmation. Child agents cannot spawn agents."
@@ -670,7 +670,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Find an MCP tool when you know the action you need and its tool is missing from the current list. Describe the action or search by tool name. Matching tools can be called from the next model request. For a known MCP resource URI, use read_mcp_resource when available.".to_owned(),
+            description: "Find tools by exact name or the action you need. Matching tools can be called from the next model request. Search only for capabilities relevant to the task.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

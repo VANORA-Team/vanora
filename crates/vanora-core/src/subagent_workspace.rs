@@ -512,6 +512,10 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         })
     }
 
+    fn session_available(&self, id: &str) -> bool {
+        self.inner.session_available(id)
+    }
+
     fn read_session<'a>(
         &'a self,
         id: &'a str,

@@ -395,6 +395,7 @@ impl AgentSession {
         let retry_control = self.retry_control.clone();
         let retry_policy = self.retry_policy;
         let compaction_settings = self.compaction_settings;
+        let compact_tool_catalog = self.compact_tool_catalog();
         let auto_resize_images = Arc::clone(&self.auto_resize_images.enabled);
         let sink_failed = AtomicBool::new(false);
         let pass_turns = AtomicUsize::new(0);
@@ -719,6 +720,7 @@ impl AgentSession {
                         cancellation,
                         system_prompt: &system_prompt,
                         allowed_tools: self.tool_allowlist.as_ref(),
+                        compact_tool_catalog,
                         codemode_store,
                         codemode_cells,
                         queue: Some(&queue),
@@ -1050,7 +1052,6 @@ impl AgentSession {
             .queue
             .start(QueueRunState::Compaction, cancellation.clone())?;
         let compaction_active = Arc::clone(&self.compaction_active);
-        let system_prompt = self.system_prompt_with_skills();
         self.refresh_request_session_id();
 
         sink(AgentEvent::CompactionStart {
@@ -1071,6 +1072,9 @@ impl AgentSession {
             for message in self.mcp.take_diagnostics() {
                 sink(AgentEvent::Warning { message })?;
             }
+            let tool_specs = self.model_tool_specs()?;
+            let system_prompt =
+                agent::model_system_prompt(&self.system_prompt_with_skills(), &tool_specs);
             let persistence = self.persistence.as_ref();
             let read_snapshot = &self.read_snapshot;
             let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
@@ -1086,7 +1090,7 @@ impl AgentSession {
             agent::compact_manually(
                 &self.provider,
                 &mut self.messages,
-                &self.mcp,
+                &tool_specs,
                 &system_prompt,
                 &cancellation,
                 &self.request_options,

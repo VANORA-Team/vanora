@@ -3,6 +3,7 @@ use crate::common;
 use std::{
     collections::VecDeque,
     net::Ipv4Addr,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -139,6 +140,7 @@ async fn live_computer_use_controls_require_owner_opt_in() {
 #[tokio::test]
 async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
     let requests = ModelRequests::default();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -338,6 +340,7 @@ async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
 #[tokio::test]
 async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
     let requests = ModelRequests::default();
     let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
@@ -448,6 +451,7 @@ async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
 #[tokio::test]
 async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
     let file = directory.path().join(FILE_NAME);
     // Workspace writes are allowed by the preset. Explicitly request approval
     // for the write this test needs to keep pending across reconnect.
@@ -933,6 +937,12 @@ fn answer() -> InteractionResponse {
 
 fn approve() -> InteractionResponse {
     InteractionResponse::Permission(PermissionDecision::AllowOnce)
+}
+
+pub(super) fn expose_full_tool_catalog(workspace: &Path) {
+    let settings = workspace.join(".vanora");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("settings.json"), r#"{"toolExposure":"full"}"#).unwrap();
 }
 
 fn assert_forbidden(response: RpcResponse) {

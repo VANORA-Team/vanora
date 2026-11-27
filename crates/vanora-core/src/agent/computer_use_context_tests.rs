@@ -20,7 +20,7 @@ use vanora_protocol::computer_use::{
 
 use crate::{
     AgentEvent, AgentSession, ComputerUseControl, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderResponse, ProviderResponseBody, ProviderTransport, SessionStore,
+    ProviderResponse, ProviderResponseBody, ProviderTransport, SessionStore, VanoraSettings,
     session_tree::branch_navigation_tests::run_config,
 };
 
@@ -31,6 +31,13 @@ const FRESH_LABEL: &str = "Fresh accessibility label without a frame";
 const TOOL_CALL_ID: &str = "call_desktop_context";
 const PRIVATE_PURPOSE: &str = "private desktop purpose for this test";
 const COMPLETION_TEXT: &str = "Desktop frame inspected.";
+
+fn expose_desktop_for_fixture(session: &mut AgentSession) {
+    session.set_settings(Arc::new(VanoraSettings {
+        full_tool_catalog: true,
+        ..VanoraSettings::default()
+    }));
+}
 
 #[tokio::test]
 async fn desktop_frame_reaches_next_provider_request_without_entering_transcript() -> Result<()> {
@@ -43,6 +50,7 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
     let mut config = run_config(&root);
     config.request_options.http_transport = Some(transport.clone());
     let mut session = AgentSession::create(config, store.clone())?;
+    expose_desktop_for_fixture(&mut session);
     session
         .computer_use_control()
         .install_test_config(desktop_config);
@@ -124,6 +132,7 @@ async fn failed_capture_removes_old_model_pixels_and_accessibility() -> Result<(
     let mut config = run_config(&root);
     config.request_options.http_transport = Some(provider.clone());
     let mut session = AgentSession::new(config)?;
+    expose_desktop_for_fixture(&mut session);
     session
         .computer_use_control()
         .install_test_config(desktop_config);
@@ -176,6 +185,7 @@ async fn provider_retry_rebuilds_only_revoked_desktop_observations() -> Result<(
         config.request_options.http_transport = Some(provider.clone());
         config.request_options.max_retries = Some(1);
         let mut session = AgentSession::new(config)?;
+        expose_desktop_for_fixture(&mut session);
         let control = session.computer_use_control();
         control.install_test_config(desktop_helper(&root, &png)?);
         *provider.control.lock().unwrap() = Some(control);
@@ -243,6 +253,7 @@ async fn revocation_does_not_interrupt_an_authorized_provider_response() -> Resu
         }
     }));
     let mut session = AgentSession::new(config)?;
+    expose_desktop_for_fixture(&mut session);
     let desktop = session.computer_use_control();
     desktop.install_test_config(desktop_helper(&root, &png)?);
     *control.lock().unwrap() = Some(desktop);

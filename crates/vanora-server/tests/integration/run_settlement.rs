@@ -209,6 +209,12 @@ async fn published_html_preview_updates_and_survives_restart() {
         )
     };
     let replies = Arc::new(Mutex::new(VecDeque::from([
+        function_completion(
+            "",
+            "find-preview",
+            "tool_search",
+            json!({"query": "create_preview"}),
+        ),
         publish("preview-first", first),
         completion(FINAL_TEXT, None),
         publish("preview-second", second),
@@ -301,6 +307,28 @@ async fn published_html_preview_updates_and_survives_restart() {
         );
     }
     assert_ne!(revisions[0], revisions[1]);
+    let first_request = model_requests.try_recv().unwrap();
+    assert!(
+        !first_request["messages"]
+            .to_string()
+            .contains("# Visualize")
+    );
+    let first_tools = first_request["tools"].as_array().unwrap();
+    assert!(
+        first_tools
+            .iter()
+            .all(|tool| tool["function"]["name"] != "create_preview")
+    );
+    let search = first_tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "tool_search")
+        .unwrap();
+    assert!(
+        search["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("create_preview — publish")
+    );
     let request = model_requests.try_recv().unwrap();
     assert!(
         request["messages"]

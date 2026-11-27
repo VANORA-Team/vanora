@@ -183,13 +183,13 @@ fn chunk(delta: Value, finish_reason: Option<&str>) -> String {
     format!("data: {value}\n\n")
 }
 
-fn tool_call(id: &str, arguments: Value) -> String {
+fn tool_call(id: &str, name: &str, arguments: Value) -> String {
     let call = chunk(
         json!({
             "role": "assistant",
             "tool_calls": [{
                 "index": 0, "id": id, "type": "function",
-                "function": {"name":"browser", "arguments":arguments.to_string()},
+                "function": {"name":name, "arguments":arguments.to_string()},
             }],
         }),
         None,
@@ -228,11 +228,12 @@ async fn model_loop() -> (String, tokio::task::JoinHandle<()>) {
     });
     let task = tokio::spawn(async move {
         let mut opened = false;
+        let mut searched = false;
         while let Ok(Ok((stream, _))) = tokio::time::timeout(TIMEOUT, listener.accept()).await {
             let mut stream = BufReader::new(stream);
             let (_, body) = request(&mut stream).await;
             let invocation: Value = serde_json::from_slice(&body).unwrap();
-            if !strings(&invocation["tools"]).any(|s| s == "browser") {
+            if invocation["tools"].as_array().is_none_or(Vec::is_empty) {
                 // A session title is generated with a separate, tool-free request.
                 let title = chunk(
                     json!({"role":"assistant", "content":"Browser fixture session"}),
@@ -246,6 +247,17 @@ async fn model_loop() -> (String, tokio::task::JoinHandle<()>) {
                 .await;
                 continue;
             }
+            if !strings(&invocation["tools"]).any(|s| s == "browser") {
+                assert!(!searched, "tool search did not expose the browser");
+                searched = true;
+                respond(
+                    &mut stream,
+                    "text/event-stream",
+                    &tool_call("find-browser", "tool_search", json!({"query":"browser"})),
+                )
+                .await;
+                continue;
+            }
             if !opened {
                 opened = true;
                 respond(
@@ -253,6 +265,7 @@ async fn model_loop() -> (String, tokio::task::JoinHandle<()>) {
                     "text/event-stream",
                     &tool_call(
                         "fixture-open",
+                        "browser",
                         json!({"action":"open","url":format!("{site}/page")}),
                     ),
                 )
@@ -297,6 +310,7 @@ async fn model_loop() -> (String, tokio::task::JoinHandle<()>) {
                 "text/event-stream",
                 &tool_call(
                     "fixture-screenshot",
+                    "browser",
                     json!({"action":"screenshot","tab_id":tab}),
                 ),
             )

@@ -95,6 +95,8 @@ pub struct VanoraSettings {
     /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
     /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
     pub codemode_workers: Option<usize>,
+    /// Expose the full built-in tool catalog in every request.
+    pub full_tool_catalog: bool,
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
     /// Zero disables the timeout.
     pub http_idle_timeout_ms: u64,
@@ -136,6 +138,7 @@ impl Default for VanoraSettings {
             subagents: SubagentModels::default(),
             subagent_notify_parent: false,
             codemode_workers: None,
+            full_tool_catalog: false,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,
             enable_install_telemetry: true,
@@ -683,6 +686,19 @@ impl VanoraSettings {
         }
         if let Some(mode) = read_task_completion_notification_mode(path, &fields) {
             self.task_completion_notification_mode = mode;
+        }
+        if let Some(full) = read_setting(
+            path,
+            "toolExposure",
+            fields.get("toolExposure"),
+            "compact or full",
+            |value| match value.as_str() {
+                Some("compact") => Some(false),
+                Some("full") => Some(true),
+                _ => None,
+            },
+        ) {
+            self.full_tool_catalog = full;
         }
         if let Some(codemode) = fields.get("codemode").and_then(Value::as_object) {
             if let Some(mode) = read_setting(

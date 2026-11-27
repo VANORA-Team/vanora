@@ -67,9 +67,8 @@ const CANCELLATION_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
-    /// Pi's top-level `autoEnableCodemode` switch. Vanora always declares its
-    /// built-in `codemode` tool, so the manager reports when this is false
-    /// instead of silently ignoring the setting.
+    /// Pi's top-level `autoEnableCodemode` switch. Built-in tool exposure is
+    /// controlled by Vanora settings, so the manager reports when this is false.
     pub auto_enable_codemode: bool,
     invalid_servers: Vec<(String, String)>,
     project_config: Option<ProjectMcpConfig>,
@@ -530,7 +529,7 @@ impl McpClientManager {
         self.diagnostics.append(&mut self.config.diagnostics);
         if !self.config.auto_enable_codemode {
             self.diagnostics.push(
-                "MCP config sets autoEnableCodemode=false, but Vanora always declares its built-in codemode tool; MCP tools with codemode exposure remain reachable from scripts. Change their exposure to hidden, deferred, or direct to limit reachability."
+                "MCP config sets autoEnableCodemode=false. Vanora controls built-in CodeMode through its tool exposure settings. Set individual MCP tools to hidden to remove them from script discovery and routing."
                     .to_owned(),
             );
         }

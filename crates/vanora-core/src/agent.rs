@@ -41,34 +41,75 @@ use crate::{
 
 /// The default system prompt before its sentence about the shell.
 const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
-    "You are Vanora, a coding agent. Use the available tools to inspect and change the working tree when needed. ",
-    "Use read to examine files. Use edit for targeted changes and batch replacements in the same file. ",
-    "Use write for new files or complete rewrites. Use ls to inspect a directory, find to locate paths by glob, ",
-    "and grep to search file contents. Relative file paths resolve from the working directory. ",
-    "The current file access policy controls which paths are accessible. Explain the result clearly.",
+    "You are Vanora, a coding agent. Inspect the working tree, make targeted changes, ",
+    "and run focused checks before reporting the result. Relative paths resolve from the working directory.",
 );
 
 /// The default system prompt after its sentence about the shell.
 const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
-    "Use bash to start shell commands. If bash returns a session ID, use write_stdin to read output, send input, or terminate it. ",
-    "Use ask when an unresolved user decision or missing preference blocks progress. ",
-    "Use goal to track the outcome of substantial work, how it will be verified, and evidence for completion. ",
-    "Pause, resume, or clear a goal only when the user explicitly asks. ",
-    "Use todo to track concrete steps and submit the full updated checklist when their status changes. ",
-    "\n\n",
-    "Track all outstanding deliverables across user turns. Identify dependencies and choose a useful next step you can take yourself. ",
-    "Before editing for a substantial task, identify the work on the critical path that you will do yourself and the independent work that can start now. ",
-    "Look for research, implementation with disjoint write scopes, and independent verification. For large tasks, prefer delegating useful independent work early when permitted, and advance the critical path yourself while it runs. ",
-    "Give each delegate a task that advances the user's current goal, a concrete deliverable, verification criteria, and an explicit write scope or read-only instruction. Use list_agents when you need a role. ",
-    "Use agent for one independent assignment, agent.tasks for one independent batch, and chain for an ordered handoff. For large tasks with multiple stages, prefer workflow when parallel results guide later implementation or verification. ",
-    "Collect and verify results when the plan needs them. If every remaining step depends on one result, work locally or use a synchronous invocation. ",
-    "If the user adds an independent requirement, keep existing work active. Redirect or stop only the work affected by a revision or cancellation. ",
-    "Use Team tools when existing independent sessions need to coordinate through a shared mailbox or task board. ",
-    "\n\n",
-    "Use CodeMode when a JavaScript sandbox can combine tool calls, filter or aggregate their outputs, or use one result to decide the next call. ",
-    "Use tool_search when a needed MCP capability is absent from the direct tool list. ",
-    "Respect permission decisions and do not retry a denied side effect through another tool.",
+    "Track the user's outstanding requests across turns. Respect permission decisions ",
+    "and do not retry a denied side effect through another tool.",
 );
+
+pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> String {
+    let has = |name| visible_tools.iter().any(|tool| tool.name == name);
+    let delegation = has("agent") || has("workflow") || has("list_agents") || has("codemode");
+    let mut prompt = if delegation {
+        base.to_owned()
+    } else {
+        crate::subagents::strip_subagent_catalog(base)
+    };
+    if base.starts_with(default_system_prompt()) {
+        for (show, instruction) in [
+            (
+                has("tool_search"),
+                "Check tool_search for capabilities needed by the task. If a relevant tool is missing from the current tool list, search for its exact name before using a generic workaround. Use the tools you already have for routine edits and shell commands.",
+            ),
+            (
+                has("write_stdin"),
+                "Use write_stdin with the bash session ID to collect output, send input, or stop the command.",
+            ),
+            (
+                has("ask"),
+                "Use ask when an unresolved user decision blocks progress.",
+            ),
+            (
+                has("goal"),
+                "Use goal to track a substantial outcome and its verification. Pause, resume, or clear a goal only when the user asks.",
+            ),
+            (
+                has("todo"),
+                "Use todo when a checklist helps track concrete steps. Submit the full updated checklist and keep at most one item in progress.",
+            ),
+            (
+                has("agent"),
+                "For substantial work, delegate independent steps with concrete deliverables, verification, and explicit write scopes. Advance the critical path while they run and verify results before relying on them.",
+            ),
+            (
+                has("workflow"),
+                "Use workflow when independent results guide later stages of a large task.",
+            ),
+            (
+                has("team_session_list"),
+                "Use Team tools when independent sessions need a shared mailbox or task board.",
+            ),
+            (
+                has("codemode"),
+                "Use CodeMode to combine tools or filter their output in a JavaScript sandbox.",
+            ),
+        ] {
+            if show {
+                prompt.push_str("\n\n");
+                prompt.push_str(instruction);
+            }
+        }
+    }
+    if has(crate::html_preview::TOOL_NAME) {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::html_preview::VISUALIZE_SKILL);
+    }
+    prompt
+}
 
 /// The system prompt used when no custom prompt replaces it. It names the
 /// shell that runs commands on this machine, as the tool descriptions do.
@@ -809,7 +850,7 @@ fn compaction_lifecycle_event_to_agent_event(
 pub(super) async fn compact_manually(
     provider: &ProviderClient,
     messages: &mut Vec<Message>,
-    mcp: &McpClientManager,
+    tool_specs: &[ToolSpec],
     system_prompt: &str,
     cancellation: &CancellationToken,
     request_options: &ProviderRequestOptions,
@@ -822,13 +863,11 @@ pub(super) async fn compact_manually(
     message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
-    let tool_specs =
-        current_model_tool_specs(messages, mcp, None, None, CodeModeMode::On, None, false)?;
     let details = compaction::compact_manually(
         provider,
         messages,
         system_prompt,
-        &tool_specs,
+        tool_specs,
         cancellation,
         request_options,
         auto_retry_enabled,
@@ -985,6 +1024,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) system_prompt: &'a str,
     pub(crate) allowed_tools: Option<&'a HashSet<String>>,
+    pub(crate) compact_tool_catalog: bool,
     pub(crate) codemode_store: &'a mut CodeModeStore,
     pub(crate) codemode_cells: &'a mut CellRegistry,
     pub(crate) queue: Option<&'a AgentQueueHandle>,
@@ -1131,6 +1171,7 @@ pub(crate) async fn run_prompt(
         cancellation,
         system_prompt,
         allowed_tools,
+        compact_tool_catalog: false,
         codemode_store: &mut codemode_store,
         codemode_cells: &mut codemode_cells,
         queue,
@@ -1230,6 +1271,7 @@ async fn run_prompt_inner(
         cancellation,
         system_prompt: base_system_prompt,
         allowed_tools,
+        compact_tool_catalog,
         codemode_store,
         codemode_cells,
         queue,
@@ -1278,15 +1320,15 @@ async fn run_prompt_inner(
         )
     });
     let _team_run = _team_run.flatten();
-    let mut tool_specs = current_model_tool_specs(
-        messages,
+    let mut catalog = ModelToolCatalog::new(
         mcp,
         plugins,
         allowed_tools,
         subagent_config.codemode_mode,
-        subagent_config.codemode_inline_budget,
         session_search.is_some(),
+        compact_tool_catalog,
     )?;
+    catalog.restrict_to_workspace(tool_workspace);
     let host_task = permissions.host_task_checkout.is_some();
     let mut desktop = if allowed_tools
         .is_none_or(|tools| tools.contains(crate::computer_use::TOOL_NAME))
@@ -1326,10 +1368,10 @@ async fn run_prompt_inner(
         && permissions.effective_sandbox_mode() != crate::permissions::SandboxMode::ReadOnly
         && allowed_tools.is_none_or(|tools| tools.contains("write"));
     if host_task || desktop.is_some() {
-        tool_specs.retain(|tool| tool.name != crate::computer_use::TOOL_NAME);
+        catalog.remove(crate::computer_use::TOOL_NAME);
     }
     if let Some(desktop) = &desktop {
-        tool_specs.push(desktop.definition(desktop_export));
+        catalog.add_optional(desktop.definition(desktop_export));
     }
     let browser = browser.filter(|_| {
         !host_task
@@ -1338,35 +1380,28 @@ async fn run_prompt_inner(
             && allowed_tools.is_none_or(|tools| tools.contains(vanora_protocol::browser::TOOL_NAME))
     });
     if browser.is_some() {
-        tool_specs.push(crate::browser::definition());
+        catalog.add_optional(crate::browser::definition());
     }
     let mut browser_observations: Vec<(String, crate::browser::Observation, CancellationToken)> =
         Vec::new();
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     let mut desktop_context_generation = None;
-    if host_task && let Some(ask) = tool_specs.iter_mut().find(|tool| tool.name == "ask") {
+    if host_task && let Some(ask) = catalog.direct.iter_mut().find(|tool| tool.name == "ask") {
         ask.description = "Ask the user on the originating Host and wait for the answer before resuming the task.".to_owned();
         ask.input_schema["properties"]["blocking"]["default"] = serde_json::json!(true);
     }
     if allowed_tools.is_none()
         && interaction.is_some_and(|client| client.host_coordination_available())
     {
-        tool_specs.retain(|tool| tool.name != tools::host_coordination::TOOL_NAME);
-        tool_specs.push(tools::host_coordination::definition());
+        catalog.remove(tools::host_coordination::TOOL_NAME);
+        catalog.add_optional(tools::host_coordination::definition());
     }
-    let visualize_prompt = if publish_preview.is_some()
+    if publish_preview.is_some()
         && allowed_tools.is_none_or(|allowed| allowed.contains(crate::html_preview::TOOL_NAME))
     {
-        tool_specs.push(crate::html_preview::tool_spec());
-        Some(format!(
-            "{base_system_prompt}\n\n{}",
-            crate::html_preview::VISUALIZE_SKILL
-        ))
-    } else {
-        None
-    };
-    let base_system_prompt = visualize_prompt.as_deref().unwrap_or(base_system_prompt);
+        catalog.add_optional(crate::html_preview::tool_spec());
+    }
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -1387,8 +1422,7 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
-        let active_system_prompt;
-        let system_prompt = if let Some(settings) = session_permissions.as_mut() {
+        if let Some(settings) = session_permissions.as_mut() {
             settings.refresh(
                 permissions,
                 session_allowed_tools,
@@ -1396,19 +1430,24 @@ async fn run_prompt_inner(
                 tool_workspace,
                 command_executor,
             );
-            active_system_prompt = {
-                let mut prompt =
-                    crate::session::active_system_prompt(base_system_prompt, permissions);
-                if let Some(context) = &settings.goal_context {
-                    prompt.push_str("\n\n");
-                    prompt.push_str(context);
-                }
-                prompt
-            };
-            active_system_prompt.as_str()
-        } else {
-            base_system_prompt
-        };
+        }
+        let mut tool_specs = catalog.visible(
+            messages,
+            mcp,
+            subagent_config.codemode_inline_budget,
+            permissions.plan.is_active(),
+            goal.active().is_some(),
+            |id| command_executor.session_available(id),
+        );
+        let mut system_prompt = model_system_prompt(base_system_prompt, &tool_specs);
+        if let Some(settings) = &session_permissions {
+            system_prompt = crate::session::active_system_prompt(&system_prompt, permissions);
+            if let Some(context) = &settings.goal_context {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(context);
+            }
+        }
+        let system_prompt = system_prompt.as_str();
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
             && !session_id.is_empty()
@@ -2796,8 +2835,7 @@ async fn run_prompt_inner(
                         Ok(authorized) => load_deferred_tools(
                             &authorized.call().input,
                             &mut tool_specs,
-                            mcp,
-                            allowed_tools,
+                            &catalog.deferred,
                         ),
                         Err(error) => Err(error.context("tool permission error")),
                     };
@@ -3171,81 +3209,352 @@ pub(crate) fn current_model_tool_specs(
     codemode_inline_budget: Option<usize>,
     session_search_enabled: bool,
 ) -> Result<Vec<crate::model::ToolSpec>> {
-    let mut tool_specs =
-        tools::definitions_for_with_plugins(allowed_tools, plugins, session_search_enabled)?;
-    let scripts_only = codemode_mode == CodeModeMode::Only
-        && tool_specs.iter().any(|tool| tool.name == "codemode");
-    let tool_search_spec = tool_specs
-        .iter()
-        .find(|tool| tool.name == "tool_search")
-        .cloned();
-    tool_specs.retain(|tool| {
-        !matches!(
-            tool.name.as_str(),
-            "tool_search" | crate::html_preview::TOOL_NAME
-        )
-    });
-
-    let searchable_mcp = mcp
-        .searchable_definitions()
-        .into_iter()
-        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-        .collect::<Vec<_>>();
-    let direct_mcp = mcp
-        .direct_definitions()
-        .into_iter()
-        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)));
-    tool_specs.extend(direct_mcp);
-
-    let tool_search_enabled = !scripts_only
-        && !searchable_mcp.is_empty()
-        && (mcp.has_deferred_tools()
-            || allowed_tools.is_some_and(|allowed| allowed.contains("tool_search")));
-    if tool_search_enabled && let Some(tool_search_spec) = tool_search_spec {
-        tool_specs.push(tool_search_spec);
-    }
-
-    // Tool searches are persisted in the ordinary transcript tool result's
-    // `details.loaded` field. Replaying those results restores the loadout on
-    // the active branch, including after resume, fork, and compaction.
-    let searchable_by_name = searchable_mcp
-        .iter()
-        .map(|tool| (tool.name.as_str(), tool))
-        .collect::<std::collections::HashMap<_, _>>();
-    for name in restored_tool_search_names(messages) {
-        if let Some(tool) = searchable_by_name.get(name.as_str())
-            && !tool_specs.iter().any(|active| active.name == name)
-        {
-            tool_specs.push((*tool).clone());
-        }
-    }
-    let codemode_listed = if codemode_mode == CodeModeMode::Only {
-        let mut listed = tools::definitions_for(allowed_tools)?;
-        listed.extend(
-            mcp.definitions()
-                .iter()
-                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-                .cloned(),
-        );
-        listed.retain(|tool| tools::is_script_tool(&tool.name));
-        listed
-    } else {
-        mcp.codemode_definitions()
-            .into_iter()
-            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-            .collect()
-    };
-    crate::codemode::apply_model_tool_descriptions(
-        &mut tool_specs,
-        &codemode_listed,
+    let catalog = ModelToolCatalog::new(
         mcp,
+        plugins,
+        allowed_tools,
         codemode_mode,
-        codemode_inline_budget,
-    );
-    Ok(tool_specs)
+        session_search_enabled,
+        false,
+    )?;
+    Ok(
+        catalog.visible(messages, mcp, codemode_inline_budget, false, false, |_| {
+            false
+        }),
+    )
 }
 
-fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
+/// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
+pub(crate) struct ModelToolCatalog {
+    direct: Vec<crate::model::ToolSpec>,
+    deferred: Vec<crate::model::ToolSpec>,
+    write_stdin: Option<crate::model::ToolSpec>,
+    exit_plan_mode: Option<crate::model::ToolSpec>,
+    compact: bool,
+    codemode_mode: CodeModeMode,
+    codemode_tools: Vec<ToolSpec>,
+}
+
+// Short use cases tell the model when a deferred schema is worth loading.
+const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
+    ("lsp", "resolve symbol definitions, references, or types"),
+    (
+        "lsp_diagnostics",
+        "get language-server diagnostics for specific files",
+    ),
+    ("todo", "track progress on a multi-step task"),
+    (
+        "goal",
+        "track a substantial, verifiable outcome across turns",
+    ),
+    (
+        "ask",
+        "get an answer when an unresolved user decision blocks work",
+    ),
+    ("agent", "delegate independent work when permitted"),
+    ("list_agents", "find a suitable subagent role"),
+    (
+        "workflow",
+        "coordinate dependent stages with parallel subagent work",
+    ),
+    ("team_session_list", "find teammates for coordination"),
+    (
+        "codemode",
+        "combine tool calls or aggregate results inside JavaScript",
+    ),
+    (
+        "session_search",
+        "recover prior conversation context in this workspace",
+    ),
+    ("web_search", "find current public information"),
+    ("web_fetch", "read a known URL"),
+    ("create_preview", "publish an interactive HTML preview"),
+    ("browser", "test or inspect a live web UI"),
+    ("computer_use", "operate an authorized desktop"),
+    ("host_tasks", "coordinate with the connected Host"),
+];
+
+impl ModelToolCatalog {
+    pub(crate) fn new(
+        mcp: &McpClientManager,
+        plugins: Option<&PluginManager>,
+        allowed_tools: Option<&HashSet<String>>,
+        codemode_mode: CodeModeMode,
+        session_search_enabled: bool,
+        compact: bool,
+    ) -> Result<Self> {
+        let definitions =
+            tools::definitions_for_with_plugins(allowed_tools, plugins, session_search_enabled)?;
+        let scripts_only = codemode_mode == CodeModeMode::Only
+            && definitions.iter().any(|tool| tool.name == "codemode");
+        let compact = compact && allowed_tools.is_none() && !scripts_only;
+        let codemode_tools = if scripts_only {
+            let mut listed = tools::definitions_for(allowed_tools)?;
+            listed.extend(
+                mcp.definitions()
+                    .iter()
+                    .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+                    .cloned(),
+            );
+            listed.retain(|tool| tools::is_script_tool(&tool.name));
+            listed
+        } else {
+            mcp.codemode_definitions()
+                .into_iter()
+                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+                .collect()
+        };
+        let mut catalog = Self {
+            direct: Vec::new(),
+            deferred: Vec::new(),
+            write_stdin: None,
+            exit_plan_mode: None,
+            compact,
+            codemode_mode,
+            codemode_tools,
+        };
+        let mut search = None;
+        for tool in definitions {
+            match tool.name.as_str() {
+                "tool_search" => search = Some(tool),
+                crate::html_preview::TOOL_NAME => {}
+                "write_stdin" if compact => catalog.write_stdin = Some(tool),
+                "exit_plan_mode" if compact => catalog.exit_plan_mode = Some(tool),
+                "read" | "bash" | "edit" | "write" | "grep" | "find" => catalog.direct.push(tool),
+                _ if plugins.is_some_and(|plugins| {
+                    plugins
+                        .tools()
+                        .any(|plugin_tool| plugin_tool.name == tool.name)
+                }) =>
+                {
+                    catalog.direct.push(tool)
+                }
+                _ => catalog.add_optional(tool),
+            }
+        }
+        catalog.direct.extend(
+            mcp.direct_definitions()
+                .into_iter()
+                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))),
+        );
+        let searchable_mcp = mcp
+            .searchable_definitions()
+            .into_iter()
+            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+            .collect::<Vec<_>>();
+        let mcp_search_enabled = !searchable_mcp.is_empty()
+            && (mcp.has_deferred_tools()
+                || allowed_tools.is_some_and(|allowed| allowed.contains("tool_search")));
+        if mcp_search_enabled || !compact {
+            catalog.deferred.extend(searchable_mcp);
+        }
+        if !scripts_only
+            && (compact || mcp_search_enabled)
+            && let Some(search) = search
+        {
+            catalog.direct.push(search);
+        }
+        Ok(catalog)
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.direct.retain(|tool| tool.name != name);
+        self.deferred.retain(|tool| tool.name != name);
+    }
+
+    pub(crate) fn restrict_to_workspace(&mut self, workspace: &ToolWorkspace) {
+        if self.compact && workspace.lsp().is_none() {
+            self.remove("lsp");
+            self.remove("lsp_diagnostics");
+        }
+    }
+
+    fn add_optional(&mut self, tool: crate::model::ToolSpec) {
+        if self.compact {
+            self.deferred.push(tool);
+        } else {
+            self.direct.push(tool);
+        }
+    }
+
+    fn describe_search(&self, search: &mut ToolSpec) {
+        use std::fmt::Write as _;
+
+        let hints = DEFERRED_TOOL_HINTS
+            .iter()
+            .filter(|(name, _)| self.deferred.iter().any(|tool| tool.name == *name));
+        if self.compact {
+            search.description.push_str(
+                "\n\nSearch by exact tool name for these capabilities when relevant to the task:",
+            );
+            for (name, use_case) in hints {
+                let _ = write!(search.description, "\n- {name} — {use_case}.");
+            }
+        }
+        let mcp_sources = self
+            .deferred
+            .iter()
+            .filter_map(|tool| {
+                let (server, _) = tool.name.strip_prefix("mcp__")?.split_once("__")?;
+                Some(server)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !mcp_sources.is_empty() {
+            search.description.push_str("\n\nFor connected MCP tools, search by server name and the action needed. MCP sources include ");
+            for (index, source) in mcp_sources.iter().take(8).enumerate() {
+                if index > 0 {
+                    search.description.push_str(", ");
+                }
+                search.description.push_str(source);
+            }
+            search.description.push('.');
+        }
+    }
+
+    pub(crate) fn visible(
+        &self,
+        messages: &[Message],
+        mcp: &McpClientManager,
+        codemode_inline_budget: Option<usize>,
+        plan_active: bool,
+        goal_active: bool,
+        shell_session_available: impl Fn(&str) -> bool,
+    ) -> Vec<crate::model::ToolSpec> {
+        let mut visible = self.direct.clone();
+        if let Some(search) = visible.iter_mut().find(|tool| tool.name == "tool_search") {
+            self.describe_search(search);
+        }
+        for name in restored_tool_search_names(messages) {
+            if let Some(tool) = self.deferred.iter().find(|tool| tool.name == name)
+                && !visible.iter().any(|active| active.name == name)
+            {
+                visible.push(tool.clone());
+            }
+        }
+        if goal_active
+            && !visible.iter().any(|tool| tool.name == "goal")
+            && let Some(tool) = self.deferred.iter().find(|tool| tool.name == "goal")
+        {
+            visible.push(tool.clone());
+        }
+        if let Some(tool) = &self.write_stdin
+            && has_pending_shell_output(messages, shell_session_available)
+        {
+            visible.push(tool.clone());
+        }
+        if let Some(tool) = &self.exit_plan_mode
+            && plan_active
+        {
+            visible.push(tool.clone());
+        }
+        if visible.iter().any(|tool| tool.name == "codemode") {
+            crate::codemode::apply_model_tool_descriptions(
+                &mut visible,
+                &self.codemode_tools,
+                mcp,
+                self.codemode_mode,
+                codemode_inline_budget,
+            );
+        }
+        visible
+    }
+}
+
+fn has_pending_shell_output(
+    messages: &[Message],
+    shell_session_available: impl Fn(&str) -> bool,
+) -> bool {
+    let mut seen = HashSet::new();
+    for message in messages.iter().rev() {
+        let Message::ToolResult {
+            replay: Some(result),
+            ..
+        } = message
+        else {
+            continue;
+        };
+        if !matches!(result.tool_name.as_str(), "bash" | "write_stdin") {
+            continue;
+        }
+        let Some(details) = &result.details else {
+            continue;
+        };
+        if let Some(id) = details["sessionId"].as_str()
+            && seen.insert(id)
+            && details["status"] == "running"
+            && shell_session_available(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn compact_discovery_omits_unavailable_language_servers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace = ToolWorkspace::local_with_trust(root.path(), false)?;
+    let mcp = McpClientManager::empty(root.path().to_owned());
+    let mut catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+    catalog.restrict_to_workspace(&workspace);
+    let tools = catalog.visible(&[], &mcp, None, false, false, |_| false);
+    let search = tools
+        .iter()
+        .find(|tool| tool.name == "tool_search")
+        .unwrap();
+    assert!(!search.description.contains("lsp"));
+    assert!(
+        !catalog
+            .deferred
+            .iter()
+            .any(|tool| tool.name.starts_with("lsp"))
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
+    let mcp = McpClientManager::empty(std::env::current_dir()?);
+    let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+    let result = |tool: &str, status: &str| {
+        tool_result_message_with_details(
+            &ToolCall {
+                id: tool.to_owned(),
+                name: tool.to_owned(),
+                input: Value::Null,
+                arguments_error: None,
+            },
+            String::new(),
+            false,
+            None,
+            serde_json::json!({"sessionId": "cmd-1", "status": status}),
+        )
+    };
+    let mut messages = vec![result("bash", "running")];
+    let active = catalog.visible(&messages, &mcp, None, true, true, |id| id == "cmd-1");
+    assert_eq!(active.len(), 10);
+    for name in ["write_stdin", "exit_plan_mode", "goal"] {
+        assert!(active.iter().any(|tool| tool.name == name), "{name}");
+    }
+    assert_eq!(
+        catalog
+            .visible(&messages, &mcp, None, false, false, |_| false)
+            .len(),
+        7
+    );
+    messages.push(result("write_stdin", "exited"));
+    assert_eq!(
+        catalog
+            .visible(&messages, &mcp, None, false, false, |_| true)
+            .len(),
+        7
+    );
+    Ok(())
+}
+
+fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     for message in messages {
@@ -3269,8 +3578,8 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
             continue;
         };
         for name in loaded.iter().filter_map(Value::as_str) {
-            if seen.insert(name.to_owned()) {
-                names.push(name.to_owned());
+            if seen.insert(name) {
+                names.push(name);
             }
         }
     }
@@ -3280,16 +3589,16 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<String> {
 fn load_deferred_tools(
     input: &Value,
     active_tools: &mut Vec<crate::model::ToolSpec>,
-    mcp: &McpClientManager,
-    allowed_tools: Option<&HashSet<String>>,
+    deferred: &[crate::model::ToolSpec],
 ) -> Result<(String, Vec<String>)> {
     const DEFAULT_LIMIT: usize = 8;
 
     let query = input
         .get("query")
         .and_then(Value::as_str)
-        .context("`query` must be a string")?;
-    if query.trim().is_empty() {
+        .context("`query` must be a string")?
+        .trim();
+    if query.is_empty() {
         anyhow::bail!("`query` must not be empty");
     }
     let limit = match input.get("limit") {
@@ -3300,14 +3609,20 @@ fn load_deferred_tools(
             .filter(|value| *value > 0)
             .context("`limit` must be a positive integer")?,
     };
+    if active_tools.iter().any(|tool| tool.name == query) {
+        return Ok((format!("{query} is already available."), Vec::new()));
+    }
 
-    let candidates = mcp
-        .searchable_definitions()
-        .into_iter()
-        .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+    let candidates = deferred
+        .iter()
         .filter(|tool| !active_tools.iter().any(|active| active.name == tool.name))
+        .cloned()
         .collect::<Vec<_>>();
-    let matches = crate::codemode::search_tool_specs(query, limit, &candidates);
+    let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == query) {
+        vec![index]
+    } else {
+        crate::codemode::search_tool_specs(query, limit, &candidates)
+    };
     let loaded = matches
         .into_iter()
         .filter_map(|index| candidates.get(index).cloned())
@@ -4284,10 +4599,7 @@ mod system_prompt_tests {
     fn default_prompt_names_the_shell_that_runs_commands() {
         let prompt = build_system_prompt(None, &[], &[]);
         let sentence = crate::tool_shell::tool_shell().system_prompt_sentence();
-        assert!(
-            prompt.contains(&format!("{sentence} Use bash to start shell commands")),
-            "{prompt}"
-        );
+        assert!(prompt.contains(&sentence), "{prompt}");
     }
 
     #[test]

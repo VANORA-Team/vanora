@@ -1,4 +1,4 @@
-use crate::common;
+use crate::{common, interaction::expose_full_tool_catalog};
 
 use std::{
     convert::Infallible,
@@ -36,6 +36,7 @@ type FirstResponseGate = Arc<Mutex<Option<oneshot::Receiver<()>>>>;
 #[tokio::test]
 async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
     let (resume, pause) = oneshot::channel();
     let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await

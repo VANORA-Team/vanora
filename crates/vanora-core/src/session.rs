@@ -85,9 +85,7 @@ pub struct AgentSession {
         Option<crate::workspace_resources::WorkspaceResourceOptions>,
 }
 
-/// Inputs that change the token estimate besides the conversation itself.
-/// Tools are keyed without the message count so a new message can reuse the
-/// loadout built for the previous estimate of the same model.
+/// Inputs that can change the estimated tool loadout without adding a message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ToolsRevision {
     pub(crate) mcp_definitions: usize,
@@ -96,6 +94,8 @@ pub(crate) struct ToolsRevision {
     pub(crate) allowed_tools: u64,
     pub(crate) codemode_mode: CodeModeMode,
     pub(crate) codemode_inline_budget: Option<usize>,
+    pub(crate) plan_active: bool,
+    pub(crate) goal_active: bool,
 }
 
 pub(crate) struct ContextUsageCache {
@@ -104,7 +104,6 @@ pub(crate) struct ContextUsageCache {
     pub(crate) tools_revision: ToolsRevision,
     pub(crate) messages_len: usize,
     pub(crate) excluded: Vec<usize>,
-    pub(crate) tool_specs: Vec<model::ToolSpec>,
     pub(crate) value: Value,
 }
 
@@ -597,6 +596,33 @@ impl AgentSession {
     pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
         self.subagent_config.subagent_models = settings.subagents.clone();
         self.settings = Some(settings);
+        self.invalidate_context_usage();
+    }
+
+    pub(crate) fn compact_tool_catalog(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_none_or(|settings| !settings.full_tool_catalog)
+    }
+
+    pub(super) fn model_tool_specs(&self) -> Result<Vec<model::ToolSpec>> {
+        let mut catalog = agent::ModelToolCatalog::new(
+            &self.mcp,
+            Some(self.plugins.as_ref()),
+            self.tool_allowlist.as_ref(),
+            self.subagent_config.codemode_mode,
+            self.session_search_enabled && self.persistence.is_some(),
+            self.compact_tool_catalog(),
+        )?;
+        catalog.restrict_to_workspace(&self.tool_workspace);
+        Ok(catalog.visible(
+            &self.messages,
+            &self.mcp,
+            self.subagent_config.codemode_inline_budget,
+            self.permission.plan.is_active(),
+            self.goal.active().is_some(),
+            |id| self.command_executor.session_available(id),
+        ))
     }
 
     pub(crate) fn plugin_actions(
@@ -895,39 +921,11 @@ impl AgentSession {
             .fetch_add(1, Ordering::Relaxed);
         let context =
             agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
-        let same_tools = cache.as_ref().is_some_and(|cached| {
-            cached.tools_revision == tools_revision
-                && cached.identity.0 == identity.0
-                && cached.identity.1 == identity.1
-                && cached.identity.2 == identity.2
-        });
-        let tool_specs = if same_tools {
-            cache
-                .as_ref()
-                .map(|cached| cached.tool_specs.clone())
-                .unwrap_or_default()
-        } else {
-            agent::current_model_tool_specs(
-                &context,
-                &self.mcp,
-                Some(self.plugins.as_ref()),
-                None,
-                self.subagent_config.codemode_mode,
-                self.subagent_config.codemode_inline_budget,
-                self.session_search_enabled
-                    && self.persistence.is_some()
-                    && self
-                        .tool_allowlist
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(tools::SESSION_SEARCH_TOOL_NAME)),
-            )
-            .ok()?
-        };
-        let tokens = provider::estimate::estimate_context_tokens(
-            &context,
-            &self.system_prompt_with_skills(),
-            &tool_specs,
-        );
+        let tool_specs = self.model_tool_specs().ok()?;
+        let system_prompt =
+            agent::model_system_prompt(&self.system_prompt_with_skills(), &tool_specs);
+        let tokens =
+            provider::estimate::estimate_context_tokens(&context, &system_prompt, &tool_specs);
         let percent = tokens as f64 / context_window as f64 * 100.0;
         let value = serde_json::json!({
             "tokens": tokens,
@@ -950,7 +948,6 @@ impl AgentSession {
             tools_revision,
             messages_len: self.messages.len(),
             excluded,
-            tool_specs,
             value: value.clone(),
         });
         Some(value)
@@ -972,6 +969,8 @@ impl AgentSession {
             allowed_tools,
             codemode_mode: self.subagent_config.codemode_mode,
             codemode_inline_budget: self.subagent_config.codemode_inline_budget,
+            plan_active: self.permission.plan.is_active(),
+            goal_active: self.goal.active().is_some(),
         }
     }
 
@@ -1024,21 +1023,13 @@ impl AgentSession {
         } else {
             with_skills
         };
+        let tools = self.model_tool_specs()?;
+        let base = agent::model_system_prompt(&base, &tools);
         let mut system_prompt = active_system_prompt(&base, &self.permission);
         if let Some(goal) = self.goal.active() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&crate::goal::goal_context(goal));
         }
-        // The same tools a turn offers, session search included, so the prefix matches its cache.
-        let tools = agent::current_model_tool_specs(
-            &self.messages,
-            &self.mcp,
-            Some(self.plugins.as_ref()),
-            self.tool_allowlist.as_ref(),
-            self.subagent_config.codemode_mode,
-            self.subagent_config.codemode_inline_budget,
-            self.session_search_enabled && self.persistence.is_some(),
-        )?;
         let reader = self
             .session_read_handle()
             .context("the session has no reader for its conversation")?;
@@ -1313,6 +1304,7 @@ impl AgentSession {
         self.revoke_browser();
         workspace.set_skill_catalog(self.queue.prompt_resources().skills);
         self.tool_workspace = workspace;
+        self.invalidate_context_usage();
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
     }

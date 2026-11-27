@@ -477,10 +477,13 @@ pub fn strip_subagent_catalog(prompt: &str) -> String {
         return prompt.to_owned();
     };
     let end = start + relative_end + "</available_subagents>".len();
-    let mut output = String::with_capacity(prompt.len());
-    output.push_str(prompt[..start].trim_end());
-    output.push_str(prompt[end..].trim_start());
-    output
+    let before = prompt[..start].trim_end();
+    let after = prompt[end..].trim_start();
+    [before, after]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn one_line(text: &str, max_chars: usize) -> String {
