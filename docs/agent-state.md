@@ -122,6 +122,11 @@ Most commands work while the agent works:
   switches to it as soon as the run ends, before your next prompt. Choosing
   the current model or level again drops the pending choice.
 
+`/undo` takes back the latest queued request first. When it targets a
+delivered request, it cancels the active run and waits for tool cleanup before
+moving the session and restoring workspace files. See
+[Undo and redo](json-mode.md#undo-and-redo).
+
 These wait for the run to end, because they would change the work in
 progress:
 

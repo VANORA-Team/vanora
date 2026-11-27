@@ -112,6 +112,8 @@ _[Server & relay](docs/server.md) · [Chat IM bridge](docs/im.md)_
 
 The same `AgentSession` runtime drives one-shot `-p` print mode, structured `--mode json` event streams, and long-lived bidirectional `--mode rpc` subprocesses. Every conversation writes to a versioned append-only JSONL tree you can branch in-place (`/tree`), fork into tabs (`/fork`), search offline (`vanora search`), and export to HTML.
 
+Use `/undo` to take back a request and its recorded workspace changes, and `/redo` to restore the staged range. [Undo and redo](docs/json-mode.md#undo-and-redo)
+
 ![Live terminal capture running vanora --version, vanora sandbox status, -p print mode, --mode json, --mode rpc, and vanora search.](assets/screenshots/cli-json-rpc-sandbox.png)
 
 _[JSON mode, RPC & sessions](docs/json-mode.md)_

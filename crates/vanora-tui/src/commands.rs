@@ -1308,6 +1308,7 @@ pub(crate) fn session_tree_entry_text(
             "goal_state" => "[goal]".to_owned(),
             "todo_state" => "[todos]".to_owned(),
             "codemode_store" => "[codemode]".to_owned(),
+            "workspace_checkpoint" => "[workspace checkpoint]".to_owned(),
             other => format!("[{other}]"),
         }
     };
@@ -1380,6 +1381,7 @@ pub(crate) fn session_tree_text_is_bookkeeping(text: &str) -> bool {
         "[goal]",
         "[todos]",
         "[codemode]",
+        "[workspace checkpoint]",
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))

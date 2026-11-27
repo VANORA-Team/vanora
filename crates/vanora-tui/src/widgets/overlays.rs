@@ -341,6 +341,10 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         lines,
         block(branch_summary_editor_block(app, width).framed(width).rows),
     );
+    push_block(
+        lines,
+        block(undo_dialog_block(app, width).framed(width).rows),
+    );
     push_block(lines, login_panel(app, width));
     push_block(lines, crate::hosts::render_picker(app, width));
     push_block(lines, crate::host_tasks::render(app, width));
@@ -1897,6 +1901,47 @@ fn branch_summary_hint(app: &App, width: u16) -> Line<'static> {
             (&[keymap::SELECT_CANCEL], "cancel"),
         ],
     )
+}
+
+fn undo_dialog_block(app: &App, width: u16) -> PickerBlock {
+    let Some(dialog) = &app.undo_dialog else {
+        return PickerBlock::default();
+    };
+    let width = width.max(1);
+    let mut rows = PickerBlock::new([runs_row(branch_summary_title_runs(dialog.title()))]);
+    let message = runs_row(vec![row_run(None, sanitize_single_line(&dialog.message))]);
+    for line in text::wrap_lines(&[message], usize::from(width)) {
+        rows.push(line);
+    }
+    for line in dialog
+        .details
+        .iter()
+        .skip(dialog.offset)
+        .take(crate::undo::PREVIEW_ROWS)
+    {
+        rows.push(runs_row(clip_runs(
+            vec![row_run(None, sanitize_single_line(line))],
+            usize::from(width),
+        )));
+    }
+    let confirm = if dialog.confirmation.is_some() {
+        if dialog.conversation_only {
+            "restore conversation"
+        } else {
+            "apply to worktree"
+        }
+    } else {
+        ""
+    };
+    let mut hints: Vec<(&[&str], &str)> = vec![(&[keymap::SELECT_CANCEL], "close")];
+    if !confirm.is_empty() {
+        hints.insert(0, (&[keymap::SELECT_CONFIRM], confirm));
+    }
+    if dialog.details.len() > crate::undo::PREVIEW_ROWS {
+        hints.insert(0, (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "scroll"));
+    }
+    rows.push(hint_row(app, width, &hints));
+    rows
 }
 
 fn branch_summary_picker_block(app: &App, width: u16) -> PickerBlock {

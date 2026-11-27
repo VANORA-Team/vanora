@@ -2190,6 +2190,19 @@ async fn run_with_args(
                                     "Session unavailable · label change was not sent".to_owned();
                             }
                         }
+                        Action::Undo(request) => {
+                            let label = request.label();
+                            let tab = &mut tabs[active_tab];
+                            tab.app.status = if tab
+                                .setting_tx
+                                .send(SessionSettingRequest::Undo(request))
+                                .is_ok()
+                            {
+                                format!("{label}…")
+                            } else {
+                                format!("Could not request {label}")
+                            };
+                        }
                         Action::NavigateTree {
                             target,
                             summarize,

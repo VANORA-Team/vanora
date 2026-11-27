@@ -31,6 +31,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.side_question_picker.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
+        || app.undo_dialog.is_some()
         || app.branch_picker.is_some()
         || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()
@@ -2543,6 +2544,37 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             KeyCode::Home => app.goal_scroll_from_bottom = usize::MAX,
             KeyCode::End => app.goal_scroll_from_bottom = 0,
+            _ => {}
+        }
+        return Action::None;
+    }
+
+    if let Some(dialog) = app.undo_dialog.as_mut() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Esc => {
+                app.undo_dialog = None;
+                app.status = "Restore cancelled".to_owned();
+            }
+            KeyCode::Enter if dialog.confirmation.is_some() => {
+                let request = crate::undo::UndoRequest {
+                    direction: dialog.direction,
+                    options: vanora_protocol::UndoOptions {
+                        confirmation: dialog.confirmation.clone(),
+                        conversation_only: dialog.conversation_only,
+                    },
+                };
+                app.undo_dialog = None;
+                return Action::Undo(request);
+            }
+            KeyCode::Up | KeyCode::Char('k') => dialog.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => dialog.scroll_by(1),
+            KeyCode::PageUp => dialog.scroll_by(-8),
+            KeyCode::PageDown => dialog.scroll_by(8),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.undo_dialog = None;
+                app.status = "Restore cancelled".to_owned();
+            }
             _ => {}
         }
         return Action::None;

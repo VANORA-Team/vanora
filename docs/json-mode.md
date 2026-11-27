@@ -155,12 +155,13 @@ export is replaced after rendering completes.
 
 ## Undo and redo
 
-Undo takes back the latest delivered request and returns its prompt to the client. If a request is still queued, it withdraws that request.
+In the TUI, `/undo` takes back the latest delivered request and returns its
+prompt to the composer. If a request is still queued, it withdraws that request.
 While an agent is running, undo waits for cancellation and tool cleanup before
-restoring a delivered request. Repeat undo to move farther back. One redo
+restoring a delivered request. Repeat `/undo` to move farther back. One `/redo`
 restores the whole staged range to the point before the first undo. Starting a
 new request accepts the rewind and continues on a new branch. The earlier
-conversation is still available through session tree reads.
+conversation is still available through `/tree`.
 
 Saved sessions in trusted worktrees use Git with SHA-256 support to capture
 normal files before and after agent steps in a private snapshot repository.
@@ -169,7 +170,7 @@ untracked files and file changes from Bash commands. An editor change during
 the same step can also appear in its snapshot. Restoration writes the affected
 workspace paths. Git commits and staging stay under the project's
 control. When a restore would reverse changes included in a Git commit, the
-reply includes a diff and a confirmation token. Target files that changed since the
+TUI shows a diff and asks for confirmation. Target files that changed since the
 checkpoint, conflicting index entries, and a branch switch stop the restore
 before the session cursor moves.
 

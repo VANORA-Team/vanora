@@ -112,6 +112,8 @@ _[服务端与中继](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
 
 同一套 `AgentSession` 运行时同时支撑单次 `-p` 打印模式、结构化 `--mode json` 事件流以及常驻双向 `--mode rpc` 子进程。所有对话以版本化追加式 JSONL 树落盘，随时原地切分支（`/tree`）、新标签克隆（`/fork`）、离线搜索（`vanora search`）或导出 HTML 归档。
 
+用 `/undo` 撤销一轮对话及其快照中的工作区改动，用 `/redo` 一次恢复已撤销的整段历史。[撤销与重做](docs/json-mode.md#undo-and-redo)
+
 ![Vanora 实机命令行输出截图：依次执行 vanora --version、vanora sandbox status、-p 打印、--mode json、--mode rpc 与 vanora search。](assets/screenshots/cli-json-rpc-sandbox.png)
 
 _[JSON 模式、RPC 与会话](docs/json-mode.md)_

@@ -968,6 +968,27 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .suggest_during(Both)
     .view_only(),
+    Command::new(
+        "undo",
+        "Undo the last request and its worktree changes",
+        "",
+        Immediate(|| {
+            Action::Undo(crate::undo::UndoRequest::new(
+                vanora_protocol::UndoDirection::Undo,
+            ))
+        }),
+    )
+    .suggest_during(Both),
+    Command::new(
+        "redo",
+        "Restore all requests and worktree changes staged by undo",
+        "",
+        Immediate(|| {
+            Action::Undo(crate::undo::UndoRequest::new(
+                vanora_protocol::UndoDirection::Redo,
+            ))
+        }),
+    ),
     // Navigating the tree moves the session the running task writes to, so it waits for the run.
     Command::new(
         "tree",

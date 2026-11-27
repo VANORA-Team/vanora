@@ -476,22 +476,37 @@ fn dispatch_worker_event(
         _ => None,
     };
 
-    let tree_navigation_finished =
-        matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
+    let history_changed = matches!(
+        &event,
+        UiEvent::TreeNavigationFinished { error: None, .. }
+            | UiEvent::UndoFinished {
+                result: Ok(vanora_protocol::UndoReply::Applied { .. }),
+                ..
+            }
+    );
+
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         tab.app.handle_worker_event(event);
     }
-    if tree_navigation_finished
+    if history_changed
         && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
-        && let (Some(store), Some(session_id)) = (tab.session_store.clone(), tab.session_id)
+        && let Some(reader) = tab.session_reader.clone()
     {
         // The store parses the whole session file, so the re-read runs off the event
         // loop; the reply replaces the history the navigation invalidated.
         let id = tab.app.begin_transcript_refresh();
+        let saved = tab.session_store.clone().zip(tab.session_id);
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                transcript_from_session(&store, session_id).map_err(|error| format!("{error:#}"))
+                let transcript = if let Some((store, session_id)) = saved {
+                    transcript_from_session(&store, session_id)
+                } else {
+                    reader
+                        .share_snapshot()
+                        .and_then(|snapshot| transcript_from_snapshot(&snapshot))
+                };
+                transcript.map_err(|error| format!("{error:#}"))
             })
             .await;
             let result = match result {

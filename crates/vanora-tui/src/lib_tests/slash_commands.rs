@@ -7,6 +7,49 @@ use crate::slash_commands::{
 };
 
 #[test]
+fn workspace_undo_uses_a_dedicated_confirmation_and_preserves_the_draft() {
+    use vanora_protocol::{UndoDirection, UndoFilePreview, UndoPrompt, UndoReply};
+
+    let mut app = test_app();
+    app.set_prompt("draft".to_owned());
+    assert!(matches!(
+        PromptSubmission::new("/undo".to_owned()).immediate_action(RunState::Running),
+        Some(Action::Undo(request)) if request.direction == UndoDirection::Undo
+    ));
+    app.handle_worker_event(UiEvent::UndoFinished {
+        direction: UndoDirection::Undo,
+        result: Ok(UndoReply::Confirm {
+            confirmation: "preview-token".to_owned(),
+            message: "Review the worktree diff".to_owned(),
+            conversation_only: false,
+            files: vec![UndoFilePreview {
+                path: "note.txt".to_owned(),
+                action: "modify".to_owned(),
+                patch: "-new\n+old".to_owned(),
+            }],
+        }),
+    });
+    assert!(app.branch_picker.is_none());
+    assert!(app.undo_dialog.is_some());
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
+        Action::Undo(request) if request.options.confirmation.as_deref() == Some("preview-token")
+    ));
+    app.handle_worker_event(UiEvent::UndoFinished {
+        direction: UndoDirection::Undo,
+        result: Ok(UndoReply::Applied {
+            rounds: 1,
+            files: 1,
+            prompt: Some(UndoPrompt {
+                text: "earlier request".to_owned(),
+                images: Vec::new(),
+            }),
+        }),
+    });
+    assert_eq!(app.prompt, "draft\n\nearlier request");
+}
+
+#[test]
 fn registered_slash_names_are_unique_and_aliases_share_a_command() {
     let mut names = HashSet::new();
     for command in COMMANDS {
