@@ -645,6 +645,88 @@ module.exports = function (vanora) {
         .into_bytes()
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_undo_and_redo_restore_bash_through_agent_session() -> Result<()> {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+        use vanora_protocol::{UndoDirection, UndoOptions, UndoReply};
+
+        let directory = tempfile::tempdir()?;
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(directory.path())
+                .status()?
+                .success()
+        );
+        std::fs::write(directory.path().join("old.txt"), "before")?;
+        let stream = [
+            json!({"type": "message_start", "message": {
+                "id": "msg_bash", "type": "message", "role": "assistant", "content": [],
+                "model": "claude-sonnet-4-5", "stop_reason": null,
+                "usage": {"input_tokens": 1, "output_tokens": 0}
+            }}),
+            json!({"type":"content_block_start","index":0,"content_block":{
+                "type":"tool_use","id":"bash-1","name":"bash","input":{
+                    "command":"rm old.txt && printf 'created' > new.txt"
+                }
+            }}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ].into_iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+            .collect::<String>();
+        let mut config = run_config(directory.path());
+        config.provider = "anthropic".parse()?;
+        config.api = Some(ProviderApi::AnthropicMessages);
+        config.model = "claude-sonnet-4-5".into();
+        config.sandbox_mode = Some(crate::permissions::SandboxMode::DangerFullAccess);
+        config.approval_policy = Some(crate::permissions::ApprovalPolicy::Never);
+        config.request_options.http_transport = Some(MockTransport::with_responses(vec![
+            MockResponse::new(200, stream),
+            MockResponse::new(200, anthropic_text_response("Changed files")),
+        ]));
+        let store = SessionStore::project(directory.path());
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().context("session id")?;
+        session
+            .prompt("Change files with Bash".to_owned(), &mut |_| Ok(()))
+            .await?;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("new.txt"))?,
+            "created"
+        );
+        assert!(!directory.path().join("old.txt").exists());
+        assert!(matches!(
+            session.undo_or_redo(UndoDirection::Undo, UndoOptions::default()).await?,
+            UndoReply::Applied { rounds: 1, files: 2, prompt: Some(prompt) } if prompt.text == "Change files with Bash"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("old.txt"))?,
+            "before"
+        );
+        assert!(!directory.path().join("new.txt").exists());
+        drop(session);
+
+        let mut session = AgentSession::resume(config, store, id)?;
+        assert!(matches!(
+            session
+                .undo_or_redo(UndoDirection::Redo, UndoOptions::default())
+                .await?,
+            UndoReply::Applied {
+                rounds: 1,
+                files: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("new.txt"))?,
+            "created"
+        );
+        assert!(!directory.path().join("old.txt").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_run_reports_its_context_usage_before_the_response() {
         use crate::classifier::test_support::{MockResponse, MockTransport};

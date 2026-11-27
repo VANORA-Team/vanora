@@ -16,6 +16,7 @@ use tempfile::{NamedTempFile, tempdir_in};
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_PATHS: usize = 100_000;
+const MAX_PREVIEW_BYTES: usize = 8 * 1024;
 const MAX_RETAINED_SNAPSHOTS: usize = 256;
 const MAX_STORE_KIB: u64 = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -39,6 +40,20 @@ pub(crate) struct Capture {
     permissions: BTreeMap<String, u32>,
 }
 
+impl Capture {
+    pub(crate) fn same_files(&self, other: &Self) -> bool {
+        self.tree == other.tree && self.permissions == other.permissions
+    }
+
+    pub(crate) fn changed_omission(&self, other: &Self) -> Option<String> {
+        self.omitted
+            .keys()
+            .chain(other.omitted.keys())
+            .find(|path| self.omitted.get(*path) != other.omitted.get(*path))
+            .map(|path| format!("Unsupported workspace path changed: {path}"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileVersion {
     pub(crate) oid: String,
@@ -59,6 +74,13 @@ impl FileVersion {
 pub(crate) struct GitPosition {
     pub(crate) head: Option<String>,
     pub(crate) branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitPath {
+    pub(crate) head: Option<String>,
+    pub(crate) index: Option<String>,
+    pub(crate) unmerged: bool,
 }
 
 impl WorkspaceSnapshots {
@@ -169,6 +191,89 @@ impl WorkspaceSnapshots {
                 .output()?,
         )?;
         Ok(GitPosition { head, branch })
+    }
+
+    pub(crate) fn git_paths(
+        &self,
+        position: &GitPosition,
+        paths: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, GitPath>> {
+        let mut head = position
+            .head
+            .as_deref()
+            .map(|head| self.source_tree_paths(head, paths))
+            .transpose()?
+            .unwrap_or_default();
+        let mut files = paths
+            .iter()
+            .map(|&path| {
+                (
+                    path.to_owned(),
+                    GitPath {
+                        head: head.remove(path),
+                        index: None,
+                        unmerged: false,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let output = checked(
+            source(&self.root)
+                .args(["ls-files", "--stage", "-z"])
+                .output()?,
+            "inspect project index",
+        )?;
+        for entry in nul_records(&output) {
+            let Some((header, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+            else {
+                continue;
+            };
+            let Some(file) = files.get_mut(path) else {
+                continue;
+            };
+            let (object, stage) = header
+                .rsplit_once(' ')
+                .context("invalid project index entry")?;
+            if stage == "0" {
+                file.index = Some(object.to_owned());
+            } else {
+                file.unmerged = true;
+            }
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn source_tree_paths(
+        &self,
+        head: &str,
+        paths: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, String>> {
+        ensure!(valid_oid(head), "invalid project commit");
+        let output = checked(
+            source(&self.root)
+                .args(["ls-tree", "-r", "-z", head])
+                .output()?,
+            "inspect project commit",
+        )?;
+        let mut files = BTreeMap::new();
+        for entry in nul_records(&output) {
+            let Some((header, path)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|entry| entry.split_once('\t'))
+            else {
+                continue;
+            };
+            if !paths.contains(path) {
+                continue;
+            }
+            let mut fields = header.split(' ');
+            let mode = fields.next().context("invalid project tree mode")?;
+            let oid = fields.nth(1).context("invalid project tree object")?;
+            files.insert(path.to_owned(), format!("{mode} {oid}"));
+        }
+        Ok(files)
     }
 
     pub(crate) fn capture(&self) -> Result<Capture> {
@@ -362,6 +467,28 @@ impl WorkspaceSnapshots {
         Ok(!over_budget || self.object_store_kib()? <= MAX_STORE_KIB)
     }
 
+    pub(crate) fn pin_revert<'a>(
+        &self,
+        session: crate::SessionId,
+        operation: uuid::Uuid,
+        original: &Capture,
+        versions: impl Iterator<Item = &'a FileVersion>,
+    ) -> Result<()> {
+        let mut contents = Vec::new();
+        write!(&mut contents, "040000 tree {}\toriginal\0", original.tree)?;
+        for oid in versions.map(|file| &file.oid).collect::<BTreeSet<_>>() {
+            ensure!(valid_oid(oid), "invalid revert blob");
+            write!(&mut contents, "100644 blob {oid}\t{oid}\0")?;
+        }
+        let mut command = self.snapshot_git();
+        command.args(["mktree", "-z"]);
+        let tree = output_line(input(command, &contents, "protect pending redo contents")?)?;
+        self.update_ref(
+            &format!("refs/vanora/reverts/{session}/{operation}"),
+            Some(&tree),
+        )
+    }
+
     pub(crate) fn remove_revert_pins(
         &self,
         session: crate::SessionId,
@@ -393,6 +520,46 @@ impl WorkspaceSnapshots {
         operation: uuid::Uuid,
     ) -> Result<()> {
         self.update_ref(&format!("refs/vanora/reverts/{session}/{operation}"), None)
+    }
+
+    pub(crate) fn files(&self, capture: &Capture) -> Result<BTreeMap<String, FileVersion>> {
+        ensure!(valid_oid(&capture.tree), "invalid workspace snapshot");
+        let output = checked(
+            self.snapshot_git()
+                .args(["ls-tree", "-r", "-z", &capture.tree])
+                .output()?,
+            "read workspace snapshot",
+        )?;
+        let mut files = BTreeMap::new();
+        for entry in nul_records(&output) {
+            let (header, path) = tree_record(entry)?;
+            let fields: Vec<_> = header.split(' ').collect();
+            ensure!(
+                fields.len() == 3 && fields[1] == "blob" && valid_oid(fields[2]),
+                "invalid snapshot file"
+            );
+            self.path(path)?;
+            files.insert(
+                path.to_owned(),
+                FileVersion {
+                    oid: fields[2].to_owned(),
+                    permissions: capture
+                        .permissions
+                        .get(path)
+                        .copied()
+                        .unwrap_or_else(|| default_permissions(fields[0])),
+                },
+            );
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn policy_path(&self, path: &str) -> Result<String> {
+        Ok(self
+            .path(path)?
+            .strip_prefix(&self.scope)?
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/"))
     }
 
     fn path(&self, path: &str) -> Result<PathBuf> {
@@ -530,6 +697,40 @@ impl WorkspaceSnapshots {
             "Git snapshot hash did not match file contents"
         );
         Ok(())
+    }
+
+    pub(crate) fn diff(
+        &self,
+        before: Option<&FileVersion>,
+        after: Option<&FileVersion>,
+    ) -> Result<String> {
+        self.ensure_repo()?;
+        let empty = blob_oid(&[]);
+        self.store_blob(&empty, &[])?;
+        let before = before.map_or(empty.as_str(), |file| file.oid.as_str());
+        let after = after.map_or(empty.as_str(), |file| file.oid.as_str());
+        ensure!(
+            valid_oid(before) && valid_oid(after),
+            "invalid snapshot blob"
+        );
+        let output = self
+            .snapshot_git()
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                before,
+                after,
+            ])
+            .output()?;
+        let bytes = checked(output, "preview workspace diff")?;
+        let mut patch =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PREVIEW_BYTES)]).into_owned();
+        if bytes.len() > MAX_PREVIEW_BYTES {
+            patch.push_str("\n…");
+        }
+        Ok(patch)
     }
 
     pub(crate) fn restore(
@@ -730,4 +931,10 @@ fn nul_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
+}
+
+fn tree_record(entry: &[u8]) -> Result<(&str, &str)> {
+    std::str::from_utf8(entry)?
+        .split_once('\t')
+        .context("invalid Git path record")
 }
