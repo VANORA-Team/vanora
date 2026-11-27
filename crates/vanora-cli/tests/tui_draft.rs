@@ -1,0 +1,304 @@
+//! A message the reader types while the agent works is still in the editor once the run ends.
+//!
+//! The real binary runs in a pseudo-terminal against a loopback model that holds its reply open,
+//! so the draft goes into the editor of a running session. Once the TUI reports the run done, Enter
+//! sends whatever the editor holds: the model receives the draft only if the end of the run left it
+//! there.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{Notify, mpsc as async_mpsc},
+};
+
+const MODEL: &str = "draft-fixture-model";
+const PROVIDER: &str = "draft-fixture";
+const TIMEOUT: Duration = Duration::from_secs(45);
+/// What the reader types while the agent works. It shares no cell with the editor's placeholder,
+/// which it replaces, so the frame that shows it writes it in one piece.
+const DRAFT: &str = "draft-typed-mid-run";
+/// How long Enter has to send the draft once the run is over.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// The OSC 7501 program status the TUI reports once a run has settled.
+const RUN_DONE: &str = "\x1b]7501;state=done";
+
+struct Terminal {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    output: mpsc::Receiver<Vec<u8>>,
+    _master: Box<dyn MasterPty + Send>,
+}
+
+impl Terminal {
+    fn open(workspace: &Path, home: &Path, models: &Path) -> Self {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open PTY");
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vanora"));
+        command.args(["--provider", PROVIDER, "--model", MODEL, "--no-plugins"]);
+        command.cwd(workspace);
+        command.env("HOME", home);
+        command.env("USERPROFILE", home);
+        command.env("TERM", "xterm-256color");
+        command.env("VANORA_MODELS_PATH", models);
+        command.env("AWS_EC2_METADATA_DISABLED", "true");
+        let child = pair.slave.spawn_command(command).expect("start Vanora TUI");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (send, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 8192];
+            while let Ok(count) = reader.read(&mut bytes) {
+                if count == 0 || send.send(bytes[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            writer,
+            output,
+            _master: pair.master,
+        }
+    }
+
+    /// `text` into the editor as the terminal delivers it: a bracketed paste where the terminal
+    /// supports one, keystrokes through a Windows console.
+    fn type_text(&mut self, text: &str) {
+        if cfg!(windows) {
+            write!(self.writer, "{text}").unwrap();
+        } else {
+            write!(self.writer, "\x1b[200~{text}\x1b[201~").unwrap();
+        }
+        self.writer.flush().unwrap();
+    }
+
+    fn press_enter(&mut self) {
+        write!(self.writer, "\r").unwrap();
+        self.writer.flush().unwrap();
+    }
+
+    /// Waits for `text` in what the TUI writes from now on.
+    fn wait_for(&mut self, text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut captured = Vec::new();
+        loop {
+            let chunk = self
+                .output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "Vanora TUI did not write {text:?}; terminal tail: {:?}",
+                        String::from_utf8_lossy(&captured)
+                    )
+                });
+            captured.extend(chunk);
+            if captured
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+            {
+                return;
+            }
+            if captured.len() > 16_384 {
+                let excess = captured.len() - 16_384;
+                captured.drain(..excess);
+            }
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
+    }
+}
+
+async fn request(stream: &mut BufReader<TcpStream>) -> Vec<u8> {
+    let mut start = String::new();
+    stream.read_line(&mut start).await.unwrap();
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        let read = stream.read_line(&mut header).await.unwrap();
+        if read == 0 || header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.unwrap();
+    body
+}
+
+fn chunk(delta: Value, finish_reason: Option<&str>) -> String {
+    let value = json!({
+        "id": "draft-tui-test",
+        "object": "chat.completion.chunk",
+        "model": MODEL,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+    });
+    format!("data: {value}\n\n")
+}
+
+async fn send(stream: &mut BufReader<TcpStream>, text: &str) {
+    let stream = stream.get_mut();
+    stream.write_all(text.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+/// The text of the last user message `invocation` sends the model.
+fn last_user_text(invocation: &Value) -> String {
+    fn text(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts.iter().map(text).collect(),
+            Value::Object(fields) => fields.get("text").map(text).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+    invocation["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .map(|message| text(&message["content"]))
+        .unwrap_or_default()
+}
+
+/// A loopback model. A request without tools is the session's title, answered at once. Every
+/// agent request reports its last user message; the first one's reply starts and then waits for
+/// `release`, so the run stays open while the test types, and the later ones are answered at once.
+async fn model(release: Arc<Notify>) -> (String, async_mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (prompts, received) = async_mpsc::unbounded_channel();
+    let held = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (prompts, release, held) =
+                (prompts.clone(), Arc::clone(&release), Arc::clone(&held));
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let invocation: Value =
+                    serde_json::from_slice(&request(&mut stream).await).unwrap();
+                send(
+                    &mut stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                let agent = invocation["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
+                if !agent {
+                    let title = chunk(
+                        json!({"role": "assistant", "content": "Draft fixture"}),
+                        Some("stop"),
+                    );
+                    send(&mut stream, &format!("{title}data: [DONE]\n\n")).await;
+                    return;
+                }
+                let _ = prompts.send(last_user_text(&invocation));
+                send(
+                    &mut stream,
+                    &chunk(
+                        json!({"role": "assistant", "content": "Working on it."}),
+                        None,
+                    ),
+                )
+                .await;
+                if !held.swap(true, Ordering::SeqCst) {
+                    release.notified().await;
+                }
+                let done = chunk(json!({"content": " Done."}), Some("stop"));
+                send(&mut stream, &format!("{done}data: [DONE]\n\n")).await;
+            });
+        }
+    });
+    (base, received)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run_ends() {
+    let release = Arc::new(Notify::new());
+    let (base, mut prompts) = model(Arc::clone(&release)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    // A decided workspace opens without the trust dialog.
+    vanora_core::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
+        .set(&workspace, false)
+        .unwrap();
+    let models = tmp.path().join("models.json");
+    fs::write(
+        &models,
+        json!({
+            "providers": {
+                (PROVIDER): {
+                    "api": "openai-completions",
+                    "apiKey": "local-fixture",
+                    "baseUrl": base,
+                    "models": [{"id": MODEL}]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut terminal = Terminal::open(&workspace, &home, &models);
+    terminal.wait_for(MODEL);
+    terminal.type_text("Start the task.");
+    terminal.press_enter();
+    let first = tokio::time::timeout(TIMEOUT, prompts.recv())
+        .await
+        .expect("the prompt reached the model")
+        .unwrap();
+    assert_eq!(first, "Start the task.");
+
+    // The reply is open, so the run is still going while the draft is typed.
+    terminal.type_text(DRAFT);
+    terminal.wait_for(DRAFT);
+    release.notify_one();
+    terminal.wait_for(RUN_DONE);
+
+    // Enter sends what the editor holds; an editor the run's end had cleared sends nothing.
+    terminal.press_enter();
+    let next = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the editor was empty after the run: the draft {DRAFT:?} typed during it was lost"
+            )
+        })
+        .unwrap();
+    assert_eq!(next, DRAFT);
+}
