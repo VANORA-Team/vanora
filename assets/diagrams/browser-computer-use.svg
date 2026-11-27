@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="Vanora managed browser control with Chromium CDP and Firefox WebDriver BiDi, and native cross-platform Computer Use with live TUI preview and takeover">
+  <defs>
+    <pattern id="bcGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.025" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="bcGlowL" cx="25%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0a0c12" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bcGlowR" cx="75%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0a0c12" stop-opacity="0"/>
+    </radialGradient>
+    <style>
+      .mono { font-family: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif; }
+      @keyframes pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+      @keyframes dashMove { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+      .pulse { animation: pulse 2.2s ease-in-out infinite; }
+      .flow { stroke-dasharray: 6 5; animation: dashMove 1.4s linear infinite; }
+    </style>
+  </defs>
+
+  <rect width="1120" height="430" rx="12" fill="#0a0c12"/>
+  <rect width="1120" height="430" rx="12" fill="url(#bcGrid)"/>
+  <rect width="1120" height="430" rx="12" fill="url(#bcGlowL)"/>
+  <rect width="1120" height="430" rx="12" fill="url(#bcGlowR)"/>
+  <rect x="0.5" y="0.5" width="1119" height="429" rx="11.5" fill="none" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="mono" font-size="11.5" fill="#94a3b8" letter-spacing="1.4">VISUAL VERIFICATION &amp; UI AUTOMATION · BROWSER + COMPUTER USE</text>
+  <circle cx="916" cy="30" r="4" fill="#fbbf24" class="pulse"/>
+  <text x="927" y="34" class="mono" font-size="11" fill="#94a3b8">DIRECT PIXELS TO MODEL</text>
+  <line x1="28" y1="48" x2="1092" y2="48" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- LEFT: MANAGED BROWSER -->
+  <g transform="translate(28, 66)">
+    <rect width="516" height="336" rx="10" fill="#0f131d" stroke="#1e3a5f" stroke-width="1.2"/>
+    <rect width="516" height="34" rx="10" fill="#0e2238"/>
+    <rect y="24" width="516" height="10" fill="#0e2238"/>
+    <circle cx="18" cy="17" r="4" fill="#38bdf8" class="pulse"/>
+    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#bae6fd">MANAGED BROWSER (vanora-browser)</text>
+    <text x="386" y="21" class="mono" font-size="10" fill="#7dd3fc">/browser start</text>
+
+    <!-- Two Engine Cards -->
+    <g transform="translate(16, 48)">
+      <rect width="236" height="86" rx="8" fill="#111827" stroke="#0369a1"/>
+      <text x="14" y="23" class="sans" font-size="12.5" font-weight="700" fill="#f1f5f9">Chromium / Chrome</text>
+      <text x="14" y="42" class="mono" font-size="10" fill="#38bdf8">Chrome DevTools Protocol (CDP)</text>
+      <text x="14" y="59" class="mono" font-size="10" fill="#94a3b8">Private process pipe transport</text>
+      <text x="14" y="75" class="mono" font-size="9.5" fill="#94a3b8">Visible window or --headless</text>
+    </g>
+
+    <g transform="translate(264, 48)">
+      <rect width="236" height="86" rx="8" fill="#111827" stroke="#c2410c"/>
+      <text x="14" y="23" class="sans" font-size="12.5" font-weight="700" fill="#f1f5f9">Firefox + geckodriver</text>
+      <text x="14" y="42" class="mono" font-size="10" fill="#fb923c">WebDriver BiDi (loopback)</text>
+      <text x="14" y="59" class="mono" font-size="10" fill="#94a3b8">Managed driver &amp; profile</text>
+      <text x="14" y="75" class="mono" font-size="9.5" fill="#94a3b8">Auto-reaped on session exit</text>
+    </g>
+
+    <!-- Workflow Pipeline -->
+    <line x1="134" y1="134" x2="134" y2="158" stroke="#38bdf8" stroke-width="1.8" class="flow"/>
+    <line x1="382" y1="134" x2="382" y2="158" stroke="#fb923c" stroke-width="1.8" class="flow"/>
+
+    <g transform="translate(16, 160)">
+      <rect width="484" height="82" rx="8" fill="#0b1220" stroke="#26354f"/>
+      <text x="14" y="22" class="mono" font-size="11" font-weight="700" fill="#e2e8f0">Session-Scoped browser Tool Loop</text>
+      <text x="14" y="43" class="mono" font-size="9.6" fill="#7dd3fc">tabs / open / navigate → snapshot (element refs) → click / fill / key / scroll</text>
+      <text x="14" y="61" class="mono" font-size="10" fill="#cbd5e1">Viewport screenshots reach vision models directly; temp profile isolates cookies</text>
+      <text x="14" y="75" class="mono" font-size="9.5" fill="#94a3b8">No replay on unknown delivery · disabled in plan / read-only modes</text>
+    </g>
+
+    <!-- CLI bar -->
+    <rect x="16" y="256" width="484" height="64" rx="7" fill="#111827" stroke="#1e293b"/>
+    <text x="30" y="278" class="mono" font-size="10.5" fill="#34d399">/browser start chromium</text>
+    <text x="234" y="278" class="mono" font-size="10.5" fill="#94a3b8">|  /browser start firefox --headless</text>
+    <text x="30" y="298" class="mono" font-size="10.5" fill="#94a3b8">/browser status  ·  /browser stop</text>
+    <text x="30" y="313" class="mono" font-size="9.5" fill="#64748b">Overrides: VANORA_CHROMIUM · VANORA_FIREFOX · VANORA_GECKODRIVER</text>
+  </g>
+
+  <!-- RIGHT: NATIVE COMPUTER USE -->
+  <g transform="translate(564, 66)">
+    <rect width="528" height="336" rx="10" fill="#0f131d" stroke="#78350f" stroke-width="1.2"/>
+    <rect width="528" height="34" rx="10" fill="#261909"/>
+    <rect y="24" width="528" height="10" fill="#261909"/>
+    <circle cx="18" cy="17" r="4" fill="#fbbf24" class="pulse"/>
+    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#fef3c7">NATIVE COMPUTER USE (vanora-computer-use)</text>
+    <text x="416" y="21" class="mono" font-size="10" fill="#fcd34d">computer_use</text>
+
+    <!-- 3 Platform Cards -->
+    <g transform="translate(16, 48)">
+      <rect width="158" height="96" rx="7" fill="#111827" stroke="#334155"/>
+      <text x="12" y="22" class="sans" font-size="12" font-weight="700" fill="#f1f5f9">macOS</text>
+      <text x="12" y="40" class="mono" font-size="9.5" fill="#fcd34d">ScreenCaptureKit</text>
+      <text x="12" y="56" class="mono" font-size="9.5" fill="#cbd5e1">System sharing picker</text>
+      <text x="12" y="72" class="mono" font-size="9.5" fill="#94a3b8">Signed VanoraDesktop</text>
+      <text x="12" y="86" class="mono" font-size="9.5" fill="#94a3b8">Auto-revoke on lock</text>
+    </g>
+
+    <g transform="translate(185, 48)">
+      <rect width="158" height="96" rx="7" fill="#111827" stroke="#334155"/>
+      <text x="12" y="22" class="sans" font-size="12" font-weight="700" fill="#f1f5f9">Windows</text>
+      <text x="12" y="40" class="mono" font-size="9.5" fill="#38bdf8">Graphics Capture</text>
+      <text x="12" y="56" class="mono" font-size="9.5" fill="#cbd5e1">Mixed-DPI &amp; multi-mon</text>
+      <text x="12" y="72" class="mono" font-size="9.5" fill="#94a3b8">Session-0 Service pipe</text>
+      <text x="12" y="86" class="mono" font-size="9.5" fill="#94a3b8">SID-verified listener</text>
+    </g>
+
+    <g transform="translate(354, 48)">
+      <rect width="158" height="96" rx="7" fill="#111827" stroke="#334155"/>
+      <text x="12" y="22" class="sans" font-size="12" font-weight="700" fill="#f1f5f9">Linux</text>
+      <text x="12" y="40" class="mono" font-size="9.5" fill="#34d399">X11 &amp; Wayland Portal</text>
+      <text x="12" y="56" class="mono" font-size="9.5" fill="#cbd5e1">Dedicated Xvfb display</text>
+      <text x="12" y="72" class="mono" font-size="9.5" fill="#94a3b8">AT-SPI accessibility</text>
+      <text x="12" y="86" class="mono" font-size="9.5" fill="#94a3b8">Virtual pointer input</text>
+    </g>
+
+    <!-- Live TUI Takeover -->
+    <g transform="translate(16, 158)">
+      <rect width="496" height="84" rx="8" fill="#14110b" stroke="#92400e"/>
+      <text x="14" y="22" class="sans" font-size="12" font-weight="700" fill="#fef3c7">Live TUI Preview &amp; Human Takeover</text>
+      <text x="14" y="42" class="mono" font-size="10.5" fill="#fde68a">/computer preview · /computer pause (P) · resume (R) · stop (S)</text>
+      <text x="14" y="60" class="mono" font-size="9.5" fill="#cbd5e1">Separate observation &amp; control grants · clipboard paste authorized separately</text>
+      <text x="14" y="75" class="mono" font-size="9.5" fill="#94a3b8">Pause/stop releases held keys immediately and drops revoked frames from retries</text>
+    </g>
+
+    <!-- MCP Export -->
+    <rect x="16" y="256" width="496" height="64" rx="7" fill="#111827" stroke="#1e293b"/>
+    <text x="30" y="277" class="sans" font-size="11.5" font-weight="700" fill="#e2e8f0">Standalone MCP stdio Server Export</text>
+    <text x="30" y="297" class="mono" font-size="10" fill="#5eead4">vanora computer-use mcp --workspace /proj --environment gui-tests</text>
+    <text x="30" y="313" class="mono" font-size="9.5" fill="#94a3b8">Exposes computer_use to any MCP 2025-11-25 client (add --allow-control for input)</text>
+  </g>
+</svg>
