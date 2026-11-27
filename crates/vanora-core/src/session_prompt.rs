@@ -399,6 +399,8 @@ impl AgentSession {
         let sink_failed = AtomicBool::new(false);
         let pass_turns = AtomicUsize::new(0);
         let pass_trailing_empty = AtomicUsize::new(0);
+        let pass_ended_in_error = AtomicBool::new(false);
+        let pass_ended_at_usage_limit = AtomicBool::new(false);
         let pass_open = AtomicBool::new(false);
         let turn_finished = AtomicBool::new(false);
         let assistant_message_open = AtomicBool::new(false);
@@ -435,18 +437,32 @@ impl AgentSession {
                     turn_finished.store(false, Ordering::Relaxed);
                 }
                 AgentEvent::TurnEnd {
-                    turn, tool_results, ..
+                    turn,
+                    stop_reason,
+                    error_message,
+                    tool_results,
+                    ..
                 } => {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
                     turn_finished.store(true, Ordering::Relaxed);
-                    pass_turns.fetch_add(1, Ordering::Relaxed);
-                    // A turn counts as activity only when a tool result
-                    // succeeded; denied, failed, or absent tool calls leave the
-                    // goal audit empty.
-                    if turn_had_tool_activity(tool_results) {
-                        pass_trailing_empty.store(0, Ordering::Relaxed);
-                    } else {
-                        pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
+                    let interrupted = matches!(stop_reason.as_deref(), Some("error" | "aborted"));
+                    pass_ended_in_error.store(interrupted, Ordering::Relaxed);
+                    pass_ended_at_usage_limit.store(
+                        stop_reason.as_deref() == Some("error")
+                            && error_message
+                                .as_deref()
+                                .is_some_and(crate::agent::is_permanent_provider_limit_error),
+                        Ordering::Relaxed,
+                    );
+                    // The provider retry loop owns failed requests. Only completed
+                    // turns can count toward the goal's progress or turn limits.
+                    if !interrupted {
+                        pass_turns.fetch_add(1, Ordering::Relaxed);
+                        if turn_had_tool_activity(tool_results) {
+                            pass_trailing_empty.store(0, Ordering::Relaxed);
+                        } else {
+                            pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 AgentEvent::MessageStart { message }
@@ -665,11 +681,13 @@ impl AgentSession {
             });
             let mut start_turn = 1;
             let mut start_with_follow_up = false;
-            // The empty-turn guard counts only runtime-started turns.
+            // Only runtime-started turns count toward the automatic turn cap.
             let mut automatic_pass = false;
             loop {
                 pass_turns.store(0, Ordering::Relaxed);
                 pass_trailing_empty.store(0, Ordering::Relaxed);
+                pass_ended_in_error.store(false, Ordering::Relaxed);
+                pass_ended_at_usage_limit.store(false, Ordering::Relaxed);
                 if pending_switch.has_pending() {
                     apply_pending_switches(
                         provider,
@@ -832,12 +850,15 @@ impl AgentSession {
                         pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
                     // Usage is already current from per-response tokens and
                     // per-tool seconds; this pass only advances the audits.
-                    let blocked = turns > 0
-                        && goal.note_goal_pass(
+                    if pass_ended_at_usage_limit.load(Ordering::Relaxed) {
+                        goal.note_failed_pass(false, true);
+                    } else if turns > 0 {
+                        goal.note_goal_pass(
                             if automatic_pass { turns } else { 0 },
                             turns,
                             trailing_empty,
                         );
+                    }
                     if goal.persistence_due() {
                         persist_goal(goal)?;
                         goal.mark_persisted();
@@ -847,7 +868,7 @@ impl AgentSession {
                         todos: todos.clone(),
                     })?;
                     // A queued user prompt always wins over automatic work.
-                    if !blocked
+                    if !pass_ended_in_error.load(Ordering::Relaxed)
                         && !queue.has_pending()
                         && let Some(current) = goal.active()
                     {

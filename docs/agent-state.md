@@ -51,7 +51,9 @@ the cap is reached, and three automatic turns in a row without tool activity
 block it regardless of the cap. Both the empty-turn audit and the automatic turn
 count reset when the user resumes the goal. Turns are counted one by one, not
 per run, so a run that loops through several tool turns cannot hide an empty
-turn. A recognized provider usage or
+turn. The audit counts completed turns. Provider request failures follow the
+retry policy, and a terminal failure ends automatic continuation for that pass.
+A recognized provider usage or
 billing limit marks it `usage_limited`; blocked and usage-limited goals stop
 automatic continuation until the user resumes them.
 

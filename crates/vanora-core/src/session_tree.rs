@@ -1634,6 +1634,41 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
+    async fn goal_provider_failure_stops_without_counting_an_empty_turn() {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        for (status, error, goal_status) in [
+            (503, "server unavailable", GoalStatus::Active),
+            (429, "quota exceeded", GoalStatus::UsageLimited),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = run_config(directory.path());
+            let body = json!({"error": {"message": error}}).to_string();
+            let transport = MockTransport::with_responses(vec![MockResponse::new(status, body)]);
+            config.request_options.http_transport = Some(transport.clone());
+            let store = SessionStore::from_data_dir(directory.path().join("data"));
+            let mut session = AgentSession::create(config, store).unwrap();
+            session.set_auto_retry_enabled(false).unwrap();
+            session
+                .apply_goal_action(&json!({"action": "set", "objective": "Finish the migration"}))
+                .unwrap();
+            session.goal.empty_turns = 2;
+
+            let events = prompt_session(&mut session).await;
+
+            let state = session.goal_state();
+            assert_eq!(state.current().unwrap().status, goal_status, "{error}");
+            assert_eq!(state.empty_turns, 2, "{error}");
+            assert_eq!(state.current().unwrap().automatic_turns, 0, "{error}");
+            assert_eq!(transport.request_count(), 1, "{error}");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AgentEvent::TurnEnd { stop_reason, .. } if stop_reason.as_deref() == Some("error")
+            )));
+        }
+    }
+
+    #[tokio::test]
     async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));
