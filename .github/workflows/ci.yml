@@ -53,12 +53,87 @@ jobs:
       # one, and its repository's CI only builds releases, so its tests run
       # here against the revision Vanora pins. Tests that need an installed
       # broker or administrator rights are ignored by default.
+      - name: Check Linux sandbox formatting
+        run: cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml -p linux-agent-sandbox -- --check
+
+      - name: Run Linux sandbox Clippy
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p linux-agent-sandbox --all-targets --locked -- -D warnings
+
       - name: Run sandbox tests
         run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
+  linux-sandbox-e2e:
+    name: Linux sandbox end-to-end (Ubuntu VM)
+    # The self-hosted Docker job may not be able to create namespaces.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Require real Linux sandbox workloads
+        shell: bash
+        env:
+          VANORA_SANDBOX_REQUIRE_E2E: '1'
+        run: |
+          set -euo pipefail
+          # Keep the binaries out of the checkout and any writable workspace.
+          staging=$(mktemp -d /tmp/vanora-sandbox-ci.XXXXXXXX)
+          profile="$staging/apparmor-profile"
+          profile_loaded=false
+          cleanup() {
+            if "$profile_loaded"; then
+              sudo apparmor_parser --remove "$profile"
+            fi
+            rm -rf -- "$staging"
+          }
+          trap cleanup EXIT
+          target="$staging/target"
+          manifest=crates/vanora-sandbox/Cargo.toml
+          cargo build --locked --manifest-path "$manifest" --target-dir "$target" \
+            -p linux-agent-sandbox --bin linux-sandbox-runner --bin linux-sandbox-bridge
+
+          # Ask Cargo for the executable; test artifact layouts vary by version.
+          cargo test --locked --manifest-path "$manifest" --target-dir "$target" \
+            -p linux-agent-sandbox --test linux_sandbox --no-run --message-format=json \
+            > "$staging/artifacts.jsonl"
+          test_bin=$(jq -er 'select(.reason == "compiler-artifact" and
+            .target.name == "linux_sandbox" and (.target.kind | index("test"))) |
+            .executable // empty' "$staging/artifacts.jsonl")
+          [[ "$test_bin" == "$target/debug/"* && -x "$test_bin" ]]
+          test_rel=${test_bin#"$target/debug/"}
+
+          # Ubuntu restricts unprivileged user namespaces via AppArmor. Allow
+          # them for only these executables, without changing the host sysctl.
+          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+              [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) != 0 ]]; then
+            cat > "$profile" <<EOF
+          abi <abi/4.0>,
+          profile vanora-sandbox-ci $target/debug/{linux-sandbox-runner,linux-sandbox-bridge,$test_rel} flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser --add "$profile"
+            profile_loaded=true
+          fi
+
+          "$test_bin"
+
+          # The bridge probe launches and waits for a real offline command.
+          XDG_STATE_HOME="$staging/state" XDG_CONFIG_HOME="$staging/config" \
+            VANORA_AGENT_DIR="$staging/agent" \
+            VANORA_SANDBOX_RUNNER="$target/debug/linux-sandbox-runner" \
+            "$target/debug/linux-sandbox-bridge" --probe
+
   linux-build:
     name: Linux build (${{ matrix.target }})
-    needs: linux-checks
+    needs: [linux-checks, linux-sandbox-e2e]
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false

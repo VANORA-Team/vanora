@@ -339,8 +339,7 @@ impl AgentSession {
         if crate::is_signed_out_model(provider, model) {
             anyhow::bail!("No model is selected. Sign in to a provider and select a model first.");
         }
-        // A sandbox installed or repaired since the session fell back to the
-        // local executor takes over from this prompt on.
+        // Retrying can adopt a repaired sandbox or block an obsolete fallback.
         self.adopt_available_sandbox().await;
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
@@ -537,14 +536,13 @@ impl AgentSession {
             }
             if let Some(message) = command_executor.take_sandbox_notice() {
                 tracked_sink(AgentEvent::Warning { message })?;
-            } else if command_executor.awaits_sandbox()
-                && permission.effective_axes().auto_review
-            {
-                // The first notice can scroll away, and with automatic review
-                // nothing else stops at a command: say it at every prompt
-                // while the sandbox stays down.
+            } else if command_executor.sandbox_refusal().is_some() {
                 tracked_sink(AgentEvent::Warning {
-                    message: "The OS sandbox is still unavailable, so automatic review is approving shell commands that run unconfined. `vanora sandbox status` (or `/sandbox`) says why.".to_owned(),
+                    message: "Shell commands are still blocked. Check `vanora sandbox status` (or `/sandbox`).".to_owned(),
+                })?;
+            } else if command_executor.awaits_sandbox() && permission.effective_axes().auto_review {
+                tracked_sink(AgentEvent::Warning {
+                    message: "The OS sandbox is still unavailable. Shell commands may be reviewed to run unconfined. Check `vanora sandbox status` (or `/sandbox`).".to_owned(),
                 })?;
             }
             let persistence = persistence.as_ref();

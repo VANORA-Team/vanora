@@ -245,6 +245,11 @@ pub trait ToolCommandExecutor: Send + Sync {
         CommandConfinement::Unconfined
     }
 
+    /// Why this executor refuses shell commands rather than running them unconfined.
+    fn sandbox_refusal(&self) -> Option<&str> {
+        None
+    }
+
     /// Why the OS sandbox does not confine this executor's commands although
     /// the session asked for it, reported once: the first call returns the
     /// reason and later calls return `None`, so the frontend tells the user

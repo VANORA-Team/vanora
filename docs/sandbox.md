@@ -13,11 +13,12 @@ and its default runtime paths.
 | Linux | Fresh unprivileged namespaces per command, built by `linux-sandbox-runner`, which ships next to `vanora`. | None. |
 | Others | No sandbox: commands run with your permissions. | |
 
-When the sandbox cannot start, Vanora runs commands with the local executor
-instead, under the session's approval rules, and the session's next prompt
-shows a warning with the reason, such as a folder the service refuses to use
-as a workspace. `vanora sandbox status` (or `/sandbox` in the TUI) uses the
-`agent-sandbox` readiness probe for the configured default mode without
+When the sandbox cannot start, older configurations may use the local
+executor under the session's approval rules and show a warning. Vanora
+instead refuses shell commands if it cannot load the sandbox settings or
+cannot start the sandbox for an explicit `offline` or `proxy-only` request.
+`vanora sandbox status` (or `/sandbox` in the TUI) uses the `agent-sandbox`
+readiness probe for the configured default mode without
 opening a workspace: opening one records the folder for good, and later
 sessions in any folder below it would run in it. It reports how to fix known
 startup failures. A session can use a different mode through its permission
@@ -57,14 +58,22 @@ can leak through the names a command looks up.
 ## Building from source
 
 CI packages the native sandbox programs from the pinned Sandbox workspace
-alongside Vanora. When building Vanora locally, build the sandbox programs
-for your host from the repository root so Cargo places them next to Vanora.
+alongside Vanora. For a local build, run the commands below from the
+repository root to put the sandbox programs in `target/release`.
 
 On Linux:
 
 ```sh
 cargo build --release --locked --manifest-path crates/vanora-sandbox/Cargo.toml --target-dir target --package linux-agent-sandbox --bin linux-sandbox-runner
 ```
+
+Install the runner in a trusted directory outside the workspace and all
+other sandbox-writable roots. This matters when running Vanora in its own
+source checkout: `target/release` is inside the workspace, so do not use the
+runner from there. Set `VANORA_SANDBOX_RUNNER` to the absolute path of the
+installed runner. Both the configured path and its resolved target must be
+outside all sandbox-writable roots. See the Sandbox project's
+[Linux installation guidance](../crates/vanora-sandbox/backends/linux/README.md#building).
 
 On Windows:
 
@@ -83,9 +92,12 @@ A session has two independent axes:
 With `on-request`, explicit ask rules and calls outside confinement require
 approval. Automatic review can assess calls outside confinement when enabled.
 `untrusted` also asks before shell commands without a matching trusted rule
-or grant. `never` denies calls that need approval. `danger-full-access`
-disables sandbox confinement. Protected paths and explicit permission rules
-still apply.
+or grant. `never` denies calls that need approval. Explicitly choosing
+`danger-full-access` bypasses sandbox confinement, including the sandbox
+network settings. A separately authorized `require_escalated` command from a
+working sandbox also runs outside its network policy. Ordinary approvals do
+not turn a blocked executor into a local one. Protected paths and explicit
+permission rules still apply.
 
 When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when
@@ -198,11 +210,13 @@ the session.
 | `suggest` | Windows: lists `PATH` folders under your profile that hold tools sandboxed commands cannot reach. `suggest --add` (`/sandbox suggest add`) adds them all and syncs. |
 | `trust` | Windows: lets sandboxed Git use the repository that contains the current folder (see [Git](#git-on-windows)). |
 
-A session whose sandbox could not start tries it again before each prompt, so
-after `install` the session's next prompt runs its commands in the sandbox.
-A session that still runs a background command keeps running it unconfined
-and switches once it has ended. The switch ends the session's approvals, as
-any change of confinement does. A session that runs sandboxed keeps working
+A session whose sandbox could not start retries before each prompt once any
+unconfined background command has ended. It adopts a repaired sandbox, or
+stops running shell commands if the retry finds invalid settings or cannot
+honor an explicit restricted network request. A blocked session does not
+automatically switch to local execution on later retries: recover the sandbox
+or explicitly choose `danger-full-access`. Replacing the executor ends the
+session's approvals. A session that already runs sandboxed keeps working
 when the service restarts, as `upgrade` makes it: its next command connects
 again and opens the workspace.
 
@@ -215,9 +229,10 @@ is unset.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | `false` runs commands with the local executor. |
+| `enabled` | `true` | `false` uses the local executor. Combining it with `offline` or `proxy-only` in `network.mode` is a configuration error. |
 | `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's sandbox mode chooses the mode in effect; a permission preset expands into it. |
-| `networkAccess` | `false` | Request network access for sandboxed commands. The backend policy can require offline execution. |
+| `networkAccess` | `false` | Legacy network request, used only when `network` is omitted. `true` requests unrestricted networking, subject to the backend policy. |
+| `network.mode` | unset | Overrides `networkAccess`. Requests `offline`, `proxy-only` (Linux only), or `unrestricted`. If present, `network` must be an object with a valid `mode`, not `null`. |
 | `runnerPath` | | Linux: the `linux-sandbox-runner` to use (`VANORA_SANDBOX_RUNNER`). |
 | `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. |
 | `installRoot` | `C:\ProgramData\Vanora\Sandbox` | Windows: the machine-managed provisioning folder (`VANORA_SANDBOX_INSTALL_ROOT`). Never put it in a source checkout. |
@@ -228,6 +243,42 @@ is unset.
 Environment variables win over the matching field. `vanora sandbox suggest
 --add` and `trust` edit `sandbox.json` as JSON and keep fields they do not
 know.
+
+### Linux proxy-only networking
+
+Request the mode in `~/.vanora/sandbox.json`:
+
+```json
+{"network":{"mode":"proxy-only"}}
+```
+
+Leave the legacy `networkAccess` unset or `false` so an older client stays
+offline. Separately, grant destinations in the Linux host policy, normally
+`~/.config/vanora/sandbox/linux-policy.json` (`$XDG_CONFIG_HOME` is honoured):
+
+```json
+{
+  "network": "proxy-only",
+  "proxyDomains": {
+    "index.crates.io": "allow",
+    "static.crates.io": "allow"
+  }
+}
+```
+
+Only the host policy controls destinations. No allow rule means no egress;
+a matching deny takes priority. The proxy supports HTTP CONNECT and
+bodyless HTTP GET/HEAD. It supplies proxy environment variables to the
+command but does not provide transparent routing for tools that ignore them.
+See the [Linux backend guide](../crates/vanora-sandbox/backends/linux/README.md#proxy-only-egress)
+for rule syntax and local address handling. Use a runner built with the same
+version as Vanora; a mismatched or unavailable runner does not enable direct
+networking.
+
+Status shows the configured request, not proof that a host policy grants it.
+The mode applies to sandboxed shell commands, not to Web search, Web fetch,
+MCP, or model requests. Explicit `danger-full-access` and separately
+authorized out-of-sandbox commands are outside the sandbox network policy.
 
 ## The Windows programs
 

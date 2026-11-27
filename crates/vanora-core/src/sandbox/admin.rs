@@ -100,7 +100,9 @@ pub struct SandboxStatus {
     pub settings_file: PathBuf,
     pub enabled: bool,
     pub mode: SandboxMode,
-    pub network_access: bool,
+    /// The requested network mode, not proof that the host policy grants it.
+    pub network_request: agent_sandbox::NetworkMode,
+    network_confinement_required: bool,
     /// Windows: the folder of the service-side programs.
     pub programs_path: Option<PathBuf>,
     pub programs: RuntimeStatus,
@@ -133,13 +135,18 @@ impl SandboxStatus {
     /// One line for a status bar.
     pub fn headline(&self) -> String {
         if let Some(problem) = &self.problem {
-            return format!("Sandbox unavailable: {}", problem.reason);
+            let effect = if self.network_confinement_required {
+                "; shell commands refused with these defaults"
+            } else {
+                ""
+            };
+            return format!("Sandbox unavailable{effect}: {}", problem.reason);
         }
         if !self.enabled {
-            return "Sandbox off".to_owned();
+            return "Sandbox off (unconfined)".to_owned();
         }
         if self.mode == SandboxMode::DangerFullAccess {
-            return "Sandbox off (danger-full-access)".to_owned();
+            return "Sandbox off (danger-full-access, unconfined)".to_owned();
         }
         format!("Sandbox available (configured mode: {})", self.mode)
     }
@@ -168,10 +175,12 @@ impl SandboxStatus {
             ("Configured mode", self.mode.to_string()),
             (
                 "Network request",
-                if self.network_access {
-                    "access requested"
-                } else {
-                    "off"
+                match self.network_request {
+                    agent_sandbox::NetworkMode::Offline => "offline",
+                    agent_sandbox::NetworkMode::ProxyOnly => "proxy-only (requires host policy)",
+                    agent_sandbox::NetworkMode::Unrestricted => {
+                        "unrestricted (requires host policy)"
+                    }
                 }
                 .to_owned(),
             ),
@@ -243,17 +252,24 @@ impl SandboxStatus {
 
     fn verdict(&self, command: &str) -> String {
         if let Some(problem) = &self.problem {
-            return match problem.repair {
-                Some(repair) => format!(
-                    "Unavailable: {}. Run `{command} {}` to fix it.",
-                    problem.reason,
+            let mut verdict = format!("Unavailable: {}.", problem.reason);
+            if self.network_confinement_required {
+                verdict.push_str(
+                    " With these defaults, shell commands are refused rather than run unconfined.",
+                );
+            } else {
+                verdict.push_str(" With these defaults, shell commands may fall back to unconfined execution under the session's approval policy.");
+            }
+            if let Some(repair) = problem.repair {
+                verdict.push_str(&format!(
+                    " Run `{command} {}` to fix it.",
                     repair.subcommand()
-                ),
-                None => format!("Unavailable: {}.", problem.reason),
-            };
+                ));
+            }
+            return verdict;
         }
         if !self.enabled || self.mode == SandboxMode::DangerFullAccess {
-            return "The host sandbox default is off.".to_owned();
+            return "The host sandbox default is off; it does not confine shell commands or their network access.".to_owned();
         }
         "Host sandbox checks passed for the configured mode.".to_owned()
     }
@@ -477,7 +493,8 @@ impl SandboxAdmin {
             settings_file: self.settings_file.clone(),
             enabled: self.settings.enabled,
             mode: self.settings.mode,
-            network_access: self.settings.network_access,
+            network_request: self.settings.requested_network(),
+            network_confinement_required: self.settings.requires_network_confinement(),
             programs_path: None,
             programs: RuntimeStatus::Missing,
             service: None,
@@ -973,7 +990,8 @@ mod tests {
             settings_file: PathBuf::from(r"C:\Users\me\.vanora\sandbox.json"),
             enabled: true,
             mode: SandboxMode::WorkspaceWrite,
-            network_access: false,
+            network_request: agent_sandbox::NetworkMode::Offline,
+            network_confinement_required: false,
             programs_path: Some(PathBuf::from(r"C:\vanora")),
             programs: RuntimeStatus::Installed,
             service: Some(("Svc".to_owned(), ServiceState::Running)),
@@ -1008,7 +1026,7 @@ mod tests {
             "{markdown}"
         );
 
-        let missing = status_with(Some(Problem::new(
+        let mut missing = status_with(Some(Problem::new(
             "sandbox service Svc is not installed",
             Some(Repair::Install),
         )));
@@ -1019,6 +1037,18 @@ mod tests {
             "{text}"
         );
         assert!(missing.headline().starts_with("Sandbox unavailable"));
+        assert!(
+            text.contains("may fall back to unconfined execution"),
+            "{text}"
+        );
+
+        // Legacy offline and explicit offline have the same network request,
+        // but only the explicit mode forbids fallback if the sandbox fails.
+        missing.network_confinement_required = true;
+        let text = missing.to_text("vanora sandbox");
+        assert!(!text.contains("may fall back"), "{text}");
+        assert!(text.contains("shell commands are refused"), "{text}");
+        assert!(missing.headline().contains("shell commands refused"));
     }
 
     #[cfg(target_os = "linux")]

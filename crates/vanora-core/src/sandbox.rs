@@ -67,6 +67,8 @@ pub struct SandboxSettings {
     pub enabled: bool,
     pub mode: SandboxMode,
     pub network_access: bool,
+    #[serde(default, deserialize_with = "deserialize_network_settings")]
+    pub network: Option<SandboxNetworkSettings>,
     pub runner_path: Option<PathBuf>,
     /// Folders whose tools sandboxed commands may run. On Linux the runner
     /// mounts them read-only; on Windows the sandbox account is granted
@@ -86,12 +88,30 @@ pub struct SandboxSettings {
     pub git_trusted_folders: Vec<PathBuf>,
 }
 
+/// The command's request, not the host's network policy. Linux keeps the
+/// proxy destination rules in its separately protected host policy file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxNetworkSettings {
+    pub mode: NetworkMode,
+}
+
+fn deserialize_network_settings<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<SandboxNetworkSettings>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    SandboxNetworkSettings::deserialize(deserializer).map(Some)
+}
+
 impl Default for SandboxSettings {
     fn default() -> Self {
         Self {
             enabled: true,
             mode: SandboxMode::WorkspaceWrite,
             network_access: false,
+            network: None,
             runner_path: None,
             tool_roots: Vec::new(),
             install_root: None,
@@ -144,6 +164,32 @@ impl SandboxPaths {
 }
 
 impl SandboxSettings {
+    pub(crate) fn requested_network(&self) -> NetworkMode {
+        self.network.as_ref().map_or_else(
+            || {
+                if self.network_access {
+                    NetworkMode::Unrestricted
+                } else {
+                    NetworkMode::Offline
+                }
+            },
+            |network| network.mode,
+        )
+    }
+
+    pub(crate) fn requires_network_confinement(&self) -> bool {
+        self.network.is_some() && self.requested_network() != NetworkMode::Unrestricted
+    }
+
+    pub(crate) fn validate_network_configuration(&self) -> Result<()> {
+        if !self.enabled && self.requires_network_confinement() {
+            bail!(
+                "`enabled: false` conflicts with a restricted `network.mode`; enable the sandbox or change the network request"
+            );
+        }
+        Ok(())
+    }
+
     /// Loads the primary settings file, then the legacy agent-directory one.
     /// A missing file yields defaults; the returned path is the file the
     /// sandbox backend should read for `toolRoots`.
@@ -155,7 +201,12 @@ impl SandboxSettings {
         for candidate in [&paths.config_file, &paths.legacy_config_file] {
             match std::fs::read_to_string(candidate) {
                 Ok(text) => {
-                    let settings = serde_json::from_str(&text).with_context(|| {
+                    let settings = (|| {
+                        let settings: Self = serde_json::from_str(&text)?;
+                        settings.validate_network_configuration()?;
+                        Ok::<_, anyhow::Error>(settings)
+                    })()
+                    .with_context(|| {
                         format!("invalid sandbox settings in {}", candidate.display())
                     })?;
                     return Ok((settings, candidate.clone()));
@@ -225,6 +276,10 @@ impl SandboxExecutorConfig {
             );
         }
         self.ensure_enabled()?;
+        if self.settings.requested_network() == NetworkMode::ProxyOnly && !cfg!(target_os = "linux")
+        {
+            bail!("proxy-only sandbox networking is supported only on Linux");
+        }
         if mode == SandboxMode::DangerFullAccess {
             bail!(
                 "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
@@ -242,10 +297,49 @@ impl SandboxExecutorConfig {
     }
 
     fn ensure_enabled(&self) -> Result<()> {
+        self.settings.validate_network_configuration()?;
         match self.settings.enabled {
             true => Ok(()),
             false => bail!("the sandbox is disabled; use the local command executor instead"),
         }
+    }
+}
+
+/// Refuses shell execution instead of broadening a failed network policy.
+pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCommandExecutor> {
+    Arc::new(RefusedCommandExecutor {
+        reason: format!("Sandbox unavailable; refusing unconfined commands: {error:#}"),
+        notice_taken: AtomicBool::new(false),
+    })
+}
+
+struct RefusedCommandExecutor {
+    reason: String,
+    notice_taken: AtomicBool,
+}
+
+impl ToolCommandExecutor for RefusedCommandExecutor {
+    fn sandbox_refusal(&self) -> Option<&str> {
+        Some(&self.reason)
+    }
+
+    fn awaits_sandbox(&self) -> bool {
+        true
+    }
+
+    fn take_sandbox_notice(&self) -> Option<String> {
+        (!self.notice_taken.swap(true, Ordering::Relaxed)).then(|| self.reason.clone())
+    }
+
+    fn execute(&self, _request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+        Box::pin(async { bail!("{}", self.reason) })
+    }
+
+    fn start_session(
+        &self,
+        _request: ToolCommandSessionStart,
+    ) -> ToolCommandFuture<'_, ToolCommandSessionSnapshot> {
+        Box::pin(async { bail!("{}", self.reason) })
     }
 }
 
@@ -846,11 +940,7 @@ fn sandbox_command(
     let mut command = sandbox_shell_command(command)
         .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
-        .network(if config.settings.network_access {
-            NetworkMode::Unrestricted
-        } else {
-            NetworkMode::Offline
-        })
+        .network(config.settings.requested_network())
         .git_safe_directories(config.git_safe_directories.iter().cloned());
     // The Windows policy does not let callers set `TERM`, so asking for it
     // refused every terminal command; Git Bash sets the same value itself.
@@ -1821,6 +1911,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_network_mode_overrides_legacy_access() {
+        assert_eq!(
+            parse_settings("{}").requested_network(),
+            NetworkMode::Offline
+        );
+        assert_eq!(
+            parse_settings(r#"{"networkAccess":true}"#).requested_network(),
+            NetworkMode::Unrestricted
+        );
+        let settings = parse_settings(r#"{"networkAccess":true,"network":{"mode":"proxy-only"}}"#);
+        assert_eq!(settings.requested_network(), NetworkMode::ProxyOnly);
+        assert!(settings.requires_network_confinement());
+        let offline = parse_settings(r#"{"networkAccess":true,"network":{"mode":"offline"}}"#);
+        assert_eq!(offline.requested_network(), NetworkMode::Offline);
+        assert!(offline.requires_network_confinement());
+    }
+
+    #[test]
+    fn invalid_network_policy_is_not_accepted_as_a_request() {
+        for config in [
+            r#"{"network":{"mode":"prox-only"}}"#,
+            r#"{"network":{}}"#,
+            r#"{"networkAccess":true,"network":null}"#,
+            r#"{"network":{"mode":null}}"#,
+            r#"{"network":{"mode":"proxy-only","domains":{}}}"#,
+        ] {
+            assert!(serde_json::from_str::<SandboxSettings>(config).is_err());
+        }
+    }
+
+    #[test]
     fn settings_parse_danger_full_access_mode() {
         let settings = parse_settings(r#"{"mode":"danger-full-access"}"#);
         assert_eq!(settings.mode, SandboxMode::DangerFullAccess);
@@ -1842,6 +1963,28 @@ mod tests {
         assert!(settings.enabled);
         assert_eq!(settings.mode, SandboxMode::ReadOnly);
         assert_eq!(path, paths.config_file);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_primary_settings_do_not_fall_back_to_legacy_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.legacy_config_file.parent().expect("legacy parent"))?;
+        std::fs::write(&paths.legacy_config_file, r#"{"enabled":false}"#)?;
+        for (contents, reason) in [
+            (r#"{"network":null}"#, "invalid type"),
+            (
+                r#"{"enabled":false,"network":{"mode":"offline"}}"#,
+                "conflicts with a restricted `network.mode`",
+            ),
+        ] {
+            std::fs::write(&paths.config_file, contents)?;
+            let error = SandboxSettings::load_from_paths(&paths).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("invalid sandbox settings"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
         Ok(())
     }
 

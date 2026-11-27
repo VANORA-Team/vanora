@@ -221,9 +221,8 @@ pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
 /// Composes the prompt a turn actually sends: the session prompt, plan mode,
 /// and the permissions in force right now.
 ///
-/// The permissions block is rebuilt every turn because `sandbox_active` can
-/// change between turns; a stale block would tell the model it is confined
-/// after the sandbox has gone away, which is worse than saying nothing.
+/// The permissions block is rebuilt every turn so it can distinguish sandboxed,
+/// unconfined, and refused shell commands as the executor changes.
 pub(crate) fn active_system_prompt(
     base: &str,
     permissions: &crate::permissions::SessionPermissions,
@@ -245,9 +244,9 @@ pub(crate) fn active_system_prompt(
 
 /// The boundary a foreground turn's shell commands will actually run under.
 ///
-/// `build_command_executor` returns the local executor, with no sandbox, when
-/// the mode is full access or the sandbox never came up; plan mode narrows the
-/// preset to read-only first, so it keeps a sandbox.
+/// A session's reported boundary records whether an OS sandbox is running.
+/// A failed restricted configuration may refuse shell execution entirely;
+/// absence of a sandbox need not mean commands can run locally.
 pub(crate) fn session_boundary(
     permissions: &crate::permissions::SessionPermissions,
 ) -> crate::permissions::Boundary {
@@ -267,26 +266,65 @@ pub(crate) fn build_command_executor(
     if sandbox_mode == SandboxMode::DangerFullAccess {
         return Arc::new(LocalToolCommandExecutor::default());
     }
-    // A sandbox that cannot start leaves commands unconfined under the
-    // approval policy; the executor keeps the reason to tell the user.
-    let instead_of_sandbox = |error: anyhow::Error| -> Arc<dyn ToolCommandExecutor> {
-        match crate::sandbox::unavailable_notice(&error) {
-            Some(notice) => Arc::new(LocalToolCommandExecutor::instead_of_sandbox(notice)),
-            None => Arc::new(LocalToolCommandExecutor::default()),
-        }
-    };
-    let mut config = match SandboxExecutorConfig::from_environment(tool_dir) {
+    command_executor_from_config(
+        SandboxExecutorConfig::from_environment(tool_dir),
+        sandbox_mode,
+    )
+}
+
+fn command_executor_from_config(
+    config: anyhow::Result<SandboxExecutorConfig>,
+    sandbox_mode: SandboxMode,
+) -> Arc<dyn ToolCommandExecutor> {
+    let mut config = match config {
         Ok(config) => config,
-        Err(error) => return instead_of_sandbox(error),
+        // A parse or read error may conceal a restricted network request.
+        Err(error) => return crate::sandbox::refuse_unconfined_commands(error),
     };
+    if let Err(error) = config.settings.validate_network_configuration() {
+        return crate::sandbox::refuse_unconfined_commands(error);
+    }
     if !config.settings.enabled {
         return Arc::new(LocalToolCommandExecutor::default());
     }
+    let network_required = config.settings.requires_network_confinement();
     config.settings.mode = sandbox_mode;
     match SandboxCommandExecutor::with_config(config) {
         Ok(executor) => Arc::new(executor),
-        Err(error) => instead_of_sandbox(error),
+        Err(error) if network_required => crate::sandbox::refuse_unconfined_commands(error),
+        Err(error) => Arc::new(LocalToolCommandExecutor::sandbox_fallback(
+            crate::sandbox::unavailable_notice(&error),
+        )),
     }
+}
+
+fn update_command_confinement(
+    permission: &mut SessionPermissions,
+    executor: &dyn ToolCommandExecutor,
+) {
+    permission.sandbox_active = executor.confinement().is_sandboxed();
+    permission.sandbox_refusal = executor.sandbox_refusal().map(str::to_owned);
+}
+
+fn should_adopt_sandbox_retry(
+    current: &dyn ToolCommandExecutor,
+    candidate: &dyn ToolCommandExecutor,
+) -> bool {
+    candidate.confinement().is_sandboxed()
+        || candidate
+            .sandbox_refusal()
+            .is_some_and(|reason| current.sandbox_refusal() != Some(reason))
+}
+
+fn would_drop_sandbox_refusal(
+    current: &dyn ToolCommandExecutor,
+    candidate: &dyn ToolCommandExecutor,
+    mode: SandboxMode,
+) -> bool {
+    mode != SandboxMode::DangerFullAccess
+        && current.sandbox_refusal().is_some()
+        && candidate.sandbox_refusal().is_none()
+        && !candidate.confinement().is_sandboxed()
 }
 
 /// Replace a command executor so it matches the session's effective sandbox.
@@ -302,14 +340,16 @@ pub(crate) fn rebuild_command_executor_for_session(
     let sandbox_mode = permission.effective_sandbox_mode();
     // A permission change updates the executor's mode in place, so commands already
     // running keep the confinement they started with instead of being killed.
-    if command_executor.set_sandbox_mode(sandbox_mode) {
-        permission.sandbox_active = command_executor.confinement().is_sandboxed();
-        return sandbox_mode;
+    if !command_executor.set_sandbox_mode(sandbox_mode) {
+        let executor = build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode);
+        // A plan-mode transition or a change between restricted modes must not
+        // silently turn a refusal into unconfined execution.
+        if !would_drop_sandbox_refusal(command_executor.as_ref(), executor.as_ref(), sandbox_mode) {
+            command_executor.reset_sessions();
+            *command_executor = executor;
+        }
     }
-    let executor = build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode);
-    command_executor.reset_sessions();
-    *command_executor = executor;
-    permission.sandbox_active = command_executor.confinement().is_sandboxed();
+    update_command_confinement(permission, command_executor.as_ref());
     sandbox_mode
 }
 
@@ -335,11 +375,8 @@ impl SessionToolRuntime {
         };
         let command_executor =
             build_command_executor(host_task_checkout.unwrap_or(tool_dir), axes.sandbox_mode);
-        let mut permissions = SessionPermissions::from_axes(
-            axes,
-            rules,
-            command_executor.confinement().is_sandboxed(),
-        );
+        let mut permissions = SessionPermissions::from_axes(axes, rules, false);
+        update_command_confinement(&mut permissions, command_executor.as_ref());
         permissions.host_task_checkout = host_task_checkout.map(Path::to_path_buf);
         let access = permissions.tool_file_access();
         workspace.set_file_access(access.read_outside, access.write_outside);
@@ -1408,9 +1445,9 @@ impl AgentSession {
     /// The executor may run processes locally or through a headless runtime.
     /// Pi's bash output formatting remains in the shared core.
     pub fn set_tool_command_executor(&mut self, executor: Arc<dyn ToolCommandExecutor>) {
-        let sandbox_active = executor.confinement().is_sandboxed();
         if !Arc::ptr_eq(&self.command_executor, &executor)
-            || self.permission.sandbox_active != sandbox_active
+            || self.permission.sandbox_active != executor.confinement().is_sandboxed()
+            || self.permission.sandbox_refusal.as_deref() != executor.sandbox_refusal()
         {
             self.computer_use.stop();
             self.revoke_browser();
@@ -1419,7 +1456,7 @@ impl AgentSession {
         }
         self.command_executor = executor;
         self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
-        self.permission.sandbox_active = sandbox_active;
+        update_command_confinement(&mut self.permission, self.command_executor.as_ref());
     }
 
     /// Rebuild the command executor for the session's effective sandbox mode.
@@ -1432,12 +1469,11 @@ impl AgentSession {
         );
     }
 
-    /// Move a session whose sandbox could not start into the sandbox once it
-    /// works, as after `vanora sandbox install`, so the user needs no new
-    /// session. Nothing changes while the sandbox is still unavailable, or
-    /// while the local executor runs a command session, which the switch
-    /// would end. Session approvals end with the switch, as for any change of
-    /// confinement.
+    /// Retry a sandbox that could not start. Adopt it if it works or if the
+    /// new settings require a refusal rather than unconfined fallback. A live
+    /// fallback command session delays the retry; an automatic retry never
+    /// turns a refusal into local execution. Replacing the executor revokes
+    /// session approvals.
     pub(crate) async fn adopt_available_sandbox(&mut self) {
         if !self.command_executor.awaits_sandbox() {
             return;
@@ -1457,7 +1493,7 @@ impl AgentSession {
         else {
             return;
         };
-        if executor.confinement().is_sandboxed() {
+        if should_adopt_sandbox_retry(self.command_executor.as_ref(), executor.as_ref()) {
             self.command_executor.reset_sessions();
             self.set_tool_command_executor(executor);
         }
@@ -2012,5 +2048,139 @@ impl AgentSession {
     /// Number of normalized records retained in this in-memory conversation.
     pub fn message_count(&self) -> usize {
         self.messages.len()
+    }
+}
+
+#[cfg(test)]
+mod sandbox_network_tests {
+    use super::*;
+    use crate::permissions::{Boundary, DecisionAction, PermissionCall, PermissionPreset, decide};
+    use crate::tool_command::{
+        CommandConfinement, SandboxPermissions, ToolCommandFuture, ToolCommandOutput,
+        ToolCommandRequest, ToolCommandSessionStart,
+    };
+    use crate::tool_fs::ToolPath;
+
+    fn config_from_json(json: &str, workspace: &Path) -> anyhow::Result<SandboxExecutorConfig> {
+        Ok(SandboxExecutorConfig {
+            workspace_root: workspace.to_path_buf(),
+            settings: serde_json::from_str(json).context("invalid sandbox settings")?,
+            runner: None,
+            git_safe_directories: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn loading_or_starting_a_restricted_sandbox_does_not_enable_local_commands() {
+        let workspace = tempfile::tempdir().unwrap();
+        for config in [
+            config_from_json(r#"{"network":null}"#, workspace.path()),
+            config_from_json(
+                r#"{"enabled":false,"network":{"mode":"proxy-only"}}"#,
+                workspace.path(),
+            ),
+            config_from_json(r#"{"network":{"mode":"offline"}}"#, Path::new("relative")),
+        ] {
+            let executor = command_executor_from_config(config, SandboxMode::WorkspaceWrite);
+            assert!(executor.awaits_sandbox());
+            assert!(executor.sandbox_refusal().is_some());
+            let command = ToolCommandSessionStart {
+                command: "echo should-not-run > sentinel".into(),
+                working_directory: ToolPath::new(workspace.path().to_string_lossy().into_owned()),
+                initial_wait: std::time::Duration::ZERO,
+                timeout: None,
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            };
+            let error = executor.start_session(command).await.unwrap_err();
+            assert!(error.to_string().contains("refusing unconfined commands"));
+            assert!(!workspace.path().join("sentinel").exists());
+        }
+    }
+
+    #[test]
+    fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
+        struct RecoveredSandbox;
+        impl ToolCommandExecutor for RecoveredSandbox {
+            fn confinement(&self) -> CommandConfinement {
+                CommandConfinement::Sandbox(SandboxMode::WorkspaceWrite)
+            }
+
+            fn execute(&self, _: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+                unreachable!("only the sandbox's reported confinement is under test")
+            }
+        }
+
+        let workspace = Path::new("relative"); // Make sandbox startup fail without a host probe.
+        let mode = SandboxMode::WorkspaceWrite;
+        let fallback = command_executor_from_config(config_from_json("{}", workspace), mode);
+        assert!(fallback.awaits_sandbox());
+        assert!(fallback.sandbox_refusal().is_none());
+        for json in [r#"{"network":null}"#, r#"{"network":{"mode":"offline"}}"#] {
+            let refuse = || command_executor_from_config(config_from_json(json, workspace), mode);
+            let blocked = refuse();
+            assert!(should_adopt_sandbox_retry(
+                fallback.as_ref(),
+                blocked.as_ref()
+            ));
+            assert!(!should_adopt_sandbox_retry(
+                blocked.as_ref(),
+                fallback.as_ref()
+            ));
+            assert!(!should_adopt_sandbox_retry(
+                blocked.as_ref(),
+                refuse().as_ref()
+            ));
+            assert!(should_adopt_sandbox_retry(
+                blocked.as_ref(),
+                &RecoveredSandbox
+            ));
+            assert!(would_drop_sandbox_refusal(
+                blocked.as_ref(),
+                fallback.as_ref(),
+                SandboxMode::ReadOnly,
+            ));
+
+            let mut permission = SessionPermissions::new(
+                PermissionPreset::ApproveForMe,
+                PermissionRules::empty(),
+                false,
+            );
+            update_command_confinement(&mut permission, blocked.as_ref());
+            let prompt = active_system_prompt("base", &permission);
+            assert!(prompt.contains("Shell commands are refused"), "{prompt}");
+            assert!(!prompt.contains("Run the command directly"), "{prompt}");
+            for (input, boundary) in [
+                (
+                    serde_json::json!({"command":"echo test"}),
+                    Boundary::SandboxUnavailable,
+                ),
+                (
+                    serde_json::json!({"command":"echo test","sandboxPermissions":"require_escalated","justification":"test"}),
+                    Boundary::OutsideSandbox,
+                ),
+            ] {
+                let decision = decide(
+                    &PermissionCall::new("bash", &input),
+                    &permission.context(boundary),
+                );
+                assert_eq!(decision.action, DecisionAction::Deny);
+                assert_eq!(Some(decision.reason.as_str()), blocked.sandbox_refusal());
+            }
+
+            let mut executor = blocked;
+            permission.set_axes(PermissionPreset::FullAccess.axes());
+            assert_eq!(
+                rebuild_command_executor_for_session(
+                    workspace,
+                    None,
+                    &mut executor,
+                    &mut permission
+                ),
+                SandboxMode::DangerFullAccess,
+            );
+            assert_eq!(executor.confinement(), CommandConfinement::Unconfined);
+            assert!(permission.sandbox_refusal.is_none());
+        }
     }
 }

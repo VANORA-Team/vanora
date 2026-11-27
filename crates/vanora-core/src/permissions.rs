@@ -1160,6 +1160,7 @@ pub struct PermissionContext<'a> {
     pub rules: &'a PermissionRules,
     /// Whether shell commands really run inside the OS sandbox.
     pub sandbox_active: bool,
+    pub(crate) sandbox_refusal: Option<&'a str>,
     pub plan_active: bool,
 }
 
@@ -1176,6 +1177,8 @@ pub struct SessionPermissions {
     pub plan: PlanState,
     pub rules: PermissionRules,
     pub sandbox_active: bool,
+    /// Why shell execution is blocked rather than falling back to local execution.
+    pub(crate) sandbox_refusal: Option<String>,
     /// Delegated tasks confine file tools to this checkout and require a shell sandbox.
     pub(crate) host_task_checkout: Option<PathBuf>,
     /// Permission snapshots captured by background work share this signal.
@@ -1205,6 +1208,7 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            sandbox_refusal: None,
             host_task_checkout: None,
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
@@ -1220,6 +1224,7 @@ impl SessionPermissions {
             plan: PlanState::default(),
             rules,
             sandbox_active,
+            sandbox_refusal: None,
             host_task_checkout: None,
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
@@ -1301,9 +1306,11 @@ impl SessionPermissions {
 
     /// Build a decision input from this session for one tool call.
     pub fn context<'a>(&'a self, boundary: Boundary) -> PermissionContext<'a> {
-        PermissionContext::new(self.effective_axes(), boundary, &self.rules)
+        let mut context = PermissionContext::new(self.effective_axes(), boundary, &self.rules)
             .with_sandbox_active(self.sandbox_active)
-            .with_plan_active(self.plan.is_active())
+            .with_plan_active(self.plan.is_active());
+        context.sandbox_refusal = self.sandbox_refusal.as_deref();
+        context
     }
 }
 
@@ -1314,6 +1321,7 @@ impl<'a> PermissionContext<'a> {
             boundary,
             rules,
             sandbox_active: false,
+            sandbox_refusal: None,
             plan_active: false,
         }
     }
@@ -1339,7 +1347,13 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
     let mode = context.axes.sandbox_mode;
     let approval = context.axes.approval;
     let mut text = String::new();
-    if !context.sandbox_active {
+    if context.sandbox_refusal.is_some() {
+        text.push_str("<permission_profile type=\"managed\">\n");
+        text.push_str(&format!(
+            "sandbox_mode is `{mode}` but the required sandbox is unavailable. Shell commands are refused, not run unconfined. The approval policy for other tools is `{approval}`.\n"
+        ));
+        text.push_str("</permission_profile>\n");
+    } else if !context.sandbox_active {
         text.push_str("<permission_profile type=\"disabled\">\n");
         text.push_str(&format!(
             "sandbox_mode is `{mode}` but no sandbox confines this session's shell commands, so commands run unconfined. "
@@ -1369,22 +1383,29 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         text.push_str("</permission_profile>\n");
     }
     text.push_str("\n# Escalation Requests\n\n");
-    match (context.sandbox_active, approval.asks_for_approval()) {
-        (true, true) => text.push_str(
+    match (
+        context.sandbox_refusal.is_some(),
+        context.sandbox_active,
+        approval.asks_for_approval(),
+    ) {
+        (true, _, _) => text.push_str(
+            "Escalation is unavailable while shell execution is blocked. Use non-shell tools or ask the user to check the sandbox settings.\n",
+        ),
+        (false, true, true) => text.push_str(
             "To run one command outside the sandbox, set `sandboxPermissions` to `\"require_escalated\"` \
              and pass a non-empty `justification` explaining why the command must leave the sandbox. \
              Escalating without a justification is rejected. Do not escalate a command that works inside \
              the sandbox; continue with the sandboxed result instead.\n",
         ),
-        (true, false) => text.push_str(
+        (false, true, false) => text.push_str(
             "Sandbox approvals are disabled. Run commands inside the sandbox and do not pass `sandboxPermissions: \"require_escalated\"` to request an exception.\n",
         ),
-        (false, true) => text.push_str(
+        (false, false, true) => text.push_str(
             "There is no sandbox to escalate out of. Run the command directly; permission policy either \
              allows it or asks the user. Do not pass `sandboxPermissions: \"require_escalated\"` just to \
              get attention.\n",
         ),
-        (false, false) => text.push_str(
+        (false, false, false) => text.push_str(
             "There is no sandbox to escalate out of. Sandbox approvals are disabled.\n",
         ),
     }
@@ -1479,7 +1500,8 @@ pub trait AutoReviewer: Send + Sync {
 /// The checks run in this order:
 ///
 /// 1. Protected paths and deny rules always win.
-/// 2. Plan mode and read-only filesystem deny calls outside their bounds.
+/// 2. A blocked executor refuses shell calls. Plan mode and read-only filesystem
+///    deny calls outside their bounds.
 /// 3. Ask rules use the rule approval category before the ordinary sandbox gate.
 ///    Project MCP trust still requires its own approval category.
 /// 4. Untrusted mode asks for commands without a matching trusted rule.
@@ -1513,6 +1535,11 @@ pub(crate) fn decide_with_approval_kind(
 
     if let Some(rule) = context.rules.deny_match(call) {
         return Decision::deny(format!("denied by permission rule {rule}"));
+    }
+    if capability == ToolCapability::Shell
+        && let Some(reason) = context.sandbox_refusal
+    {
+        return Decision::deny(reason);
     }
 
     let plan_allowance = if context.plan_active {
