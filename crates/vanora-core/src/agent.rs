@@ -83,7 +83,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("agent"),
-                "For substantial work, delegate independent steps with concrete deliverables, verification, and explicit write scopes. Advance the critical path while they run and verify results before relying on them.",
+                "For substantial work, identify independent investigation, implementation, or verification with useful deliverables. Start ready independent assignments together early, with disjoint write scopes for edits. Advance the critical path while they run and verify their results.",
             ),
             (
                 has("workflow"),
@@ -3267,7 +3267,10 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
         "ask",
         "request a user decision or clarification before ending the turn, even when independent work can continue",
     ),
-    ("agent", "delegate independent work when permitted"),
+    (
+        "agent",
+        "delegate independent work together in one tasks batch when permitted",
+    ),
     ("list_agents", "find a suitable subagent role"),
     (
         "workflow",

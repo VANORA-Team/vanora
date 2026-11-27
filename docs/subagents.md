@@ -57,13 +57,12 @@ executor actually enforces.
 
 Before editing on a substantial task, identify the critical path and the
 research, implementation, or verification that can start independently.
-Delegate useful independent work early on large tasks. Use `agent` for
-one assignment, `agent.tasks` for one independent batch, and `chain` for an
-ordered handoff. Prefer `workflow` for large tasks where parallel results
-guide or are checked by a later stage. Give each subagent a deliverable,
-verification criteria, and either
-read-only work or disjoint write ownership. Keep unaffected work active when
-the user revises a requirement.
+Start ready independent assignments together early. Use `agent` for one
+assignment, `agent.tasks` for one independent batch, and `chain` for an
+ordered handoff. Prefer `workflow` when parallel results guide or are checked
+by a later stage. Give each subagent a deliverable, verification criteria,
+and either read-only work or disjoint write ownership. Keep unaffected work
+active when the user revises a requirement.
 
 Use Team tasks when active independent sessions need to share ownership,
 dependencies, and updates over multiple turns. The top-level agent advances independent work while delegated tasks run,

@@ -471,7 +471,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "agent".to_owned(),
             description: concat!(
                 "Delegate a bounded task to a subagent. Use list_agents to find a suitable role. ",
-                "For large tasks, delegate useful independent work before editing while you advance the critical path. Use agent for one assignment, tasks for one independent batch with separate write scopes, or chain for ordered handoffs. ",
+                "For substantial work, identify independent assignments early. Pass all ready independent assignments in one tasks batch with separate write scopes. Use agent and task for a single assignment, or chain when each assignment needs the previous result. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
                 "Background runs return a taskId for task_get, send_message, and task_stop. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
