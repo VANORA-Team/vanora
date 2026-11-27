@@ -113,6 +113,8 @@ Most commands work while the agent works:
 - **The next message:** `/image` attaches an image to the next message, which
   may be a steer or a follow-up.
 - **The name:** `/name` and `/rename` read and change the session name at once.
+- **Permissions:** `/permissions` updates the preset for subsequent tool calls
+  and expires pending approvals made under the previous settings.
 - **The next run:** a model or thinking level chosen with `/model`,
   `/thinking` or their pickers does not change the running task. The run
   finishes on the model and level it started with, the band shows the choice
@@ -127,7 +129,7 @@ progress:
   session, or the instructions the running task works with.
 - `/clone` copies the whole session, which ends in an unfinished turn while
   the agent works.
-- `/plan` and `/permissions` bound what the running task may do.
+- `/plan` changes the plan mode the running task uses.
 - `/goal`, `/auto-compact` and `/auto-retry` with an argument change how the
   running task continues, compacts or retries.
 - `/logout` removes credentials the running request may still need.

@@ -928,6 +928,7 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
     for name in [
         "auto-compact",
         "auto-retry",
+        "bug",
         "copy",
         "debug",
         "durable",
@@ -945,6 +946,7 @@ fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
         "rename",
         "session",
         "settings",
+        "share",
         "theme",
         "think",
         "thinking",

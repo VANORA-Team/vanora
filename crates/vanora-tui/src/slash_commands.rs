@@ -546,6 +546,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(session_share::share),
     )
+    .suggest_during(Both)
     .requires_host_access(),
     Command::new(
         "bug",
@@ -553,6 +554,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[description]",
         Session(bug_report::report_bug),
     )
+    .suggest_during(Both)
     .view_only(),
     // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
     // and takes the text to look for.
