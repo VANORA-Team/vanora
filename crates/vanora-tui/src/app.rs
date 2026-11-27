@@ -89,6 +89,15 @@ impl WheelScrollAccelerator {
     }
 }
 
+/// A model chosen while the agent worked: the run keeps its model, and this one takes over once
+/// it ends.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NextRunModel {
+    /// `provider/model`, the way the model picker and `/model` name it.
+    pub(crate) value: String,
+    pub(crate) speed: ModelSpeed,
+}
+
 pub(crate) struct App {
     pub(crate) provider_label: String,
     pub(crate) api_label: Option<String>,
@@ -108,6 +117,12 @@ pub(crate) struct App {
     /// A `provider/model` the main loop switches this tab to, set when a login finishes while
     /// the tab is signed out.
     pub(crate) pending_login_model: Option<String>,
+    /// The model chosen with `/model` while the agent worked, which the main loop switches to
+    /// once the run ends.
+    pub(crate) next_run_model: Option<NextRunModel>,
+    /// The thinking level chosen while the agent worked, set after [`Self::next_run_model`] once
+    /// the run ends.
+    pub(crate) next_run_thinking: Option<ThinkingSelection>,
     pub(crate) thinking_selection: ThinkingSelection,
     pub(crate) thinking_switch_pending: bool,
     pub(crate) thinking_switch_uncertain: bool,
@@ -566,6 +581,8 @@ impl App {
             model_switch_uncertain: false,
             needs_login: false,
             pending_login_model: None,
+            next_run_model: None,
+            next_run_thinking: None,
             thinking_selection: ThinkingSelection::Unspecified,
             thinking_switch_pending: false,
             thinking_switch_uncertain: false,

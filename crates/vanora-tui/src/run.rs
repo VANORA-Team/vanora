@@ -1294,6 +1294,26 @@ async fn run_with_args(
                 select_tui_model(&mut tab.app, &tab.setting_tx, &model, ModelSpeed::Standard);
                 changed = true;
             }
+            // A model chosen while the agent worked takes over once the run has ended. The editor
+            // holds its next prompt while the switch is pending, so that prompt runs on it.
+            if tab.app.state == RunState::Editing
+                && !tab.app.has_pending_session_operation()
+                && let Some(next) = tab.app.next_run_model.take()
+            {
+                switch_to_next_run_model(&mut tab.app, &tab.setting_tx, next);
+                changed = true;
+            }
+            // A thinking level chosen while the agent worked follows the model, which it may
+            // depend on, once that switch is through.
+            if tab.app.state == RunState::Editing
+                && !tab.app.has_pending_session_operation()
+                && tab.app.next_run_model.is_none()
+                && let Some(selection) = tab.app.next_run_thinking.take()
+            {
+                let command = format!("/thinking {}", thinking_selection_label(selection));
+                send_thinking_selection(&mut tab.app, &tab.setting_tx, selection, &command);
+                changed = true;
+            }
             if crate::im_setup::poll(&mut tab.app) {
                 changed = true;
             }

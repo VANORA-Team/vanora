@@ -346,11 +346,31 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     } else {
         ""
     };
+    // A model or thinking level chosen while the agent works, which takes over when the run ends.
+    let next = {
+        let mut parts = Vec::new();
+        if let Some(next) = &app.next_run_model {
+            let (_, model_id) = crate::model_picker_identity(&next.value);
+            parts.push(sanitize_single_line(model_id));
+        }
+        if let Some(selection) = app.next_run_thinking {
+            parts.push(format!(
+                "thinking {}",
+                crate::thinking_selection_label(selection)
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" · next {}", parts.join(", "))
+        }
+    };
     let fixed = 2
         + display_width(&provider)
         + display_width(&level)
         + display_width(speed)
-        + display_width(&routed);
+        + display_width(&routed)
+        + display_width(&next);
     let name = truncate_right(&model, max_width.saturating_sub(fixed).max(4));
     spans.push(text::span(
         surface
@@ -369,6 +389,9 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
     }
     if !routed.is_empty() {
         spans.push(text::span(surface.patch(theme::fg("muted")), routed));
+    }
+    if !next.is_empty() {
+        spans.push(text::span(surface.patch(theme::fg("warning")), next));
     }
     Segment::new(SegmentKind::Model, spans)
 }
@@ -1145,6 +1168,23 @@ mod tests {
         ] {
             assert_eq!(crate::format_cache_rate(rate), expected, "{rate}");
         }
+    }
+
+    #[test]
+    fn the_band_names_the_model_the_next_run_takes() {
+        init_test_theme();
+        let mut app = usage_app();
+        assert!(!band_text(&app, 160).contains("next"));
+        app.next_run_model = Some(crate::NextRunModel {
+            value: "anthropic/claude-sonnet-4-5".to_owned(),
+            speed: ModelSpeed::Standard,
+        });
+        let text = band_text(&app, 160);
+        assert!(
+            text.contains("claude-opus"),
+            "the running model stays: {text}"
+        );
+        assert!(text.contains("next claude-sonnet-4-5"), "{text}");
     }
 
     #[test]

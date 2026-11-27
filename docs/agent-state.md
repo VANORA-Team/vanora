@@ -99,6 +99,47 @@ with the context its model request carries, and a response that is still
 streaming updates it at most every three seconds with what it has written so
 far. When the run ends, the session's own figure replaces the estimate.
 
+### Commands while the agent works
+
+Most commands work while the agent works:
+
+- **Reading and display:** `/session`, `/copy`, `/export`, `/todos`,
+  `/hotkeys`, `/theme`, `/settings`, `/debug`, `/durable`, and `/goal`,
+  `/auto-compact` and `/auto-retry` without an argument. `/session`, `/copy`
+  and `/export` read the saved session, which the run keeps up to date.
+- **Other tabs and later sessions:** `/fork` (the fork opens in a tab of its
+  own, from an earlier message), `/import`, `/resume`, `/new`, `/login`,
+  `/trust`, `/workspace-trust` and `/im`.
+- **The next message:** `/image` attaches an image to the next message, which
+  may be a steer or a follow-up.
+- **The name:** `/name` and `/rename` read and change the session name at once.
+- **The next run:** a model or thinking level chosen with `/model`,
+  `/thinking` or their pickers does not change the running task. The run
+  finishes on the model and level it started with, the band shows the choice
+  (for example `next claude-sonnet-4-5, thinking high`), and the session
+  switches to it as soon as the run ends, before your next prompt. Choosing
+  the current model or level again drops the pending choice.
+
+These wait for the run to end, because they would change the work in
+progress:
+
+- `/compact`, `/tree` and `/reload` change the context, the position in the
+  session, or the instructions the running task works with.
+- `/clone` copies the whole session, which ends in an unfinished turn while
+  the agent works.
+- `/plan` and `/permissions` bound what the running task may do.
+- `/goal`, `/auto-compact` and `/auto-retry` with an argument change how the
+  running task continues, compacts or retries.
+- `/logout` removes credentials the running request may still need.
+- `/sandbox` installs, upgrades or removes what the running task's shell
+  commands run in.
+- `/init` sends a prompt of its own, and `/scoped-models` changes session
+  state the session saves between runs.
+- The keys that cycle the model and the thinking level (`Ctrl+P` and
+  `Shift+Tab` by default): the session picks the next one in the cycle, so a
+  cycle kept for later could not show which one it would take. Choose with
+  `/model` or `/thinking` instead.
+
 ## `/goal` command
 
 The command surface follows Codex's goal command:

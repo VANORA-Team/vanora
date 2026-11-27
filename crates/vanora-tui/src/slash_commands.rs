@@ -421,6 +421,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .suggest_during(Both)
     .view_only(),
+    // While the agent works these show the setting; a change waits for the run to end, since it
+    // would change how the running task compacts or retries.
     Command::new(
         "auto-compact",
         "Show or change automatic compaction",
@@ -428,6 +430,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(agent_setting),
     )
     .arguments(Values(&["on", "off"]))
+    .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
     Command::new(
@@ -437,6 +440,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(agent_setting),
     )
     .arguments(Values(&["on", "off"]))
+    .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
     // A side question is answered beside a running turn, not after it, so it is offered while the
@@ -459,6 +463,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .suggest_during(Both)
     .local_only(),
+    // Compaction rewrites the context the running turn is using, so it waits for the run.
     Command::new(
         "compact",
         "Manually compact the session context",
@@ -467,6 +472,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .view_only()
     .requires_settled_session(),
+    // A clone copies the whole active path, which during a run ends in a turn that has not
+    // finished (tool calls without their results), so it waits for the run.
     Command::new(
         "clone",
         "Duplicate the current session in a new tab",
@@ -476,6 +483,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             handle_tui_clone_command(tab, prompt)
         }),
     ),
+    // The last finished reply is read from the saved session, which a run keeps up to date.
     Command::new(
         "copy",
         "Copy the last assistant message",
@@ -484,13 +492,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             copy_tab_last_assistant(&mut ctx.tabs[ctx.active_tab], prompt, ctx.event_tx)
         }),
     )
+    .suggest_during(Both)
     .requires_settled_session(),
     Command::new(
         "debug",
         "Write TUI diagnostics to a local log",
         "",
         AppHandler(handle_tui_debug_command),
-    ),
+    )
+    .suggest_during(Both),
     Command::new(
         "durable",
         "Inspect server Durable tasks (owner only, read-only)",
@@ -504,6 +514,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             handle_tui_durable_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
         }),
     )
+    .suggest_during(Both)
     .view_only(),
     Command::new(
         "export",
@@ -525,6 +536,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             handle_tui_export_command(&mut tab.app, tab.id, source, ctx.event_tx, prompt)
         }),
     )
+    // The export reads the saved session as it stands.
+    .suggest_during(Both)
     .view_only(),
     // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
     // and takes the text to look for.
@@ -551,6 +564,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .aliases(&["followup"])
     .suggest_during(Running)
     .requires_settled_session(),
+    // A fork copies the path up to an earlier message into a new tab, so the running turn is
+    // neither copied nor touched.
     Command::new(
         "fork",
         "Fork from a previous user message",
@@ -559,7 +574,10 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             let tab = &mut ctx.tabs[ctx.active_tab];
             handle_tui_fork_command(tab, ctx.event_tx, prompt)
         }),
-    ),
+    )
+    .suggest_during(Both),
+    // While the agent works the goal can be read; a change waits for the run, which the goal
+    // drives.
     Command::new(
         "goal",
         "Set, inspect, or change the session goal",
@@ -570,6 +588,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "clear", "edit", "pause", "resume", "--tokens", "--turns",
     ]))
     .nested_arguments(&[("edit", &["--tokens", "--turns"])])
+    .suggest_during(Both)
     .view_only(),
     Command::new(
         "help",
@@ -584,14 +603,18 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "Show keyboard shortcuts",
         "",
         AppHandler(handle_tui_hotkeys_command),
-    ),
+    )
+    .suggest_during(Both),
+    // The chat app setup writes its own configuration, apart from the session.
     Command::new(
         "im",
         "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
         "[platform]",
         AppHandler(im_setup::handle_command),
     )
-    .arguments(Dynamic(|prefix, _| im_setup::argument_suggestions(prefix))),
+    .arguments(Dynamic(|prefix, _| im_setup::argument_suggestions(prefix)))
+    .suggest_during(Both),
+    // An attachment goes with the next message, which may be a steer or a follow-up.
     Command::new(
         "image",
         "Attach an image or clear pending attachments",
@@ -599,6 +622,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         AppHandler(handle_tui_image_command),
     )
     .arguments(Values(&["clear"]))
+    .suggest_during(Both)
     .requires_settled_session(),
     Command::new(
         "import",
@@ -629,7 +653,10 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             }
         }),
     )
+    // The imported session opens in a tab of its own, as `/resume` does.
+    .suggest_during(Both)
     .requires_host_access(),
+    // `/init` sends a prompt of its own, which starts a run.
     Command::new(
         "init",
         "Create an AGENTS.md guide for the current workspace",
@@ -637,6 +664,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Handler::Prompt(prepare_init_prompt),
     )
     .requires_settled_session(),
+    // Signing in adds credentials; a signed-out tab switches to the new model once it is idle.
     Command::new(
         "login",
         "Sign in to a provider",
@@ -646,7 +674,10 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Dynamic(|prefix, items| {
         login::provider_argument_suggestions(prefix, items.remote)
     }))
+    .suggest_during(Both)
     .requires_host_access(),
+    // The running request may still need the stored credentials, for example to refresh a
+    // subscription's token, so signing out waits for the run.
     Command::new(
         "logout",
         "Remove a provider's stored credentials",
@@ -663,14 +694,18 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Dynamic(|prefix, items| {
         rank_prompt_autocomplete_items(prefix, items.models.iter().cloned())
     }))
+    // While the agent works, the choice waits for the run to end: the run keeps its model.
+    .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
+    // The name is read and set through the session's own handle while the agent works.
     Command::new(
         "name",
         "Show or change the session name",
         "[name]",
-        Settings(handle_tui_session_name_command),
+        Session(session_name),
     )
+    .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
     Command::new(
@@ -680,6 +715,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Immediate(|| Action::NewTab),
     )
     .suggest_during(Both),
+    // Permissions and plan mode bound what the running task may do; the session applies a change
+    // between runs, so these wait for it.
     Command::new(
         "permissions",
         "Choose the session permission preset",
@@ -718,6 +755,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Values(&["status", "preview", "pause", "resume", "stop"]))
     .suggest_during(Both),
     Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
+    // Reloading replaces the instructions and skills the running task works with.
     Command::new(
         "reload",
         "Reload prompts, skills, instructions, themes, and keybindings",
@@ -730,8 +768,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "rename",
         "Rename the current session",
         "[name]",
-        Settings(handle_tui_session_name_command),
+        Session(session_name),
     )
+    .suggest_during(Both)
     .requires_settled_session(),
     Command::new(
         "resume",
@@ -785,7 +824,11 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "trust",
     ]))
     .nested_arguments(&[("suggest", &["add"])])
+    // Installing, upgrading or removing the sandbox swaps out what the running task's shell
+    // commands run in, so the sandbox is managed between runs.
     .requires_host_access(),
+    // The cycling scope is session state the session saves between runs; a change made during
+    // one would hold the editor until the run ends.
     Command::new(
         "scoped-models",
         "Enable or disable models for Ctrl+P cycling",
@@ -825,13 +868,17 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 prompt,
             )
         }),
-    ),
+    )
+    // The page reads the saved session, which a run keeps up to date as it works.
+    .suggest_during(Both),
+    // The display settings apply at once; the session's own settings wait for the run to end.
     Command::new(
         "settings",
         "Show or change session settings",
         "",
         AppHandler(handle_tui_settings_command),
-    ),
+    )
+    .suggest_during(Both),
     Command::new(
         "sidebar",
         "Open or close the subagent sidebar",
@@ -879,7 +926,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         AppHandler(handle_tui_theme_command),
     )
     .arguments(Values(&["current", "reload"]))
+    .suggest_during(Both)
     .view_only(),
+    // Like `/model`, a level chosen while the agent works waits for the run to end.
     Command::new(
         "thinking",
         "Show or set the thinking level",
@@ -890,6 +939,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Dynamic(|prefix, items| {
         rank_prompt_autocomplete_items(prefix, items.thinking_levels.iter().cloned())
     }))
+    .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
     Command::new(
@@ -898,7 +948,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         AppHandler(handle_tui_todos_command),
     )
+    .suggest_during(Both)
     .view_only(),
+    // Navigating the tree moves the session the running task writes to, so it waits for the run.
     Command::new(
         "tree",
         "Open the indented session tree",
@@ -944,6 +996,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             }
         }),
     )
+    // Trust decisions are saved for the sessions opened after them; this one keeps what it
+    // loaded.
+    .suggest_during(Both)
     .requires_host_access(),
     Command::new(
         "workspace-trust",
@@ -962,6 +1017,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .arguments(Values(&["status", "trust", "restrict"]))
+    .suggest_during(Both)
     .requires_host_access(),
     Command::new(
         "workflows",
@@ -975,6 +1031,19 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Values(&["close"]))
     .suggest_during(Both),
 ];
+
+/// `/name` and `/rename`. A local session's worker answers nothing until its run ends, so while
+/// the agent works the name goes through the session's own handle on it instead.
+fn session_name(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
+    let tab = &mut context.tabs[context.active_tab];
+    let control = tab.session_name_control.clone();
+    let live = control.as_ref().map(|control| LiveSessionName {
+        control,
+        tab_id: tab.id,
+        event_tx: context.event_tx,
+    });
+    handle_tui_session_name_command(&mut tab.app, &tab.setting_tx, live, prompt)
+}
 
 fn agent_setting(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
     let tab = &mut context.tabs[context.active_tab];

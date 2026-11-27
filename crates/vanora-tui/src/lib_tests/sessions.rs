@@ -1737,15 +1737,20 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     );
     assert_eq!(tabs[active].app.model_label, "gpt-4o-mini");
 
+    // A working session is renamed through its own handle on its name, which keeps the change in
+    // order with what the run saves: from its own tab as from another.
     tabs[active].app.state = RunState::Running;
     rename_picked_session(
         &mut tabs,
         active,
         &store,
         session.id,
-        "blocked while running",
+        "renamed while running",
     );
-    assert_eq!(store.load(session.id).unwrap().display_name(), None);
+    assert_eq!(
+        store.load(session.id).unwrap().display_name(),
+        Some("renamed while running")
+    );
     rename_picked_session(&mut tabs, 0, &store, session.id, "renamed from another tab");
     assert_eq!(
         tabs[active].app.session_name.as_deref(),

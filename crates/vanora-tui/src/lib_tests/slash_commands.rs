@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::slash_commands::{
-    COMMANDS, CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome, find_command,
+    COMMANDS, CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome, command_blocked,
+    find_command,
 };
 
 #[test]
@@ -817,13 +818,253 @@ fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
             assert!(items.iter().any(|item| item.label == label), "{label}");
         }
     }
-    for name in ["debug", "plan", "think"] {
-        assert!(editing.iter().any(|item| item.value == name), "/{name}");
-        assert!(!running.iter().any(|item| item.value == name), "/{name}");
-    }
     for name in ["follow-up", "steer"] {
         assert!(running.iter().any(|item| item.value == name), "/{name}");
+        assert!(!editing.iter().any(|item| item.value == name), "/{name}");
     }
+}
+
+#[test]
+fn commands_wait_for_a_run_only_when_they_would_change_its_work() {
+    let editing = prompt_command_suggestions("", RunState::Editing, &[]);
+    let running = prompt_command_suggestions("", RunState::Running, &[]);
+    let mut app = test_app();
+    app.state = RunState::Running;
+    // What reads, displays, works on other tabs or later sessions, or waits for the next run.
+    for name in [
+        "auto-compact",
+        "auto-retry",
+        "copy",
+        "debug",
+        "durable",
+        "export",
+        "fork",
+        "goal",
+        "hotkeys",
+        "im",
+        "image",
+        "import",
+        "login",
+        "model",
+        "name",
+        "rename",
+        "session",
+        "settings",
+        "theme",
+        "think",
+        "thinking",
+        "todos",
+        "trust",
+        "workspace-trust",
+    ] {
+        assert!(running.iter().any(|item| item.value == name), "/{name}");
+        assert!(editing.iter().any(|item| item.value == name), "/{name}");
+        assert_eq!(command_blocked(name, &app), None, "/{name}");
+    }
+    // What would change the running task's context, place, instructions, limits or credentials.
+    for name in [
+        "clone",
+        "compact",
+        "init",
+        "logout",
+        "permissions",
+        "plan",
+        "reload",
+        "sandbox",
+        "scoped-models",
+        "tree",
+    ] {
+        assert!(editing.iter().any(|item| item.value == name), "/{name}");
+        assert!(!running.iter().any(|item| item.value == name), "/{name}");
+        assert_eq!(
+            command_blocked(name, &app),
+            Some(format!("/{name} is available while the session is idle"))
+        );
+    }
+}
+
+#[test]
+fn a_thinking_level_chosen_while_the_agent_works_waits_for_the_next_run() {
+    let mut app = test_app();
+    app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
+    app.state = RunState::Running;
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+
+    handle_tui_thinking_command(&mut app, &setting_tx, "/thinking high");
+    assert!(setting_rx.try_recv().is_err(), "the run keeps its level");
+    assert!(!app.thinking_switch_pending);
+    assert_eq!(
+        app.next_run_thinking,
+        Some(ThinkingSelection::Level(ThinkingLevel::High))
+    );
+    assert_eq!(
+        app.status,
+        "The next run uses thinking level high · this one keeps its level"
+    );
+    // The current level again drops the choice.
+    handle_tui_thinking_command(&mut app, &setting_tx, "/thinking low");
+    assert_eq!(app.next_run_thinking, None);
+
+    // Sent once the run is over.
+    handle_tui_thinking_command(&mut app, &setting_tx, "/thinking high");
+    app.state = RunState::Editing;
+    let selection = app.next_run_thinking.take().unwrap();
+    send_thinking_selection(&mut app, &setting_tx, selection, "/thinking high");
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Thinking(request))
+            if request.selection == ThinkingSelection::Level(ThinkingLevel::High)
+    ));
+    assert!(app.thinking_switch_pending);
+}
+
+#[test]
+fn a_running_local_session_is_named_through_its_own_handle() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = vanora_core::AgentSession::new(vanora_core::RunConfig {
+        provider: "openai".parse().unwrap(),
+        api: None,
+        model: "gpt-4o-mini".into(),
+        api_key: "test-key".into(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        tool_dir: directory.path().to_path_buf(),
+        workspace_trusted: true,
+        no_context_files: true,
+        system_prompt: None,
+        append_system_prompt: Vec::new(),
+        agent_user_dir: directory.path().join("user-agents"),
+        agent_project_dir: directory.path().join("project-agents"),
+        request_options: Default::default(),
+        thinking_selection: ThinkingSelection::Unspecified,
+        permission_mode: Default::default(),
+        permission_preset: None,
+        sandbox_mode: None,
+        approval_policy: None,
+        auto_review: None,
+        tool_execution_mode: Default::default(),
+        mcp: Default::default(),
+        scoped_models: Vec::new(),
+        auto_resize_images: true,
+    })
+    .unwrap();
+    let control = session.session_name_control_handle();
+    let mut tabs = vec![test_tab(1)];
+    tabs[0].app.state = RunState::Running;
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let live = |control| LiveSessionName {
+        control,
+        tab_id: 1,
+        event_tx: &event_tx,
+    };
+
+    // The worker is busy with the run, so nothing goes to it: the handle names the session.
+    assert!(handle_tui_session_name_command(
+        &mut tabs[0].app,
+        &setting_tx,
+        Some(live(&control)),
+        "/name Parser fixes",
+    ));
+    assert!(setting_rx.try_recv().is_err());
+    assert_eq!(control.get().as_deref(), Some("Parser fixes"));
+    assert!(!tabs[0].app.has_pending_session_operation());
+    let (_, event) = event_rx.try_recv().expect("the change is reported");
+    let (event_tx_for_tabs, _) = mpsc::unbounded_channel();
+    dispatch_worker_event_with_notification(&mut tabs, 1, event, false, &event_tx_for_tabs);
+    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Parser fixes"));
+    assert_eq!(tabs[0].app.status, "Session name set: Parser fixes");
+    assert!(
+        tabs[0].title.starts_with("Parser fixes"),
+        "{}",
+        tabs[0].title
+    );
+
+    // Asking for the name reads it the same way.
+    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, Some(live(&control)), "/name");
+    let (_, event) = event_rx.try_recv().expect("the name is reported");
+    dispatch_worker_event_with_notification(&mut tabs, 1, event, false, &event_tx_for_tabs);
+    assert_eq!(tabs[0].app.status, "Session name: Parser fixes");
+
+    // A remote session's Core answers during a run, so its request goes out as usual.
+    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, None, "/name Lexer");
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Name(request)) if request.name.as_deref() == Some("Lexer")
+    ));
+}
+
+#[test]
+fn model_and_session_stay_available_while_the_agent_works() {
+    let running = prompt_command_suggestions("", RunState::Running, &[]);
+    for name in ["model", "session"] {
+        assert!(running.iter().any(|item| item.value == name), "/{name}");
+    }
+    let mut app = test_app();
+    app.state = RunState::Running;
+    assert_eq!(command_blocked("model", &app), None);
+    assert_eq!(command_blocked("session", &app), None);
+}
+
+#[test]
+fn a_model_chosen_while_the_agent_works_takes_over_once_the_run_ends() {
+    let mut app = test_app();
+    app.current_model_value = Some("openai/gpt-5".to_owned());
+    app.state = RunState::Running;
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let chosen = NextRunModel {
+        value: "anthropic/claude-sonnet-4-5".to_owned(),
+        speed: ModelSpeed::Standard,
+    };
+
+    // The run keeps its model: nothing reaches the session, and the editor stays open.
+    assert!(handle_tui_model_command(
+        &mut app,
+        &setting_tx,
+        "/model anthropic/claude-sonnet-4-5"
+    ));
+    assert!(setting_rx.try_recv().is_err());
+    assert!(!app.model_switch_pending);
+    assert!(prompt_editor_active(&app));
+    assert_eq!(app.next_run_model, Some(chosen.clone()));
+    assert!(
+        app.status
+            .starts_with("The next run uses anthropic/claude-sonnet-4-5"),
+        "{}",
+        app.status
+    );
+
+    // Choosing the model the session already uses drops the choice.
+    handle_tui_model_command(&mut app, &setting_tx, "/model openai/gpt-5");
+    assert_eq!(app.next_run_model, None);
+    assert_eq!(app.status, "The next run stays on openai/gpt-5");
+
+    // Once the run has ended, the kept model is switched to.
+    handle_tui_model_command(&mut app, &setting_tx, "/model anthropic/claude-sonnet-4-5");
+    app.state = RunState::Editing;
+    let next = app.next_run_model.take().expect("the choice is kept");
+    switch_to_next_run_model(&mut app, &setting_tx, next);
+    match setting_rx.try_recv() {
+        Ok(SessionSettingRequest::Model(request)) => {
+            assert_eq!(request.provider, "anthropic");
+            assert_eq!(request.model_id, "claude-sonnet-4-5");
+            assert_eq!(request.speed, ModelSpeed::Standard);
+        }
+        _ => panic!("expected the kept model switch"),
+    }
+    assert!(app.model_switch_pending);
+
+    // While idle, a choice switches at once.
+    let mut idle = test_app();
+    handle_tui_model_command(&mut idle, &setting_tx, "/model anthropic/claude-sonnet-4-5");
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Model(_))
+    ));
+    assert_eq!(idle.next_run_model, None);
 }
 
 #[test]

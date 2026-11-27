@@ -5071,9 +5071,18 @@ pub(crate) fn handle_tui_session_info_command(
     true
 }
 
+/// A local session's own handle on its name, with what reports a change made through it the way
+/// the session's worker reports one.
+pub(crate) struct LiveSessionName<'a> {
+    pub(crate) control: &'a vanora_core::SessionNameHandle,
+    pub(crate) tab_id: usize,
+    pub(crate) event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
 pub(crate) fn handle_tui_session_name_command(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    live: Option<LiveSessionName<'_>>,
     prompt: &str,
 ) -> bool {
     let Some(request) = parse_tui_session_name_command(prompt) else {
@@ -5090,9 +5099,8 @@ pub(crate) fn handle_tui_session_name_command(
             "Wait for the current session operation to finish before changing its name".to_owned();
         return true;
     }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Session names can be queried or changed after the current turn settles".to_owned();
+    if !session_takes_settings(app) {
+        app.status = "Session names are available once the session is ready".to_owned();
         return true;
     }
     if rename && request.name.is_none() {
@@ -5101,6 +5109,32 @@ pub(crate) fn handle_tui_session_name_command(
         } else {
             open_session_rename(app);
         }
+        return true;
+    }
+    // A local session's worker reads no request while its run goes on, so the name is read and
+    // set through the session's own handle, which keeps the change in order with what the run
+    // saves. A remote session's Core answers at once, run or not.
+    if app.state != RunState::Editing
+        && let Some(live) = live
+    {
+        let (name, error, changed) = match &request.name {
+            None => (live.control.get(), None, false),
+            Some(name) => match live.control.set(name) {
+                Ok(()) => (live.control.get(), None, true),
+                Err(error) => (None, Some(format!("{error:#}")), true),
+            },
+        };
+        app.rename_prefill = false;
+        let _ = live.event_tx.send((
+            live.tab_id,
+            UiEvent::SessionNameFinished {
+                command: prompt.trim().to_owned(),
+                name,
+                error,
+                uncertain: false,
+                changed,
+            },
+        ));
         return true;
     }
     match setting_tx.send(SessionSettingRequest::Name(request.clone())) {
@@ -5393,12 +5427,70 @@ fn model_switch_blocker(app: &App) -> Option<String> {
             "Wait for the current session operation to finish before switching models".to_owned(),
         );
     }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        return Some(
-            "Model changes are available after the current turn and interaction settle".to_owned(),
-        );
+    if !session_takes_settings(app) {
+        return Some("Model changes are available once the session is ready".to_owned());
     }
     None
+}
+
+/// Whether the session is there to take a choice of model, thinking level or name: idle, or in
+/// a run the choice waits for or goes around. A tab still connecting, or whose session is gone,
+/// takes none.
+fn session_takes_settings(app: &App) -> bool {
+    matches!(
+        app.state,
+        RunState::Editing
+            | RunState::Running
+            | RunState::AwaitingInteraction
+            | RunState::Cancelling
+    )
+}
+
+/// Whether a model chosen now waits for the session's run to end. A run keeps the model it
+/// started with to its end, so the agent's work is not changed under it; the choice is the next
+/// run's.
+fn model_switch_waits_for_run(app: &App) -> bool {
+    app.state != RunState::Editing
+        || app
+            .current_interaction()
+            .is_some_and(|request| !request.is_deferred())
+}
+
+/// Keep `provider`/`model_id` at `speed` for the next run, or forget the choice that was kept
+/// when it is the model the session already uses.
+fn keep_model_for_next_run(app: &mut App, provider: &str, model_id: &str, speed: ModelSpeed) {
+    let value = format!("{provider}/{model_id}");
+    let current = app.current_model_value.as_deref() == Some(value.as_str())
+        && app.model_speed.unwrap_or(ModelSpeed::Standard) == speed;
+    if current {
+        app.next_run_model = None;
+        app.status = format!("The next run stays on {value}");
+        return;
+    }
+    let fast = if speed == ModelSpeed::Fast {
+        " · Fast"
+    } else {
+        ""
+    };
+    app.status = format!("The next run uses {value}{fast} · this one finishes on its model");
+    app.next_run_model = Some(crate::NextRunModel { value, speed });
+}
+
+/// Send the model kept for the next run, once the run before it has ended.
+pub(crate) fn switch_to_next_run_model(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    next: crate::NextRunModel,
+) {
+    let (provider, model_id) = model_picker_identity(&next.value);
+    send_model_switch(
+        app,
+        setting_tx,
+        format!("/model {}", next.value),
+        provider.to_owned(),
+        model_id.to_owned(),
+        next.speed,
+    );
 }
 
 pub(crate) fn open_model_picker(app: &mut App) {
@@ -5522,7 +5614,24 @@ fn request_tui_model(
         app.status = message;
         return;
     }
+    if model_switch_waits_for_run(app) {
+        keep_model_for_next_run(app, &provider, &model_id, speed);
+        return;
+    }
+    send_model_switch(app, setting_tx, command, provider, model_id, speed);
+}
 
+/// Ask the session to switch to `provider`/`model_id` now.
+fn send_model_switch(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    command: String,
+    provider: String,
+    model_id: String,
+    speed: ModelSpeed,
+) {
+    // A choice made now replaces one kept for after the run.
+    app.next_run_model = None;
     match setting_tx.send(SessionSettingRequest::Model(ModelSwitchRequest {
         command,
         provider: provider.clone(),
@@ -5689,12 +5798,35 @@ pub(crate) fn request_thinking_selection(
             "Wait for the current session operation to finish before changing it".to_owned();
         return false;
     }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Thinking level changes are available after the current turn and interaction settle"
-                .to_owned();
+    if !session_takes_settings(app) {
+        app.status = "Thinking level changes are available once the session is ready".to_owned();
         return false;
     }
+    // As with a model: the run keeps the level it started with, and this one is the next run's.
+    if model_switch_waits_for_run(app) {
+        let label = thinking_selection_label(selection);
+        if selection == app.thinking_selection {
+            app.next_run_thinking = None;
+            app.status = format!("The next run stays on thinking level {label}");
+        } else {
+            app.next_run_thinking = Some(selection);
+            app.status =
+                format!("The next run uses thinking level {label} · this one keeps its level");
+        }
+        return true;
+    }
+    send_thinking_selection(app, setting_tx, selection, command)
+}
+
+/// Ask the session to use thinking `selection` now.
+pub(crate) fn send_thinking_selection(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    selection: ThinkingSelection,
+    command: &str,
+) -> bool {
+    // A level chosen now replaces one kept for after the run.
+    app.next_run_thinking = None;
     match setting_tx.send(SessionSettingRequest::Thinking(ThinkingLevelRequest {
         command: command.to_owned(),
         selection,

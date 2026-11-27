@@ -870,10 +870,8 @@ fn rename_open_session(tab: &mut Tab, name: &str, is_active: bool) -> Result<()>
     if tab.app.session_name_pending || (is_active && tab.app.has_pending_session_operation()) {
         bail!("wait for the current session operation to finish before changing its name");
     }
-    if is_active && (tab.app.state != RunState::Editing || tab.app.current_interaction().is_some())
-    {
-        bail!("session names can be changed after the current turn settles");
-    }
+    // The session's handle on its name keeps the change in order with what a running turn
+    // saves, so a session that is working can be renamed too.
     tab.session_name_control
         .as_ref()
         .context("session is unavailable")?
