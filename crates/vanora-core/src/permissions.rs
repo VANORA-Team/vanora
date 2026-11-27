@@ -488,6 +488,15 @@ impl<'a> PermissionCall<'a> {
     }
 }
 
+/// Match rules against exactly the trimmed query that web_search transmits.
+pub(crate) fn web_search_query(input: &Value) -> Option<&str> {
+    input
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+}
+
 /// The action a configured rule assigns to a call.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -568,6 +577,11 @@ pub enum RuleMatcher {
         pattern: String,
         glob: GlobMatcher,
     },
+    /// A case-insensitive glob for externally submitted search queries.
+    WebSearchQuery {
+        pattern: String,
+        matcher: regex::bytes::Regex,
+    },
     /// An MCP server tool: `Mcp(github/create_issue)`.
     Mcp { server: String, tool: String },
 }
@@ -582,7 +596,12 @@ impl RuleMatcher {
                 !text.chars().any(char::is_whitespace),
                 "permission rule {text:?} must be a tool name or a tool rule"
             );
-            return Ok(Self::Tool(text.to_ascii_lowercase()));
+            let tool = if text.eq_ignore_ascii_case("websearch") {
+                "web_search".to_owned()
+            } else {
+                text.to_ascii_lowercase()
+            };
+            return Ok(Self::Tool(tool));
         };
         ensure!(
             text.ends_with(')'),
@@ -608,9 +627,29 @@ impl RuleMatcher {
             "read" | "write" | "edit" => {
                 parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
             }
+            "websearch" | "web_search" => {
+                let glob = GlobBuilder::new(argument)
+                    .case_insensitive(true)
+                    .backslash_escape(true)
+                    .build()
+                    .with_context(|| {
+                        format!("permission rule {text:?} has an invalid query glob")
+                    })?;
+                // Match the raw query, not a path with platform-specific separators.
+                let matcher = regex::bytes::RegexBuilder::new(glob.regex())
+                    .dot_matches_new_line(true)
+                    .build()
+                    .with_context(|| {
+                        format!("permission rule {text:?} has an invalid query glob")
+                    })?;
+                Ok(Self::WebSearchQuery {
+                    pattern: argument.to_owned(),
+                    matcher,
+                })
+            }
             "mcp" => parse_mcp_rule(argument).with_context(|| format!("permission rule {text:?}")),
             _ => bail!(
-                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, or Mcp"
+                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, WebSearch, or Mcp"
             ),
         }
     }
@@ -648,6 +687,11 @@ impl RuleMatcher {
                         .and_then(normalize_rule_path)
                         .is_some_and(|path| glob.is_match(&path))
             }
+            Self::WebSearchQuery { matcher, .. } => {
+                call.name.eq_ignore_ascii_case("web_search")
+                    && web_search_query(call.input)
+                        .is_some_and(|query| matcher.is_match(query.as_bytes()))
+            }
             Self::Mcp { server, tool } => {
                 call.mcp_parts().is_some_and(|(call_server, call_tool)| {
                     call_server == *server && call_tool == *tool
@@ -668,6 +712,7 @@ impl fmt::Display for RuleMatcher {
             Self::Path { tool, pattern, .. } => {
                 write!(formatter, "{}({pattern})", title_case_tool(tool))
             }
+            Self::WebSearchQuery { pattern, .. } => write!(formatter, "WebSearch({pattern})"),
             Self::Mcp { server, tool } => write!(formatter, "Mcp({server}/{tool})"),
         }
     }
@@ -1135,6 +1180,8 @@ pub struct SessionPermissions {
     pub(crate) host_task_checkout: Option<PathBuf>,
     /// Permission snapshots captured by background work share this signal.
     pub(crate) approval_lifetime: CancellationToken,
+    /// Search routing is shared by this session's permission snapshots only.
+    pub(crate) web_search: crate::tools::SearchSession,
 }
 
 /// Filesystem reach derived from the effective sandbox mode and approval
@@ -1160,6 +1207,7 @@ impl SessionPermissions {
             sandbox_active,
             host_task_checkout: None,
             approval_lifetime: CancellationToken::new(),
+            web_search: crate::tools::SearchSession::default(),
         }
     }
 
@@ -1174,6 +1222,7 @@ impl SessionPermissions {
             sandbox_active,
             host_task_checkout: None,
             approval_lifetime: CancellationToken::new(),
+            web_search: crate::tools::SearchSession::default(),
         }
     }
 
@@ -2107,11 +2156,45 @@ mod tests {
             "Bash(git status:*)",
             "Read(src/**)",
             "Mcp(github/create)",
+            "WebSearch(*internal*)",
             "todo",
         ] {
             let matcher = RuleMatcher::parse(text).expect("rule");
             assert_eq!(matcher.to_string(), text);
         }
+    }
+
+    #[test]
+    fn web_search_rules_apply_to_the_transmitted_query() {
+        let configured = rules(
+            r#"{
+            "deny": ["WebSearch(*private/*)"],
+            "ask": ["WebSearch(*private*)"]
+        }"#,
+        );
+        let context = PermissionContext::new(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+            Boundary::InsideSandbox,
+            &configured,
+        );
+        for (query, expected) in [
+            ("  look up\nPRIVATE/doc  ", DecisionAction::Deny),
+            ("How to keep files private", DecisionAction::Ask),
+            ("Public documentation", DecisionAction::Allow),
+        ] {
+            let input = json!({"query": query});
+            assert_eq!(decide_for("web_search", &input, &context).action, expected);
+            assert!(
+                configured
+                    .deny_match(&PermissionCall::new("web_fetch", &input))
+                    .is_none()
+            );
+        }
+        let rule = RuleMatcher::parse("WebSearch").unwrap();
+        assert!(rule.matches(
+            &PermissionCall::new("web_search", &json!({})),
+            RuleAction::Deny
+        ));
     }
 
     #[test]

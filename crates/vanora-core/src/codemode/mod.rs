@@ -169,6 +169,7 @@ mod tests {
         todos: TodoState,
         allowed: HashSet<String>,
         store: CodeModeStore,
+        disable_web_search: bool,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -185,6 +186,9 @@ mod tests {
             crate::permissions::PermissionRules::empty(),
             false,
         );
+        if session.disable_web_search {
+            permissions.web_search.set_enabled(false);
+        }
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
         let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
@@ -528,24 +532,25 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn workflow_scripts_only_see_read_only_tools() {
+    async fn run_workflow_tool_manifest(session: &mut TestSession) -> ToolResult {
         set_workflow_worker_limit(16);
-        let mut host = TestHost::new();
-        let mut session = TestSession::default();
-        let cancellation = CancellationToken::new();
-        let result = run_codemode(
-            &mut host,
-            &mut session,
+        run_codemode(
+            &mut TestHost::new(),
+            session,
             json!({
                 "code": "return ALL_TOOLS.map((tool) => tool.name).sort();",
                 "workflow": true
             }),
             None,
             PermissionMode::Allow,
-            &cancellation,
+            &CancellationToken::new(),
         )
-        .await;
+        .await
+    }
+
+    #[tokio::test]
+    async fn workflow_scripts_only_see_read_only_tools() {
+        let result = run_workflow_tool_manifest(&mut TestSession::default()).await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("\"read\""), "{}", result.content);
         assert!(result.content.contains("\"agent\""), "{}", result.content);
@@ -554,13 +559,27 @@ mod tests {
             "{}",
             result.content
         );
-        assert!(
+        assert_eq!(
             result.content.contains("\"web_search\""),
+            !crate::tools::search_disabled_by_env(),
             "{}",
             result.content
         );
         assert!(!result.content.contains("\"bash\""), "{}", result.content);
         assert!(!result.content.contains("\"edit\""), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn workflow_tool_manifest_respects_session_web_search_opt_out() {
+        let mut session = TestSession {
+            disable_web_search: true,
+            ..TestSession::default()
+        };
+        let result = run_workflow_tool_manifest(&mut session).await;
+        let content = result.content;
+        assert!(!result.is_error, "{content}");
+        assert!(content.contains("\"web_fetch\""), "{content}");
+        assert!(!content.contains("\"web_search\""), "{content}");
     }
 
     #[tokio::test]

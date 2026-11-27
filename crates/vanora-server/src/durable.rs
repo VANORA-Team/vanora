@@ -26,7 +26,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vanora_core::RunConfig;
+use vanora_core::{RunConfig, VanoraSettings};
 use vanora_durable::{
     ConversationId, DurableTaskId, DurableToolExecutor, EntryDraft, EntryHead, EntryId,
     EntryRecord, GenerationEngine, GenerationTask, Harness, ROOT_CONVERSATION_ID, SignalDelivery,
@@ -102,10 +102,14 @@ impl DurableManager {
     }
 
     /// Open the server Durable database with the ordinary agent workflow
-    /// enabled. The run configuration supplies the provider, model, tool
-    /// workspace, and permission policy every Durable agent task uses.
-    pub fn open_with_agent(path: impl AsRef<Path>, config: &RunConfig) -> Result<Self> {
-        let backend = vanora_core::durable_agent::DurableAgentBackend::new(config)
+    /// enabled. Use the server's effective settings (user settings plus any
+    /// trusted workspace overlay) for every Durable agent task.
+    pub fn open_with_agent(
+        path: impl AsRef<Path>,
+        config: &RunConfig,
+        settings: &VanoraSettings,
+    ) -> Result<Self> {
+        let backend = vanora_core::durable_agent::DurableAgentBackend::new(config, settings)
             .context("build Durable agent backends")?;
         let mut registry = TaskRegistry::default();
         registry.register(WaitForSignalTask)?;

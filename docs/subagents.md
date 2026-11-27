@@ -469,7 +469,53 @@ subagents.
 used for each connection, including after redirects, and rejects localhost and
 private or link-local addresses. It limits the response to 2 MiB and converts
 HTML to text.
-`web_search` posts `{"query", "limit"}` to `VANORA_SEARCH_URL` and reads
-`{"results":[{"title","url","snippet"}]}`; `VANORA_SEARCH_API_KEY` is sent as a
-bearer token. Without `VANORA_SEARCH_URL`, `web_search` reports that the
-backend is not configured.
+`web_search` picks a backend from `VANORA_SEARCH_PROVIDER`, then normalizes
+every hit to a title, URL, and snippet.
+
+| Provider | Credential |
+| --- | --- |
+| `tavily` | `TAVILY_API_KEY` |
+| `exa` | `EXA_API_KEY` |
+| `firecrawl` | `FIRECRAWL_API_KEY` |
+| `parallel` | `PARALLEL_API_KEY` |
+| `tinyfish` | `TINYFISH_API_KEY` |
+| `custom` | `VANORA_SEARCH_API_KEY` (optional) |
+
+`random` chooses among the vendors with configured keys and keeps using the
+successful provider for that live session, including its CodeMode and workflow
+calls. It sends the query to another provider only after an HTTP 429 or TinyFish's
+exact `error.code` of `RATE_LIMIT_EXCEEDED`. Other failures and cancellation stop
+the search. A named provider never falls back. Cooldowns honor `Retry-After`
+(seconds or an HTTP date), default to 60 seconds, and are capped at one hour.
+If every available provider is cooling down, the search fails without waiting.
+Provider selection and cooldowns are not saved to session files. Vendor requests
+do not follow redirects.
+
+Without `VANORA_SEARCH_PROVIDER`, vendor keys are ignored. The existing custom
+backend selected by `VANORA_SEARCH_URL` still posts `{"query", "limit"}` and reads
+`{"results":[{"title","url","snippet"}]}`, with `VANORA_SEARCH_API_KEY` as an
+optional bearer token.
+
+**Query privacy:** `web_search` is read-only with respect to local files, but
+it sends the query to an external service. In `random` mode that may be more
+than one service; TinyFish receives the query in the request URL. Providers may
+retain queries, and Vanora's conversation history can contain tool inputs and
+results. Do not put secrets, private identifiers, or confidential text in a query.
+
+Set `VANORA_SEARCH_PROVIDER=disabled` to disable this tool for the process, or use
+`{"webSearch":{"enabled":false}}` in user or project settings to disable it for
+sessions using those settings. This hides `web_search` from discovery and script
+manifests and rejects calls, even if an agent tries the name directly. A project
+cannot override a user-level opt-out. Child agents, including those running in
+worktrees, inherit the opt-out from the parent session's permission state.
+Vanora does not read a `.vanora/settings.json` found only in a distinct task
+checkout to change that inherited search policy. This does not disable
+`web_fetch` or other network-capable tools.
+
+Existing permission-rule files also accept `web_search` for the whole tool or
+`WebSearch(<glob>)` to match the trimmed query (ignoring ASCII case). For example,
+`{"deny":["WebSearch(*internal*)"],"ask":["WebSearch(*customer*)"]}` denies
+matching internal queries and requires approval for matching customer queries.
+These rules also apply to nested CodeMode and workflow calls, before any query
+is sent. They are filters, not a substitute for keeping sensitive data out of
+queries.

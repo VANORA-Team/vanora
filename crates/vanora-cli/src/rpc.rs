@@ -25,7 +25,8 @@ use vanora_core::{
     PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
     RpcBashExecutionHandle, RunConfig, ScopedModel, ScopedModelDefaults, SessionForkPosition,
     SessionId, SessionNameHandle, SessionReadHandle, SessionStore, SkillCatalog,
-    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, VanoraSettings,
+    parse_image_contents,
 };
 use vanora_protocol::commands::{is_known_stdio_record_type, unknown_record_correlation};
 use vanora_protocol::{
@@ -511,23 +512,23 @@ async fn prepare_switched_agent(
         &context.workspace_resources.user_config_dir,
     )
     .status(&workspace)?;
+    let workspace_trusted = trust.allows_project_resources();
     let changed_workspace = trust.workspace
         != vanora_core::workspace_trust::resolve_workspace(&context.config.tool_dir)?;
-    let resources =
-        if changed_workspace || config.workspace_trusted != trust.allows_project_resources() {
-            let resources = context
-                .workspace_resources
-                .load_with_trust(&trust.workspace, trust.allows_project_resources())
-                .await?;
-            resources.configure(&mut config);
-            if !context.load_mcp {
-                config.mcp = vanora_core::McpConfig::default();
-            }
-            Some(resources)
-        } else {
-            None
-        };
-    config.tool_dir = trust.workspace;
+    let resources = if changed_workspace || config.workspace_trusted != workspace_trusted {
+        let resources = context
+            .workspace_resources
+            .load_with_trust(&trust.workspace, workspace_trusted)
+            .await?;
+        resources.configure(&mut config);
+        if !context.load_mcp {
+            config.mcp = vanora_core::McpConfig::default();
+        }
+        Some(resources)
+    } else {
+        None
+    };
+    config.tool_dir.clone_from(&trust.workspace);
     config.agent_project_dir = config.tool_dir.join(".vanora/agents");
     let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
     if context.session_search_enabled {
@@ -536,6 +537,14 @@ async fn prepare_switched_agent(
     if let Some(resources) = resources {
         resources.install(&mut agent);
     } else {
+        // Reuse the startup resources, but install settings on the fresh agent too.
+        let user_config_dir = &context.workspace_resources.user_config_dir;
+        let settings = if workspace_trusted {
+            VanoraSettings::read_for_workspace(&trust.workspace, user_config_dir)
+        } else {
+            VanoraSettings::read_for_user(user_config_dir)
+        };
+        agent.set_settings(Arc::new(settings));
         agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
         agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
         agent.set_plugins(Arc::clone(&context.plugins));
@@ -3121,6 +3130,117 @@ mod tests {
             parse_input_record(br#"{"type": "switch_session", "session_path": "s.jsonl"}"#)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn same_workspace_switch_preserves_web_search_settings_in_catalog() -> Result<()> {
+        use vanora_core::{
+            ProviderApi, ProviderRequestOptions, SessionMetadata,
+            workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("workspace");
+        let project = workspace.join(".vanora");
+        let user = directory.path().join("user");
+        std::fs::create_dir_all(&project)?;
+        let trust = WorkspaceTrustStore::new(&user);
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let snapshot = store.create(SessionMetadata::new(json!({ "cwd": workspace })))?;
+        let target = SwitchTarget {
+            store,
+            id: snapshot.id,
+        };
+        let payload = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&payload);
+        let mut context = SessionSwitchContext {
+            config: RunConfig {
+                provider: "anthropic".parse()?,
+                api: Some(ProviderApi::AnthropicMessages),
+                model: "claude-sonnet-4-6".into(),
+                api_key: "test-key".into(),
+                api_key_override: Some("test-key".into()),
+                base_url_override: None,
+                base_url: None,
+                google_cloud_project: None,
+                google_cloud_location: None,
+                tool_dir: workspace,
+                workspace_trusted: false,
+                no_context_files: true,
+                system_prompt: None,
+                append_system_prompt: Vec::new(),
+                agent_user_dir: user.join("agents"),
+                agent_project_dir: project.join("agents"),
+                request_options: ProviderRequestOptions {
+                    on_payload: Some(Arc::new(move |body, _| {
+                        *lock(&captured) = Some(body.clone());
+                        Box::pin(async { bail!("catalog captured before sending") })
+                    })),
+                    ..Default::default()
+                },
+                thinking_selection: ThinkingSelection::Unspecified,
+                permission_mode: Default::default(),
+                permission_preset: None,
+                sandbox_mode: None,
+                approval_policy: None,
+                auto_review: None,
+                tool_execution_mode: Default::default(),
+                mcp: Default::default(),
+                scoped_models: Vec::new(),
+                auto_resize_images: true,
+            },
+            prompt_templates: Arc::default(),
+            skill_catalog: Arc::default(),
+            plugins: Arc::new(vanora_core::plugins::PluginManager::empty()),
+            load_mcp: false,
+            task_completion_notification_mode: Default::default(),
+            session_search_enabled: false,
+            workspace_resources: WorkspaceResourceOptions::new(user.clone()),
+        };
+        let off = r#"{"webSearch":{"enabled":false}}"#;
+        let on = r#"{"webSearch":{"enabled":true}}"#;
+        let env_disabled = std::env::var("VANORA_SEARCH_PROVIDER")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("disabled"));
+        for (trusted, user_settings, project_settings, enabled) in [
+            (true, "{}", off, false),
+            (true, off, on, false),
+            (false, off, "{}", false),
+            (false, "{}", off, true),
+        ] {
+            trust.set(&context.config.tool_dir, trusted)?;
+            context.config.workspace_trusted = trusted;
+            std::fs::write(user.join("settings.json"), user_settings)?;
+            std::fs::write(project.join("settings.json"), project_settings)?;
+
+            let switched = prepare_switched_agent(&context, &target, Vec::new()).await?;
+            // A side question carries the session's model catalog; the payload hook
+            // captures it locally and stops before any provider request is sent.
+            let error = switched
+                .side_question_source()?
+                .ask(
+                    "What tools are available?",
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .expect_err("the payload hook stops the request");
+            assert!(format!("{error:#}").contains("catalog captured before sending"));
+            let body = lock(&payload).take().context("model request body")?;
+            let description = body["tools"]
+                .as_array()
+                .context("model tools")?
+                .iter()
+                .find(|tool| tool["name"] == "tool_search")
+                .and_then(|tool| tool["description"].as_str())
+                .context("compact catalog advertises searchable tools")?;
+            assert!(description.contains("web_fetch"));
+            assert_eq!(
+                description.contains("web_search"),
+                enabled && !env_disabled,
+                "trusted={trusted}, user settings={user_settings}, project settings={project_settings}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

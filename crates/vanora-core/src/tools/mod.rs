@@ -16,6 +16,8 @@ use self::subagent_dispatch::dispatch_subagent_work;
 mod write;
 mod write_stdin;
 
+pub(crate) use web::{SearchSession, search_disabled_by_env};
+
 use self::{
     bash::run_shell, edit::edit_file, find::find_files, grep::grep_files, ls::list_directory,
     read::read_file, write::write_file, write_stdin::run_write_stdin,
@@ -562,7 +564,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_search".to_owned(),
-            description: "Search the web through the configured backend and return titles, URLs, and snippets. Read-only. Set VANORA_SEARCH_URL (and optionally VANORA_SEARCH_API_KEY) to configure the backend.".to_owned(),
+            description: "Search the web and return titles, URLs, and snippets. Sends the query to the configured search service; do not include secrets or private content.".to_owned(),
             input_schema: json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -1264,12 +1266,6 @@ where
             .await;
             return result;
         }
-        "web_search" => {
-            return match Box::pin(web::search(&call.input, cancellation)).await {
-                Ok(text) => finalize_tool_result(ToolResult::text(text, false)),
-                Err(error) => error_result(format!("tool error: {error:#}")),
-            };
-        }
         "web_fetch" => {
             return match Box::pin(web::fetch(&call.input, cancellation)).await {
                 Ok(text) => finalize_tool_result(ToolResult::text(text, false)),
@@ -1912,6 +1908,12 @@ async fn dispatch_stateless(
                 },
             );
         }
+        "web_search" => match authorized.web_search.as_ref() {
+            Some(session) => Box::pin(web::search(&call.input, cancellation, session)).await,
+            None => Err(anyhow::anyhow!(
+                "web_search needs a session permission context"
+            )),
+        },
         "lsp" | "lsp_diagnostics" => {
             let Some(permissions) = authorized.language_server_permissions.as_deref() else {
                 return Some(error_result(
@@ -1962,6 +1964,7 @@ pub(crate) struct AuthorizedCall {
     /// only reads, but a language server it starts runs outside the shell
     /// sandbox, so starting one is decided where the server is chosen.
     language_server_permissions: Option<Box<SessionPermissions>>,
+    web_search: Option<SearchSession>,
 }
 
 impl AuthorizedCall {
@@ -1972,6 +1975,7 @@ impl AuthorizedCall {
             host_task: permissions.host_task_checkout.is_some(),
             language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
                 .then(|| Box::new(permissions.clone())),
+            web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
         }
     }
 
@@ -2074,6 +2078,9 @@ fn check_authorization(
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
 ) -> Result<Option<PendingAuthorization>> {
+    if call.name == "web_search" && !permissions.web_search.enabled() {
+        bail!("web_search is disabled");
+    }
     if call.name == "write_stdin" && call.input.get("sandboxPermissions").is_some() {
         bail!(
             "write_stdin does not accept sandboxPermissions and uses the existing session permissions"
@@ -2720,6 +2727,7 @@ pub(crate) struct ChildPermission {
     axes: crate::permissions::PermissionAxes,
     rules: PermissionRules,
     approval_lifetime: CancellationToken,
+    web_search: SearchSession,
     pub(crate) workflow: Option<crate::subagent_runtime::WorkflowSubagents>,
 }
 
@@ -2729,6 +2737,7 @@ impl ChildPermission {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
+            web_search: permissions.web_search.clone(),
             workflow: None,
         }
     }
@@ -2746,6 +2755,7 @@ fn child_session_permissions(
         command_executor.confinement().is_sandboxed(),
     );
     child.approval_lifetime = permission.approval_lifetime.clone();
+    child.web_search = permission.web_search.child();
     child
 }
 
@@ -4596,6 +4606,35 @@ mod tool_alignment_tests {
         }
     }
 
+    #[tokio::test]
+    async fn disabled_web_search_is_rejected_by_both_authorization_paths() {
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
+        );
+        permissions.web_search.set_enabled(false);
+        let call = tool_call("web_search", json!({"query": "public docs"}));
+        let root = Path::new(".");
+        let mut grants = HashSet::new();
+        assert!(matches!(
+            authorize_without_wait(&call, root, &permissions, &grants),
+            Err(error) if error.to_string() == "web_search is disabled"
+        ));
+        // Nested CodeMode calls go through this same gate.
+        let outcome = authorize(
+            &call,
+            root,
+            &mut permissions,
+            None,
+            &mut grants,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Err(error) if error.to_string() == "web_search is disabled"));
+    }
+
     struct FixedReviewer(ReviewDecision);
 
     impl AutoReviewer for FixedReviewer {
@@ -5807,6 +5846,7 @@ mod tool_alignment_tests {
             rules: PermissionRules::from_json(r#"{"allow": ["Bash(make:*)"]}"#)
                 .expect("permission rules"),
             approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
             workflow: None,
         };
         let make = json!({"command": "make test"});
@@ -6847,6 +6887,7 @@ pub(crate) mod subagent_sync_tests {
                 axes: crate::permissions::PermissionPreset::FullAccess.axes(),
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
+                web_search: SearchSession::default(),
                 workflow: None,
             },
             None,

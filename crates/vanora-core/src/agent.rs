@@ -1335,6 +1335,9 @@ async fn run_prompt_inner(
         compact_tool_catalog,
     )?;
     catalog.restrict_to_workspace(tool_workspace);
+    if !permissions.web_search.enabled() {
+        catalog.disable_web_search();
+    }
     let host_task = permissions.host_task_checkout.is_some();
     let mut desktop = if allowed_tools
         .is_none_or(|tools| tools.contains(crate::computer_use::TOOL_NAME))
@@ -3217,6 +3220,7 @@ pub(crate) fn request_context_messages(
         .into_owned()
 }
 
+#[cfg(test)]
 pub(crate) fn current_model_tool_specs(
     messages: &[Message],
     mcp: &McpClientManager,
@@ -3374,7 +3378,15 @@ impl ModelToolCatalog {
         {
             catalog.direct.push(search);
         }
+        if tools::search_disabled_by_env() {
+            catalog.disable_web_search();
+        }
         Ok(catalog)
+    }
+
+    pub(crate) fn disable_web_search(&mut self) {
+        self.remove("web_search");
+        self.codemode_tools.retain(|tool| tool.name != "web_search");
     }
 
     fn remove(&mut self, name: &str) {
@@ -3508,6 +3520,35 @@ fn has_pending_shell_output(
         }
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn disabled_web_search_is_absent_from_direct_deferred_and_script_catalogs() -> Result<()> {
+    let mcp = McpClientManager::empty(std::env::current_dir()?);
+    for (mode, compact) in [
+        (CodeModeMode::On, false),
+        (CodeModeMode::On, true),
+        (CodeModeMode::Only, true),
+    ] {
+        let mut catalog = ModelToolCatalog::new(&mcp, None, None, mode, false, compact)?;
+        catalog.disable_web_search();
+        assert!(
+            !catalog
+                .direct
+                .iter()
+                .chain(&catalog.deferred)
+                .chain(&catalog.codemode_tools)
+                .any(|tool| tool.name == "web_search")
+        );
+        assert!(
+            catalog
+                .visible(&[], &mcp, None, false, false, |_| false)
+                .iter()
+                .all(|tool| tool.name != "web_search" && !tool.description.contains("web_search"))
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

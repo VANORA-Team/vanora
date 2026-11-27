@@ -1,13 +1,16 @@
-//! Minimal `web_fetch`: fetch a URL, bound the response, and return text.
+//! `web_fetch` fetches one URL with a bounded response, and `web_search` queries
+//! a configured search backend and normalizes its hits.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 
 use crate::CancellationToken;
@@ -264,81 +267,853 @@ fn html_to_text(html: &str) -> String {
         .join("\n")
 }
 
-/// Search through an operator-configured JSON backend. The endpoint receives
-/// `{"query", "limit"}` and returns `{"results":[{"title","url","snippet"}]}`.
-pub(crate) async fn search(input: &Value, cancellation: &CancellationToken) -> Result<String> {
-    let query = input
-        .get("query")
+/// A search backend normalized to the shape this tool returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SearchProvider {
+    Custom,
+    Tavily,
+    Exa,
+    Firecrawl,
+    Parallel,
+    TinyFish,
+}
+
+impl SearchProvider {
+    /// The providers `random` may pick from. The custom backend is left out: an
+    /// operator who sets `VANORA_SEARCH_URL` already pinned their backend.
+    const RANDOM_POOL: [Self; 5] = [
+        Self::Tavily,
+        Self::Exa,
+        Self::Firecrawl,
+        Self::Parallel,
+        Self::TinyFish,
+    ];
+
+    /// Parses a `VANORA_SEARCH_PROVIDER` value. `None` means "random".
+    fn from_name(name: &str) -> Result<Option<Self>> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "random" => Ok(None),
+            "custom" => Ok(Some(Self::Custom)),
+            "tavily" => Ok(Some(Self::Tavily)),
+            "exa" => Ok(Some(Self::Exa)),
+            "firecrawl" => Ok(Some(Self::Firecrawl)),
+            "parallel" => Ok(Some(Self::Parallel)),
+            "tinyfish" => Ok(Some(Self::TinyFish)),
+            _ => bail!(
+                "unknown VANORA_SEARCH_PROVIDER; use tavily, exa, firecrawl, parallel, tinyfish, custom, random, or disabled"
+            ),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Firecrawl => "firecrawl",
+            Self::Parallel => "parallel",
+            Self::TinyFish => "tinyfish",
+        }
+    }
+
+    /// The environment variable holding the API key. The custom backend reads
+    /// its key at send time because a key is optional there.
+    fn key_var(self) -> &'static str {
+        match self {
+            Self::Custom => "VANORA_SEARCH_API_KEY",
+            Self::Tavily => "TAVILY_API_KEY",
+            Self::Exa => "EXA_API_KEY",
+            Self::Firecrawl => "FIRECRAWL_API_KEY",
+            Self::Parallel => "PARALLEL_API_KEY",
+            Self::TinyFish => "TINYFISH_API_KEY",
+        }
+    }
+
+    /// A provider can serve a request when the configuration it cannot run
+    /// without is present.
+    fn available(self, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        let configured = |name: &str| env(name).is_some_and(|value| !value.trim().is_empty());
+        match self {
+            Self::Custom => configured("VANORA_SEARCH_URL"),
+            other => configured(other.key_var()),
+        }
+    }
+
+    /// Reads results from a backend response. Each backend names its fields
+    /// differently, so every normalization lives in this one function.
+    fn parse_hits(self, value: &Value) -> Result<Vec<SearchHit>> {
+        match self {
+            Self::Custom => {
+                parse_results(value, "custom", |result| hit_from(result, "snippet", &[]))
+            }
+            Self::Tavily => parse_results(value, "tavily", |result| {
+                // Tavily calls the snippet `content`.
+                hit_from(result, "content", &[])
+            }),
+            Self::Exa => parse_results(value, "exa", |result| {
+                // `text` is often absent; the highlight list is the fallback.
+                hit_from(result, "text", &["highlights"])
+            }),
+            // Firecrawl nests its hits under `data.web`, not at the top level.
+            Self::Firecrawl => {
+                let results = value
+                    .get("data")
+                    .and_then(|data| data.get("web"))
+                    .and_then(Value::as_array)
+                    .context("firecrawl response is missing a `data.web` array")?;
+                Ok(results
+                    .iter()
+                    .map(|result| hit_from(result, "description", &[]))
+                    .collect())
+            }
+            Self::Parallel => parse_results(value, "parallel", |result| {
+                hit_from(result, "excerpt", &["excerpts"])
+            }),
+            // TinyFish documents an explicit `position`, so sort on it.
+            Self::TinyFish => parse_tinyfish(value),
+        }
+    }
+}
+
+/// One normalized search hit.
+#[derive(Debug, PartialEq, Eq)]
+struct SearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+/// Normalizes a single provider result object. `text_field` names the string
+/// that carries the snippet; `list_fields` name arrays joined when that string
+/// is missing or empty.
+fn hit_from(result: &Value, text_field: &str, list_fields: &[&str]) -> SearchHit {
+    let mut snippet = result
+        .get(text_field)
         .and_then(Value::as_str)
-        .filter(|query| !query.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    for field in list_fields {
+        if !snippet.is_empty() {
+            break;
+        }
+        if let Some(items) = result.get(*field).and_then(Value::as_array) {
+            snippet = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join(" … ");
+        }
+    }
+    SearchHit {
+        title: result
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("(untitled)")
+            .to_owned(),
+        url: result
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        snippet: snippet.split_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
+fn parse_results(
+    value: &Value,
+    provider: &str,
+    normalize: impl Fn(&Value) -> SearchHit,
+) -> Result<Vec<SearchHit>> {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .with_context(|| format!("{provider} response is missing a `results` array"))?;
+    Ok(results.iter().map(normalize).collect())
+}
+
+/// Reads a TinyFish response. Hits carrying a `position` come first, sorted on
+/// it; hits without one keep their arrival order after them.
+fn parse_tinyfish(value: &Value) -> Result<Vec<SearchHit>> {
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .context("tinyfish response is missing a `results` array")?;
+    let mut hits: Vec<(Option<u64>, SearchHit)> = results
+        .iter()
+        .map(|result| {
+            let position = result.get("position").and_then(Value::as_u64);
+            (position, hit_from(result, "snippet", &[]))
+        })
+        .collect();
+    // A stable sort keeps the server order for ties and for missing positions.
+    hits.sort_by_key(|(position, _)| match position {
+        Some(position) => (0, *position),
+        None => (1, 0),
+    });
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+}
+
+/// The outcome of one request to one backend.
+enum SearchAttempt {
+    Ok(Vec<SearchHit>),
+    /// The backend asked us to slow down; it stays parked until the instant.
+    RateLimited(Instant),
+    Failed(anyhow::Error),
+}
+
+/// How the configured providers share the work.
+enum Route {
+    /// One provider: chosen explicitly, or implied by the legacy variables.
+    Single(SearchProvider),
+    /// Load-balancing across the providers whose keys are configured.
+    Random,
+}
+
+/// In-memory routing state shared by direct and scripted calls in one session.
+/// Only the disable switch is inherited by a child session.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SearchSession {
+    disabled: Arc<AtomicBool>,
+    routing: Arc<Mutex<RoutingState>>,
+    #[cfg(test)]
+    env_disabled_override: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+struct RoutingState {
+    pinned: Option<SearchProvider>,
+    // Keyed by the fixed provider enum; no queries or credentials are stored.
+    cooldowns: HashMap<SearchProvider, Instant>,
+}
+
+pub(crate) fn search_disabled_by_env() -> bool {
+    std::env::var("VANORA_SEARCH_PROVIDER")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("disabled"))
+}
+
+impl SearchSession {
+    /// Makes fixtures independent of the process environment without changing it.
+    #[cfg(test)]
+    fn with_env_disabled_for_test(disabled: bool) -> Self {
+        Self {
+            env_disabled_override: Some(disabled),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Relaxed) && !self.disabled_by_env()
+    }
+
+    fn disabled_by_env(&self) -> bool {
+        #[cfg(test)]
+        if let Some(disabled) = self.env_disabled_override {
+            return disabled;
+        }
+        search_disabled_by_env()
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.disabled.store(!enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            disabled: Arc::clone(&self.disabled),
+            #[cfg(test)]
+            env_disabled_override: self.env_disabled_override,
+            ..Self::default()
+        }
+    }
+
+    fn routing(&self) -> std::sync::MutexGuard<'_, RoutingState> {
+        self.routing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn parked_for(&self, provider: SearchProvider, now: Instant) -> Option<Duration> {
+        let remaining = self
+            .routing()
+            .cooldowns
+            .get(&provider)?
+            .saturating_duration_since(now);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    fn park(&self, provider: SearchProvider, until: Instant) {
+        let mut routing = self.routing();
+        let deadline = routing.cooldowns.entry(provider).or_insert(until);
+        *deadline = (*deadline).max(until);
+        if routing.pinned == Some(provider) {
+            routing.pinned = None;
+        }
+    }
+}
+
+/// How long a provider stays parked after a rate limit when the backend sends
+/// no usable `Retry-After`.
+const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+/// A bogus `Retry-After` must not park a provider for the rest of the session.
+const MAX_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+
+/// Counts searches so that new sessions do not all start on the same provider.
+static NEXT_PROVIDER: AtomicUsize = AtomicUsize::new(0);
+
+/// Chooses the first provider of a random search. The rotation is derived from
+/// a counter mixed with the query rather than an RNG, to avoid a dependency and
+/// to make the choice reproducible in tests.
+fn rotation_start(query: &str, providers: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    query.hash(&mut hasher);
+    let counter = NEXT_PROVIDER.fetch_add(1, Ordering::Relaxed);
+    ((hasher.finish() as usize) % providers + counter % providers) % providers
+}
+
+async fn read_search_body(
+    response: reqwest::Response,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let too_large = || {
+        anyhow::anyhow!(
+            "web_search response exceeds {} MiB",
+            MAX_BYTES / (1024 * 1024)
+        )
+    };
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("web_search cancelled"),
+        chunk = stream.next() => chunk,
+    } {
+        // Do not retain reqwest errors, which can include the URL (and query).
+        let chunk = chunk.map_err(|_| anyhow::anyhow!("read web_search response failed"))?;
+        if chunk.len() > MAX_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn api_key(provider: SearchProvider, env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    let var = provider.key_var();
+    env(var)
+        .filter(|key| !key.trim().is_empty())
+        .with_context(|| format!("web_search provider {} requires {var}", provider.name()))
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue> {
+    let mut header = HeaderValue::from_str(value)
+        .map_err(|_| anyhow::anyhow!("web_search API key is not a valid header value"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn bearer_header(key: &str) -> Result<HeaderValue> {
+    sensitive_header(&format!("Bearer {key}"))
+}
+
+/// Builds the request for one provider. Each body follows its vendor's
+/// documented search schema, and they are not interchangeable.
+fn build_request(
+    client: &reqwest::Client,
+    provider: SearchProvider,
+    query: &str,
+    limit: u64,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<reqwest::RequestBuilder> {
+    let endpoint = match provider {
+        SearchProvider::Custom => env("VANORA_SEARCH_URL")
+            .context("web_search backend is not configured; set VANORA_SEARCH_URL")?,
+        SearchProvider::Tavily => "https://api.tavily.com/search".to_owned(),
+        SearchProvider::Exa => "https://api.exa.ai/search".to_owned(),
+        SearchProvider::Firecrawl => "https://api.firecrawl.dev/v2/search".to_owned(),
+        SearchProvider::Parallel => "https://api.parallel.ai/v1/search".to_owned(),
+        SearchProvider::TinyFish => "https://api.search.tinyfish.ai/".to_owned(),
+    };
+    let request = match provider {
+        SearchProvider::Custom => {
+            let mut request = client
+                .post(endpoint)
+                .json(&serde_json::json!({"query": query, "limit": limit}));
+            if let Some(key) = env("VANORA_SEARCH_API_KEY").filter(|key| !key.trim().is_empty()) {
+                request = request.header(AUTHORIZATION, bearer_header(&key)?);
+            }
+            request
+        }
+        SearchProvider::Tavily => client
+            .post(endpoint)
+            .header(AUTHORIZATION, bearer_header(&api_key(provider, env)?)?)
+            .json(&serde_json::json!({"query": query, "max_results": limit})),
+        SearchProvider::Exa => client
+            .post(endpoint)
+            .header("x-api-key", sensitive_header(&api_key(provider, env)?)?)
+            .json(&serde_json::json!({
+                "query": query, "numResults": limit, "contents": {"highlights": true},
+            })),
+        SearchProvider::Firecrawl => client
+            .post(endpoint)
+            .header(AUTHORIZATION, bearer_header(&api_key(provider, env)?)?)
+            .json(&serde_json::json!({"query": query, "limit": limit})),
+        SearchProvider::Parallel => client
+            .post(endpoint)
+            .header("x-api-key", sensitive_header(&api_key(provider, env)?)?)
+            // Repeating the query as the objective keeps one question intact.
+            .json(&serde_json::json!({
+                "search_queries": [query],
+                "objective": query,
+                "advanced_settings": {"max_results": limit},
+            })),
+        SearchProvider::TinyFish => client
+            .get(endpoint)
+            .header("x-api-key", sensitive_header(&api_key(provider, env)?)?)
+            .query(&[("query", query)]),
+    };
+    Ok(request)
+}
+
+/// Sends one request and normalizes the response.
+async fn attempt(
+    client: &reqwest::Client,
+    provider: SearchProvider,
+    query: &str,
+    limit: u64,
+    cancellation: &CancellationToken,
+) -> SearchAttempt {
+    let env = |name: &str| std::env::var(name).ok();
+    let request = match build_request(client, provider, query, limit, &env) {
+        Ok(request) => request,
+        Err(error) => return SearchAttempt::Failed(error),
+    };
+    let response = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            return SearchAttempt::Failed(anyhow::anyhow!("web_search cancelled"));
+        }
+        response = request.send() => match response {
+            Ok(response) => response,
+            Err(_) => return SearchAttempt::Failed(anyhow::anyhow!(
+                "web_search provider {} request failed", provider.name()
+            )),
+        },
+    };
+    match classify_response(provider, response, cancellation).await {
+        Ok(outcome) => outcome,
+        Err(error) => SearchAttempt::Failed(error),
+    }
+}
+
+async fn classify_response(
+    provider: SearchProvider,
+    response: reqwest::Response,
+    cancellation: &CancellationToken,
+) -> Result<SearchAttempt> {
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let rate_limited = || {
+        let wait = retry_after.as_deref().map_or(DEFAULT_COOLDOWN, cooldown);
+        SearchAttempt::RateLimited(Instant::now() + wait)
+    };
+    // Status is enough; an oversized, stalled, or malformed body cannot
+    // turn a confirmed throttle into another kind of error.
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(rate_limited());
+    }
+    let http_error = || {
+        anyhow::anyhow!(
+            "web_search provider {} returned HTTP {status}",
+            provider.name()
+        )
+    };
+    let tinyfish_error = provider == SearchProvider::TinyFish && status.is_client_error();
+    if !(status.is_success() || tinyfish_error) {
+        return Err(http_error());
+    }
+    let body = read_search_body(response, cancellation).await?;
+    let value = serde_json::from_slice(&body);
+    if provider == SearchProvider::TinyFish && value.as_ref().is_ok_and(reports_tinyfish_rate_limit)
+    {
+        return Ok(rate_limited());
+    }
+    if !status.is_success() {
+        return Err(http_error());
+    }
+    // Never include a response body or serde's diagnostics in an error.
+    let value = value.map_err(|_| {
+        anyhow::anyhow!(
+            "web_search provider {} returned invalid JSON",
+            provider.name()
+        )
+    })?;
+    Ok(SearchAttempt::Ok(provider.parse_hits(&value)?))
+}
+
+fn reports_tinyfish_rate_limit(value: &Value) -> bool {
+    value["error"]["code"].as_str() == Some("RATE_LIMIT_EXCEEDED")
+}
+
+/// How long a provider stays parked after a rate limit. `Retry-After` may be a
+/// number of seconds or an HTTP date; both forms are honored.
+fn cooldown(raw: &str) -> Duration {
+    let raw = raw.trim();
+    let wait = if let Ok(seconds) = raw.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        // A date already in the past means the wait is over, which is a
+        // different case from an unreadable header that needs the default.
+        match parse_http_date(raw) {
+            Some(at) => at.duration_since(SystemTime::now()).unwrap_or_default(),
+            None => DEFAULT_COOLDOWN,
+        }
+    };
+    wait.min(MAX_COOLDOWN)
+}
+
+/// Parses an HTTP date into a system time. RFC 9110 allows three formats:
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT`, and
+/// `Sun Nov  6 08:49:37 1994`.
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const LONG_WEEKDAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    fn digits(value: &str, width: usize) -> Option<u16> {
+        if value.len() != width || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+
+    let weekday_with_comma = |weekday: &str, names: &[&str]| {
+        weekday
+            .strip_suffix(',')
+            .is_some_and(|day| names.contains(&day))
+    };
+    let fields: Vec<_> = raw.split(' ').collect();
+    let (day, month, year, clock) = match fields.as_slice() {
+        [weekday, day, month, year, clock, "GMT"] if weekday_with_comma(weekday, &WEEKDAYS) => {
+            (digits(day, 2)?, *month, digits(year, 4)?, *clock)
+        }
+        [weekday, date, clock, "GMT"] if weekday_with_comma(weekday, &LONG_WEEKDAYS) => {
+            let (day, rest) = date.split_once('-')?;
+            let (month, year) = rest.split_once('-')?;
+            let year = digits(year, 2)?;
+            // Keep the existing two-digit year window of 1970–2069.
+            let year = year + if year < 70 { 2_000 } else { 1_900 };
+            (digits(day, 2)?, month, year, *clock)
+        }
+        // asctime has no zone token and uses a leading space for a one-digit day.
+        [weekday, month, "", day, clock, year] if WEEKDAYS.contains(weekday) => {
+            (digits(day, 1)?, *month, digits(year, 4)?, *clock)
+        }
+        [weekday, month, day, clock, year] if WEEKDAYS.contains(weekday) => {
+            (digits(day, 2)?, *month, digits(year, 4)?, *clock)
+        }
+        _ => return None,
+    };
+
+    let month = MONTHS.iter().position(|&name| name == month)?;
+    let month = time::Month::try_from(month as u8 + 1).ok()?;
+    let date = time::Date::from_calendar_date(i32::from(year), month, day as u8).ok()?;
+    let (hour, rest) = clock.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let second = digits(second, 2)?;
+    if second > 60 {
+        return None;
+    }
+    // Preserve HTTP's leap-second spelling, rounding 60 down to 59.
+    let time = time::Time::from_hms(
+        digits(hour, 2)? as u8,
+        digits(minute, 2)? as u8,
+        second.min(59) as u8,
+    )
+    .ok()?;
+    let seconds = u64::try_from(date.with_time(time).assume_utc().unix_timestamp()).ok()?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+/// Renders hits for the model, deduplicated by URL and capped at `limit` so a
+/// provider that ignores the requested size cannot flood the context.
+fn render_hits(provider: SearchProvider, hits: &[SearchHit], limit: u64) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut output = String::new();
+    let mut shown = 0_u64;
+    for hit in hits {
+        if shown >= limit {
+            break;
+        }
+        // A hit without a URL cannot be deduplicated, so it is always shown.
+        if !hit.url.is_empty() && !seen.insert(hit.url.as_str()) {
+            continue;
+        }
+        shown += 1;
+        output.push_str(&format!(
+            "{shown}. {}\n   {}\n   {}\n",
+            hit.title, hit.url, hit.snippet
+        ));
+    }
+    if output.is_empty() {
+        return "No search results.".to_owned();
+    }
+    format!("Results from {}:\n{output}", provider.name())
+}
+
+/// Search the configured providers and render the hits. The custom backend
+/// selected by `VANORA_SEARCH_URL` keeps its original request and response
+/// shape, so existing deployments see no behavior change.
+pub(crate) async fn search(
+    input: &Value,
+    cancellation: &CancellationToken,
+    session: &SearchSession,
+) -> Result<String> {
+    check_search_ready(session, cancellation)?;
+    let query = crate::permissions::web_search_query(input)
         .context("web_search requires a non-empty string `query`")?;
     let limit = input
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(8)
         .clamp(1, 20);
-    let endpoint = std::env::var("VANORA_SEARCH_URL")
-        .context("web_search backend is not configured; set VANORA_SEARCH_URL")?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("build web_search client")?;
-    let mut request = client
-        .post(endpoint)
-        .json(&serde_json::json!({"query": query.trim(), "limit": limit}));
-    if let Ok(key) = std::env::var("VANORA_SEARCH_API_KEY") {
-        request = request.bearer_auth(key);
-    }
-    let response = tokio::select! {
-        _ = cancellation.cancelled() => bail!("web_search cancelled"),
-        response = request.send() => response.context("web_search request failed")?,
+    let env = |name: &str| std::env::var(name).ok();
+    let route = match env("VANORA_SEARCH_PROVIDER") {
+        Some(selection) => match SearchProvider::from_name(&selection)? {
+            Some(provider) => Route::Single(provider),
+            None => Route::Random,
+        },
+        // Without the selector the new keys are ignored entirely and a
+        // configured VANORA_SEARCH_URL remains the backend.
+        None => Route::Single(SearchProvider::Custom),
     };
-    if !response.status().is_success() {
-        bail!("web_search returned HTTP {}", response.status());
+    let client = search_client(matches!(route, Route::Single(SearchProvider::Custom)))?;
+    match route {
+        Route::Single(provider) => {
+            search_selected(&client, provider, query, limit, cancellation, session).await
+        }
+        Route::Random => search_rotating(&client, query, limit, cancellation, session, &env).await,
     }
-    if let Some(length) = response.content_length()
-        && length > MAX_BYTES as u64
-    {
-        bail!(
-            "web_search response exceeds {} MiB",
-            MAX_BYTES / (1024 * 1024)
-        );
-    }
-    let body = response.bytes().await.context("read web_search response")?;
-    if body.len() > MAX_BYTES {
-        bail!(
-            "web_search response exceeds {} MiB",
-            MAX_BYTES / (1024 * 1024)
-        );
-    }
-    let value: Value = serde_json::from_slice(&body).context("parse web_search response")?;
-    format_search_results(&value)
 }
 
-fn format_search_results(value: &Value) -> Result<String> {
-    let results = value
-        .get("results")
-        .and_then(Value::as_array)
-        .context("web_search response is missing a `results` array")?;
-    if results.is_empty() {
-        return Ok("No search results.".to_owned());
+fn search_client(custom: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .retry(reqwest::retry::never());
+    // Keep the legacy redirect behavior for the custom endpoint. Vendor keys
+    // must never be sent to a server named by a redirect response.
+    if !custom {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    let mut output = String::new();
-    for (index, result) in results.iter().enumerate() {
-        let title = result
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("(untitled)");
-        let url = result.get("url").and_then(Value::as_str).unwrap_or("");
-        let snippet = result.get("snippet").and_then(Value::as_str).unwrap_or("");
-        output.push_str(&format!("{}. {title}\n   {url}\n   {snippet}\n", index + 1));
+    builder
+        .build()
+        .map_err(|_| anyhow::anyhow!("build web_search client failed"))
+}
+
+fn check_search_ready(session: &SearchSession, cancellation: &CancellationToken) -> Result<()> {
+    if cancellation.is_cancelled() {
+        bail!("web_search cancelled");
     }
-    Ok(output)
+    if !session.enabled() {
+        bail!("web_search is disabled");
+    }
+    Ok(())
+}
+
+fn rate_limit_error(provider: SearchProvider, wait: Duration) -> anyhow::Error {
+    let wait = wait.as_secs_f64().ceil() as u64;
+    anyhow::anyhow!(
+        "web_search provider {} is rate limited; retry in about {wait}s",
+        provider.name()
+    )
+}
+
+/// Runs one explicitly selected provider. A rate limit on an explicit choice is
+/// reported instead of rotated, because the operator asked for that backend.
+async fn search_selected(
+    client: &reqwest::Client,
+    provider: SearchProvider,
+    query: &str,
+    limit: u64,
+    cancellation: &CancellationToken,
+    session: &SearchSession,
+) -> Result<String> {
+    check_search_ready(session, cancellation)?;
+    if let Some(wait) = session.parked_for(provider, Instant::now()) {
+        return Err(rate_limit_error(provider, wait));
+    }
+    match attempt(client, provider, query, limit, cancellation).await {
+        SearchAttempt::Ok(hits) => Ok(render_hits(provider, &hits, limit)),
+        SearchAttempt::RateLimited(until) => {
+            session.park(provider, until);
+            Err(rate_limit_error(
+                provider,
+                until.saturating_duration_since(Instant::now()),
+            ))
+        }
+        SearchAttempt::Failed(error) => Err(error),
+    }
+}
+
+/// Runs the `random` route: start at the pinned or rotated provider, move on
+/// when one is rate limited, and fail fast when all of them are parked.
+async fn search_rotating(
+    client: &reqwest::Client,
+    query: &str,
+    limit: u64,
+    cancellation: &CancellationToken,
+    session: &SearchSession,
+    // `+ Sync + Send` keeps the future `Send` so callers may spawn it.
+    env: &(dyn Fn(&str) -> Option<String> + Sync + Send),
+) -> Result<String> {
+    let mut available: Vec<SearchProvider> = SearchProvider::RANDOM_POOL
+        .into_iter()
+        .filter(|provider| provider.available(env))
+        .collect();
+    if available.is_empty() {
+        bail!(
+            "web_search has no provider configured; with VANORA_SEARCH_PROVIDER=random set at least one of TAVILY_API_KEY, EXA_API_KEY, FIRECRAWL_API_KEY, PARALLEL_API_KEY, or TINYFISH_API_KEY"
+        );
+    }
+    let start = session
+        .routing()
+        .pinned
+        .and_then(|pinned| available.iter().position(|provider| *provider == pinned))
+        .unwrap_or_else(|| rotation_start(query, available.len()));
+    available.rotate_left(start);
+    try_rotating_providers(available, limit, cancellation, session, |provider| {
+        attempt(client, provider, query, limit, cancellation)
+    })
+    .await
+}
+
+async fn try_rotating_providers<F: Future<Output = SearchAttempt>>(
+    available: Vec<SearchProvider>,
+    limit: u64,
+    cancellation: &CancellationToken,
+    session: &SearchSession,
+    mut send: impl FnMut(SearchProvider) -> F,
+) -> Result<String> {
+    let mut parked = Vec::new();
+    for provider in available {
+        check_search_ready(session, cancellation)?;
+        if let Some(wait) = session.parked_for(provider, Instant::now()) {
+            parked.push(rate_limit_error(provider, wait).to_string());
+            continue;
+        }
+        match send(provider).await {
+            SearchAttempt::Ok(hits) => {
+                let mut routing = session.routing();
+                if routing
+                    .cooldowns
+                    .get(&provider)
+                    .is_none_or(|until| *until <= Instant::now())
+                {
+                    routing.pinned = Some(provider);
+                }
+                drop(routing);
+                return Ok(render_hits(provider, &hits, limit));
+            }
+            SearchAttempt::RateLimited(until) => {
+                session.park(provider, until);
+                let wait = until.saturating_duration_since(Instant::now());
+                parked.push(rate_limit_error(provider, wait).to_string());
+            }
+            // Do not send the query to another provider on any other error.
+            SearchAttempt::Failed(error) => return Err(error),
+        }
+    }
+    check_search_ready(session, cancellation)?;
+    bail!("{}", parked.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn random_falls_back_only_on_confirmed_throttling() {
+        let cancellation = CancellationToken::new();
+        let session = SearchSession::with_env_disabled_for_test(false);
+        let providers = vec![SearchProvider::Exa, SearchProvider::TinyFish];
+        let mut attempted = Vec::new();
+        let error =
+            try_rotating_providers(providers.clone(), 1, &cancellation, &session, |provider| {
+                attempted.push(provider);
+                std::future::ready(SearchAttempt::Failed(anyhow::anyhow!("HTTP 422")))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "HTTP 422");
+        assert_eq!(attempted, [SearchProvider::Exa]);
+
+        attempted.clear();
+        try_rotating_providers(providers.clone(), 1, &cancellation, &session, |provider| {
+            attempted.push(provider);
+            std::future::ready(if provider == SearchProvider::Exa {
+                SearchAttempt::RateLimited(Instant::now() + DEFAULT_COOLDOWN)
+            } else {
+                SearchAttempt::Ok(Vec::new())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempted, providers);
+        assert_eq!(session.routing().pinned, Some(SearchProvider::TinyFish));
+        assert!(
+            session
+                .parked_for(SearchProvider::Exa, Instant::now())
+                .is_some()
+        );
+
+        let session = SearchSession::with_env_disabled_for_test(false);
+        attempted.clear();
+        let error = try_rotating_providers(providers, 1, &cancellation, &session, |provider| {
+            attempted.push(provider);
+            cancellation.cancel();
+            std::future::ready(SearchAttempt::RateLimited(
+                Instant::now() + DEFAULT_COOLDOWN,
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "web_search cancelled");
+        assert_eq!(attempted, [SearchProvider::Exa]);
+    }
+
+    /// Renders a custom-backend response with the legacy entry point. The
+    /// production `search` path calls `SearchProvider::parse_hits` directly.
+    fn format_search_results(value: &Value) -> Result<String> {
+        let hits = SearchProvider::Custom.parse_hits(value)?;
+        Ok(render_hits(SearchProvider::Custom, &hits, 20))
+    }
 
     #[test]
     fn rejects_private_addresses() {
@@ -381,7 +1156,21 @@ mod tests {
     }
 
     #[test]
-    fn formats_search_results() {
+    fn strips_tags_scripts_and_entities() {
+        let text = html_to_text("<h1>Title</h1><script>bad()</script><p>One &amp; two</p>");
+        assert_eq!(text, "Title\nOne & two");
+    }
+
+    fn hit(title: &str, url: &str, snippet: &str) -> SearchHit {
+        SearchHit {
+            title: title.to_owned(),
+            url: url.to_owned(),
+            snippet: snippet.to_owned(),
+        }
+    }
+
+    #[test]
+    fn parses_the_custom_backend_protocol() {
         let value = serde_json::json!({
             "results": [{"title": "Example", "url": "https://example.com", "snippet": "A result"}]
         });
@@ -392,8 +1181,370 @@ mod tests {
     }
 
     #[test]
-    fn strips_tags_scripts_and_entities() {
-        let text = html_to_text("<h1>Title</h1><script>bad()</script><p>One &amp; two</p>");
-        assert_eq!(text, "Title\nOne & two");
+    fn parses_tavily_content_as_the_snippet() {
+        let value = serde_json::json!({
+            "query": "rust",
+            "results": [{"title": "Rust", "url": "https://rust-lang.org", "content": "A language"}]
+        });
+        let hits = SearchProvider::Tavily.parse_hits(&value).expect("parse");
+        assert_eq!(
+            hits,
+            vec![hit("Rust", "https://rust-lang.org", "A language")]
+        );
+    }
+
+    #[test]
+    fn parses_exa_and_falls_back_to_highlights() {
+        let value = serde_json::json!({
+            "results": [
+                {"title": "With text", "url": "https://a.example", "text": "Body text"},
+                {"title": "Highlights only", "url": "https://b.example", "highlights": ["first", "second"]}
+            ]
+        });
+        let hits = SearchProvider::Exa.parse_hits(&value).expect("parse");
+        assert_eq!(hits[0].snippet, "Body text");
+        // The highlight array is joined because Exa often omits `text`.
+        assert_eq!(hits[1].snippet, "first … second");
+    }
+
+    #[test]
+    fn parses_firecrawl_data_web() {
+        let value = serde_json::json!({
+            "success": true,
+            "data": {"web": [{"title": "Fire", "url": "https://fire.example", "description": "Crawl"}]}
+        });
+        let hits = SearchProvider::Firecrawl.parse_hits(&value).expect("parse");
+        assert_eq!(hits, vec![hit("Fire", "https://fire.example", "Crawl")]);
+        // A top-level `results` array is not the Firecrawl shape.
+        let wrong = serde_json::json!({"results": []});
+        assert!(SearchProvider::Firecrawl.parse_hits(&wrong).is_err());
+    }
+
+    #[test]
+    fn parses_parallel_and_joins_excerpts() {
+        let value = serde_json::json!({
+            "results": [{"url": "https://p.example", "title": "Parallel", "excerpts": ["one", "two"]}]
+        });
+        let hits = SearchProvider::Parallel.parse_hits(&value).expect("parse");
+        assert_eq!(
+            hits,
+            vec![hit("Parallel", "https://p.example", "one … two")]
+        );
+    }
+
+    #[test]
+    fn parses_tinyfish_in_position_order() {
+        let value = serde_json::json!({
+            "results": [
+                {"title": "Third", "url": "https://c.example", "snippet": "c", "position": 3},
+                {"title": "First", "url": "https://a.example", "snippet": "a", "position": 1},
+                {"title": "Second", "url": "https://b.example", "snippet": "b", "position": 2}
+            ]
+        });
+        let hits = SearchProvider::TinyFish.parse_hits(&value).expect("parse");
+        let order: Vec<&str> = hits.iter().map(|hit| hit.url.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "https://a.example",
+                "https://b.example",
+                "https://c.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn normalizes_missing_titles_and_whitespace() {
+        let value = serde_json::json!({
+            "results": [{"url": "https://a.example", "content": "  spaced\n out  "}]
+        });
+        let hits = SearchProvider::Tavily.parse_hits(&value).expect("parse");
+        assert_eq!(
+            hits,
+            vec![hit("(untitled)", "https://a.example", "spaced out")]
+        );
+    }
+
+    #[test]
+    fn reads_the_provider_selector() {
+        assert_eq!(
+            SearchProvider::from_name("tavily").unwrap(),
+            Some(SearchProvider::Tavily)
+        );
+        assert_eq!(
+            SearchProvider::from_name(" Parallel ").unwrap(),
+            Some(SearchProvider::Parallel)
+        );
+        assert_eq!(SearchProvider::from_name("random").unwrap(), None);
+        assert!(SearchProvider::from_name("bing").is_err());
+    }
+
+    async fn mock_search_response(raw: String) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            socket.write_all(raw.as_bytes()).await.unwrap();
+        });
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn classifies_429_before_an_oversized_body() {
+        let response = mock_search_response(format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 30\r\n\r\n",
+            MAX_BYTES + 1,
+        ))
+        .await;
+        let now = Instant::now();
+        let attempt = classify_response(SearchProvider::Exa, response, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(attempt, SearchAttempt::RateLimited(until)
+            if until >= now + Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn only_tinyfishs_exact_error_code_can_throttle_without_a_429() {
+        let cancellation = CancellationToken::new();
+        for (provider, status, code, rate_limited) in [
+            (
+                SearchProvider::Parallel,
+                "422 Unprocessable Entity",
+                "RATE_LIMIT_EXCEEDED",
+                false,
+            ),
+            (
+                SearchProvider::Tavily,
+                "432 Quota",
+                "RATE_LIMIT_EXCEEDED",
+                false,
+            ),
+            (SearchProvider::Exa, "200 OK", "RATE_LIMIT_EXCEEDED", false),
+            (
+                SearchProvider::TinyFish,
+                "200 OK",
+                "RATE_LIMIT_EXCEEDED",
+                true,
+            ),
+            (SearchProvider::TinyFish, "200 OK", "QUOTA_EXCEEDED", false),
+            (
+                SearchProvider::TinyFish,
+                "200 OK",
+                "FAKE_RATE_LIMIT_EXCEEDED",
+                false,
+            ),
+        ] {
+            let body = serde_json::json!({"error": {"code": code}}).to_string();
+            let response = mock_search_response(format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            ))
+            .await;
+            let outcome = classify_response(provider, response, &cancellation).await;
+            if rate_limited {
+                assert!(matches!(outcome, Ok(SearchAttempt::RateLimited(_))));
+            } else {
+                assert!(outcome.is_err(), "{provider:?}: {status}: {code}");
+            }
+        }
+    }
+
+    #[test]
+    fn builds_documented_requests_without_exposing_credentials_in_debug() {
+        let env = |name: &str| {
+            let value = if name == "VANORA_SEARCH_URL" {
+                "https://search.example/v1"
+            } else {
+                "sample-secret"
+            };
+            Some(value.to_owned())
+        };
+        let client = reqwest::Client::new();
+        let build = |provider| {
+            build_request(&client, provider, "sample query", 4, &env)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let body = |request: &reqwest::Request| -> Value {
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap()
+        };
+        let parallel = build(SearchProvider::Parallel);
+        assert_eq!(parallel.url().as_str(), "https://api.parallel.ai/v1/search");
+        assert_eq!(body(&parallel)["advanced_settings"]["max_results"], 4);
+        let exa = build(SearchProvider::Exa);
+        assert_eq!(body(&exa)["contents"]["highlights"], true);
+        let tinyfish = build(SearchProvider::TinyFish);
+        assert_eq!(tinyfish.method(), reqwest::Method::GET);
+        assert_eq!(tinyfish.url().query(), Some("query=sample+query"));
+        let legacy = build(SearchProvider::Custom);
+        assert_eq!(legacy.url().as_str(), "https://search.example/v1");
+        assert_eq!(legacy.method(), reqwest::Method::POST);
+        assert_eq!(
+            body(&legacy),
+            serde_json::json!({"query": "sample query", "limit": 4})
+        );
+        for request in [
+            parallel,
+            exa,
+            tinyfish,
+            legacy,
+            build(SearchProvider::Tavily),
+            build(SearchProvider::Firecrawl),
+        ] {
+            let headers = request.headers();
+            let key = headers
+                .get("x-api-key")
+                .or_else(|| headers.get(AUTHORIZATION))
+                .unwrap();
+            assert!(key.is_sensitive());
+            assert!(!format!("{request:?}").contains("sample-secret"));
+        }
+        let error = sensitive_header("sample-secret\n").unwrap_err();
+        assert!(!format!("{error:#}").contains("sample-secret"));
+    }
+
+    #[test]
+    fn reads_retry_after_seconds_and_dates() {
+        assert_eq!(cooldown("30"), Duration::from_secs(30));
+        assert_eq!(cooldown(" 7 "), Duration::from_secs(7));
+        // An unreadable header falls back to the default instead of parking for
+        // the life of the session.
+        assert_eq!(cooldown("soon"), DEFAULT_COOLDOWN);
+        // A date in the past means the wait is already over.
+        assert_eq!(cooldown("Thu, 01 Jan 1970 00:00:00 GMT"), Duration::ZERO);
+        // A date far in the future is clamped so a bogus header cannot park a
+        // provider for years.
+        assert_eq!(cooldown("Fri, 31 Dec 9999 23:59:59 GMT"), MAX_COOLDOWN);
+    }
+
+    #[test]
+    fn parses_http_dates_in_all_three_forms() {
+        let epoch = |raw: &str, seconds: u64| {
+            assert_eq!(
+                parse_http_date(raw),
+                Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
+                "{raw}"
+            );
+        };
+        // 1994-11-06T08:49:37Z in all three RFC 9110 formats.
+        epoch("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777);
+        epoch("Sunday, 06-Nov-94 08:49:37 GMT", 784_111_777);
+        epoch("Sun Nov  6 08:49:37 1994", 784_111_777);
+        epoch("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_400);
+        epoch("Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799);
+        assert!(parse_http_date("not a date").is_none());
+    }
+
+    #[test]
+    fn malformed_retry_after_dates_use_the_default_cooldown() {
+        // Future-looking dates would hit the cap if accepted.
+        for raw in [
+            "Sat, 06 Nov 2094 08:49:37 UTC",
+            "Sat, 06 Nov 2094 08:49:37 gmt",
+            "Sat, 06 Nov 2094 08:49:37",
+            "Wednesday, 06-Nov-69 08:49:37",
+            "Wednesday, 06-Nov-69 08:49:37 PST",
+            "Wednesday, 06-Nov-69 08:49:37 GMT extra",
+            "Wednesday, 06-Nov-69-extra 08:49:37 GMT",
+            "Sat Nov  6 08:49:37 2094 GMT",
+            "Sat, 06 Nov 2094 24:00:00 GMT",
+            "Sat, 06 Nov 2094 08:60:00 GMT",
+            "Sat, 06 Nov 2094 08:49:-1 GMT",
+            "Sat, 06 Nov 2094 08:49:61 GMT",
+            "Sat, 06 Nov 2094 8:49:37 GMT",
+            "Fri, 31 Apr 2094 00:00:00 GMT",
+            "Mon, 29 Feb 2100 00:00:00 GMT",
+            "Sat, 06 November 2094 08:49:37 GMT",
+            "Sat, 06 Nov 69 08:49:37 GMT",
+        ] {
+            assert_eq!(cooldown(raw), DEFAULT_COOLDOWN, "{raw}");
+        }
+    }
+
+    #[test]
+    fn provider_pins_and_cooldowns_are_session_scoped() {
+        let session = SearchSession::with_env_disabled_for_test(false);
+        let snapshot = session.clone();
+        let child = session.child();
+        let unrelated = SearchSession::default();
+        let provider = SearchProvider::TinyFish;
+        let now = Instant::now();
+        session.routing().pinned = Some(provider);
+        assert_eq!(snapshot.routing().pinned, Some(provider));
+        assert_eq!(child.routing().pinned, None);
+        session.park(provider, now + Duration::from_secs(2));
+        assert_eq!(snapshot.routing().pinned, None);
+        assert_eq!(
+            snapshot.parked_for(provider, now),
+            Some(Duration::from_secs(2))
+        );
+        assert!(child.parked_for(provider, now).is_none());
+        assert!(unrelated.parked_for(provider, now).is_none());
+        assert!(
+            snapshot
+                .parked_for(provider, now + Duration::from_secs(2))
+                .is_none()
+        );
+        assert!(snapshot.enabled());
+        assert!(child.enabled());
+        session.set_enabled(false);
+        assert!(!snapshot.enabled());
+        assert!(!child.enabled());
+    }
+
+    #[test]
+    fn rotates_the_starting_provider() {
+        // A zero divisor would panic, so an empty pool returns before calling
+        // this; guard the arithmetic for every other size.
+        for providers in 1..=SearchProvider::RANDOM_POOL.len() {
+            for query in ["rust", "", "a much longer query with spaces"] {
+                let start = rotation_start(query, providers);
+                assert!(start < providers, "{query:?} over {providers}");
+            }
+        }
+        // Consecutive searches advance by exactly one provider for one query,
+        // so repeated queries reach every provider and the arithmetic cannot
+        // collapse onto a subset. The counter is process-global and other tests
+        // bump it, but only the difference between two calls is asserted.
+        for query in ["rust", "deterministic"] {
+            let providers = SearchProvider::RANDOM_POOL.len();
+            let mut first = rotation_start(query, providers);
+            for _ in 0..providers {
+                let next = rotation_start(query, providers);
+                assert_eq!(next, (first + 1) % providers, "{query:?}");
+                first = next;
+            }
+        }
+    }
+
+    #[test]
+    fn selects_available_providers_and_ignores_the_rest() {
+        let env = |name: &str| match name {
+            "EXA_API_KEY" => Some("exa-key".to_owned()),
+            // A blank key counts as unset, matching how the request reads it.
+            "TAVILY_API_KEY" => Some("   ".to_owned()),
+            "VANORA_SEARCH_URL" => Some("https://search.example/v1".to_owned()),
+            _ => None,
+        };
+        let available: Vec<SearchProvider> = SearchProvider::RANDOM_POOL
+            .into_iter()
+            .filter(|provider| provider.available(&env))
+            .collect();
+        assert_eq!(available, vec![SearchProvider::Exa]);
+        assert!(SearchProvider::Custom.available(&env));
+        assert!(!SearchProvider::TinyFish.available(&env));
     }
 }

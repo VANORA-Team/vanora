@@ -1715,7 +1715,8 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         config.thinking_selection = selection;
     }
     let durable_path = user_config_dir.join("durable.sqlite");
-    let durable = match vanora_server::DurableManager::open_with_agent(&durable_path, &config) {
+    let durable = vanora_server::DurableManager::open_with_agent(&durable_path, &config, &settings);
+    let durable = match durable {
         Ok(durable) => Some(durable),
         Err(error) => {
             eprintln!(

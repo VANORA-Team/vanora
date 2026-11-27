@@ -825,6 +825,9 @@ pub(crate) async fn execute(
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
+    if !permissions.web_search.enabled() {
+        definitions.retain(|tool| tool.name != "web_search");
+    }
     if kind == ScriptKind::Workflow {
         const WORKFLOW_TOOLS: &[&str] = &[
             "agent",

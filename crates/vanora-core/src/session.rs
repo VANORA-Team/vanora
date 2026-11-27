@@ -93,6 +93,7 @@ pub(crate) struct ToolsRevision {
     pub(crate) plugin_tools: usize,
     pub(crate) allowed_tools: u64,
     pub(crate) codemode_mode: CodeModeMode,
+    pub(crate) web_search_enabled: bool,
     pub(crate) codemode_inline_budget: Option<usize>,
     pub(crate) plan_active: bool,
     pub(crate) goal_active: bool,
@@ -604,6 +605,9 @@ impl AgentSession {
     /// Install settings used by plugin `ctx.settings.get` and subagent roles.
     pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
         self.subagent_config.subagent_models = settings.subagents.clone();
+        self.permission
+            .web_search
+            .set_enabled(settings.web_search_enabled);
         self.settings = Some(settings);
         self.invalidate_context_usage();
     }
@@ -624,6 +628,9 @@ impl AgentSession {
             self.compact_tool_catalog(),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
+        if !self.permission.web_search.enabled() {
+            catalog.disable_web_search();
+        }
         Ok(catalog.visible(
             &self.messages,
             &self.mcp,
@@ -977,6 +984,7 @@ impl AgentSession {
             plugin_tools: self.plugins.tools().count(),
             allowed_tools,
             codemode_mode: self.subagent_config.codemode_mode,
+            web_search_enabled: self.permission.web_search.enabled(),
             codemode_inline_budget: self.subagent_config.codemode_inline_budget,
             plan_active: self.permission.plan.is_active(),
             goal_active: self.goal.active().is_some(),

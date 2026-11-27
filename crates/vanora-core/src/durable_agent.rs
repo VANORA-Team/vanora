@@ -48,7 +48,7 @@ use vanora_durable::{
 
 use crate::{
     AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions, RunConfig,
-    SubagentConfig, TodoState, agent, codemode, context_files, mcp, model,
+    SubagentConfig, TodoState, VanoraSettings, agent, codemode, context_files, mcp, model,
     permissions::{AutoReviewer, PermissionAxes, PlanState},
     provider,
     session::{SessionToolRuntime, active_system_prompt},
@@ -93,6 +93,7 @@ struct Runtime {
     permission_mode: PermissionMode,
     permission_axes: PermissionAxes,
     workspace_trusted: bool,
+    web_search_enabled: bool,
     request_options: ProviderRequestOptions,
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
@@ -113,8 +114,9 @@ struct ConversationState {
 }
 
 impl DurableAgentBackend {
-    /// Build the backends from the server's ordinary run configuration.
-    pub fn new(config: &RunConfig) -> Result<Self> {
+    /// Build the backends using the server's already-resolved workspace settings.
+    /// Only trusted workspaces may contribute a project settings layer.
+    pub fn new(config: &RunConfig, settings: &VanoraSettings) -> Result<Self> {
         let mut config = config.clone();
         let configured_reasoning = config.request_options.reasoning;
         crate::apply_thinking_selection(
@@ -168,6 +170,7 @@ impl DurableAgentBackend {
                 permission_mode: config.permission_mode,
                 permission_axes,
                 workspace_trusted: config.workspace_trusted,
+                web_search_enabled: settings.web_search_enabled,
                 request_options: config.request_options,
                 subagent_config,
                 mcp_config: config.mcp,
@@ -200,6 +203,16 @@ impl Runtime {
         if let Some(state) = self.conversations.lock().await.get(&id) {
             return Ok(Arc::clone(state));
         }
+        let tool_runtime = SessionToolRuntime::new(
+            &self.tool_dir,
+            None,
+            self.permission_axes,
+            self.workspace_trusted,
+        )?;
+        tool_runtime
+            .permissions
+            .web_search
+            .set_enabled(self.web_search_enabled);
         let state = Arc::new(Mutex::new(ConversationState {
             provider: self.subagent_config.provider_client(None)?,
             mcp: mcp::McpClientManager::new(self.mcp_config.clone(), self.tool_dir.clone()),
@@ -208,12 +221,7 @@ impl Runtime {
             codemode_store: codemode::CodeModeStore::default(),
             codemode_cells: codemode::CellRegistry::default(),
             session_allowed_tools: HashSet::new(),
-            tool_runtime: SessionToolRuntime::new(
-                &self.tool_dir,
-                None,
-                self.permission_axes,
-                self.workspace_trusted,
-            )?,
+            tool_runtime,
         }));
         let mut conversations = self.conversations.lock().await;
         Ok(Arc::clone(conversations.entry(id).or_insert(state)))
@@ -232,14 +240,10 @@ impl Runtime {
             .mcp
             .connect(&state.tool_runtime.permissions, None)
             .await;
-        let tool_specs = agent::current_model_tool_specs(
+        let tool_specs = model_tool_specs(
             &messages,
             &state.mcp,
-            None,
-            None,
-            crate::CodeModeMode::On,
-            None,
-            false,
+            state.tool_runtime.permissions.web_search.enabled(),
         )?;
 
         let base = agent::model_system_prompt(&self.system_prompt, &tool_specs);
@@ -498,6 +502,19 @@ impl DurableToolExecutor for Tools {
     }
 }
 
+fn model_tool_specs(
+    messages: &[model::Message],
+    mcp: &mcp::McpClientManager,
+    web_search_enabled: bool,
+) -> Result<Vec<model::ToolSpec>> {
+    let mut catalog =
+        agent::ModelToolCatalog::new(mcp, None, None, crate::CodeModeMode::On, false, false)?;
+    if !web_search_enabled {
+        catalog.disable_web_search();
+    }
+    Ok(catalog.visible(messages, mcp, None, false, false, |_| false))
+}
+
 /// Rebuild the provider transcript from committed Durable entries.
 fn transcript_messages(entries: &[EntryRecord]) -> Result<Vec<model::Message>> {
     let mut messages = Vec::new();
@@ -588,6 +605,27 @@ mod tests {
         let entries = vec![entry(1, AGENT_MESSAGE_ENTRY_KIND, None)];
         let error = transcript_messages(&entries).unwrap_err().to_string();
         assert!(error.contains("no model-facing message"), "{error}");
+    }
+
+    #[test]
+    fn durable_model_tools_respect_web_search_availability() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mcp = mcp::McpClientManager::empty(root.path().to_owned());
+        let defaults = model_tool_specs(&[], &mcp, VanoraSettings::default().web_search_enabled)?;
+        assert_eq!(
+            defaults.iter().any(|tool| tool.name == "web_search"),
+            !tools::search_disabled_by_env()
+        );
+
+        let disabled = model_tool_specs(&[], &mcp, false)?;
+        assert!(disabled.iter().any(|tool| tool.name == "web_fetch"));
+        assert!(disabled.iter().any(|tool| tool.name == "codemode"));
+        assert!(disabled.iter().all(|tool| {
+            tool.name != "web_search"
+                && !tool.description.contains("web_search")
+                && !tool.description.contains("webSearch")
+        }));
+        Ok(())
     }
 
     #[test]

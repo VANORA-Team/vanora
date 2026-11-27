@@ -100,6 +100,8 @@ pub struct VanoraSettings {
     pub workflow_workers: Option<usize>,
     /// Expose the full built-in tool catalog in every request.
     pub full_tool_catalog: bool,
+    /// Whether the built-in search tool may submit queries to external services.
+    pub web_search_enabled: bool,
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
     /// Zero disables the timeout.
     pub http_idle_timeout_ms: u64,
@@ -143,6 +145,7 @@ impl Default for VanoraSettings {
             codemode_workers: None,
             workflow_workers: None,
             full_tool_catalog: false,
+            web_search_enabled: true,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,
             enable_install_telemetry: true,
@@ -165,6 +168,7 @@ impl VanoraSettings {
                     .and_then(crate::model_selection::thinking_selection_level_name),
             ),
             "enabledModels" => json_value(&self.enabled_models),
+            "webSearch.enabled" => json_value(&self.web_search_enabled),
             "skills" => json_value(&self.skills),
             "prompts" => json_value(&self.prompts),
             "plugins" => json_value(&self.plugins),
@@ -609,6 +613,11 @@ impl VanoraSettings {
         }
         if let Some(enabled) = read_enabled(path, &fields, "compaction") {
             self.session_defaults.auto_compaction_enabled = enabled;
+        }
+        if let Some(enabled) = read_enabled(path, &fields, "webSearch") {
+            // A project can disable external searches, but cannot override a
+            // user-level opt-out.
+            self.web_search_enabled &= enabled;
         }
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;
@@ -2003,6 +2012,23 @@ mod tests {
         let settings = VanoraSettings::load(&workspace, &user);
         assert_eq!(settings.skills, Some(vec!["user-skills".to_owned()]));
         assert_eq!(settings.prompts, Some(vec!["user-prompts".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn project_settings_cannot_reenable_disabled_web_search() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        let user = directory.path().join("user");
+        write_settings(
+            user.join("settings.json"),
+            r#"{"webSearch": {"enabled": false}}"#,
+        )?;
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"webSearch": {"enabled": true}}"#,
+        )?;
+        assert!(!VanoraSettings::read_for_workspace(&workspace, &user).web_search_enabled);
         Ok(())
     }
 

@@ -16,14 +16,14 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use vanora_core::{
     McpConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig,
-    ThinkingSelection, ToolExecutionMode,
+    ThinkingSelection, ToolExecutionMode, VanoraSettings,
     durable_agent::{DurableAgentBackend, user_entry},
     permissions::{ApprovalPolicy, SandboxMode},
 };
 use vanora_durable::{
-    DurableToolCall, EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest,
-    GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID, SubmissionCreate,
-    SubmissionKind, TaskOutcome, TaskRegistry, TaskState, ToolTask,
+    DurableToolCall, DurableToolContext, EntryDraft, EntryHead, GenerationEngine, GenerationFuture,
+    GenerationRequest, GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID,
+    SubmissionCreate, SubmissionKind, TaskOutcome, TaskRegistry, TaskState, ToolTask,
 };
 
 const RESTART_LIMIT: u32 = 5;
@@ -195,6 +195,85 @@ fn tool_result_entries(harness: &Harness) -> Vec<vanora_durable::EntryRecord> {
 }
 
 #[tokio::test]
+async fn durable_dispatch_respects_layered_web_search_settings() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let user = directory.path().join("user");
+    let workspace = directory.path().join("workspace");
+    let project = workspace.join(".vanora");
+    std::fs::create_dir(&user)?;
+    std::fs::create_dir_all(&project)?;
+    let config = run_config(&workspace, PermissionMode::Allow);
+    let off = r#"{"webSearch":{"enabled":false}}"#;
+    let on = r#"{"webSearch":{"enabled":true}}"#;
+    let env_disabled = std::env::var("VANORA_SEARCH_PROVIDER")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("disabled"));
+    let (_cancel, cancellation) = tokio::sync::watch::channel(false);
+    let context = DurableToolContext {
+        task_id: serde_json::from_value(json!(1))?,
+        conversation_id: ROOT_CONVERSATION_ID,
+        replay_key: "web-search-settings".to_owned(),
+        cancellation,
+    };
+
+    for (user_json, project_json, enabled) in [
+        ("{}", "{}", true),
+        (off, "{}", false),
+        (off, on, false),
+        ("{}", off, false),
+    ] {
+        std::fs::write(user.join("settings.json"), user_json)?;
+        std::fs::write(project.join("settings.json"), project_json)?;
+        let settings = VanoraSettings::read_for_workspace(&workspace, &user);
+        assert_eq!(settings.web_search_enabled, enabled);
+        let backend = DurableAgentBackend::new(&config, &settings)?;
+        let executor = backend.tool_executor();
+
+        if !enabled {
+            // Dispatch without a preceding generation to cover tool tasks resumed from disk.
+            // An empty query cannot reach a real provider even if the gate regresses.
+            let result = executor
+                .execute(
+                    DurableToolCall {
+                        id: "direct".to_owned(),
+                        name: "web_search".to_owned(),
+                        input: json!({ "query": "" }),
+                        arguments_error: None,
+                    },
+                    context.clone(),
+                )
+                .await?;
+            assert!(result.is_error);
+            assert_eq!(
+                result.model[0]["payload"]["content"],
+                "tool permission error: web_search is disabled"
+            );
+        }
+
+        let result = executor
+            .execute(
+                DurableToolCall {
+                    id: "script".to_owned(),
+                    name: "codemode".to_owned(),
+                    input: json!({
+                        "code": "return (await describeTool('web_search')) ? 'search-listed' : 'search-hidden';"
+                    }),
+                    arguments_error: None,
+                },
+                context.clone(),
+            )
+            .await?;
+        let content = result.model[0]["payload"]["content"].as_str().unwrap();
+        let expected = if enabled && !env_disabled {
+            "search-listed"
+        } else {
+            "search-hidden"
+        };
+        assert!(!result.is_error && content.contains(expected), "{content}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn committed_tool_result_is_reused_after_a_restart() {
     let directory = tempfile::tempdir().expect("temp dir");
     let tool_dir = directory.path();
@@ -203,7 +282,8 @@ async fn committed_tool_result_is_reused_after_a_restart() {
     let config = run_config(tool_dir, PermissionMode::Allow);
     let task_id;
     {
-        let backend = DurableAgentBackend::new(&config).expect("backend");
+        let backend =
+            DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
         let (engine, mut reached) = ScriptedEngine::new(
             vec![
                 tool_calls_step(
@@ -246,7 +326,7 @@ async fn committed_tool_result_is_reused_after_a_restart() {
         );
     }
 
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let (engine, _reached) = ScriptedEngine::new(vec![answer_step("finished")], None);
     let harness = Harness::open(&database, registry(engine.clone(), &backend), RESTART_LIMIT)
         .expect("reopen harness");
@@ -287,7 +367,7 @@ async fn tool_result_entry_carries_the_provider_message_for_the_next_step() {
     std::fs::write(tool_dir.join("a.txt"), "file body").expect("write input file");
     let database = tool_dir.join("durable.sqlite");
     let config = run_config(tool_dir, PermissionMode::Allow);
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let (engine, _reached) = ScriptedEngine::new(
         vec![
             tool_calls_step("call-1", "read", json!({ "path": "a.txt" })),
@@ -335,7 +415,7 @@ async fn ask_permission_runs_a_confined_write_but_refuses_an_unconfined_call() {
     let database = tool_dir.join("durable.sqlite");
     let target = tool_dir.join("written.txt");
     let config = run_config(tool_dir, PermissionMode::Ask);
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let (engine, _reached) = ScriptedEngine::new(
         vec![
             tool_calls_step(
@@ -389,7 +469,7 @@ async fn read_only_permission_rejects_a_mutating_tool() {
     let database = tool_dir.join("durable.sqlite");
     let target = tool_dir.join("written.txt");
     let config = run_config(tool_dir, PermissionMode::ReadOnly);
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let (engine, _reached) = ScriptedEngine::new(
         vec![
             tool_calls_step(
@@ -430,7 +510,7 @@ async fn explicit_axes_expand_into_the_durable_permission_gate() {
     let mut config = run_config(&tool_dir, PermissionMode::Ask);
     config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
     config.approval_policy = Some(ApprovalPolicy::Never);
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let denied_target = directory.path().join("denied.txt");
     let (engine, _reached) = ScriptedEngine::new(
         vec![
@@ -475,7 +555,7 @@ async fn explicit_axes_expand_into_the_durable_permission_gate() {
     let mut config = run_config(&tool_dir, PermissionMode::Ask);
     config.sandbox_mode = Some(SandboxMode::ReadOnly);
     config.approval_policy = Some(ApprovalPolicy::OnRequest);
-    let backend = DurableAgentBackend::new(&config).expect("backend");
+    let backend = DurableAgentBackend::new(&config, &VanoraSettings::default()).expect("backend");
     let read_target = outside.to_string_lossy().into_owned();
     let (engine, _reached) = ScriptedEngine::new(
         vec![
