@@ -272,7 +272,7 @@ impl SidebarMenu<'_> {
 }
 
 /// The sidebar's menu for `app`. A run a listed workflow started goes under the workflow, and a
-/// workflow goes with its cell: still going while the cell runs, finished once it ended.
+/// workflow stays active while its cell is queued or running.
 pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
     let mut menu = SidebarMenu::default();
     for run in ordered_runs(&app.subagent_runs) {
@@ -287,7 +287,7 @@ pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
     }
     for cell in &app.workflow_cells {
         let item = MenuItem::Workflow(cell, cell_runs(app, &cell.id));
-        if cell.running {
+        if cell.is_active() {
             menu.running.push(item);
         } else {
             menu.finished.push(item);
@@ -650,8 +650,7 @@ impl App {
     }
 
     /// Whether the sidebar should list the workflow cells again now: the agent's workflow tool
-    /// just ran, a run names a cell the sidebar does not list yet, or a listed cell still runs,
-    /// so its phase and its time move.
+    /// just ran, a run names a cell the sidebar does not list yet, or a listed cell is still active.
     pub(crate) fn workflows_due(&mut self, now: Instant) -> bool {
         let unknown = self
             .subagent_runs
@@ -660,8 +659,8 @@ impl App {
             .filter(|origin| !self.workflow_cells.iter().any(|cell| &cell.id == origin))
             .filter(|origin| !self.requested_run_origins.contains(origin))
             .collect::<Vec<_>>();
-        let running = self.workflow_cells.iter().any(|cell| cell.running);
-        let polled = running
+        let active = self.workflow_cells.iter().any(|cell| cell.is_active());
+        let polled = active
             && self
                 .workflows_requested_at
                 .is_none_or(|at| now.duration_since(at) >= WORKFLOW_POLL);

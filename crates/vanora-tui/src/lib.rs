@@ -186,10 +186,17 @@ pub(crate) fn render_workflows_panel(app: &App) -> Vec<Line<'static>> {
         return lines;
     }
     for cell in &app.workflow_cells {
+        let (glyph, status) = if cell.queued {
+            ("○", " queued")
+        } else if cell.running {
+            ("●", "")
+        } else {
+            ("✓", "")
+        };
         lines.push(text::line(vec![
             text::plain("  "),
-            text::span(theme::fg("text"), if cell.running { "●" } else { "✓" }),
-            text::plain(format!(" {}  {}s", cell.id, cell.elapsed_ms / 1000)),
+            text::span(theme::fg("text"), glyph),
+            text::plain(format!(" {}{status}  {}s", cell.id, cell.elapsed_ms / 1000)),
         ]));
         let mut phases = Vec::<(String, usize)>::new();
         for line in cell

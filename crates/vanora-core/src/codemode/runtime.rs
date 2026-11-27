@@ -225,6 +225,7 @@ struct CellOutcome {
 
 #[derive(Default)]
 struct CellShared {
+    admitted: bool,
     partial_output: String,
     outcome: Option<Arc<CellOutcome>>,
     effects_applied: bool,
@@ -323,14 +324,22 @@ impl WorkflowCells {
     }
 }
 
-/// One running or finished background codemode cell, for `/workflows`.
+/// One queued, running, or finished background workflow cell.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowCellSnapshot {
     pub id: String,
+    #[serde(default)]
+    pub queued: bool,
     pub running: bool,
     pub elapsed_ms: u64,
     pub output: String,
+}
+
+impl WorkflowCellSnapshot {
+    pub fn is_active(&self) -> bool {
+        self.queued || self.running
+    }
 }
 
 pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapshot> {
@@ -348,7 +357,8 @@ fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             WorkflowCellSnapshot {
                 id: record.id.clone(),
-                running: shared.outcome.is_none(),
+                queued: shared.outcome.is_none() && !shared.admitted,
+                running: shared.outcome.is_none() && shared.admitted,
                 elapsed_ms: record
                     .started_at
                     .elapsed()
@@ -755,7 +765,7 @@ pub(crate) async fn execute(
                 workflow_view(&record, result, true)
             }
             None => {
-                let mut result = running_cell_result(&record);
+                let mut result = pending_cell_result(&record);
                 if let Some(target) = background
                     && target.watch(cell_completion(Arc::clone(&record)))
                 {
@@ -840,7 +850,7 @@ pub(crate) async fn execute_wait(
             .await;
             remember_cell_result(record, result, apply_effects)
         }
-        None => running_cell_result(record),
+        None => pending_cell_result(record),
     };
     workflow_view(record, result, true)
 }
@@ -882,7 +892,7 @@ pub(crate) async fn execute_terminate(
     {
         workflow.cancel();
         record.cancellation.cancel();
-        return workflow_view(record, running_cell_result(record), true);
+        return workflow_view(record, pending_cell_result(record), true);
     }
     if let Some((outcome, apply_effects)) = claim_cell_outcome(record) {
         let result = consume_cell_outcome(
@@ -1155,7 +1165,7 @@ pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult
         .clone();
     let result = match outcome {
         Some(outcome) => outcome.result.clone(),
-        None => running_cell_result(&record),
+        None => pending_cell_result(&record),
     };
     workflow_view(&record, result, false)
 }
@@ -1168,8 +1178,8 @@ fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: b
     let now = now_ms();
     let details = result.details.get_or_insert_with(|| serde_json::json!({}));
     details["run_id"] = record.id.as_str().into();
-    let still_running = details["status"] == "running";
-    if !still_running {
+    let pending = matches!(details["status"].as_str(), Some("queued" | "running"));
+    if !pending {
         details["status"] = if result.is_error {
             "failed"
         } else {
@@ -1178,17 +1188,17 @@ fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: b
         .into();
     }
     if record.cancellation.is_cancelled() {
-        if still_running {
+        if pending {
             details["status"] = "cancelling".into();
-            result.content = result
-                .content
-                .replacen("Script running", "Workflow cancelling", 1);
+            if let Some((_, body)) = result.content.split_once('\n') {
+                result.content = format!("Workflow cancelling\n{body}");
+            }
         } else {
             details["status"] = "cancelled".into();
         }
     }
     let script_output_end = result.content.len();
-    if !still_running && let Some(status) = details["status"].as_str() {
+    if !pending && let Some(status) = details["status"].as_str() {
         result
             .content
             .push_str(&format!("\nWorkflow {} {status}.", record.id));
@@ -1257,17 +1267,22 @@ fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: b
     result
 }
 
-fn running_cell_result(record: &CellRecord) -> ToolResult {
-    let output = record
-        .shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .partial_output
-        .clone();
+fn pending_cell_result(record: &CellRecord) -> ToolResult {
+    let (admitted, mut output) = {
+        let shared = record
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (shared.admitted, shared.partial_output.clone())
+    };
+    let (status, heading) = if admitted {
+        ("running", "Script running")
+    } else {
+        ("queued", "Script queued (waiting for a CodeMode worker)")
+    };
     let wall_time = record.started_at.elapsed().as_secs_f64();
     let id = &record.id;
     let key = record.kind.id_field();
-    let mut output = output;
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
@@ -1281,12 +1296,12 @@ fn running_cell_result(record: &CellRecord) -> ToolResult {
     };
     ToolResult {
         content: format!(
-            "Script running\n{key}: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}{next_step}\n"
+            "{heading}\n{key}: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}{next_step}\n"
         ),
         is_error: false,
         content_blocks: Vec::new(),
         details: Some(serde_json::json!({
-            "status": "running",
+            "status": status,
             key: id,
             "calls": [],
         })),
@@ -1478,6 +1493,11 @@ async fn run_cell<S: CellEventSink>(
             );
         }
     };
+
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .admitted = true;
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (model_sender, mut model_receiver) = mpsc::channel::<ModelCall>(MAX_TOOL_QUEUE);
@@ -2031,7 +2051,7 @@ fn worker_admission_result(started_at: StdInstant, error: String) -> ToolResult 
         ),
         is_error: true,
         content_blocks: Vec::new(),
-        details: Some(serde_json::json!({"calls": []})),
+        details: Some(serde_json::json!({"calls": [], "failureStage": "worker_admission"})),
         usage: None,
         ordered_content: None,
         codemode_value: None,

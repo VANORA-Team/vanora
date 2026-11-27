@@ -804,7 +804,10 @@ mod tests {
                     PermissionMode::Allow,
                 )
                 .await;
-                if result.details.as_ref().unwrap()["status"] != "running" {
+                if !matches!(
+                    result.details.as_ref().unwrap()["status"].as_str(),
+                    Some("queued" | "running")
+                ) {
                     break result;
                 }
             }
@@ -1408,7 +1411,10 @@ mod tests {
         )
         .await;
         assert!(
-            started.content.contains("Script running"),
+            matches!(
+                started.details.as_ref().unwrap()["status"].as_str(),
+                Some("queued" | "running")
+            ),
             "{}",
             started.content
         );

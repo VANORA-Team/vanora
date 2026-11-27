@@ -228,7 +228,12 @@ pub(crate) fn sidebar_rows(app: &App, width: usize, now_ms: u64) -> Vec<SidebarR
         return rows;
     }
     if !menu.running.is_empty() {
-        push_section(&mut rows, "Running", None, menu.running.len(), width);
+        let has_queued = menu
+            .running
+            .iter()
+            .any(|item| matches!(item, crate::MenuItem::Workflow(cell, _) if cell.queued));
+        let title = if has_queued { "Active" } else { "Running" };
+        push_section(&mut rows, title, None, menu.running.len(), width);
         for item in &menu.running {
             push_item_rows(&mut rows, app, item, selected, width, now_ms, false);
         }
@@ -319,13 +324,17 @@ fn push_item_rows(
         }
         crate::MenuItem::Workflow(cell, runs) => {
             let key = AgentKey::Workflow(cell.id.clone());
-            let (glyph, color) = if cell.running {
+            let (glyph, color) = if cell.queued {
+                ("◇", "muted")
+            } else if cell.running {
                 ("◆", "accent")
             } else {
                 ("◇", "success")
             };
             let mut left = vec![text::span(theme::fg("text"), cell.id.clone())];
-            if let Some(phase) = last_phase(cell) {
+            if cell.queued {
+                left.push(text::span(theme::fg("muted"), " · queued"));
+            } else if let Some(phase) = last_phase(cell) {
                 left.push(text::span(theme::fg("muted"), format!(" · {phase}")));
             }
             rows.push(SidebarRow {

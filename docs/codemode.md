@@ -18,7 +18,7 @@ return { bytes: source.length };
 ```
 
 In a live session, `codemode({ code })` collects output for up to 250 ms by
-default. A script that is still running returns a stable `cell_id`. Core
+default. A queued or running script returns a stable `cell_id`. Core
 sends a completion notification to the same session, then the model can
 collect the result. Set `yield_time_ms` to adjust the initial window, up to
 an effective maximum of 1000 ms. One-shot runs without a completion route
@@ -86,6 +86,9 @@ of output; the final tool result is bounded by `max_output_tokens` (default
 and is bounded to 1..16. Set it process-wide with `VANORA_CODEMODE_WORKERS` or
 `codemode.workers` in `settings.json`; a configured settings value overrides
 the environment default. A script waits up to 60 seconds for a free worker.
+CodeMode and Workflow report `queued` while waiting for a slot and `running`
+once admitted. If the wait ends before admission, the result says the script
+did not start and includes `failureStage: "worker_admission"`.
 The default deadline is unset; the first-line `// @options:
 {"max_output_tokens": 10000, "timeout_ms": 60000}` directive may set a deadline
 up to 2,147,483,647 ms. A script waiting on a promise with no pending host call

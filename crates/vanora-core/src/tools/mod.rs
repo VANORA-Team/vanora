@@ -610,7 +610,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
                 "Set cwd for each step that targets another project, schema for a JSON result, and isolation: 'worktree' for a Git copy. The script receives args. ",
-                "Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
+                "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -648,7 +648,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode_wait".to_owned(),
-            description: "Collect a CodeMode result by cell_id. A running result includes output so far. When notified the script completed, collect the result once. Use codemode_terminate to stop work that is no longer needed.".to_owned(),
+            description: "Collect a CodeMode result by cell_id. Queued cells are waiting for a worker. A running result includes output so far. When notified the script completed, collect the result once. Use codemode_terminate to stop work that is no longer needed.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

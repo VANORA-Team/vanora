@@ -825,7 +825,9 @@ fn agent_rows(step: &SubagentStepSnapshot, width: usize, now_ms: u64) -> Vec<Lin
 
 /// A workflow cell: the runs its script started, then its output with each phase marked.
 fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms: u64) {
-    let (glyph, color, state) = if cell.running {
+    let (glyph, color, state) = if cell.queued {
+        ("◇", "muted", "queued")
+    } else if cell.running {
         ("◆", "accent", "running")
     } else {
         ("◇", "success", "finished")

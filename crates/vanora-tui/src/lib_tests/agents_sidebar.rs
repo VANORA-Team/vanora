@@ -228,6 +228,7 @@ fn agents_app() -> App {
     ];
     app.workflow_cells = vec![WorkflowCellSnapshot {
         id: "cell-3".to_owned(),
+        queued: false,
         running: true,
         elapsed_ms: 12_000,
         output: "## phase: review\n## phase: merge\n".to_owned(),
