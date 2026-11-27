@@ -8,6 +8,7 @@ mod declarations;
 mod js;
 mod output;
 mod runtime;
+mod workflow_history;
 
 use std::collections::BTreeMap;
 
@@ -438,6 +439,93 @@ mod tests {
         )
         .await;
         assert!(wrong_tool.content.contains("unknown or expired"));
+    }
+
+    #[tokio::test]
+    async fn saved_workflow_can_be_collected_after_reopening() -> anyhow::Result<()> {
+        use crate::model::{Message, ToolCall};
+
+        let records = tempfile::tempdir()?;
+        let messages = [Message::Assistant {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "test-codemode".to_owned(),
+                name: "workflow".to_owned(),
+                input: json!({"script": "return 'persisted workflow output';"}),
+                arguments_error: None,
+            }],
+            usage: None,
+            stop_reason: Some("toolUse".to_owned()),
+            response_id: None,
+            replay: None,
+        }];
+        let queue = crate::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let mut live = TestSession {
+            queue: Some(queue.clone()),
+            ..Default::default()
+        };
+        live.cells
+            .restore_workflow_history(Some(records.path().to_path_buf()), &messages);
+        let started = run_codemode(
+            &mut TestHost::new(),
+            &mut live,
+            json!({"workflow": true, "yield_time_ms": 0, "code": "return 'persisted workflow output';"}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        let id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .expect("run ID");
+        let notification = timeout(Duration::from_secs(5), queue.next_background_input()).await?;
+        assert!(matches!(
+            notification,
+            crate::BackgroundInput::Notification(text) if text.contains(&format!("{id} finished"))
+        ));
+        drop(live);
+
+        let mut reopened = TestSession::default();
+        reopened
+            .cells
+            .restore_workflow_history(Some(records.path().to_path_buf()), &[]);
+        assert!(
+            workflow_status(&reopened.cells, &json!({"run_id": id})).is_error,
+            "a different branch must not see the run"
+        );
+        reopened
+            .cells
+            .restore_workflow_history(Some(records.path().to_path_buf()), &messages);
+        let result = run_script_wait(
+            ScriptKind::Workflow,
+            &mut reopened,
+            id,
+            0,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("persisted workflow output"));
+        let details = result.details.unwrap();
+        assert_eq!(details["run_id"], id);
+        assert_eq!(details["status"], "completed");
+
+        workflow_history::WorkflowRecord {
+            id: "cell-interrupted".to_owned(),
+            call_id: "test-codemode".to_owned(),
+            started_at_ms: crate::subagent_runtime::now_ms(),
+            outcome: None,
+        }
+        .save(records.path())?;
+        reopened
+            .cells
+            .restore_workflow_history(Some(records.path().to_path_buf()), &messages);
+        let interrupted = workflow_status(&reopened.cells, &json!({"run_id": "cell-interrupted"}));
+        assert!(interrupted.is_error);
+        assert_eq!(interrupted.details.unwrap()["status"], "interrupted");
+        Ok(())
     }
 
     #[tokio::test]

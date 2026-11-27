@@ -432,6 +432,13 @@ workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
 Single `agent()` steps in a local workflow use direct mode by default. Set
 `cwd` to select the [working directory](#working-directory-and-isolation).
+Saved conversations keep Workflow results and their run IDs on disk.
+Use the same `run_id` after reopening the conversation to query or collect
+a completed run. A run whose script stopped before it could save a result
+reports `interrupted`. Reopening does not start its script or child agents
+again. Results saved this way preserve output and child summaries. Uncollected
+CodeMode store writes belong to the original live session.
+
 Describing a repository path in the task text leaves the working directory
 unchanged. The same permission checks apply to top-level and workflow calls.
 

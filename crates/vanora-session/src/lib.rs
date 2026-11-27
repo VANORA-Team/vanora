@@ -1458,9 +1458,8 @@ impl SessionStore {
 
     /// Delete a persisted session file.
     ///
-    /// The session is held under an exclusive lock while `<id>.jsonl` is
-    /// removed. Only that file is deleted; other sessions and the session
-    /// directory are untouched. The lock file remains so concurrent callers
+    /// The session is held under an exclusive lock while `<id>.jsonl` and its
+    /// workflow records are removed. The lock file remains so concurrent callers
     /// that opened it before the deletion still synchronize with new callers.
     pub fn delete_session(&self, id: SessionId) -> Result<(), SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
@@ -1482,6 +1481,14 @@ impl SessionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(id);
         drop(removed);
+        if result.is_ok() || matches!(&result, Err(SessionError::SessionNotFound(_))) {
+            let directory = self.workflow_directory(id);
+            match fs::remove_dir_all(&directory) {
+                Ok(()) => {}
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(SessionError::io(directory, source)),
+            }
+        }
         result
     }
 
@@ -2019,6 +2026,11 @@ impl SessionStore {
     /// The file the session is stored in; the resume picker shows it on request.
     pub fn session_path(&self, id: SessionId) -> PathBuf {
         self.sessions_dir.join(format!("{id}.jsonl"))
+    }
+
+    /// Storage for the workflow records owned by a session.
+    pub fn workflow_directory(&self, id: SessionId) -> PathBuf {
+        self.sessions_dir.join(".workflows").join(id.to_string())
     }
 
     fn read_dir(&self) -> Result<Option<fs::ReadDir>, SessionError> {
@@ -3185,13 +3197,20 @@ mod tests {
     }
 
     #[test]
-    fn delete_session_removes_only_the_requested_file() {
+    fn delete_session_removes_only_the_requested_session_and_workflows() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path());
         let keep = store.create(SessionMetadata::empty()).unwrap();
         let remove = store.create(SessionMetadata::empty()).unwrap();
+        for id in [keep.id, remove.id] {
+            let workflows = store.workflow_directory(id);
+            fs::create_dir_all(&workflows).unwrap();
+            fs::write(workflows.join("run.json"), "{}").unwrap();
+        }
 
         store.delete_session(remove.id).unwrap();
+        assert!(!store.workflow_directory(remove.id).exists());
+        assert!(store.workflow_directory(keep.id).join("run.json").exists());
         assert!(
             store
                 .sessions_dir()

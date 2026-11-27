@@ -359,6 +359,7 @@ impl AgentSession {
             snapshot.metadata = metadata;
         }
         session.persistence = Some(Persistence::pending(store, id));
+        session.restore_workflow_history();
         session.sync_session_name_state(None);
         Ok(session)
     }
@@ -491,6 +492,7 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         session.persistence = Some(persistence);
+        session.restore_workflow_history();
         if let Err(error) = session.recover_workspace_undo() {
             eprintln!("vanora: workspace restore needs attention: {error:#}");
         }
@@ -560,6 +562,7 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         self.persistence = new_persistence;
+        self.restore_workflow_history();
         self.sync_session_name_state(None);
         self.persist_current_thinking_selection()?;
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
@@ -682,6 +685,7 @@ impl AgentSession {
         } else {
             Persistence::pending(store, branch_id)
         });
+        self.restore_workflow_history();
         *self
             .read_snapshot
             .lock()
@@ -792,12 +796,22 @@ impl AgentSession {
         self.todos = todos;
         self.codemode_store = codemode_store;
         self.codemode_cells.clear();
+        self.restore_workflow_history();
         self.invalidate_context_usage();
         *self
             .read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         Ok(())
+    }
+
+    fn restore_workflow_history(&mut self) {
+        let directory = self
+            .persistence
+            .as_ref()
+            .map(|persistence| persistence.store.workflow_directory(persistence.id));
+        self.codemode_cells
+            .restore_workflow_history(directory, &self.messages);
     }
 
     /// Navigate to another entry in the session tree, optionally summarizing

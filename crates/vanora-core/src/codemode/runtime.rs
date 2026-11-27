@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -33,6 +34,7 @@ use super::{
         truncate_chars,
     },
     validate_store,
+    workflow_history::{self, WorkflowOutcome, WorkflowRecord},
 };
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -228,6 +230,7 @@ struct CellShared {
     outcome: Option<Arc<CellOutcome>>,
     effects_applied: bool,
     delivered: Option<ToolResult>,
+    workflow_save_failed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,6 +308,7 @@ async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
                     notify: Arc::new(tokio::sync::Notify::new()),
                     started_at: StdInstant::now(),
                     workflow: None,
+                    workflow_history: None,
                 });
                 full_cells.insert(id, record);
             }
@@ -326,6 +330,7 @@ struct CellRecord {
     notify: Arc<tokio::sync::Notify>,
     started_at: StdInstant,
     workflow: Option<WorkflowSubagents>,
+    workflow_history: Option<(PathBuf, WorkflowRecord)>,
 }
 
 type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
@@ -336,6 +341,8 @@ type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
 pub(crate) struct CellRegistry {
     codemode: CellMap,
     workflow: CellMap,
+    workflow_directory: Option<PathBuf>,
+    restored_workflows: Arc<Mutex<Vec<WorkflowRecord>>>,
 }
 
 static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
@@ -347,6 +354,25 @@ impl Drop for CellRegistry {
 }
 
 impl CellRegistry {
+    pub(crate) fn restore_workflow_history(
+        &mut self,
+        directory: Option<PathBuf>,
+        messages: &[crate::model::Message],
+    ) {
+        let mut records = Vec::new();
+        if let Some(directory) = directory.as_deref() {
+            match workflow_history::load(directory, messages, MAX_CELLS_PER_KIND) {
+                Ok(loaded) => records = loaded,
+                Err(error) => eprintln!("vanora: could not restore workflow history: {error:#}"),
+            }
+        }
+        self.workflow_directory = directory;
+        *self
+            .restored_workflows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = records;
+    }
+
     fn cells(&self, kind: ScriptKind) -> &CellMap {
         match kind {
             ScriptKind::CodeMode => &self.codemode,
@@ -364,6 +390,10 @@ impl CellRegistry {
                 cell.abort.abort();
             }
         }
+        self.restored_workflows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn get(&self, kind: ScriptKind, id: &str) -> Option<Arc<CellRecord>> {
@@ -376,11 +406,24 @@ impl CellRegistry {
 
     /// A handle that lists the workflow cells at any time, also while a turn runs.
     pub(crate) fn handle(&self) -> WorkflowCells {
-        WorkflowCells(Arc::clone(&self.workflow))
+        WorkflowCells(
+            Arc::clone(&self.workflow),
+            Arc::clone(&self.restored_workflows),
+        )
     }
 
     fn prepare_slot(&mut self, kind: ScriptKind) -> bool {
         let mut cells = lock_cells(self.cells(kind));
+        if kind == ScriptKind::Workflow {
+            let mut restored = self
+                .restored_workflows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let discard = (cells.len() + restored.len() + 1)
+                .saturating_sub(MAX_CELLS_PER_KIND)
+                .min(restored.len());
+            restored.drain(..discard);
+        }
         while cells.len() >= MAX_CELLS_PER_KIND {
             let finished = cells
                 .iter()
@@ -400,6 +443,15 @@ impl CellRegistry {
         }
         true
     }
+
+    fn restored_workflow_result(&self, id: &str, include_results: bool) -> Option<ToolResult> {
+        self.restored_workflows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| restored_workflow_result(record, include_results))
+    }
 }
 
 fn lock_cells(cells: &CellMap) -> std::sync::MutexGuard<'_, HashMap<String, Arc<CellRecord>>> {
@@ -410,12 +462,33 @@ fn lock_cells(cells: &CellMap) -> std::sync::MutexGuard<'_, HashMap<String, Arc<
 
 /// A cloneable view of a session's workflow cells, which frontends read without the session.
 #[derive(Clone, Default)]
-pub struct WorkflowCells(CellMap);
+pub struct WorkflowCells(CellMap, Arc<Mutex<Vec<WorkflowRecord>>>);
 
 impl WorkflowCells {
     /// The workflow cells by ID.
     pub fn snapshot(&self) -> Vec<WorkflowCellSnapshot> {
-        workflow_snapshots(&self.0)
+        let mut cells = workflow_snapshots(&self.0);
+        cells.extend(
+            self.1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|record| WorkflowCellSnapshot {
+                    id: record.id.clone(),
+                    queued: false,
+                    running: false,
+                    elapsed_ms: record
+                        .outcome
+                        .as_ref()
+                        .map_or(0, |outcome| outcome.elapsed_ms),
+                    output: record.outcome.as_ref().map_or_else(
+                        || "Workflow interrupted before its result was saved.".to_owned(),
+                        |outcome| outcome.result.content.clone(),
+                    ),
+                }),
+        );
+        cells.sort_by(|left, right| left.id.cmp(&right.id));
+        cells
     }
 }
 
@@ -438,11 +511,11 @@ impl WorkflowCellSnapshot {
 }
 
 pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapshot> {
-    workflow_snapshots(&registry.workflow)
+    registry.handle().snapshot()
 }
 
 fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
-    let mut cells = lock_cells(cells)
+    lock_cells(cells)
         .values()
         .map(|record| {
             let shared = record
@@ -462,9 +535,7 @@ fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
                 output: shared.partial_output.clone(),
             }
         })
-        .collect::<Vec<_>>();
-    cells.sort_by(|left, right| left.id.cmp(&right.id));
-    cells
+        .collect()
 }
 
 fn claim_cell_outcome(record: &CellRecord) -> Option<(CellOutcome, bool)> {
@@ -488,6 +559,24 @@ fn remember_cell_result(record: &CellRecord, result: ToolResult, applied: bool) 
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .delivered = Some(result.clone());
+        if let Some((directory, saved)) = &record.workflow_history
+            && let Some(workflow) = &record.workflow
+        {
+            let mut saved = saved.clone();
+            saved.outcome = Some(WorkflowOutcome {
+                result: result.clone(),
+                subagents: workflow.snapshots(),
+                cancelled: record.cancellation.is_cancelled(),
+                elapsed_ms: elapsed_ms(record.started_at),
+                pending_store_writes: false,
+            });
+            if let Err(error) = saved.save(directory) {
+                eprintln!(
+                    "vanora: could not save collected workflow {}: {error:#}",
+                    record.id
+                );
+            }
+        }
     }
     result
 }
@@ -736,9 +825,6 @@ pub(crate) async fn execute(
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
-    if !permissions.web_search.enabled() {
-        definitions.retain(|tool| tool.name != "web_search");
-    }
     if kind == ScriptKind::Workflow {
         const WORKFLOW_TOOLS: &[&str] = &[
             "agent",
@@ -819,7 +905,10 @@ pub(crate) async fn execute(
                 kind.tool_name()
             ));
         }
-        let record = start_cell(cells, kind, job);
+        let record = match start_cell(cells, kind, job) {
+            Ok(record) => record,
+            Err(error) => return error_result(format!("Could not save workflow start: {error:#}")),
+        };
         match wait_for_cell(&record, yield_time.min(CODEMODE_OUTPUT_WAIT_LIMIT)).await {
             Some((outcome, apply_effects)) => {
                 let result = consume_cell_outcome(
@@ -904,6 +993,11 @@ pub(crate) async fn execute_wait(
         Err(error) => return error_result(format!("{error:#}")),
     };
     let Some(record) = cells.get(kind, cell_id) else {
+        if kind == ScriptKind::Workflow
+            && let Some(result) = cells.restored_workflow_result(cell_id, true)
+        {
+            return result;
+        }
         return unknown_cell_result(kind, cell_id);
     };
     let record = record.as_ref();
@@ -955,6 +1049,11 @@ pub(crate) async fn execute_terminate(
         ));
     };
     let Some(record) = cells.get(kind, cell_id) else {
+        if kind == ScriptKind::Workflow
+            && let Some(result) = cells.restored_workflow_result(cell_id, true)
+        {
+            return result;
+        }
         return unknown_cell_result(kind, cell_id);
     };
     let record = record.as_ref();
@@ -1085,8 +1184,29 @@ impl<F: FnMut(AgentEvent) -> Result<()>> CellEventSink for LiveCellEvents<'_, F>
     }
 }
 
-fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> Arc<CellRecord> {
-    let id = format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed));
+fn start_cell(
+    cells: &mut CellRegistry,
+    kind: ScriptKind,
+    mut job: CellJob,
+) -> Result<Arc<CellRecord>> {
+    let id = match kind {
+        ScriptKind::CodeMode => format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed)),
+        ScriptKind::Workflow => format!("cell-{}", uuid::Uuid::new_v4()),
+    };
+    let history = if kind == ScriptKind::Workflow
+        && let Some(directory) = &cells.workflow_directory
+    {
+        let saved = WorkflowRecord {
+            id: id.clone(),
+            call_id: job.call_id.clone(),
+            started_at_ms: now_ms(),
+            outcome: None,
+        };
+        saved.save(directory)?;
+        Some((directory.clone(), saved))
+    } else {
+        None
+    };
     // The agents the cell's script delegates to are listed under it.
     job.subagent_config.origin = Some(id.clone());
     let started_at = job.started_at;
@@ -1100,6 +1220,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
     let task_notify = Arc::clone(&notify);
     let workflow = job.workflow.clone();
     let task_workflow = workflow.clone();
+    let task_history = history.clone();
     let handle = tokio::spawn(async move {
         // A background cell task is `'static` and cannot borrow the session's
         // reviewer. Review requests in a background cell therefore fall back to
@@ -1118,6 +1239,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
             }
         };
         drop(run);
+        let mut workflow_save_failed = false;
         if let Some(workflow) = task_workflow {
             workflow.close();
             if outcome.result.is_error || task_cancellation.is_cancelled() {
@@ -1147,11 +1269,33 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
                     workflow.wait_for_exit().await;
                 }
             }
+            if let Some((directory, mut saved)) = task_history {
+                saved.outcome = Some(WorkflowOutcome {
+                    result: outcome.result.clone(),
+                    subagents: workflow.snapshots(),
+                    cancelled: task_cancellation.is_cancelled(),
+                    elapsed_ms: elapsed_ms(started_at),
+                    pending_store_writes: !outcome.store_writes.is_empty(),
+                });
+                let saved = tokio::task::spawn_blocking(move || saved.save(&directory)).await;
+                if let Err(error) = saved
+                    .context("workflow save task failed")
+                    .and_then(|result| result)
+                {
+                    workflow_save_failed = true;
+                    eprintln!("vanora: could not save workflow result: {error:#}");
+                    append_workflow_note(
+                        &mut outcome.result,
+                        "The result could not be saved. Collect it before leaving this session.",
+                    );
+                }
+            }
         }
         let mut state = task_shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.outcome = Some(Arc::new(outcome));
+        state.workflow_save_failed = workflow_save_failed;
         drop(state);
         task_notify.notify_waiters();
     });
@@ -1164,29 +1308,46 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
         notify,
         started_at,
         workflow,
+        workflow_history: history,
     });
     lock_cells(cells.cells(kind)).insert(id, Arc::clone(&record));
-    record
+    Ok(record)
+}
+
+fn elapsed_ms(started_at: StdInstant) -> u64 {
+    started_at
+        .elapsed()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 async fn cell_completion(record: Arc<CellRecord>) -> Option<String> {
     loop {
         let notified = record.notify.notified();
-        let is_error = record
-            .shared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .outcome
-            .as_ref()
-            .map(|outcome| outcome.result.is_error);
-        if let Some(is_error) = is_error {
+        let completion = {
+            let state = record
+                .shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state
+                .outcome
+                .as_ref()
+                .map(|outcome| (outcome.result.is_error, state.workflow_save_failed))
+        };
+        if let Some((is_error, save_failed)) = completion {
             let (kind, collector) = match record.kind {
                 ScriptKind::CodeMode => ("CodeMode script", "codemode_wait"),
                 ScriptKind::Workflow => ("Workflow", "workflow result"),
             };
             let status = if is_error { "failed" } else { "finished" };
+            let notice = if save_failed {
+                " Its result could not be saved and is available in this live session."
+            } else {
+                ""
+            };
             return Some(format!(
-                "{kind} {} {status}. Use {collector} to collect its result.",
+                "{kind} {} {status}.{notice} Use {collector} to collect its result.",
                 record.id
             ));
         }
@@ -1231,7 +1392,9 @@ pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult
         return error_result("workflow status requires a string field `run_id`");
     };
     let Some(record) = cells.get(kind, run_id) else {
-        return unknown_cell_result(kind, run_id);
+        return cells
+            .restored_workflow_result(run_id, false)
+            .unwrap_or_else(|| unknown_cell_result(kind, run_id));
     };
     let outcome = record
         .shared
@@ -1246,14 +1409,64 @@ pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult
     workflow_view(&record, result, false)
 }
 
-fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: bool) -> ToolResult {
+fn workflow_view(record: &CellRecord, result: ToolResult, include_results: bool) -> ToolResult {
     let Some(workflow) = &record.workflow else {
         return result;
     };
-    let runs = workflow.snapshots();
+    format_workflow_result(
+        &record.id,
+        record.cancellation.is_cancelled(),
+        &workflow.snapshots(),
+        result,
+        include_results,
+    )
+}
+
+fn restored_workflow_result(record: &WorkflowRecord, include_results: bool) -> ToolResult {
+    let Some(outcome) = &record.outcome else {
+        let mut result = error_result(format!(
+            "Workflow {} was interrupted before its result was saved.",
+            record.id,
+        ));
+        result.details = Some(serde_json::json!({"run_id": record.id, "status": "interrupted"}));
+        return result;
+    };
+    let mut result = outcome.result.clone();
+    if include_results && outcome.pending_store_writes {
+        append_workflow_note(
+            &mut result,
+            "Any pending CodeMode store writes from this run require the original live session.",
+        );
+    }
+    format_workflow_result(
+        &record.id,
+        outcome.cancelled,
+        &outcome.subagents,
+        result,
+        include_results,
+    )
+}
+
+fn append_workflow_note(result: &mut ToolResult, note: &str) {
+    result.content.push_str(&format!("\n{note}"));
+    if let Some(ordered) = &mut result.ordered_content {
+        ordered.push(PiInputContent::Text(PiTextContent {
+            text: note.to_owned(),
+            text_signature: None,
+        }));
+    }
+}
+
+fn format_workflow_result(
+    id: &str,
+    cancelled: bool,
+    runs: &[crate::subagent_runtime::BackgroundSubagentSnapshot],
+    mut result: ToolResult,
+    include_results: bool,
+) -> ToolResult {
     let now = now_ms();
     let details = result.details.get_or_insert_with(|| serde_json::json!({}));
-    details["run_id"] = record.id.as_str().into();
+    details["run_id"] = id.into();
     let pending = matches!(details["status"].as_str(), Some("queued" | "running"));
     if !pending {
         details["status"] = if result.is_error {
@@ -1263,7 +1476,7 @@ fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: b
         }
         .into();
     }
-    if record.cancellation.is_cancelled() {
+    if cancelled {
         if pending {
             details["status"] = "cancelling".into();
             if let Some((_, body)) = result.content.split_once('\n') {
@@ -1277,10 +1490,10 @@ fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: b
     if !pending && let Some(status) = details["status"].as_str() {
         result
             .content
-            .push_str(&format!("\nWorkflow {} {status}.", record.id));
+            .push_str(&format!("\nWorkflow {id} {status}."));
     }
     let mut steps = Vec::new();
-    for run in &runs {
+    for run in runs {
         for step in &run.steps {
             if steps.is_empty() {
                 result.content.push_str("\nSubagents:");

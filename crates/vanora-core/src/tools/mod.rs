@@ -77,7 +77,7 @@ const MAX_BACKGROUND_SUBAGENT_WAIT: Duration = Duration::from_secs(30);
 const PROJECT_SUBAGENT_GRANT_PREFIX: &str = "project-subagent:";
 
 /// Result returned to the model after a built-in tool call.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ToolResult {
     pub content: String,
     pub is_error: bool,

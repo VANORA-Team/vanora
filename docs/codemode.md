@@ -45,6 +45,8 @@ partial output. Unknown, pruned, and terminated cell ids return a clear error.
 Each live session can retain up to 64 CodeMode cells and 64 Workflow runs,
 pruning finished records from the corresponding tool when it needs room.
 Cell IDs belong to the session that started them.
+Saved conversations restore [Workflow results](subagents.md#workflow-and-web-tools)
+when reopened. CodeMode cells are held in the live session.
 
 `ALL_TOOLS` lists tools callable from the script and their descriptions.
 `searchTools()` and `describeTool()` use that same list. Use the model's
