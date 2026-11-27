@@ -2336,6 +2336,12 @@ pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissi
 /// path segment names a path outside the workspace even though it is not
 /// absolute. A bare `~` inside a longer file name (`~notes.txt`) stays a
 /// workspace-relative file, matching [`crate::tool_fs`] path expansion.
+///
+/// Relative means every component is a name or `.`. On Windows a path can
+/// leave the workspace without being absolute: `\Users\x` and `/tmp/x` have
+/// a root and no drive, and `C:x` has a drive and no root. The file layer
+/// joins the first to the workspace's drive root and resolves the second
+/// against the process's folder on that drive, so both are outside.
 fn path_stays_in_workspace(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let text = text.strip_prefix('@').unwrap_or(&text);
@@ -2346,11 +2352,12 @@ fn path_stays_in_workspace(path: &Path) -> bool {
     if text.starts_with("~\\") {
         return false;
     }
-    let path = Path::new(text);
-    !path.is_absolute()
-        && !path
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+    Path::new(text).components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
 }
 
 /// Refuse a file-tool target that policy protects after path resolution.
@@ -4748,6 +4755,31 @@ mod tool_alignment_tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("requires permission"));
+    }
+
+    /// A path leaves the workspace unless every component is a name or `.`.
+    /// On Windows that includes paths that are not absolute: rooted ones
+    /// without a drive and drive-relative ones.
+    #[test]
+    fn only_purely_relative_file_paths_stay_in_the_workspace() {
+        for path in ["notes/x.txt", "./src/lib.rs", "a/./b", "@notes.txt"] {
+            assert!(path_stays_in_workspace(Path::new(path)), "{path}");
+        }
+        let mut outside = vec!["/tmp/outside.txt", "../x", "a/../../x", "@/tmp/x", "~/x"];
+        if cfg!(windows) {
+            outside.extend([
+                r"\Users\me\.ssh\config",
+                r"C:\Windows\x",
+                "C:x",
+                r"C:..\x",
+                r"\\server\share\x",
+                r"\\?\C:\x",
+                r"~\x",
+            ]);
+        }
+        for path in outside {
+            assert!(!path_stays_in_workspace(Path::new(path)), "{path}");
+        }
     }
 
     #[tokio::test]
