@@ -41,7 +41,10 @@ An explicit `yield_time_ms` can wait up to 1000 ms. Workflow runs follow
 the same completion path and use `workflow result` to collect the output.
 `codemode_terminate` cancels the
 script and aborts its cell worker, returning `Script terminated` with the
-partial output. Unknown, pruned, and terminated cell ids return a clear error. Each live session keeps up to 64 cells and prunes finished ones. Cell IDs belong to the session that started them.
+partial output. Unknown, pruned, and terminated cell ids return a clear error.
+Each live session can retain up to 64 CodeMode cells and 64 Workflow runs,
+pruning finished records from the corresponding tool when it needs room.
+Cell IDs belong to the session that started them.
 
 `ALL_TOOLS` lists tools callable from the script and their descriptions.
 `searchTools()` and `describeTool()` use that same list. Use the model's

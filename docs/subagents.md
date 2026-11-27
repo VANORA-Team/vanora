@@ -423,8 +423,8 @@ without waiting for the turn.
 commands, or fetch arbitrary URLs outside `web_fetch`/`web_search`. Scripts
 receive `args`. The script `agent()` helper waits for the child result so
 `parallel` and `pipeline` can compose it; the top-level `agent` tool still
-starts background runs by default. Runs appear in `/workflows` and use the
-same cell registry as codemode.
+starts background runs by default. Workflow runs appear in `/workflows`.
+Each session retains up to 64 workflow runs.
 Starting a workflow opens the sidebar on wide terminals. The sidebar shows
 the workflow as `queued` until its script gets a worker and shows its
 subagent runs once they start. `workflow.workers` limits concurrent

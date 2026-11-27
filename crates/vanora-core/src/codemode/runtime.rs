@@ -63,7 +63,7 @@ const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 const MAX_YIELD_MS: u64 = 120_000;
 const CODEMODE_OUTPUT_WAIT_LIMIT: Duration = Duration::from_secs(1);
 const CODEMODE_INITIAL_WAIT: Duration = Duration::from_millis(250);
-const MAX_CELLS: usize = 64;
+const MAX_CELLS_PER_KIND: usize = 64;
 
 static CODEMODE_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static WORKFLOW_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -284,6 +284,39 @@ fn codemode_and_workflow_have_distinct_worker_pools() {
     ));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
+    use ScriptKind::{CodeMode, Workflow};
+
+    for (full_kind, other_kind) in [(CodeMode, Workflow), (Workflow, CodeMode)] {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let mut registry = CellRegistry::default();
+        {
+            let mut full_cells = lock_cells(registry.cells(full_kind));
+            for index in 0..MAX_CELLS_PER_KIND {
+                let id = format!("cell-{index}");
+                let record = Arc::new(CellRecord {
+                    id: id.clone(),
+                    kind: full_kind,
+                    cancellation: CancellationToken::new(),
+                    abort: task.abort_handle(),
+                    shared: Arc::new(Mutex::new(CellShared::default())),
+                    notify: Arc::new(tokio::sync::Notify::new()),
+                    started_at: StdInstant::now(),
+                    workflow: None,
+                });
+                full_cells.insert(id, record);
+            }
+        }
+        assert!(!registry.prepare_slot(full_kind));
+        assert!(registry.prepare_slot(other_kind));
+        assert!(registry.get(other_kind, "cell-0").is_none());
+        registry.clear();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
 struct CellRecord {
     id: String,
     kind: ScriptKind,
@@ -297,11 +330,12 @@ struct CellRecord {
 
 type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
 
-/// The session's background cells. The map is shared with [`WorkflowCells`], so a frontend can
-/// list the cells while a turn holds the registry.
+/// The session's background cells. Frontends can read the workflow map while a turn holds
+/// the registry.
 #[derive(Default)]
 pub(crate) struct CellRegistry {
-    cells: CellMap,
+    codemode: CellMap,
+    workflow: CellMap,
 }
 
 static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
@@ -313,34 +347,58 @@ impl Drop for CellRegistry {
 }
 
 impl CellRegistry {
+    fn cells(&self, kind: ScriptKind) -> &CellMap {
+        match kind {
+            ScriptKind::CodeMode => &self.codemode,
+            ScriptKind::Workflow => &self.workflow,
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
-        for (_, cell) in lock_cells(&self.cells).drain() {
-            if let Some(workflow) = &cell.workflow {
-                workflow.cancel();
+        for cells in [&self.codemode, &self.workflow] {
+            for (_, cell) in lock_cells(cells).drain() {
+                if let Some(workflow) = &cell.workflow {
+                    workflow.cancel();
+                }
+                cell.cancellation.cancel();
+                cell.abort.abort();
             }
-            cell.cancellation.cancel();
-            cell.abort.abort();
         }
     }
 
     fn get(&self, kind: ScriptKind, id: &str) -> Option<Arc<CellRecord>> {
-        lock_cells(&self.cells)
-            .get(id)
-            .filter(|record| record.kind == kind)
-            .cloned()
+        lock_cells(self.cells(kind)).get(id).cloned()
     }
 
-    fn len(&self) -> usize {
-        lock_cells(&self.cells).len()
-    }
-
-    fn remove(&self, id: &str) {
-        lock_cells(&self.cells).remove(id);
+    fn remove(&self, kind: ScriptKind, id: &str) {
+        lock_cells(self.cells(kind)).remove(id);
     }
 
     /// A handle that lists the workflow cells at any time, also while a turn runs.
     pub(crate) fn handle(&self) -> WorkflowCells {
-        WorkflowCells(Arc::clone(&self.cells))
+        WorkflowCells(Arc::clone(&self.workflow))
+    }
+
+    fn prepare_slot(&mut self, kind: ScriptKind) -> bool {
+        let mut cells = lock_cells(self.cells(kind));
+        while cells.len() >= MAX_CELLS_PER_KIND {
+            let finished = cells
+                .iter()
+                .find(|(_, record)| {
+                    record
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .outcome
+                        .is_some()
+                })
+                .map(|(id, _)| id.clone());
+            let Some(id) = finished else {
+                return false;
+            };
+            cells.remove(&id);
+        }
+        true
     }
 }
 
@@ -355,7 +413,7 @@ fn lock_cells(cells: &CellMap) -> std::sync::MutexGuard<'_, HashMap<String, Arc<
 pub struct WorkflowCells(CellMap);
 
 impl WorkflowCells {
-    /// The workflow cells, running and finished, by ID.
+    /// The workflow cells by ID.
     pub fn snapshot(&self) -> Vec<WorkflowCellSnapshot> {
         workflow_snapshots(&self.0)
     }
@@ -380,13 +438,12 @@ impl WorkflowCellSnapshot {
 }
 
 pub(crate) fn workflow_cells(registry: &CellRegistry) -> Vec<WorkflowCellSnapshot> {
-    workflow_snapshots(&registry.cells)
+    workflow_snapshots(&registry.workflow)
 }
 
 fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
     let mut cells = lock_cells(cells)
         .values()
-        .filter(|record| record.kind == ScriptKind::Workflow)
         .map(|record| {
             let shared = record
                 .shared
@@ -408,27 +465,6 @@ fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
         .collect::<Vec<_>>();
     cells.sort_by(|left, right| left.id.cmp(&right.id));
     cells
-}
-
-fn prune_finished_cells(registry: &mut CellRegistry) {
-    let mut cells = lock_cells(&registry.cells);
-    while cells.len() >= MAX_CELLS {
-        let finished = cells
-            .iter()
-            .find(|(_, record)| {
-                record
-                    .shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .outcome
-                    .is_some()
-            })
-            .map(|(id, _)| id.clone());
-        let Some(id) = finished else {
-            break;
-        };
-        cells.remove(&id);
-    }
 }
 
 fn claim_cell_outcome(record: &CellRecord) -> Option<(CellOutcome, bool)> {
@@ -700,6 +736,9 @@ pub(crate) async fn execute(
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
+    if !permissions.web_search.enabled() {
+        definitions.retain(|tool| tool.name != "web_search");
+    }
     if kind == ScriptKind::Workflow {
         const WORKFLOW_TOOLS: &[&str] = &[
             "agent",
@@ -774,11 +813,11 @@ pub(crate) async fn execute(
     };
 
     if let Some(yield_time) = yield_time {
-        prune_finished_cells(cells);
-        if cells.len() >= MAX_CELLS {
-            return error_result(
-                "Too many running scripts in this session. Collect or cancel a run first.",
-            );
+        if !cells.prepare_slot(kind) {
+            return error_result(format!(
+                "Too many active {} scripts in this session. Collect or cancel a run first.",
+                kind.tool_name()
+            ));
         }
         let record = start_cell(cells, kind, job);
         match wait_for_cell(&record, yield_time.min(CODEMODE_OUTPUT_WAIT_LIMIT)).await {
@@ -953,7 +992,7 @@ pub(crate) async fn execute_terminate(
     record.cancellation.cancel();
     record.abort.abort();
     let result = terminated_cell_result(record);
-    cells.remove(cell_id);
+    cells.remove(kind, cell_id);
     result
 }
 
@@ -1126,7 +1165,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
         started_at,
         workflow,
     });
-    lock_cells(&cells.cells).insert(id, Arc::clone(&record));
+    lock_cells(cells.cells(kind)).insert(id, Arc::clone(&record));
     record
 }
 
