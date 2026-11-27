@@ -419,6 +419,11 @@ impl SessionImport {
         self.0.id
     }
 
+    /// Take the validated session without writing it to a local store.
+    pub fn into_snapshot(self) -> SessionSnapshot {
+        self.0
+    }
+
     /// The working directory recorded by the imported session.
     pub fn cwd(&self) -> Option<&Path> {
         self.0.cwd()

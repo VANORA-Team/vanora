@@ -54,6 +54,7 @@ mod session_prompt;
 mod session_read;
 pub mod session_rpc;
 mod session_search;
+pub mod session_share;
 mod session_title;
 mod session_tree;
 mod settings;

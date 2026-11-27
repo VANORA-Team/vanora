@@ -760,6 +760,11 @@ impl SessionReadHandle {
         ))
     }
 
+    /// Read the current session for an explicitly requested share.
+    pub fn share_snapshot(&self) -> Result<Arc<vanora_session::SessionSnapshot>> {
+        self.load_session_snapshot()
+    }
+
     /// The conversation as the agent holds it now, including a turn still in progress: the
     /// messages of the active branch and the indices a retry excluded from requests.
     pub(crate) fn conversation_messages(
