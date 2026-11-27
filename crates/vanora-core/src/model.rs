@@ -194,6 +194,7 @@ pub(crate) enum UserInputKind {
     #[default]
     User,
     Developer,
+    Notification,
 }
 
 #[derive(Clone, Debug)]
@@ -229,23 +230,25 @@ impl UserInput {
     }
 
     pub(crate) fn into_message(self) -> Message {
-        if self.kind == UserInputKind::Developer {
-            return Message::Developer {
+        let timestamp = unix_timestamp_ms();
+        match self.kind {
+            UserInputKind::Developer => Message::Developer {
                 text: self.text,
-                timestamp: unix_timestamp_ms(),
-            };
-        }
-        if self.images.is_empty() {
-            Message::UserAt {
+                timestamp,
+            },
+            UserInputKind::Notification => Message::Notification {
                 text: self.text,
-                timestamp: unix_timestamp_ms(),
-            }
-        } else {
-            Message::UserWithImages {
+                timestamp,
+            },
+            UserInputKind::User if self.images.is_empty() => Message::UserAt {
+                text: self.text,
+                timestamp,
+            },
+            UserInputKind::User => Message::UserWithImages {
                 text: self.text,
                 images: self.images,
-                timestamp: unix_timestamp_ms(),
-            }
+                timestamp,
+            },
         }
     }
 }

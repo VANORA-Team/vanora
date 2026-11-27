@@ -320,12 +320,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             queue.next_background_input().await,
-            format!(
+            crate::BackgroundInput::Answer(format!(
                 "The user answered your earlier question (questionId {id}):\n\
                  - Which database? → Whatever ops prefers\n\
                  - Which features? → Auth\n\
                  - Anything else? → (no answer)"
-            )
+            ))
         );
     }
 

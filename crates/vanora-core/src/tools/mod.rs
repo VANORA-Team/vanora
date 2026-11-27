@@ -5425,6 +5425,10 @@ mod tool_alignment_tests {
         std::fs::write(root.join("ready"), [])?;
         let event =
             tokio::time::timeout(Duration::from_secs(3), queue.next_background_input()).await?;
+        let message = event.into_model_input().into_message().pi_event_value(0)?;
+        assert_eq!(message["role"], "custom");
+        assert_eq!(message["customType"], crate::RUNTIME_NOTIFICATION_TYPE);
+        let event = message["content"].as_str().context("completion text")?;
         assert!(
             event.contains(id) && event.contains("\"exitCode\":7"),
             "{event}"

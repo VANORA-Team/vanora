@@ -345,8 +345,8 @@ impl InteractionRequest {
                 let answers = response
                     .answers_to(&questions)
                     .map_err(|error| anyhow!(error))?;
-                target.send(vanora_protocol::ask::deferred_answer_message(
-                    self.id, &questions, &answers,
+                target.send(crate::BackgroundInput::Answer(
+                    vanora_protocol::ask::deferred_answer_message(self.id, &questions, &answers),
                 ))
             }
         }

@@ -160,7 +160,7 @@ impl AgentSession {
     /// Start an idle turn with an async question answer or process completion.
     pub async fn prompt_from_background<F>(
         &mut self,
-        text: String,
+        input: crate::BackgroundInput,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<()>
@@ -170,14 +170,9 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
-        self.run_prepared_prompt(
-            text,
-            Vec::new(),
-            model::UserInputKind::User,
-            cancellation,
-            sink,
-        )
-        .await
+        let input = input.into_model_input();
+        self.run_prepared_prompt(input.text, input.images, input.kind, cancellation, sink)
+            .await
     }
 
     pub(crate) async fn apply_input_hook(&self, text: String) -> Result<Option<String>> {

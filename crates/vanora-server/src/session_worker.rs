@@ -1965,13 +1965,13 @@ enum RunInput {
         desktop_connection: Option<CancellationToken>,
     },
     GoalContinuation,
-    Background(String),
+    Background(vanora_core::BackgroundInput),
 }
 
 enum SessionPrompt {
     User(String, Vec<RawImageContent>),
     Goal,
-    Background(String),
+    Background(vanora_core::BackgroundInput),
 }
 
 struct RunSessionParams<'a> {

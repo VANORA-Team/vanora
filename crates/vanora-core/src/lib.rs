@@ -190,7 +190,7 @@ pub use provider::{
     resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
 };
 pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
-pub use queue::AgentQueueHandle;
+pub use queue::{AgentQueueHandle, BackgroundInput};
 pub use rpc_bash::*;
 pub use session::*;
 pub use session_config::*;

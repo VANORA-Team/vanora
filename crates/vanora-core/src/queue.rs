@@ -22,7 +22,7 @@ struct PendingQueue {
     run: QueueRunState,
     steering: VecDeque<Arc<EnqueuedInput>>,
     follow_up: VecDeque<Arc<EnqueuedInput>>,
-    background_input: VecDeque<String>,
+    background_input: VecDeque<BackgroundInput>,
     background_generation: Option<u64>,
     background_tasks: usize,
     steering_mode: QueueMode,
@@ -102,6 +102,26 @@ pub(crate) struct PromptResources {
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>);
 
+/// Input that can arrive while a conversation is idle or streaming.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BackgroundInput {
+    Answer(String),
+    Notification(String),
+}
+
+impl BackgroundInput {
+    pub(crate) fn into_model_input(self) -> model::UserInput {
+        match self {
+            Self::Answer(text) => model::UserInput::text(text),
+            Self::Notification(text) => model::UserInput {
+                text,
+                images: Vec::new(),
+                kind: model::UserInputKind::Notification,
+            },
+        }
+    }
+}
+
 /// A reply or completion route scoped to one conversation.
 #[derive(Clone)]
 pub(crate) struct BackgroundInputSender {
@@ -117,7 +137,7 @@ impl BackgroundInputSender {
         })
     }
 
-    pub(crate) fn send(&self, input: String) -> Result<()> {
+    pub(crate) fn send(&self, input: BackgroundInput) -> Result<()> {
         let queue = self.queue.upgrade().context("the session has closed")?;
         let mut state = queue_lock(&queue.state);
         anyhow::ensure!(
@@ -149,7 +169,7 @@ impl BackgroundInputSender {
         let runtime = self.runtime.clone();
         runtime.spawn(async move {
             if let Some(input) = completion.await {
-                let _ = self.send(input);
+                let _ = self.send(BackgroundInput::Notification(input));
             }
             drop(activity);
         });
@@ -314,7 +334,7 @@ impl AgentQueueHandle {
     pub fn send_background_input(&self, message: String) -> anyhow::Result<()> {
         self.background_sender()
             .ok_or_else(|| anyhow::anyhow!("the session does not accept background input"))?
-            .send(message)
+            .send(BackgroundInput::Notification(message))
     }
 
     pub(crate) fn background_sender(&self) -> Option<BackgroundInputSender> {
@@ -341,7 +361,7 @@ impl AgentQueueHandle {
     }
 
     /// Take background input when idle. The active run drains it between turns.
-    pub async fn next_background_input(&self) -> String {
+    pub async fn next_background_input(&self) -> BackgroundInput {
         loop {
             if let Some(input) = queue_lock(&self.0.state).background_input.pop_front() {
                 return input;
@@ -799,7 +819,7 @@ impl AgentQueueHandle {
                     return Ok(state
                         .background_input
                         .drain(..)
-                        .map(model::UserInput::text)
+                        .map(BackgroundInput::into_model_input)
                         .collect());
                 }
                 let (behavior, mode) = if allow_follow_up && state.steering.is_empty() {

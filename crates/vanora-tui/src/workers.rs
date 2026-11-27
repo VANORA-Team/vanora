@@ -3555,7 +3555,7 @@ pub(crate) fn compact_result_from_core(
 enum SessionRun {
     Prompt(TuiPrompt),
     Goal,
-    Background(String),
+    Background(vanora_core::BackgroundInput),
 }
 
 /// The shortest gap between two run lists the worker forwards to the tab.

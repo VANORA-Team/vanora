@@ -1464,6 +1464,9 @@ mod tests {
         let notification = timeout(Duration::from_secs(3), queue.next_background_input())
             .await
             .expect("cell completion notification");
+        let crate::BackgroundInput::Notification(notification) = notification else {
+            panic!("cell completion must be a runtime notification");
+        };
         assert!(notification.contains(&cell_id), "{notification}");
         let finished = run_script_wait(
             super::ScriptKind::CodeMode,

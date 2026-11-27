@@ -2140,7 +2140,7 @@ enum CliRunInput {
         images: Vec<RawImageContent>,
     },
     GoalContinuation,
-    Background(String),
+    Background(vanora_core::BackgroundInput),
 }
 
 struct CliRunTurnParams<'a> {

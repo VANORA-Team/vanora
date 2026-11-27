@@ -283,7 +283,9 @@ response for a caller to handle.
 In interactive sessions, `bash` returns a session ID if the command outlives
 its initial wait. Use `write_stdin` with that ID to collect output, send
 input, or stop the process group. Reading returns buffered output immediately
-by default. Core also sends the final exit status to the originating session.
+by default. Core sends the final exit status to the originating session as a
+runtime notification. Its Pi message has `role: "custom"` and
+`customType: "runtime_notification"`.
 
 ### Live Computer Use controls
 
