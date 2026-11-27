@@ -1106,6 +1106,79 @@ impl RunHandle {
     }
 }
 
+/// A workflow keeps its children's live records through completion and cancellation.
+#[derive(Clone, Default)]
+pub(crate) struct WorkflowSubagents(std::sync::Arc<Mutex<WorkflowSubagentState>>);
+
+#[derive(Default)]
+struct WorkflowSubagentState {
+    closed: bool,
+    stopping: bool,
+    children: Vec<(RunHandle, CancellationToken)>,
+}
+
+impl WorkflowSubagents {
+    pub(crate) fn register(
+        &self,
+        begin: impl FnOnce() -> Result<RunRegistration>,
+    ) -> Result<RunRegistration> {
+        let mut state = lock(&self.0);
+        if state.closed || state.stopping {
+            bail!("workflow stopped before the subagent could launch");
+        }
+        let registration = begin()?;
+        state
+            .children
+            .push((registration.run.clone(), registration.cancellation.clone()));
+        Ok(registration)
+    }
+
+    pub(crate) fn close(&self) {
+        lock(&self.0).closed = true;
+    }
+
+    pub(crate) fn snapshots(&self) -> Vec<BackgroundSubagentSnapshot> {
+        lock(&self.0)
+            .children
+            .iter()
+            .map(|(run, _)| run.state.borrow().clone())
+            .collect()
+    }
+
+    pub(crate) fn cancel(&self) {
+        let children = {
+            let mut state = lock(&self.0);
+            state.stopping = true;
+            state.children.clone()
+        };
+        for (run, cancellation) in children {
+            Self::stop_child(&run, &cancellation);
+        }
+    }
+
+    fn stop_child(run: &RunHandle, cancellation: &CancellationToken) {
+        run.update(|snapshot| {
+            if snapshot.status != BackgroundSubagentStatus::Running {
+                return false;
+            }
+            snapshot.status = BackgroundSubagentStatus::Cancelling;
+            true
+        });
+        cancellation.cancel();
+    }
+
+    pub(crate) async fn wait_for_exit(&self) {
+        let children = lock(&self.0)
+            .children
+            .iter()
+            .map(|(run, _)| run.state.subscribe())
+            .collect::<Vec<_>>();
+        for mut child in children {
+            let _ = child.wait_for(|run| run.status.is_terminal()).await;
+        }
+    }
+}
+
 /// Progress reporting for one step of a run, from the executor running its
 /// child agent. Every report republishes the session's run list, so a
 /// frontend sees the step start, what its agent does, and how it ended.
@@ -1650,7 +1723,21 @@ impl BackgroundSubagentManager {
     /// background subagent use local callback state without imposing `Send` on
     /// the whole agent/provider future; the task entry point itself still must
     /// be safe to transfer to that worker.
+    #[cfg(test)]
     pub(crate) fn start<F, Fut>(&self, start: BackgroundSubagentStart, job: F) -> Result<String>
+    where
+        F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
+    {
+        self.start_owned(start, None, job)
+    }
+
+    pub(crate) fn start_owned<F, Fut>(
+        &self,
+        start: BackgroundSubagentStart,
+        workflow: Option<&WorkflowSubagents>,
+        job: F,
+    ) -> Result<String>
     where
         F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
@@ -1660,7 +1747,11 @@ impl BackgroundSubagentManager {
             .clone()
             .or_else(|| Handle::try_current().ok())
             .context("background subagents require an active Tokio runtime")?;
-        let registration = self.begin_run(start, true)?;
+        let begin = || self.begin_run(start, true);
+        let registration = match workflow {
+            Some(workflow) => workflow.register(begin)?,
+            None => begin()?,
+        };
         let task_id = registration.run.task_id().to_owned();
         let run_for_task = registration.run.clone();
         let cancellation = registration.cancellation;

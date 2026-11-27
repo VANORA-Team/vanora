@@ -60,7 +60,7 @@ pub(super) async fn dispatch_subagent_work(
     // Older direct and grouped calls keep their role defaults and shared-chain
     // checkout. Both frontends can opt in to directory execution per task.
     if let SubagentInvocation::Single(task) = &mut invocation
-        && permission.workflow
+        && permission.workflow.is_some()
         && (task.cwd.is_some()
             || workspace.has_local_skill_reader() && workspace.local_root().is_some())
     {

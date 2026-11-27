@@ -39,12 +39,14 @@ use crate::{
     InteractionResponse, PermissionDecision, PermissionMode, ProviderUsage, SubagentConfig,
     TodoState, ToolCommandExecutor, ToolWorkspace,
     mcp::McpClientManager,
-    model::ToolCall,
+    model::{PiInputContent, PiTextContent, ToolCall},
     permissions::{
         AutoReviewer, Boundary, DecisionAction, PermissionCall, ReviewDecision, ReviewRequest,
         SessionPermissions, decide,
     },
-    subagent_runtime::BackgroundSubagentManager,
+    subagent_runtime::{
+        BackgroundSubagentManager, BackgroundSubagentStatus, WorkflowSubagents, now_ms,
+    },
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
@@ -241,6 +243,7 @@ struct CellRecord {
     shared: Arc<Mutex<CellShared>>,
     notify: Arc<tokio::sync::Notify>,
     started_at: StdInstant,
+    workflow: Option<WorkflowSubagents>,
 }
 
 type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
@@ -263,6 +266,9 @@ impl Drop for CellRegistry {
 impl CellRegistry {
     pub(crate) fn clear(&mut self) {
         for (_, cell) in lock_cells(&self.cells).drain() {
+            if let Some(workflow) = &cell.workflow {
+                workflow.cancel();
+            }
             cell.cancellation.cancel();
             cell.abort.abort();
         }
@@ -682,6 +688,7 @@ pub(crate) async fn execute(
     let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
     let job = CellJob {
         kind,
+        workflow: (kind == ScriptKind::Workflow).then(WorkflowSubagents::default),
         call_id: call_id.to_owned(),
         parsed,
         manifest,
@@ -733,7 +740,8 @@ pub(crate) async fn execute(
                     persist_codemode_store,
                 )
                 .await;
-                remember_cell_result(&record, result, apply_effects)
+                let result = remember_cell_result(&record, result, apply_effects);
+                workflow_view(&record, result, true)
             }
             None => {
                 let mut result = running_cell_result(&record);
@@ -745,7 +753,7 @@ pub(crate) async fn execute(
                         details["completionNotification"] = Value::Bool(true);
                     }
                 }
-                result
+                workflow_view(&record, result, false)
             }
         }
     } else {
@@ -802,7 +810,7 @@ pub(crate) async fn execute_wait(
         return unknown_cell_result(kind, cell_id);
     };
     let record = record.as_ref();
-    match wait_for_cell(record, yield_time).await {
+    let result = match wait_for_cell(record, yield_time).await {
         Some((outcome, apply_effects)) => {
             let result = consume_cell_outcome(
                 outcome,
@@ -822,7 +830,8 @@ pub(crate) async fn execute_wait(
             remember_cell_result(record, result, apply_effects)
         }
         None => running_cell_result(record),
-    }
+    };
+    workflow_view(record, result, true)
 }
 
 /// Cancel a background CodeMode cell and return its partial output.
@@ -852,6 +861,18 @@ pub(crate) async fn execute_terminate(
         return unknown_cell_result(kind, cell_id);
     };
     let record = record.as_ref();
+    if let Some(workflow) = &record.workflow
+        && record
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .outcome
+            .is_none()
+    {
+        workflow.cancel();
+        record.cancellation.cancel();
+        return workflow_view(record, running_cell_result(record), true);
+    }
     if let Some((outcome, apply_effects)) = claim_cell_outcome(record) {
         let result = consume_cell_outcome(
             outcome,
@@ -868,7 +889,8 @@ pub(crate) async fn execute_terminate(
             persist_codemode_store,
         )
         .await;
-        return remember_cell_result(record, result, apply_effects);
+        let result = remember_cell_result(record, result, apply_effects);
+        return workflow_view(record, result, true);
     }
     record.cancellation.cancel();
     record.abort.abort();
@@ -879,6 +901,7 @@ pub(crate) async fn execute_terminate(
 
 struct CellJob {
     kind: ScriptKind,
+    workflow: Option<WorkflowSubagents>,
     call_id: String,
     parsed: ParsedSource,
     manifest: Vec<ToolManifestEntry>,
@@ -970,6 +993,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
     // The agents the cell's script delegates to are listed under it.
     job.subagent_config.origin = Some(id.clone());
     let started_at = job.started_at;
+    let deadline = job.deadline;
     let cancellation = CancellationToken::new();
     let parent_cancellation = std::mem::replace(&mut job.cancellation, cancellation.clone());
     let task_cancellation = cancellation.clone();
@@ -977,24 +1001,56 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
     let notify = Arc::new(tokio::sync::Notify::new());
     let task_shared = Arc::clone(&shared);
     let task_notify = Arc::clone(&notify);
+    let workflow = job.workflow.clone();
+    let task_workflow = workflow.clone();
     let handle = tokio::spawn(async move {
         // A background cell task is `'static` and cannot borrow the session's
         // reviewer. Review requests in a background cell therefore fall back to
         // human approval (and fail closed when no frontend is connected).
-        let run = run_cell(
+        let mut run = Box::pin(run_cell(
             job,
             Arc::clone(&task_shared),
             BufferedCellEvents::default(),
             None,
-        );
-        tokio::pin!(run);
-        let outcome = tokio::select! {
+        ));
+        let mut outcome = tokio::select! {
             result = &mut run => result,
             _ = parent_cancellation.cancelled() => {
                 task_cancellation.cancel();
-                run.await
+                run.as_mut().await
             }
         };
+        drop(run);
+        if let Some(workflow) = task_workflow {
+            workflow.close();
+            if outcome.result.is_error || task_cancellation.is_cancelled() {
+                workflow.cancel();
+                workflow.wait_for_exit().await;
+            } else {
+                let shutdown = tokio::select! {
+                    biased;
+                    () = task_cancellation.cancelled() => Some("Script aborted while waiting for subagents."),
+                    () = parent_cancellation.cancelled() => {
+                        task_cancellation.cancel();
+                        Some("Script aborted while waiting for subagents.")
+                    }
+                    () = workflow.wait_for_exit() => None,
+                    () = until_deadline(deadline) => Some("Script timed out while waiting for subagents."),
+                };
+                if let Some(message) = shutdown {
+                    outcome.result.is_error = true;
+                    outcome.result.content.push_str(&format!("\n{message}\n"));
+                    if let Some(ordered) = &mut outcome.result.ordered_content {
+                        ordered.push(PiInputContent::Text(PiTextContent {
+                            text: message.to_owned(),
+                            text_signature: None,
+                        }));
+                    }
+                    workflow.cancel();
+                    workflow.wait_for_exit().await;
+                }
+            }
+        }
         let mut state = task_shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1010,6 +1066,7 @@ fn start_cell(cells: &mut CellRegistry, kind: ScriptKind, mut job: CellJob) -> A
         shared,
         notify,
         started_at,
+        workflow,
     });
     lock_cells(&cells.cells).insert(id, Arc::clone(&record));
     record
@@ -1073,22 +1130,120 @@ fn unknown_cell_result(kind: ScriptKind, cell_id: &str) -> ToolResult {
 /// Read a cell's status without claiming its outcome or applying effects.
 pub(crate) fn workflow_status(cells: &CellRegistry, input: &Value) -> ToolResult {
     let kind = ScriptKind::Workflow;
-    let Some(cell_id) = input.get(kind.id_field()).and_then(Value::as_str) else {
+    let Some(run_id) = input.get(kind.id_field()).and_then(Value::as_str) else {
         return error_result("workflow status requires a string field `run_id`");
     };
-    let Some(record) = cells.get(kind, cell_id) else {
-        return unknown_cell_result(kind, cell_id);
+    let Some(record) = cells.get(kind, run_id) else {
+        return unknown_cell_result(kind, run_id);
     };
     let outcome = record
         .shared
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|error| error.into_inner())
         .outcome
         .clone();
-    match outcome {
+    let result = match outcome {
         Some(outcome) => outcome.result.clone(),
         None => running_cell_result(&record),
+    };
+    workflow_view(&record, result, false)
+}
+
+fn workflow_view(record: &CellRecord, mut result: ToolResult, include_results: bool) -> ToolResult {
+    let Some(workflow) = &record.workflow else {
+        return result;
+    };
+    let runs = workflow.snapshots();
+    let now = now_ms();
+    let details = result.details.get_or_insert_with(|| serde_json::json!({}));
+    details["run_id"] = record.id.as_str().into();
+    let still_running = details["status"] == "running";
+    if !still_running {
+        details["status"] = if result.is_error {
+            "failed"
+        } else {
+            "completed"
+        }
+        .into();
     }
+    if record.cancellation.is_cancelled() {
+        if still_running {
+            details["status"] = "cancelling".into();
+            result.content = result
+                .content
+                .replacen("Script running", "Workflow cancelling", 1);
+        } else {
+            details["status"] = "cancelled".into();
+        }
+    }
+    let script_output_end = result.content.len();
+    if !still_running && let Some(status) = details["status"].as_str() {
+        result
+            .content
+            .push_str(&format!("\nWorkflow {} {status}.", record.id));
+    }
+    let mut steps = Vec::new();
+    for run in &runs {
+        for step in &run.steps {
+            if steps.is_empty() {
+                result.content.push_str("\nSubagents:");
+            }
+            let stopping =
+                run.status == BackgroundSubagentStatus::Cancelling && !step.status.is_terminal();
+            let status = if stopping {
+                "cancelling"
+            } else {
+                step.status.as_str()
+            };
+            let summary = tools::format_subagent_step_progress(step, run.status);
+            result
+                .content
+                .push_str(&format!("\n- {} / {} · {summary}", run.task_id, step.id));
+            let mut item = serde_json::json!({
+                "taskId": run.task_id,
+                "stepId": step.id,
+                "agent": step.agent,
+                "cwd": step.cwd,
+                "status": status,
+                "activity": step.activity,
+                "turns": step.turns,
+                "toolCalls": step.tool_calls,
+                "lastEvent": step.log.last(),
+                "lastProgressAtMs": step.last_progress_at_ms,
+                "idleMs": step.last_progress_at_ms.filter(|_| !step.status.is_terminal()).map(|at| now.saturating_sub(at)),
+                "error": step.error,
+            });
+            if include_results && step.status.is_terminal() {
+                if let Some(value) = &step.value {
+                    item["value"] = value.clone();
+                    result.content.push_str(&format!("\n  Result: {value}"));
+                } else if let Some(output) = &step.output {
+                    item["output"] = output.as_str().into();
+                    result.content.push_str(&format!("\n  Result: {output}"));
+                }
+            }
+            if let Some(error) = &step.error {
+                result.content.push_str(&format!("\n  Error: {error}"));
+            }
+            steps.push(item);
+        }
+    }
+    details["subagents"] = steps.into();
+    let mut result = tools::finalize_tool_result(result);
+    // CodeMode output can interleave text and images. Preserve that ordering
+    // and append the workflow report to the model-visible tool result as well.
+    if let Some(ordered) = &mut result.ordered_content
+        && let Some(report) = result
+            .content
+            .get(script_output_end..)
+            .filter(|report| !report.is_empty())
+    {
+        ordered.push(PiInputContent::Text(PiTextContent {
+            text: report.to_owned(),
+            text_signature: None,
+        }));
+    }
+    result
 }
 
 fn running_cell_result(record: &CellRecord) -> ToolResult {
@@ -1622,7 +1777,7 @@ async fn run_cell<S: CellEventSink>(
                         let queue = job.queue.clone();
                         let cancellation = job.cancellation.clone();
                         let mut subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
-                        subagent_permission.workflow = job.kind == ScriptKind::Workflow;
+                        subagent_permission.workflow = job.workflow.clone();
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,

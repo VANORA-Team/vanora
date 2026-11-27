@@ -120,17 +120,20 @@ script later fails.
 `agent(input)`, `parallel(tasks)`, `pipeline(items, mapper)`, and `phase(name)`
 are available in every script. `agent` calls `tools.agent`; `parallel` waits
 for an array of promises; `pipeline` runs a mapper over items one at a time;
-`phase` prints a `## phase: <name>` marker. Intermediate results stay in script
-variables and only the final value and output reach the parent conversation.
+`phase` prints a `## phase: <name>` marker. CodeMode exposes the script's
+returned value and console output.
 
 The separate `workflow` tool exposes `agent`, the read-only file tools
 (`read`, `grep`, `find`, `ls`), and read-only web tools. Its script delegates
 edits and commands to agents. An awaited single `agent()` step uses the target
 directory selected by `cwd`, including a directory without Git. Use
 `isolation: "worktree"` to have the step run in a Git worktree. See
-[workflow permissions and directory selection](subagents.md#workflow-and-web-tools).
+[subagent permissions and directory selection](subagents.md#working-directory-and-isolation).
 
-If a workflow yields, it returns a `run_id`. Use `workflow` with `status`,
-`result`, or `cancel` and that ID.
+If a workflow yields, it returns a `run_id`. `status` shows the phase and
+live subagent progress. `result` also returns completed steps while other
+steps run. `cancel` stops unfinished steps and keeps completed results
+available under the same ID.
 
-Workflows also accept the first-line `@options` directive.
+The first-line `@options` directive applies to workflows as well. Its
+`timeout_ms` covers the script and the time spent waiting for its subagents.

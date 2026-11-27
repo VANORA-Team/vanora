@@ -437,6 +437,19 @@ An awaited single `agent()` call with `schema` in a local workflow returns the
 validated JSON value to the script. For example, an object with a `findings`
 property can be read as `result.findings`.
 
+Use `workflow status` with the `run_id` to see the latest phase alongside
+each child task ID, directory, activity, and last event. `workflow result`
+also returns completed results and failures while other tasks are still
+running. The `yield_time_ms` field controls how long the result call waits.
+`workflow cancel` requests cancellation of unfinished tasks. The run reports
+`cancelling` during child cleanup, then `cancelled`. The same `run_id` still
+returns the results already collected. Use a child task ID with `task_get` to
+inspect an individual task.
+
+For a deadline, put `// @options: {"timeout_ms": 120000}` on the first line
+of the workflow script. The deadline includes the time spent waiting for
+subagents.
+
 `web_fetch` fetches an HTTP(S) URL without a system proxy. It checks the addresses
 used for each connection, including after redirects, and rejects localhost and
 private or link-local addresses. It limits the response to 2 MiB and converts

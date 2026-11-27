@@ -2675,7 +2675,7 @@ pub(crate) struct ChildPermission {
     axes: crate::permissions::PermissionAxes,
     rules: PermissionRules,
     approval_lifetime: CancellationToken,
-    pub(crate) workflow: bool,
+    pub(crate) workflow: Option<crate::subagent_runtime::WorkflowSubagents>,
 }
 
 impl ChildPermission {
@@ -2684,7 +2684,7 @@ impl ChildPermission {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
-            workflow: false,
+            workflow: None,
         }
     }
 }
@@ -2904,7 +2904,7 @@ async fn run_subagents(
             .context("background subagent lifecycle is unavailable in this agent")?;
         let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
         let interaction =
-            if permission.workflow || tasks.iter().any(|task| task.isolation.is_some()) {
+            if permission.workflow.is_some() || tasks.iter().any(|task| task.isolation.is_some()) {
                 interaction.map(InteractionClient::blocking_only)
             } else {
                 None
@@ -2916,7 +2916,8 @@ async fn run_subagents(
         let command_executor = Arc::clone(command_executor);
         let child_manager = manager.clone();
         let mut grants = session_allowed_tools.clone();
-        let task_id = manager.start(start, move |context| async move {
+        let workflow = permission.workflow.clone();
+        let task_id = manager.start_owned(start, workflow.as_ref(), move |context| async move {
             let (task_cancellation, inbox, run) = context.into_parts();
             let (output, is_error, _) = Box::pin(dispatch_subagent_work(
                 invocation,
@@ -2957,7 +2958,11 @@ async fn run_subagents(
     let registration = background_subagents
         .map(|manager| {
             let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
-            manager.begin_foreground_run(start, cancellation)
+            let begin = || manager.begin_foreground_run(start, cancellation);
+            match &permission.workflow {
+                Some(workflow) => workflow.register(begin),
+                None => begin(),
+            }
         })
         .transpose()?;
     let run_cancellation = registration.as_ref().map_or_else(
@@ -5682,7 +5687,7 @@ mod tool_alignment_tests {
             rules: PermissionRules::from_json(r#"{"allow": ["Bash(make:*)"]}"#)
                 .expect("permission rules"),
             approval_lifetime: CancellationToken::new(),
-            workflow: false,
+            workflow: None,
         };
         let make = json!({"command": "make test"});
 
@@ -6717,7 +6722,7 @@ mod subagent_sync_tests {
                 axes: crate::permissions::PermissionPreset::FullAccess.axes(),
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
-                workflow: false,
+                workflow: None,
             },
             None,
             &mut HashSet::new(),

@@ -98,6 +98,7 @@ mod tests {
         classifier::test_support::{MockResponse, MockTransport},
         interaction::{InteractionClient, InteractionEvent, InteractionResponse},
         mcp::McpClientManager,
+        subagent_runtime::BackgroundSubagentManager,
         tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
         tool_fs::ToolWorkspace,
         tools::ToolResult,
@@ -160,6 +161,7 @@ mod tests {
     #[derive(Default)]
     struct TestSession {
         queue: Option<crate::AgentQueueHandle>,
+        subagents: Option<BackgroundSubagentManager>,
         cells: super::CellRegistry,
         goal: GoalState,
         todos: TodoState,
@@ -213,7 +215,7 @@ mod tests {
             &mut session.store,
             &mut persist_store,
             &host.subagent_config,
-            None,
+            session.subagents.as_ref(),
             cancellation,
             None,
             None,
@@ -222,9 +224,10 @@ mod tests {
         .await
     }
 
-    async fn run_codemode_wait(
+    async fn run_script_wait(
+        kind: super::ScriptKind,
         session: &mut TestSession,
-        cell_id: &str,
+        id: &str,
         yield_ms: u64,
         interaction: Option<&InteractionClient>,
         permission_mode: PermissionMode,
@@ -235,8 +238,8 @@ mod tests {
         let mut persist_store = |_writes: &StoreWrites| Ok(());
         crate::codemode::execute_wait(
             &session.cells,
-            super::ScriptKind::CodeMode,
-            &json!({"cell_id": cell_id, "yield_time_ms": yield_ms}),
+            kind,
+            &json!({(if kind == super::ScriptKind::Workflow { "run_id" } else { "cell_id" }): id, "yield_time_ms": yield_ms}),
             permission_mode,
             interaction,
             &mut session.allowed,
@@ -251,9 +254,10 @@ mod tests {
         .await
     }
 
-    async fn run_codemode_terminate(
+    async fn run_script_terminate(
+        kind: super::ScriptKind,
         session: &mut TestSession,
-        cell_id: &str,
+        id: &str,
         interaction: Option<&InteractionClient>,
         permission_mode: PermissionMode,
     ) -> ToolResult {
@@ -263,8 +267,8 @@ mod tests {
         let mut persist_store = |_writes: &StoreWrites| Ok(());
         crate::codemode::execute_terminate(
             &mut session.cells,
-            super::ScriptKind::CodeMode,
-            &json!({"cell_id": cell_id}),
+            kind,
+            &json!({(if kind == super::ScriptKind::Workflow { "run_id" } else { "cell_id" }): id}),
             permission_mode,
             interaction,
             &mut session.allowed,
@@ -423,8 +427,15 @@ mod tests {
             .unwrap();
         let status = crate::codemode::workflow_status(&session.cells, &json!({"run_id": run_id}));
         assert!(!status.is_error, "{}", status.content);
-        let wrong_tool =
-            run_codemode_wait(&mut session, run_id, 0, None, PermissionMode::Allow).await;
+        let wrong_tool = run_script_wait(
+            super::ScriptKind::CodeMode,
+            &mut session,
+            run_id,
+            0,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
         assert!(wrong_tool.content.contains("unknown or expired"));
     }
 
@@ -614,6 +625,287 @@ mod tests {
         assert!(
             result.content.contains(r#"["finding in store.py","finding in reader.md","finding in scope.py","finding in cli.py"]"#),
             "{}", result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_workflow_retains_partial_results_and_progress_after_cancel() {
+        let (mut host, repo) = review_host(true);
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::new()),
+            ..TestSession::default()
+        };
+        let mut updates = session.subagents.as_ref().unwrap().subscribe();
+        let started = run_codemode(
+            &mut host, &mut session,
+            json!({"workflow":true, "yield_time_ms":0, "args":{"repo":repo.path()}, "code":REVIEW_SCRIPT}),
+            None, PermissionMode::Allow, &CancellationToken::new(),
+        ).await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        let (completed, failed, waiting) = timeout(Duration::from_secs(8), async {
+            loop {
+                {
+                    let runs = updates.borrow_and_update();
+                    if runs.len() == 4 && runs.iter().all(|run| run.steps[0].tool_calls == 2) {
+                        let completed = runs
+                            .iter()
+                            .filter(|run| run.status.as_str() == "completed")
+                            .map(|run| run.task_id.clone())
+                            .collect::<Vec<_>>();
+                        let failed = runs.iter().find(|run| run.status.as_str() == "failed");
+                        let waiting = runs.iter().find(|run| {
+                            run.status.as_str() == "running" && run.steps[0].turns == 2
+                        });
+                        if let (2, Some(failed), Some(waiting)) = (completed.len(), failed, waiting)
+                        {
+                            break (completed, failed.task_id.clone(), waiting.task_id.clone());
+                        }
+                    }
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("four review lanes should reach different states");
+
+        let input = json!({"run_id":run_id});
+        let status = crate::codemode::workflow_status(&session.cells, &input);
+        assert!(status.content.contains("## phase: Parallel review"));
+        let status = status.details.unwrap();
+        assert_eq!(status["status"], "running");
+        let lane = |details: &Value, id: &str| -> Value {
+            details["subagents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|lane| lane["taskId"] == id)
+                .unwrap()
+                .clone()
+        };
+        let stalled = lane(&status, &waiting);
+        assert_eq!(stalled["status"], "running");
+        assert_eq!(stalled["activity"], "waiting for model");
+        assert!(
+            stalled["lastEvent"]
+                .as_str()
+                .unwrap()
+                .contains("read cli.py")
+        );
+        assert!(stalled["lastProgressAtMs"].is_number());
+        assert!(stalled["idleMs"].is_number());
+        assert_eq!(lane(&status, &failed)["status"], "failed");
+        for id in &completed {
+            assert_eq!(lane(&status, id)["status"], "completed");
+            assert!(lane(&status, id)["value"].is_null());
+        }
+        let assert_partial = |details: &Value| {
+            let mut findings = completed
+                .iter()
+                .map(|id| lane(details, id)["value"]["findings"][0].clone())
+                .collect::<Vec<_>>();
+            findings.sort_by_key(Value::to_string);
+            assert_eq!(
+                findings,
+                [json!("finding in reader.md"), json!("finding in store.py")]
+            );
+            assert!(
+                lane(details, &failed)["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("schema")
+            );
+        };
+        let result = run_script_wait(
+            super::ScriptKind::Workflow,
+            &mut session,
+            run_id,
+            10,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        let result = result.details.unwrap();
+        assert_eq!(result["status"], "running");
+        assert_partial(&result);
+
+        let stopping = run_script_terminate(
+            super::ScriptKind::Workflow,
+            &mut session,
+            run_id,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        let stopping = stopping.details.unwrap();
+        assert_eq!(stopping["run_id"], run_id);
+        assert_eq!(stopping["status"], "cancelling");
+        assert_partial(&stopping);
+
+        let finished = run_script_wait(
+            super::ScriptKind::Workflow,
+            &mut session,
+            run_id,
+            1000,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        let replay = serde_json::to_value(&finished.ordered_content).unwrap();
+        assert!(replay.to_string().contains("finding in store.py"));
+        assert!(replay.to_string().contains("reviewer cancelled"));
+        let finished = finished.details.unwrap();
+        assert_eq!(finished["run_id"], run_id);
+        assert_eq!(finished["status"], "cancelled");
+        assert_eq!(lane(&finished, &waiting)["status"], "cancelled");
+        assert_partial(&finished);
+        let native = session
+            .subagents
+            .as_ref()
+            .unwrap()
+            .snapshot(&waiting)
+            .unwrap();
+        assert_eq!(native.status.as_str(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn workflow_deadline_also_stops_explicit_background_steps() {
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport = Some(MockTransport::with_responses(
+            vec![MockResponse::stalled(200)],
+        ));
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::new()),
+            ..TestSession::default()
+        };
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "workflow":true,
+                "yield_time_ms":0,
+                "code":"// @options: {\"timeout_ms\": 2000}\nreturn await agent({agent:'reviewer', task:'Wait for the model', background:true});"
+            }),
+            None, PermissionMode::Allow, &CancellationToken::new(),
+        ).await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        let result = timeout(Duration::from_secs(6), async {
+            loop {
+                let result = run_script_wait(
+                    super::ScriptKind::Workflow,
+                    &mut session,
+                    run_id,
+                    1000,
+                    None,
+                    PermissionMode::Allow,
+                )
+                .await;
+                if result.details.as_ref().unwrap()["status"] != "running" {
+                    break result;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("Script timed out while waiting for subagents")
+        );
+        let replay = serde_json::to_value(&result.ordered_content).unwrap();
+        assert!(
+            replay
+                .to_string()
+                .contains("Script timed out while waiting for subagents")
+        );
+        let details = result.details.unwrap();
+        assert_eq!(details["status"], "failed");
+        assert_eq!(details["subagents"][0]["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn workflow_status_shows_a_review_waiting_on_the_model_until_its_deadline() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("review.txt"), "review input").unwrap();
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport = Some(MockTransport::with_responses(
+            vec![
+                workflow_child_response(
+                    &[
+                        json!({"type":"tool_use", "id":"read_review", "name":"read", "input":{"path":"review.txt"}}),
+                    ],
+                    "tool_use",
+                ),
+                MockResponse::stalled(200),
+            ],
+        ));
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::new()),
+            ..TestSession::default()
+        };
+        let mut subagent_updates = session.subagents.as_ref().unwrap().subscribe();
+        let started = run_codemode(
+            &mut host, &mut session,
+            json!({"workflow":true, "yield_time_ms":0, "args":{"phase":"Reviewing"}, "code":"// @options: {\"timeout_ms\": 3000}\nphase(args.phase); return await agent({agent:'reviewer', task:'Review review.txt'});"}),
+            None, PermissionMode::Allow, &CancellationToken::new(),
+        ).await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        let input = json!({"run_id":run_id});
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if subagent_updates.borrow_and_update().iter().any(|run| {
+                    run.steps
+                        .iter()
+                        .any(|step| step.turns == 2 && step.tool_calls == 1)
+                }) {
+                    break;
+                }
+                subagent_updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("the model should be waiting after reading the file");
+        let status = crate::codemode::workflow_status(&session.cells, &input);
+        assert!(
+            status.content.contains("## phase: Reviewing"),
+            "{}",
+            status.content
+        );
+        assert!(
+            status
+                .content
+                .contains("waiting for model · last event: ▸ read review.txt"),
+            "{}",
+            status.content
+        );
+        assert_eq!(status.details.unwrap()["subagents"][0]["turns"], 2);
+        let timed_out = timeout(Duration::from_secs(5), async {
+            loop {
+                let status = crate::codemode::workflow_status(&session.cells, &input);
+                if status.is_error {
+                    break status;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("workflow deadline should end the stalled review");
+        assert!(
+            timed_out.content.contains("Script timed out"),
+            "{}",
+            timed_out.content
+        );
+        assert!(
+            timed_out.content.contains("read review.txt"),
+            "{}",
+            timed_out.content
         );
     }
 
@@ -964,7 +1256,8 @@ mod tests {
         request
             .respond(InteractionResponse::Answer("yes".to_owned()))
             .unwrap();
-        let finished = run_codemode_wait(
+        let finished = run_script_wait(
+            super::ScriptKind::CodeMode,
             &mut session,
             &cell_id,
             5000,
@@ -1012,10 +1305,23 @@ mod tests {
         );
         let cell_id = result_cell_id(&started);
         let mut unrelated = TestSession::default();
-        let foreign_wait =
-            run_codemode_wait(&mut unrelated, &cell_id, 0, None, PermissionMode::Allow).await;
-        let foreign_cancel =
-            run_codemode_terminate(&mut unrelated, &cell_id, None, PermissionMode::Allow).await;
+        let foreign_wait = run_script_wait(
+            super::ScriptKind::CodeMode,
+            &mut unrelated,
+            &cell_id,
+            0,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        let foreign_cancel = run_script_terminate(
+            super::ScriptKind::CodeMode,
+            &mut unrelated,
+            &cell_id,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
         assert!(foreign_wait.content.contains("unknown or expired"));
         assert!(foreign_cancel.content.contains("unknown or expired"));
 
@@ -1027,7 +1333,8 @@ mod tests {
             panic!("expected an interaction request");
         };
 
-        let partial = run_codemode_wait(
+        let partial = run_script_wait(
+            super::ScriptKind::CodeMode,
             &mut session,
             &cell_id,
             0,
@@ -1049,7 +1356,8 @@ mod tests {
             .await
             .expect("cell completion notification");
         assert!(notification.contains(&cell_id), "{notification}");
-        let finished = run_codemode_wait(
+        let finished = run_script_wait(
+            super::ScriptKind::CodeMode,
             &mut session,
             &cell_id,
             5000,
@@ -1083,15 +1391,28 @@ mod tests {
         let cell_id = result_cell_id(&started);
         sleep(Duration::from_millis(50)).await;
 
-        let terminated =
-            run_codemode_terminate(&mut session, &cell_id, None, PermissionMode::Allow).await;
+        let terminated = run_script_terminate(
+            super::ScriptKind::CodeMode,
+            &mut session,
+            &cell_id,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
         assert!(
             terminated.content.starts_with("Script terminated"),
             "{}",
             terminated.content
         );
-        let waited =
-            run_codemode_wait(&mut session, &cell_id, 0, None, PermissionMode::Allow).await;
+        let waited = run_script_wait(
+            super::ScriptKind::CodeMode,
+            &mut session,
+            &cell_id,
+            0,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
         assert!(waited.is_error, "{}", waited.content);
         assert!(
             waited.content.contains("unknown or expired"),
@@ -1164,7 +1485,8 @@ mod tests {
             panic!("expected an interaction request");
         };
 
-        let terminated = run_codemode_terminate(
+        let terminated = run_script_terminate(
+            super::ScriptKind::CodeMode,
             &mut session,
             &cell_id,
             Some(&interaction),
