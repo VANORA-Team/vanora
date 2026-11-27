@@ -433,10 +433,11 @@ Single `agent()` steps in a local workflow use direct mode by default. Set
 Describing a repository path in the task text leaves the working directory
 unchanged. The same permission checks apply to top-level and workflow calls.
 
-Use separate awaited `agent()` calls when steps have different working
-directories. Within a workflow, `parallel()` waits for independent steps and
-returns each result in input order. A failed step returns an object with
-`status: "failed"` and an `error` message.
+Within each workflow stage, start independent calls together with
+`await parallel([agent(...), agent(...)])`. Each call can set its own `cwd`.
+Use sequential awaits or `pipeline()` when a step needs an earlier result.
+`parallel()` returns results in input order. A failed step returns an
+object with `status: "failed"` and an `error` message.
 
 An awaited single `agent()` call with `schema` in a local workflow returns the
 validated JSON value to the script. For example, an object with a `findings`

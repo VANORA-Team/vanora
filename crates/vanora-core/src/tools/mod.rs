@@ -604,7 +604,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow with read-only script tools. Use agent.tasks for a single independent batch or chain for a simple handoff. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. For independent steps, pass promises returned by agent() to parallel, not task objects. Use pipeline for ordered handoffs and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
+            description: concat!(
+                "Run a multi-stage subagent workflow with read-only script tools. Start all ready independent steps in a stage together. ",
+                "For example, use await parallel([agent({agent: 'explorer', task: 'Inspect the callers'}), agent({agent: 'explorer', task: 'Inspect the test coverage'})]). ",
+                "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages. ",
+                "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
+                "Set cwd for each step that targets another project, schema for a JSON result, and isolation: 'worktree' for a Git copy. The script receives args. ",
+                "Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
+            ).to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

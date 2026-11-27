@@ -82,12 +82,12 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
                 "Use todo when a checklist helps track concrete steps. Submit the full updated checklist and keep at most one item in progress.",
             ),
             (
-                has("agent"),
+                has("agent") || has("workflow"),
                 "For substantial work, identify independent investigation, implementation, or verification with useful deliverables. Start ready independent assignments together early, with disjoint write scopes for edits. Advance the critical path while they run and verify their results.",
             ),
             (
                 has("workflow"),
-                "Use workflow when independent results guide later stages of a large task.",
+                "Use workflow when results guide later stages. Within each stage, start independent agent calls together with parallel and use sequential awaits for steps that need earlier results.",
             ),
             (
                 has("team_session_list"),
@@ -3274,7 +3274,7 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ("list_agents", "find a suitable subagent role"),
     (
         "workflow",
-        "coordinate dependent stages with parallel subagent work",
+        "start independent subagents together within a stage and use their results in later stages",
     ),
     ("team_session_list", "find teammates for coordination"),
     (
