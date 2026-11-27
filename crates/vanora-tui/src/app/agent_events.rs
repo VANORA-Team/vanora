@@ -275,17 +275,23 @@ impl App {
             AgentEvent::MessageStart { message } => {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
+                        self.painted_submitted_prompt = false;
+                        self.user_message_open = false;
                         self.retry_stream_start_offset = Some(self.transcript.text.len());
                         self.assistant_needs_spacer = true;
                     }
                     // The reader's message (a prompt, a steer or a follow-up) enters at the start
                     // of the turn that reads it, so the count starts again with that turn. A goal's
                     // continuation is a developer message and leaves the count running.
-                    Some("user") => self.turns_since_message = usize::from(self.turn_open),
+                    Some("user") => {
+                        self.turns_since_message = usize::from(self.turn_open);
+                        self.user_message_open = true;
+                    }
                     _ => {}
                 }
             }
             AgentEvent::MessageEnd { message } => {
+                let user_started = std::mem::take(&mut self.user_message_open);
                 if message["role"] == "custom"
                     && message["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
                     && message["display"] == true
@@ -294,50 +300,50 @@ impl App {
                     crate::append_runtime_notification(&mut self.transcript, text);
                     self.follow_stream_output();
                 }
-                let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
-                if is_assistant {
-                    let text = message
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .map(|content| {
-                            content
-                                .iter()
-                                .filter(|block| {
-                                    block.get("type").and_then(Value::as_str) == Some("text")
-                                })
-                                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    if !text.trim().is_empty() {
-                        self.last_assistant_text = Some(text);
-                        self.notification_assistant_text = self.last_assistant_text.clone();
-                    }
-                    let selected_model = message.get("model").and_then(Value::as_str);
-                    self.last_routed_model = message
-                        .get("responseModel")
-                        .and_then(Value::as_str)
-                        .filter(|routed| !routed.is_empty() && selected_model != Some(*routed))
-                        .map(sanitize_single_line);
-                    if message
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|content| {
-                            content.iter().any(|block| {
-                                block.get("type").and_then(Value::as_str) == Some("image")
+                match message.get("role").and_then(Value::as_str) {
+                    Some("user") => self.handle_user_message_end(&message, user_started),
+                    Some("assistant") => {
+                        let text = message
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|content| {
+                                content
+                                    .iter()
+                                    .filter(|block| {
+                                        block.get("type").and_then(Value::as_str) == Some("text")
+                                    })
+                                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
                             })
-                        })
-                    {
-                        self.finish_assistant_markdown();
+                            .unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            self.last_assistant_text = Some(text);
+                            self.notification_assistant_text = self.last_assistant_text.clone();
+                        }
+                        let selected_model = message.get("model").and_then(Value::as_str);
+                        self.last_routed_model = message
+                            .get("responseModel")
+                            .and_then(Value::as_str)
+                            .filter(|routed| !routed.is_empty() && selected_model != Some(*routed))
+                            .map(sanitize_single_line);
+                        if message
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|content| {
+                                content.iter().any(|block| {
+                                    block.get("type").and_then(Value::as_str) == Some("image")
+                                })
+                            })
+                        {
+                            self.finish_assistant_markdown();
+                        }
+                        self.transcript.record_message_images(&message);
+                        self.update_dropped_reasoning(&message);
                     }
-                }
-                self.transcript.record_message_images(&message);
-                self.transcript.record_tool_result_message_images(&message);
-                if is_assistant {
-                    self.update_dropped_reasoning(&message);
-                } else {
-                    self.show_deferred_answers(&message);
+                    _ => {
+                        self.transcript.record_tool_result_message_images(&message);
+                    }
                 }
             }
             AgentEvent::Warning { message } => {
@@ -503,6 +509,8 @@ impl App {
                 self.notification_stop_reason = stop_reason.clone();
                 self.notification_error = error_message.clone();
                 self.turn_open = false;
+                self.painted_submitted_prompt = false;
+                self.user_message_open = false;
                 // The turn as the working row counted it; a tab that joined the run mid-turn has
                 // no count, and keeps the runtime's number.
                 let turn = if self.turns_since_message > 0 {
@@ -554,6 +562,8 @@ impl App {
             AgentEvent::AgentEnd => {
                 self.working_since = None;
                 self.turn_open = false;
+                self.painted_submitted_prompt = false;
+                self.user_message_open = false;
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
@@ -567,6 +577,8 @@ impl App {
             AgentEvent::AgentCancelled => {
                 self.working_since = None;
                 self.turn_open = false;
+                self.painted_submitted_prompt = false;
+                self.user_message_open = false;
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
@@ -578,6 +590,59 @@ impl App {
             // Keep this frontend source-compatible as the headless core adds
             // richer structured lifecycle, usage, and reasoning events.
             _ => {}
+        }
+    }
+
+    /// Appends a user message consumed during an active run (such as a queued steer or follow-up,
+    /// or another client's prompt on a shared session) when this tab has not already painted it.
+    fn handle_user_message_end(&mut self, message: &Value, started: bool) {
+        if self.show_deferred_answers(message) {
+            return;
+        }
+        if !started {
+            return;
+        }
+        if std::mem::take(&mut self.painted_submitted_prompt) {
+            self.transcript.record_message_images(message);
+            return;
+        }
+        let (text, image_count) = match message.get("content") {
+            Some(Value::String(text)) => (Some(text.clone()), 0),
+            Some(Value::Array(blocks)) => {
+                let text = blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let images = blocks
+                    .iter()
+                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+                    .count();
+                ((!text.is_empty()).then_some(text), images)
+            }
+            _ => (None, 0),
+        };
+        if text.is_some() || image_count > 0 {
+            self.finish_streaming_thinking();
+            self.finish_assistant_markdown();
+            self.assistant_needs_spacer = true;
+            let text = text
+                .as_deref()
+                .map(sanitize_terminal_text)
+                .unwrap_or_default();
+            if let Some((name, content)) = crate::session_transcript::parse_skill_message(&text) {
+                append_skill_card(&mut self.transcript, EntryId::new(), name, &content);
+            } else {
+                let attached = if image_count == 0 {
+                    String::new()
+                } else {
+                    format!(" [{image_count} image(s) attached]")
+                };
+                append_user_transcript_message(&mut self.transcript, &text, &attached);
+            }
+            self.transcript.record_message_images(message);
+            self.follow_stream_output();
         }
     }
 
@@ -857,7 +922,7 @@ impl App {
         self.finish_assistant_markdown();
     }
 
-    fn finish_streaming_thinking(&mut self) {
+    pub(crate) fn finish_streaming_thinking(&mut self) {
         let open_blocks = self.streaming_thinking.keys().copied().collect::<Vec<_>>();
         for content_index in open_blocks {
             self.end_streaming_thinking(content_index, None);

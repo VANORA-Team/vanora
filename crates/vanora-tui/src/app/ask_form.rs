@@ -108,12 +108,11 @@ pub(crate) fn draft_answer(
 
 impl App {
     /// Show the answers a user message brings back to a non-blocking `ask` where the agent
-    /// receives them. The TUI paints only the prompts it sent itself, and these answers come from
-    /// the question panel, so the reader would otherwise never see what they answered.
-    pub(crate) fn show_deferred_answers(&mut self, message: &serde_json::Value) {
+    /// receives them, returning whether `message` carried such answers.
+    pub(crate) fn show_deferred_answers(&mut self, message: &serde_json::Value) -> bool {
         use serde_json::Value;
         if message.get("role").and_then(Value::as_str) != Some("user") {
-            return;
+            return false;
         }
         let text = match message.get("content") {
             Some(Value::String(text)) => text.clone(),
@@ -123,11 +122,20 @@ impl App {
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            _ => return,
+            _ => return false,
         };
-        if append_deferred_answers(&mut self.transcript, &sanitize_terminal_text(&text)) {
+        let sanitized = sanitize_terminal_text(&text);
+        if vanora_protocol::ask::parse_deferred_answer_message(&sanitized).is_none() {
+            return false;
+        }
+        self.finish_streaming_thinking();
+        self.finish_assistant_markdown();
+        self.assistant_needs_spacer = true;
+        let appended = append_deferred_answers(&mut self.transcript, &sanitized);
+        if appended {
             self.follow_stream_output();
         }
+        appended
     }
 
     /// The questions the interaction on screen asks, when it is a question.

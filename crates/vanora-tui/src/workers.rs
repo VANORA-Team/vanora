@@ -1547,6 +1547,39 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     continue;
                 }
+                if control_type == Some("session_queue_changed") {
+                    if let RpcOutputRecord::Event(event) = record {
+                        let steering = event
+                            .get("steeringCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default();
+                        let follow_up = event
+                            .get("followUpCount")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_default();
+                        if steering == 0 && follow_up == 0 {
+                            tracked_queue_inputs.clear();
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::RemoteQueueTexts {
+                                        steering: Vec::new(),
+                                        follow_up: Vec::new(),
+                                    },
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        } else if !resync_in_progress {
+                            let state_id = format!("t{tab_id}-queue-state-{}", *next_command_id);
+                            *next_command_id += 1;
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+                                    id: Some(state_id),
+                                }))
+                                .await?;
+                        }
+                    }
+                    continue;
+                }
                 if control_type == Some(vanora_protocol::EVENT_SUBAGENT_RUNS) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(runs) = event.remove("runs")
@@ -3318,6 +3351,28 @@ pub(crate) fn handle_remote_record(
                             ))
                             .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                     }
+                }
+                return Ok(());
+            }
+            if event_type == "session_queue_changed" {
+                let steering = event
+                    .get("steeringCount")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                let follow_up = event
+                    .get("followUpCount")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                if steering == 0 && follow_up == 0 {
+                    event_tx
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteQueueTexts {
+                                steering: Vec::new(),
+                                follow_up: Vec::new(),
+                            },
+                        ))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                 }
                 return Ok(());
             }

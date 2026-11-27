@@ -26,6 +26,8 @@ impl App {
         if self.state == RunState::Editing {
             self.turns_since_message = 0;
             self.turn_open = false;
+            self.painted_submitted_prompt = false;
+            self.user_message_open = false;
         }
     }
 
@@ -1360,7 +1362,9 @@ impl App {
                     } else {
                         format!("{prompt_text} [image]\n\n")
                     };
-                    if !self.transcript.contains(&persisted_prompt_line) {
+                    if self.transcript.contains(&persisted_prompt_line) {
+                        self.painted_submitted_prompt = false;
+                    } else {
                         if self.remote_turn_uncertain {
                             self.transcript.push_str(
                                 "[prompt delivery was uncertain; it was not found in persisted history]\n",

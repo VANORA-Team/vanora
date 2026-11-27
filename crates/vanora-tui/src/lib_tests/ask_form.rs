@@ -306,12 +306,13 @@ fn non_blocking_answers_show_as_the_readers_message_when_the_agent_reads_them() 
     );
     assert!(!text.contains("questionId"), "{text}");
 
-    // Any other user message is the TUI's own prompt, which it already painted.
+    // A bare `MessageEnd` without `MessageStart` (such as `!bash` result persistence) is not
+    // painted as a user message band.
     let before = app.transcript.text.clone();
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: serde_json::json!({
             "role": "user",
-            "content": [{"type": "text", "text": "Please fix the build"}]
+            "content": [{"type": "text", "text": "Ran `ls`"}]
         }),
     });
     assert_eq!(app.transcript.text, before);

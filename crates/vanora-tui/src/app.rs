@@ -260,6 +260,12 @@ pub(crate) struct App {
     /// Whether a model turn has started and not yet ended, so a message the reader sent at its
     /// start counts it as the first turn since the message.
     pub(crate) turn_open: bool,
+    /// Set when this tab painted an idle prompt on submit and is still waiting for the runtime's
+    /// matching user message event.
+    pub(crate) painted_submitted_prompt: bool,
+    /// Set between a user `MessageStart` and its `MessageEnd`, so synthetic bare `MessageEnd`
+    /// records such as `!bash` persistence do not paint a user band.
+    pub(crate) user_message_open: bool,
     pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     pub(crate) streaming_thinking: BTreeMap<usize, String>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
@@ -690,6 +696,8 @@ impl App {
             working_since: None,
             turns_since_message: 0,
             turn_open: false,
+            painted_submitted_prompt: false,
+            user_message_open: false,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,

@@ -3515,6 +3515,188 @@ fn only_the_acknowledged_request_leaves_the_pending_list() {
 }
 
 #[test]
+fn queued_steering_and_follow_up_render_in_transcript_without_duplicating_submitted_prompt() {
+    let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+
+    crate::run::append_submitted_prompt(&mut app.transcript, "first prompt", "");
+    app.painted_submitted_prompt = true;
+    app.state = RunState::Running;
+
+    app.set_prompt("steer message".to_owned());
+    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    app.set_prompt("follow-up message".to_owned());
+    assert!(queue_follow_up_prompt(&mut app, &queue_tx, false));
+    assert!(
+        !app.transcript.text.contains("steer message")
+            && !app.transcript.text.contains("follow-up message"),
+        "queued inputs stay out of the transcript while waiting in the queue"
+    );
+
+    let turn_end = |turn| AgentEvent::TurnEnd {
+        turn,
+        tool_calls: 0,
+        usage: None,
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    };
+
+    // Turn 1 consumes the initial prompt: it was already painted on submit, so it appears once.
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 1 });
+    let initial_user = json!({"role": "user", "content": "first prompt"});
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: initial_user.clone(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: initial_user,
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "working on first".to_owned(),
+    });
+    app.handle_agent_event(turn_end(1));
+    assert_eq!(
+        app.transcript.text.matches("first prompt").count(),
+        1,
+        "{}",
+        app.transcript.text
+    );
+
+    // Turn 2 drains the queued steer: leaving the queue paints it before the turn's reply.
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 2 });
+    let steer_user = json!({"role": "user", "content": "steer message"});
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: steer_user.clone(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: steer_user,
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "applied steer".to_owned(),
+    });
+    app.handle_agent_event(turn_end(2));
+    app.handle_agent_event(AgentEvent::AgentEnd);
+
+    // Next pass drains the queued follow-up (with an attached image).
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 1 });
+    let follow_up_user = json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "follow-up message"},
+            {"type": "image", "data": "", "mimeType": "image/png"}
+        ]
+    });
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: follow_up_user.clone(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: follow_up_user,
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "applied follow-up".to_owned(),
+    });
+
+    let text = &app.transcript.text;
+    let first_at = text.find("working on first").expect("first reply");
+    let steer_at = text.find("steer message").expect("steer user message");
+    let steer_reply_at = text.find("applied steer").expect("steer reply");
+    let follow_at = text
+        .find("follow-up message [1 image(s) attached]")
+        .expect("follow-up user message");
+    let follow_reply_at = text.find("applied follow-up").expect("follow-up reply");
+    assert!(first_at < steer_at && steer_at < steer_reply_at, "{text}");
+    assert!(
+        steer_reply_at < follow_at && follow_at < follow_reply_at,
+        "{text}"
+    );
+}
+
+#[test]
+fn queued_skill_invocation_renders_as_skill_card_when_consumed() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::TurnStart { turn: 1 });
+    let skill_user = json!({
+        "role": "user",
+        "content": "<skill name=\"review\" location=\"/tmp/SKILL.md\">\nCheck edge cases.\n</skill>\n\ninspectagent_events.rs"
+    });
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: skill_user.clone(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: skill_user,
+    });
+
+    assert!(
+        !app.transcript.text.contains("<skill "),
+        "{}",
+        app.transcript.text
+    );
+    assert!(
+        app.transcript.text.contains("Check edge cases."),
+        "{}",
+        app.transcript.text
+    );
+    assert!(
+        app.transcript.text.contains("inspectagent_events.rs"),
+        "{}",
+        app.transcript.text
+    );
+}
+
+#[test]
+fn remote_queue_changed_event_clears_empty_queue_without_protocol_error() {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut active_prompt = ActiveRemotePrompt::default();
+    let mut ignored = HashSet::new();
+    let mut settlements = HashMap::new();
+    let mut decoder = crate::remote_events::RemoteEventDecoder::default();
+
+    crate::workers::handle_remote_record(
+        1,
+        RpcOutputRecord::Event(json!({
+            "type": "session_queue_changed",
+            "steeringCount": 1,
+            "followUpCount": 0,
+            "isBusy": true,
+        })),
+        &mut active_prompt,
+        &event_tx,
+        &mut ignored,
+        &mut settlements,
+        &mut decoder,
+    )
+    .expect("non-empty queue notification succeeds");
+    assert!(event_rx.try_recv().is_err());
+
+    crate::workers::handle_remote_record(
+        1,
+        RpcOutputRecord::Event(json!({
+            "type": "session_queue_changed",
+            "steeringCount": 0,
+            "followUpCount": 0,
+            "isBusy": true,
+        })),
+        &mut active_prompt,
+        &event_tx,
+        &mut ignored,
+        &mut settlements,
+        &mut decoder,
+    )
+    .expect("empty queue notification succeeds");
+    assert!(matches!(
+        event_rx.try_recv(),
+        Ok((1, UiEvent::RemoteQueueTexts { steering, follow_up }))
+            if steering.is_empty() && follow_up.is_empty()
+    ));
+}
+
+#[test]
 fn a_local_prompt_takes_the_settings_channel_and_a_remote_prompt_does_not() {
     let mut tab = test_tab(3);
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();

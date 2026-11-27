@@ -1854,6 +1854,7 @@ async fn run_with_args(
                                         prompt,
                                         &attached,
                                     );
+                                    tabs[active_tab].app.painted_submitted_prompt = true;
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;
                                     if !prompt.is_empty()
