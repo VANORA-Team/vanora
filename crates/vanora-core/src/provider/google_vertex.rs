@@ -1184,7 +1184,9 @@ fn google_contents(
                     "parts": [{"text": crate::model::developer_turn_text(text)}]
                 }));
             }
-            Message::User(content) | Message::UserAt { text: content, .. } => {
+            Message::User(content)
+            | Message::UserAt { text: content, .. }
+            | Message::Notification { text: content, .. } => {
                 append_missing_vertex_tool_results(
                     &mut contents,
                     &pending_tool_calls,
@@ -1194,7 +1196,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
-                contents.push(json!({"role": "user", "parts": [{"text": content}]}));
+                contents.push(json!({"role": "user", "parts": [{"text": message.text_for_provider(content)}]}));
             }
             Message::UserWithImages { text, images, .. } => {
                 append_missing_vertex_tool_results(

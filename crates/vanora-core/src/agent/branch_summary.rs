@@ -408,6 +408,9 @@ fn serialize_conversation<'a>(messages: impl IntoIterator<Item = &'a Message>) -
                     parts.push(format!("[Developer]: {text}"));
                 }
             }
+            Message::Notification { text, .. } => {
+                parts.push(format!("[Runtime notification]: {text}"));
+            }
             Message::Assistant {
                 text, tool_calls, ..
             } => {

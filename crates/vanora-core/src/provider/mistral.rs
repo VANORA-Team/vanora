@@ -101,8 +101,12 @@ impl MistralProvider {
                         "content": crate::model::developer_turn_text(text)
                     }));
                 }
-                Message::User(content) | Message::UserAt { text: content, .. } => {
-                    chat_messages.push(json!({"role": "user", "content": content}));
+                Message::User(content)
+                | Message::UserAt { text: content, .. }
+                | Message::Notification { text: content, .. } => {
+                    chat_messages.push(
+                        json!({"role": "user", "content": message.text_for_provider(content)}),
+                    );
                 }
                 Message::UserWithImages { text, images, .. } => {
                     if !supports_images {
@@ -1217,7 +1221,8 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
             Message::User(_)
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {}
+            | Message::Developer { .. }
+            | Message::Notification { .. } => {}
         }
         transformed.push(message);
     }
@@ -1267,7 +1272,8 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
             Message::User(_)
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {
+            | Message::Developer { .. }
+            | Message::Notification { .. } => {
                 close_mistral_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

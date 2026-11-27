@@ -268,8 +268,8 @@ pub(crate) fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_sessio
 }
 
 /// Append a conversation message to the active branch. Compaction checkpoint
-/// envelopes become Pi-shaped `compaction` entries; everything else stays a
-/// `message` entry.
+/// envelopes and runtime notifications use Pi's `compaction` and
+/// `custom_message` entries.
 pub(crate) fn append_conversation_message(
     persistence: Option<&Persistence>,
     read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
@@ -278,6 +278,18 @@ pub(crate) fn append_conversation_message(
 ) -> Result<vanora_session::SessionEntry> {
     if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
         return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
+    }
+    if let model::Message::Notification { text, .. } = message {
+        return append_session_entry(
+            persistence,
+            read_snapshot,
+            "custom_message",
+            serde_json::json!({
+                "customType": crate::RUNTIME_NOTIFICATION_TYPE,
+                "content": text,
+                "display": true,
+            }),
+        );
     }
     append_session_entry_with_trigger(
         persistence,
@@ -341,10 +353,21 @@ pub(crate) fn push_session_entry(
 pub(crate) fn is_projected_message_entry(entry: &SessionEntry) -> bool {
     match entry.kind.as_str() {
         "message" | COMPACTION_ENTRY_KIND => true,
+        "custom_message" => entry.data["customType"] == crate::RUNTIME_NOTIFICATION_TYPE,
         BRANCH_SUMMARY_ENTRY_KIND => BranchSummaryData::from_entry(entry)
             .is_some_and(|summary| !summary.summary.trim().is_empty()),
         _ => false,
     }
+}
+
+pub(crate) fn decode_runtime_notification(entry: &SessionEntry) -> Result<model::Message> {
+    let text = entry.data["content"]
+        .as_str()
+        .with_context(|| format!("decode runtime notification entry {}", entry.id))?;
+    Ok(model::Message::Notification {
+        text: text.to_owned(),
+        timestamp: entry.created_at_ms,
+    })
 }
 
 pub(crate) fn active_message_entry_ids(
@@ -403,6 +426,10 @@ pub(crate) fn decode_persisted_session(
                 messages.push(serde_json::from_value(entry.data.clone()).with_context(|| {
                     format!("decode persisted conversation entry {}", entry.id)
                 })?);
+                message_entry_ids.push(entry.id);
+            }
+            "custom_message" if entry.data["customType"] == crate::RUNTIME_NOTIFICATION_TYPE => {
+                messages.push(decode_runtime_notification(entry)?);
                 message_entry_ids.push(entry.id);
             }
             COMPACTION_ENTRY_KIND => {

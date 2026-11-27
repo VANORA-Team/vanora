@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vanora_protocol::{
     GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult, GetMessagesResult,
@@ -674,7 +675,7 @@ fn pi_session_entry(entry: &serde_json::Value) -> serde_json::Value {
         }
         // The server adds the same Pi fields to its Vanora-shaped entries;
         // only the envelope around them differs.
-        "label" | "branch_summary" | "compaction" => {
+        "custom_message" | "label" | "branch_summary" | "compaction" => {
             let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(entry) else {
                 return entry.clone();
             };
@@ -698,6 +699,10 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
     let kind = data.get("type")?.as_str()?;
     let payload = data.get("payload")?;
     match kind {
+        "notification" => {
+            let message = crate::model::Message::deserialize(data).ok()?;
+            message.pi_event_value(timestamp).ok()
+        }
         "user" => Some(json!({
             "role": "user",
             "content": payload.as_str()?,

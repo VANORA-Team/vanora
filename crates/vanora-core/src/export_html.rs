@@ -402,6 +402,11 @@ fn render_entry(
 
     match entry.kind.as_str() {
         "message" => render_message(html, &entry.data),
+        "custom_message" if entry.data["customType"] == crate::RUNTIME_NOTIFICATION_TYPE => {
+            if let Some(text) = entry.data["content"].as_str() {
+                render_text(html, text);
+            }
+        }
         "goal_state" => render_json_details(html, "Goal state", &entry.data),
         "todo_state" => render_json_details(html, "Todo state", &entry.data),
         "context_edit" => render_json_details(html, "Context edit", &entry.data),

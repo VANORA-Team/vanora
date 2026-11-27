@@ -93,7 +93,8 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
             Message::User(_)
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {
+            | Message::Developer { .. }
+            | Message::Notification { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

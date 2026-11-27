@@ -954,7 +954,7 @@ fn pi_context(
                     "timestamp": 0
                 }));
             }
-            Message::UserAt { text, timestamp } => {
+            Message::UserAt { text, timestamp } | Message::Notification { text, timestamp } => {
                 close_pending_tool_calls(
                     &mut transcript,
                     &mut pending_tool_calls,
@@ -962,7 +962,7 @@ fn pi_context(
                 );
                 transcript.push(json!({
                     "role": "user",
-                    "content": text,
+                    "content": message.text_for_provider(text),
                     "timestamp": timestamp
                 }));
             }

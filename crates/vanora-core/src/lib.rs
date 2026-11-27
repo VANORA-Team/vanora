@@ -140,7 +140,7 @@ pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use browser::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
-pub use model::{ImageContent, RawImageContent};
+pub use model::{ImageContent, RUNTIME_NOTIFICATION_TYPE, RawImageContent};
 pub use model_catalog::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, classifier_models, find_classifier_model,

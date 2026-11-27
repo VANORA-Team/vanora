@@ -3516,9 +3516,11 @@ fn codex_input_message(
             "role": "developer",
             "content": [{"type": "input_text", "text": text}]
         })),
-        Message::User(content) | Message::UserAt { text: content, .. } => input.push(json!({
+        Message::User(content)
+        | Message::UserAt { text: content, .. }
+        | Message::Notification { text: content, .. } => input.push(json!({
             "role": "user",
-            "content": [{"type": "input_text", "text": content}]
+            "content": [{"type": "input_text", "text": message.text_for_provider(content)}]
         })),
         Message::UserWithImages { text, images, .. } => {
             let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));

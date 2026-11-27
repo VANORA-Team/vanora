@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use crate::{ProviderUsage, ToolExecutionMode};
 
+pub const RUNTIME_NOTIFICATION_TYPE: &str = "runtime_notification";
+
 /// Base64-encoded image content accepted by a provider request.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -275,6 +277,11 @@ pub(crate) enum Message {
         #[serde(default)]
         timestamp: u64,
     },
+    /// Completion or status data supplied by the runtime.
+    Notification {
+        text: String,
+        timestamp: u64,
+    },
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,
@@ -345,6 +352,17 @@ pub(crate) fn developer_turn_text(text: &str) -> String {
 }
 
 impl Message {
+    /// Providers without a notification role receive a tagged data message
+    /// through their lowest-priority text input role.
+    pub(crate) fn text_for_provider<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Notification { .. } => {
+                format!("Runtime notification (status data):\n{text}").into()
+            }
+            _ => text.into(),
+        }
+    }
+
     /// Whether this turn is the first persistent content of a session.
     ///
     /// Pi keeps header and setup entries in memory until a user or assistant
@@ -407,6 +425,18 @@ impl Message {
                 tools_removed: None,
                 timestamp: *recorded,
             }),
+            Self::Notification {
+                text,
+                timestamp: recorded,
+            } => {
+                return Ok(serde_json::json!({
+                    "role": "custom",
+                    "customType": RUNTIME_NOTIFICATION_TYPE,
+                    "content": text,
+                    "display": true,
+                    "timestamp": recorded,
+                }));
+            }
             Self::Assistant {
                 replay: Some(message),
                 ..

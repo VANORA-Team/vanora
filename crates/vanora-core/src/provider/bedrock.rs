@@ -955,11 +955,15 @@ fn bedrock_messages(
                 );
                 index += 1;
             }
-            Message::User(content) | Message::UserAt { text: content, .. } => {
+            Message::User(content)
+            | Message::UserAt { text: content, .. }
+            | Message::Notification { text: content, .. } => {
                 result.push(
                     BedrockMessage::builder()
                         .role(ConversationRole::User)
-                        .content(ContentBlock::Text(required_text(content)))
+                        .content(ContentBlock::Text(required_text(
+                            &messages[index].text_for_provider(content),
+                        )))
                         .build()
                         .context("build Bedrock user message")?,
                 );
@@ -1322,7 +1326,8 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
             Message::User(_)
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {
+            | Message::Developer { .. }
+            | Message::Notification { .. } => {
                 close_pending_tool_calls(
                     &mut transformed,
                     &mut pending_tool_calls,

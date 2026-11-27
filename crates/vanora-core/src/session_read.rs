@@ -577,8 +577,7 @@ impl SessionReadSnapshot {
     /// The fields Pi's session-entry shape adds for one of
     /// [`SessionReadSnapshot::entries`], with the Pi entry type.
     ///
-    /// Only `label`, `branch_summary`, and `compaction` entries carry such
-    /// fields; they come back in Pi's field order, with usage in Pi's token
+    /// These fields come back in Pi's field order, with usage in Pi's token
     /// names. Other kinds, and entries missing a field Pi requires, return
     /// `None` so frontends keep them in the stored Vanora shape. The server and
     /// the stdio runtime build their different entry envelopes around these
@@ -592,6 +591,12 @@ impl SessionReadSnapshot {
         };
         let mut fields = Vec::new();
         let entry_type = match entry.get("kind").and_then(Value::as_str)? {
+            "custom_message" => {
+                fields.push(("customType", data.get("customType").cloned()?));
+                fields.push(("content", data.get("content").cloned()?));
+                fields.push(("display", data.get("display").cloned()?));
+                "custom_message"
+            }
             "label" => {
                 let target_id = data.get("targetId").and_then(Value::as_str)?;
                 fields.push(("targetId", Value::String(target_id.to_owned())));
@@ -1058,6 +1063,13 @@ fn project_session(
                 let message = decode_message_entry(entry)?;
                 assistant_candidates.extend(assistant_text_candidate(entry.id, &message));
                 messages.push(serde_json::to_value(message)?);
+            }
+            "custom_message" if entry.data["customType"] == crate::RUNTIME_NOTIFICATION_TYPE => {
+                message_count += 1;
+                if project {
+                    let message = crate::persistence::decode_runtime_notification(entry)?;
+                    messages.push(serde_json::to_value(message)?);
+                }
             }
             "context_edit" => {
                 if projection.history {

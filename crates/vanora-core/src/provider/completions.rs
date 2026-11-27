@@ -164,14 +164,18 @@ impl OpenAiCompletionsProvider {
                     }));
                     last_was_tool_result = false;
                 }
-                Message::User(content) | Message::UserAt { text: content, .. } => {
+                Message::User(content)
+                | Message::UserAt { text: content, .. }
+                | Message::Notification { text: content, .. } => {
                     if requires_assistant_after_tool_result && last_was_tool_result {
                         transcript.push(json!({
                             "role": "assistant",
                             "content": "I have processed the tool results."
                         }));
                     }
-                    transcript.push(json!({"role": "user", "content": content}));
+                    transcript.push(
+                        json!({"role": "user", "content": message.text_for_provider(content)}),
+                    );
                     last_was_tool_result = false;
                 }
                 Message::UserWithImages { text, images, .. } => {
@@ -2184,7 +2188,8 @@ fn completions_headers(params: CompletionsHeadersParams<'_>) -> Result<HeaderMap
                 Message::User(_)
                 | Message::UserAt { .. }
                 | Message::UserWithImages { .. }
-                | Message::Developer { .. },
+                | Message::Developer { .. }
+                | Message::Notification { .. },
             )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
@@ -2334,7 +2339,8 @@ fn has_tool_history(messages: &[Message]) -> bool {
         Message::User(_)
         | Message::UserAt { .. }
         | Message::UserWithImages { .. }
-        | Message::Developer { .. } => false,
+        | Message::Developer { .. }
+        | Message::Notification { .. } => false,
     })
 }
 
@@ -2778,7 +2784,8 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
             Message::User(_)
             | Message::UserAt { .. }
             | Message::UserWithImages { .. }
-            | Message::Developer { .. } => {
+            | Message::Developer { .. }
+            | Message::Notification { .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,

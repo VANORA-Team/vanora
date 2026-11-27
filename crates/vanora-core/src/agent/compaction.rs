@@ -961,7 +961,10 @@ fn is_compaction_summary_message(message: &Message) -> bool {
 fn is_user_message(message: &Message) -> bool {
     match message {
         Message::User(_) => !is_compaction_summary_message(message),
-        Message::UserAt { .. } | Message::UserWithImages { .. } | Message::Developer { .. } => true,
+        Message::UserAt { .. }
+        | Message::UserWithImages { .. }
+        | Message::Developer { .. }
+        | Message::Notification { .. } => true,
         Message::Assistant { .. } | Message::ToolResult { .. } => false,
     }
 }
@@ -1133,6 +1136,9 @@ pub(super) fn estimate_message_tokens(message: &Message) -> u64 {
         Message::UserWithImages { text, images, .. } => (text.chars().count() as u64)
             .saturating_add((images.len() as u64).saturating_mul(IMAGE_TOKEN_ESTIMATE)),
         Message::Developer { text, .. } => text.chars().count() as u64,
+        Message::Notification { text, .. } => {
+            message.text_for_provider(text).chars().count() as u64
+        }
         Message::Assistant {
             text, tool_calls, ..
         } => tool_calls
@@ -1190,6 +1196,11 @@ fn serialize_transcript(messages: &[Message]) -> String {
             }
             Message::Developer { text, .. } => {
                 transcript.push_str("Developer: ");
+                transcript.push_str(text);
+                transcript.push('\n');
+            }
+            Message::Notification { text, .. } => {
+                transcript.push_str("Runtime notification: ");
                 transcript.push_str(text);
                 transcript.push('\n');
             }

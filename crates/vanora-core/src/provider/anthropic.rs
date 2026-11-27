@@ -2040,7 +2040,9 @@ fn anthropic_messages(
                 }));
                 index += 1;
             }
-            Message::User(content) | Message::UserAt { text: content, .. } => {
+            Message::User(content)
+            | Message::UserAt { text: content, .. }
+            | Message::Notification { text: content, .. } => {
                 close_pending_tool_calls(
                     &mut result,
                     &mut pending_tool_calls,
@@ -2049,7 +2051,7 @@ fn anthropic_messages(
                 );
                 last_wire_message_is_tool_result = false;
                 if !anthropic_js_trim(content).is_empty() {
-                    result.push(json!({"role": "user", "content": content}));
+                    result.push(json!({"role": "user", "content": messages[index].text_for_provider(content)}));
                 }
                 index += 1;
             }

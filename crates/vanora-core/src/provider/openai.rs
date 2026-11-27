@@ -186,10 +186,12 @@ impl OpenAiProvider {
                         "content": [{"type": "input_text", "text": text}]
                     }));
                 }
-                Message::User(content) | Message::UserAt { text: content, .. } => {
+                Message::User(content)
+                | Message::UserAt { text: content, .. }
+                | Message::Notification { text: content, .. } => {
                     input.push(json!({
                         "role": "user",
-                        "content": [{"type": "input_text", "text": content}]
+                        "content": [{"type": "input_text", "text": message.text_for_provider(content)}]
                     }));
                 }
                 Message::UserWithImages { text, images, .. } => {
@@ -2467,7 +2469,8 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
                 Message::User(_)
                 | Message::UserAt { .. }
                 | Message::UserWithImages { .. }
-                | Message::Developer { .. },
+                | Message::Developer { .. }
+                | Message::Notification { .. },
             )
             | None => "user",
             Some(Message::Assistant { .. } | Message::ToolResult { .. }) => "agent",
@@ -2485,6 +2488,7 @@ fn responses_headers(params: ResponsesHeadersParams<'_>) -> Result<HeaderMap> {
             Message::User(_)
             | Message::UserAt { .. }
             | Message::Developer { .. }
+            | Message::Notification { .. }
             | Message::Assistant { .. } => false,
         });
         if has_images {
