@@ -10,10 +10,10 @@ mod ls;
 mod process;
 mod read;
 mod session_search;
+mod subagent_dispatch;
 mod web;
-mod workflow_step;
 
-use self::workflow_step::{execute_workflow_step, workflow_workspace_mode};
+use self::subagent_dispatch::dispatch_subagent_work;
 mod write;
 
 use self::{
@@ -182,6 +182,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             "agent":{"type":"string"},
             "task":{"type":"string"},
             "cwd":{"type":"string"},
+                    "isolation":{"type":"string","enum":["direct","worktree"]},
             "owns":{"type":"array","items":{"type":"string"}},
             "context":{"type":"string","enum":["fresh","fork"]},
             "schema":{"type":"object"}
@@ -488,7 +489,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "When you need the result before you can proceed, pass background: false. ",
                 "Background runs return a taskId for task_get, send_message, and task_stop. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
                 "Keep working on independent steps while they run, then review and integrate the results. ",
-                "Runs use isolated Git worktrees unless the role is read-only with isolation=none. ",
+                "Set cwd and isolation: direct for in-place work, including outside Git. Set isolation: worktree to isolate the target repository. Omitted isolation preserves the legacy agent role behavior. ",
                 "Project-defined roles require confirmation. Child agents cannot spawn agents."
             ).to_owned(),
             input_schema: json!({
@@ -499,6 +500,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "cwd":{"type":"string"},
+                    "isolation":{"type":"string","enum":["direct","worktree"]},
                     "owns":{"type":"array","items":{"type":"string","minLength":1}},
                     "context":{"type":"string","enum":["fresh","fork"]},
                     "schema":{"type":"object"},
@@ -507,8 +509,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 },
                 "oneOf":[
                     {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},
-                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
-                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
+                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
+                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -524,8 +526,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_get".to_owned(),
-            description: "Check a subagent run by taskId and read available output. A running status means the result is still pending. Continue independent work and check again when a step needs the result.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
+            description: "Read a subagent by taskId, including its progress and available results. An optional timeoutMs waits briefly for the result without cancelling the task.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
@@ -615,7 +617,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow in this session. The script receives args and has read-only file and web tools. Await agent({ agent, task, cwd?, isolation? }) for each step. An awaited single step runs directly in its working directory; use isolation: 'worktree' for a Git copy. Use parallel to collect successes and failures from independent steps, and pipeline for ordered handoffs. phase labels the output. Start yields a run_id when still running. Use result to collect outputs, status to check progress, or cancel to stop the run.".to_owned(),
+            description: "Run a multi-stage subagent workflow with read-only script tools. Await agent({ agent, task, cwd?, schema?, isolation? }). Set cwd to the project directory for each step that targets another project. A schema makes a single step return a JSON value. Use isolation: 'worktree' for a Git copy. The script receives args. Use parallel for independent steps, pipeline for ordered handoffs, and phase to label output. Start yields a run_id. Use status for subagent progress, result to collect outputs, or cancel to stop the run.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -1287,9 +1289,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1310,9 +1310,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1333,9 +1331,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1394,9 +1390,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1417,9 +1411,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1440,9 +1432,7 @@ where
             ))
             .await
             {
-                Ok((content, is_error)) => {
-                    finalize_tool_result(ToolResult::text(content, is_error))
-                }
+                Ok(result) => result,
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
@@ -1753,7 +1743,7 @@ pub(crate) async fn execute_subagent_nested(
     };
     drop(guard);
     let result = match result {
-        Ok((content, is_error)) => finalize_tool_result(ToolResult::text(content, is_error)),
+        Ok(result) => result,
         Err(error) => error_result(format!("tool error: {error:#}")),
     };
     (result, allowed)
@@ -2714,6 +2704,13 @@ fn child_session_permissions(
     child
 }
 
+#[derive(Default)]
+struct SubagentToolMetadata {
+    task_id: Option<String>,
+    value: Option<Value>,
+    snapshot: Option<BackgroundSubagentSnapshot>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_subagents(
     input: &Value,
@@ -2727,6 +2724,7 @@ async fn run_subagents(
     background_subagents: Option<&BackgroundSubagentManager>,
     queue: Option<&AgentQueueHandle>,
     cancellation: &CancellationToken,
+    metadata: &mut SubagentToolMetadata,
 ) -> Result<(String, bool)> {
     if permission.approval_lifetime.is_cancelled() {
         bail!("the session's permission settings changed");
@@ -2751,19 +2749,6 @@ async fn run_subagents(
                 .context("background subagent lifecycle is unavailable in this agent")?;
             let snapshot = manager.snapshot(background_task_id(input)?)?;
             return Ok((format_background_snapshot(&snapshot, false), false));
-        }
-        Some("result") => {
-            validate_background_control_input(input, "result")?;
-            let manager = background_subagents
-                .context("background subagent lifecycle is unavailable in this agent")?;
-            let snapshot = manager.snapshot(background_task_id(input)?)?;
-            let is_error = matches!(
-                snapshot.status,
-                BackgroundSubagentStatus::Failed
-                    | BackgroundSubagentStatus::Cancelled
-                    | BackgroundSubagentStatus::Interrupted
-            );
-            return Ok((format_background_snapshot(&snapshot, true), is_error));
         }
         Some("cancel") => {
             validate_background_control_input(input, "cancel")?;
@@ -2796,38 +2781,38 @@ async fn run_subagents(
                 outcome != BackgroundSubagentMessageOutcome::Accepted,
             ));
         }
-        Some("wait") => {
-            validate_background_control_input(input, "wait")?;
+        Some(action @ ("result" | "wait")) => {
+            validate_background_control_input(input, action)?;
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
+            let task_id = background_task_id(input)?;
             let timeout_ms = input
                 .get("timeoutMs")
                 .map(|value| {
                     value
                         .as_u64()
-                        .filter(|value| *value <= MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
+                        .filter(|timeout| {
+                            *timeout <= MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64
+                        })
                         .context("subagent wait timeoutMs must be an integer from 0 to 30000")
                 })
                 .transpose()?
-                .unwrap_or(0)
+                .unwrap_or_default()
                 .min(1_000);
-            let snapshot = manager
-                .wait(
-                    background_task_id(input)?,
-                    cancellation,
-                    Some(Duration::from_millis(timeout_ms)),
-                )
-                .await?;
-            let Some(snapshot) = snapshot else {
-                let snapshot = manager.snapshot(background_task_id(input)?)?;
-                return Ok((
-                    format!(
-                        "Wait timed out; background subagent task {} is {}.",
-                        snapshot.task_id,
-                        snapshot.status.as_str()
-                    ),
-                    false,
-                ));
+            let snapshot = if timeout_ms == 0 {
+                manager.snapshot(task_id)?
+            } else {
+                match manager
+                    .wait(
+                        task_id,
+                        cancellation,
+                        Some(Duration::from_millis(timeout_ms)),
+                    )
+                    .await?
+                {
+                    Some(snapshot) => snapshot,
+                    None => manager.snapshot(task_id)?,
+                }
             };
             let is_error = matches!(
                 snapshot.status,
@@ -2835,7 +2820,10 @@ async fn run_subagents(
                     | BackgroundSubagentStatus::Cancelled
                     | BackgroundSubagentStatus::Interrupted
             );
-            return Ok((format_background_snapshot(&snapshot, true), is_error));
+            let content = format_background_snapshot(&snapshot, true);
+            metadata.task_id = Some(snapshot.task_id.clone());
+            metadata.snapshot = Some(snapshot);
+            return Ok((content, is_error));
         }
         Some("start") | None => {}
         Some(other) => bail!("unknown subagent action {other:?}"),
@@ -2846,26 +2834,11 @@ async fn run_subagents(
         .as_object_mut()
         .context("subagent invocation must be a JSON object")?;
     fields.remove("action");
-    let isolation = if permission.workflow {
-        fields.remove("isolation")
-    } else {
-        None
-    };
     let parsed = parse_subagent_invocation(&invocation_input)?;
     let background = input
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let workflow_workspace = if permission.workflow {
-        workflow_workspace_mode(
-            &parsed.invocation,
-            isolation.as_ref(),
-            background,
-            workspace.has_local_skill_reader() && workspace.local_root().is_some(),
-        )?
-    } else {
-        None
-    };
     let (definitions, project_agent_names) = discover_agent_catalog(
         &config.agent_user_dir,
         &config.agent_project_dir,
@@ -2922,42 +2895,51 @@ async fn run_subagents(
         .await?;
     }
 
+    if cancellation.is_cancelled() {
+        bail!("subagent invocation was cancelled before launch");
+    }
     let task_count = tasks.len();
     if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
-        if cancellation.is_cancelled() {
-            bail!("background subagent start was cancelled before launch");
-        }
         let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
+        let interaction =
+            if permission.workflow || tasks.iter().any(|task| task.isolation.is_some()) {
+                interaction.map(InteractionClient::blocking_only)
+            } else {
+                None
+            };
         let invocation = parsed.invocation;
         let config = config.clone();
         let root = root.to_path_buf();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(command_executor);
         let child_manager = manager.clone();
+        let mut grants = session_allowed_tools.clone();
         let task_id = manager.start(start, move |context| async move {
             let (task_cancellation, inbox, run) = context.into_parts();
-            let (output, is_error) = execute_subagent_work(
+            let (output, is_error, _) = Box::pin(dispatch_subagent_work(
                 invocation,
                 definitions,
                 root,
                 workspace,
                 command_executor,
                 config,
-                permission.clone(),
-                None,
+                permission,
+                interaction,
+                &mut grants,
                 task_cancellation,
                 Some(&inbox),
                 Some(&child_manager),
                 Some(run),
-            )
+            ))
             .await?;
             Ok(BackgroundSubagentResult {
                 output: limit_output(output),
                 is_error,
             })
         })?;
+        metadata.task_id = Some(task_id.clone());
         let mut content = format!(
             "Started background subagent task {task_id} ({task_count} task(s)). Use `task_get` to collect its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
         );
@@ -2990,52 +2972,27 @@ async fn run_subagents(
     let inbox = registration
         .as_ref()
         .map(|registration| &registration.inbox);
-    let result = if let Some(mode) = workflow_workspace {
-        let SubagentInvocation::Single(task) = parsed.invocation else {
-            unreachable!("a workflow working directory belongs to a single task");
-        };
-        let definition = definitions
-            .get(&task.agent)
-            .expect("validated agent definition");
-        Box::pin(execute_workflow_step(
-            task,
-            definition.clone(),
-            mode,
-            root,
-            workspace,
-            command_executor,
-            config,
-            &permission,
-            interaction,
-            session_allowed_tools,
-            &run_cancellation,
-            inbox,
-            background_subagents,
-            run.as_ref().map(|run| run.step(0)),
-        ))
-        .await
-        .map(|output| (output, false))
-    } else {
-        Box::pin(execute_subagent_work(
-            parsed.invocation,
-            definitions,
-            root.to_path_buf(),
-            workspace.clone(),
-            Arc::clone(command_executor),
-            config.clone(),
-            permission.clone(),
-            interaction.cloned(),
-            run_cancellation.clone(),
-            inbox,
-            background_subagents,
-            run,
-        ))
-        .await
-    };
+    metadata.task_id = run.as_ref().map(|run| run.task_id().to_owned());
+    let result = Box::pin(dispatch_subagent_work(
+        parsed.invocation,
+        definitions,
+        root.to_path_buf(),
+        workspace.clone(),
+        Arc::clone(command_executor),
+        config.clone(),
+        permission.clone(),
+        interaction.cloned(),
+        session_allowed_tools,
+        run_cancellation.clone(),
+        inbox,
+        background_subagents,
+        run,
+    ))
+    .await;
     if let Some(registration) = &registration {
         let run = &registration.run;
         match &result {
-            Ok((output, any_error)) => run.settle(
+            Ok((output, any_error, _)) => run.settle(
                 if run_cancellation.is_cancelled() {
                     BackgroundSubagentStatus::Cancelled
                 } else if *any_error {
@@ -3064,7 +3021,8 @@ async fn run_subagents(
         // cancellation to it.
         run_cancellation.cancel();
     }
-    let (output, any_error) = result?;
+    let (output, any_error, value) = result?;
+    metadata.value = value;
     Ok((output, any_error))
 }
 
@@ -3082,12 +3040,13 @@ async fn run_task_tool(
     background_subagents: Option<&BackgroundSubagentManager>,
     queue: Option<&AgentQueueHandle>,
     cancellation: &CancellationToken,
-) -> Result<(String, bool)> {
+) -> Result<ToolResult> {
     let mut input = input.clone();
     if let Some(object) = input.as_object_mut() {
         object.insert("action".to_owned(), json!(action));
     }
-    run_subagents(
+    let mut metadata = SubagentToolMetadata::default();
+    let (content, is_error) = run_subagents(
         &input,
         root,
         workspace,
@@ -3099,8 +3058,20 @@ async fn run_task_tool(
         background_subagents,
         queue,
         cancellation,
+        &mut metadata,
     )
-    .await
+    .await?;
+    let mut result = ToolResult::text(content, is_error);
+    result.codemode_value = metadata.value;
+    if let Some(task_id) = metadata.task_id {
+        result.details = Some(json!({"taskId": task_id}));
+    }
+    if let Some(snapshot) = metadata.snapshot {
+        let details = result.details.get_or_insert_with(|| json!({}));
+        details["status"] = json!(snapshot.status);
+        details["steps"] = json!(snapshot.steps);
+    }
+    Ok(finalize_tool_result(result))
 }
 
 async fn subagent_completion(
@@ -3164,7 +3135,7 @@ fn validate_background_control_input(input: &Value, action: &str) -> Result<()> 
         .as_object()
         .context("subagent lifecycle input must be a JSON object")?;
     let allowed_fields: &[&str] = match action {
-        "wait" => &["action", "taskId", "timeoutMs"],
+        "wait" | "result" => &["action", "taskId", "timeoutMs"],
         "message" => &["action", "taskId", "message", "mode"],
         _ => &["action", "taskId"],
     };
@@ -3255,11 +3226,61 @@ fn format_background_snapshot(
     if let Some(error) = &snapshot.error {
         output.push_str(&format!("\nError: {error}"));
     }
+    for step in &snapshot.steps {
+        output.push_str("\n- ");
+        output.push_str(&format_subagent_step_progress(step, snapshot.status));
+    }
     if include_output && let Some(result) = &snapshot.output {
         output.push_str("\n\n");
         output.push_str(result);
     }
     output
+}
+
+pub(crate) fn format_subagent_step_progress(
+    step: &crate::subagent_runtime::SubagentStepSnapshot,
+    run_status: BackgroundSubagentStatus,
+) -> String {
+    use std::fmt::Write as _;
+
+    let status = if run_status == BackgroundSubagentStatus::Cancelling && !step.status.is_terminal()
+    {
+        "cancelling"
+    } else {
+        step.status.as_str()
+    };
+    let mut progress = format!(
+        "{} {} ({} turns, {} tool calls)",
+        step.agent, status, step.turns, step.tool_calls
+    );
+    let prompt = step
+        .prompt
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(96)
+        .collect::<String>();
+    if !prompt.is_empty() {
+        let _ = write!(progress, " · {prompt}");
+    }
+    if let Some(cwd) = &step.cwd {
+        let _ = write!(progress, " · cwd {}", cwd.display());
+    }
+    if let Some(activity) = &step.activity {
+        let _ = write!(progress, " · {activity}");
+    }
+    if let Some(last) = step.log.last() {
+        let _ = write!(progress, " · last event: {last}");
+    }
+    if let Some(at) = step
+        .last_progress_at_ms
+        .filter(|_| !step.status.is_terminal())
+    {
+        let idle = crate::subagent_runtime::now_ms().saturating_sub(at) / 1_000;
+        let _ = write!(progress, " · last progress {idle}s ago");
+    }
+    progress
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3830,7 +3851,9 @@ async fn run_one_subagent(
     background_subagents: Option<&BackgroundSubagentManager>,
     step: Option<StepProgress>,
 ) -> Result<String> {
+    let structured = task.schema.is_some();
     if let Some(step) = &step {
+        step.set_directory(child_root);
         step.started();
     }
     let result = run_child_agent(
@@ -3854,7 +3877,15 @@ async fn run_one_subagent(
             Ok(output) => Ok(output.clone()),
             Err(error) => Err(format!("{error:#}")),
         };
-        step.finished(&outcome, cancellation.is_cancelled());
+        let value = if structured {
+            result
+                .as_ref()
+                .ok()
+                .and_then(|output| serde_json::from_str(output).ok())
+        } else {
+            None
+        };
+        step.finished_with_value(&outcome, cancellation.is_cancelled(), value);
     }
     result
 }
@@ -4035,7 +4066,7 @@ async fn run_child_agent(
     };
     let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
-    let child_interaction = interaction.map(InteractionClient::blocking_only);
+    let child_interaction = interaction.map(|interaction| interaction.for_subagent(step));
     let result = crate::agent::run_prompt(
         &provider,
         &mut messages,
@@ -6590,8 +6621,8 @@ mod subagent_sync_tests {
         format!("event: {event}\ndata: {data}\n\n")
     }
 
-    fn text_response(text: &str) -> Vec<u8> {
-        [
+    fn agent_response(block: Value, stop_reason: &str) -> MockResponse {
+        let body = [
             sse(
                 "message_start",
                 json!({
@@ -6609,19 +6640,7 @@ mod subagent_sync_tests {
             ),
             sse(
                 "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""}
-                }),
-            ),
-            sse(
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": text}
-                }),
+                json!({"type": "content_block_start", "index": 0, "content_block": block}),
             ),
             sse(
                 "content_block_stop",
@@ -6631,33 +6650,18 @@ mod subagent_sync_tests {
                 "message_delta",
                 json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": "end_turn"},
+                    "delta": {"stop_reason": stop_reason},
                     "usage": {"output_tokens": 1}
                 }),
             ),
             sse("message_stop", json!({"type": "message_stop"})),
         ]
-        .concat()
-        .into_bytes()
+        .concat();
+        MockResponse::new(200, body)
     }
 
-    #[tokio::test]
-    async fn sync_agent_returns_the_child_output() {
-        let transport =
-            MockTransport::with_responses(vec![MockResponse::new(200, text_response("sync-ok"))]);
-        let transport: Arc<dyn ProviderTransport> = transport;
-        let directory = tempfile::tempdir().expect("temporary workspace");
-        let root = directory.path();
-        let agents = root.join("agents");
-        fs::create_dir_all(&agents).expect("agent directory");
-        fs::write(
-            agents.join("worker.toml"),
-            "name = \"worker\"\ndescription = \"sync test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
-        )
-        .expect("agent definition");
-        let workspace = ToolWorkspace::local(root).expect("tool workspace");
-        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
-        let config = SubagentConfig {
+    fn sync_test_config(root: &Path, transport: Arc<dyn ProviderTransport>) -> SubagentConfig {
+        SubagentConfig {
             provider: "anthropic".parse().expect("provider"),
             api: None,
             model: "test-model".to_owned(),
@@ -6667,7 +6671,7 @@ mod subagent_sync_tests {
             base_url: None,
             google_cloud_project: None,
             google_cloud_location: None,
-            agent_user_dir: agents,
+            agent_user_dir: root.join("agents"),
             agent_project_dir: root.join("project-agents"),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
@@ -6682,7 +6686,27 @@ mod subagent_sync_tests {
             system_prompt: "test system prompt".to_owned(),
             origin: None,
             team: Default::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_agent_returns_the_child_output() {
+        let transport = MockTransport::with_responses(vec![agent_response(
+            json!({"type":"text", "text":"sync-ok"}),
+            "end_turn",
+        )]);
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let root = directory.path();
+        let agents = root.join("agents");
+        fs::create_dir_all(&agents).expect("agent directory");
+        fs::write(
+            agents.join("worker.toml"),
+            "name = \"worker\"\ndescription = \"sync test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
+        )
+        .expect("agent definition");
+        let workspace = ToolWorkspace::local(root).expect("tool workspace");
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = sync_test_config(root, transport);
         let cancellation = CancellationToken::new();
         let result = super::run_subagents(
             &json!({"agent": "worker", "task": "say hi", "background": false}),
@@ -6701,11 +6725,119 @@ mod subagent_sync_tests {
             None,
             None,
             &cancellation,
+            &mut SubagentToolMetadata::default(),
         )
         .await
         .expect("sync agent");
         assert!(!result.1, "{}", result.0);
         assert!(result.0.contains("sync-ok"), "{}", result.0);
         assert!(!result.0.contains("Started background"), "{}", result.0);
+    }
+
+    #[tokio::test]
+    async fn direct_agent_writes_to_an_approved_non_git_directory() {
+        let backend = tempfile::tempdir().unwrap();
+        let frontend = tempfile::tempdir().unwrap();
+        let root = backend.path();
+        let frontend = frontend.path().canonicalize().unwrap();
+        let transport = MockTransport::with_responses(vec![
+            agent_response(
+                json!({
+                    "type": "tool_use", "id": "write_frontend", "name": "write",
+                    "input": {"path":"index.html", "content":"frontend"}
+                }),
+                "tool_use",
+            ),
+            agent_response(
+                json!({"type":"text", "text":"frontend finished"}),
+                "end_turn",
+            ),
+        ]);
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = sync_test_config(root, transport);
+        let manager = BackgroundSubagentManager::new();
+        let (interaction, mut requests) = InteractionClient::channel();
+        let permission = || {
+            ChildPermission::inherit(&SessionPermissions::new(
+                crate::legacy_permission_preset(PermissionMode::Ask),
+                PermissionRules::empty(),
+                false,
+            ))
+        };
+        let cancellation = CancellationToken::new();
+        let mut grants = HashSet::new();
+        let started = run_task_tool(
+            "start",
+            &json!({"agent":"worker","task":"Build the frontend","cwd":frontend,"isolation":"direct"}),
+            root, &workspace, &executor, permission(), Some(&interaction),
+            &mut grants, &config, Some(&manager), None, &cancellation,
+        ).await.unwrap();
+        let id = started.details.as_ref().unwrap()["taskId"]
+            .as_str()
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::interaction::InteractionEvent::Request(request) =
+                    requests.recv().await.unwrap()
+                {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("target directory approval");
+        assert!(matches!(
+            request.kind(),
+            InteractionKind::Permission { tool_name, input, .. }
+              if tool_name == "workflow_directory" && input["path"] == json!(frontend)
+        ));
+        let waiting = run_task_tool(
+            "result",
+            &json!({"taskId":id,"timeoutMs":10}),
+            root,
+            &workspace,
+            &executor,
+            permission(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        let waiting = waiting.details.unwrap();
+        assert_eq!(waiting["status"], "running");
+        assert_eq!(waiting["steps"][0]["cwd"], json!(frontend));
+        assert!(
+            waiting["steps"][0]["activity"]
+                .as_str()
+                .unwrap()
+                .contains("approval")
+        );
+        assert!(!frontend.join("index.html").exists());
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+            .unwrap();
+
+        let settled = manager
+            .wait(id, &cancellation, Some(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.status,
+            BackgroundSubagentStatus::Completed,
+            "{settled:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(frontend.join("index.html")).unwrap(),
+            "frontend"
+        );
+        assert!(!root.join("index.html").exists());
     }
 }

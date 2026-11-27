@@ -26,6 +26,7 @@ pub struct InteractionClient {
     queue: Option<AgentQueueHandle>,
     deferred_capacity: Arc<Semaphore>,
     host_coordination: Option<Arc<AtomicBool>>,
+    subagent_step: Option<crate::subagent_runtime::StepProgress>,
 }
 
 impl std::fmt::Debug for InteractionClient {
@@ -147,6 +148,7 @@ impl InteractionClient {
                 queue: None,
                 deferred_capacity: Arc::new(Semaphore::new(16)),
                 host_coordination: None,
+                subagent_step: None,
             },
             InteractionReceiver {
                 receiver,
@@ -178,6 +180,15 @@ impl InteractionClient {
         client
     }
 
+    pub(crate) fn for_subagent(
+        &self,
+        step: Option<&crate::subagent_runtime::StepProgress>,
+    ) -> Self {
+        let mut client = self.blocking_only();
+        client.subagent_step = step.cloned();
+        client
+    }
+
     /// Post questions and deliver their answers as a later input to the session.
     pub(crate) fn defer_questions(&self, questions: Vec<AskQuestion>) -> Result<u64> {
         let target = self.queue.as_ref()
@@ -202,6 +213,12 @@ impl InteractionClient {
 
     /// Send an interaction to the frontend and wait for its response.
     pub async fn request(&self, kind: InteractionKind) -> Result<InteractionResponse> {
+        let _progress = match (&kind, &self.subagent_step) {
+            (InteractionKind::Permission { tool_name, .. }, Some(step)) => {
+                Some(step.awaiting_approval(tool_name))
+            }
+            _ => None,
+        };
         let id = self.id_allocator.allocate()?;
         let expected_kind = kind.clone();
         let (responder, response) = oneshot::channel();

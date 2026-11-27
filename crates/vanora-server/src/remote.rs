@@ -498,6 +498,8 @@ fn bounded_subagent_runs(
                     turns: step.turns,
                     tool_calls: step.tool_calls,
                     tokens: step.tokens,
+                    value: None,
+                    last_progress_at_ms: step.last_progress_at_ms,
                     history_revision: step.history_revision,
                 })
                 .collect(),
@@ -1533,6 +1535,8 @@ mod tests {
             turns: 2,
             tool_calls: 3,
             tokens: 400,
+            value: None,
+            last_progress_at_ms: None,
             history_revision: 9,
         };
         let mut runs = (0..MAX_BACKGROUND_SUBAGENT_TASKS)

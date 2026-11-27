@@ -224,8 +224,8 @@ pub use subagent_history::{
     SubagentNoticeLevel, SubagentToolCall, SubagentToolStatus,
 };
 pub use subagent_request::{
-    ParsedSubagentInvocation, SubagentContext, SubagentInvocation, SubagentTask,
-    parse_subagent_invocation,
+    ParsedSubagentInvocation, SubagentContext, SubagentExecutionMode, SubagentInvocation,
+    SubagentTask, parse_subagent_invocation,
 };
 pub use subagent_runtime::{
     BackgroundSubagentKind, BackgroundSubagentMessageOutcome, BackgroundSubagentSnapshot,

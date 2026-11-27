@@ -35,6 +35,8 @@ fn step(agent: &str, status: SubagentStepStatus, activity: Option<&str>) -> Suba
         turns: 3,
         tool_calls: 5,
         tokens: 12_400,
+        value: None,
+        last_progress_at_ms: None,
         history_revision: 0,
     }
 }

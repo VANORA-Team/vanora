@@ -536,6 +536,87 @@ mod tests {
         MockResponse::new(200, body)
     }
 
+    const REVIEW_SCRIPT: &str = r#"
+        phase('Parallel review');
+        const schema = {type:'object', properties:{findings:{type:'array',items:{type:'string'}}}, required:['findings']};
+        const files = ['store.py', 'reader.md', 'scope.py', 'cli.py'];
+        const topics = ['SQLite store and sync', 'reader specs', 'security and privacy scope', 'CLI hooks and MCP tests'];
+        const results = await parallel(files.map((file, lane) => agent({
+            agent:'reviewer', cwd:args.repo, isolation:'direct',
+            task:`Read-only review. Repo: ${args.repo}. Focus on ${file} and ${topics[lane]}.`, schema
+        })));
+        return results.flatMap((result) => result.findings || []);
+    "#;
+
+    fn review_host(mixed_outcomes: bool) -> (TestHost, tempfile::TempDir) {
+        let mut host = TestHost::new();
+        let repo = tempdir().unwrap();
+        let repo_path = repo.path().to_path_buf();
+        for file in ["store.py", "reader.md", "scope.py", "cli.py"] {
+            std::fs::write(repo.path().join(file), format!("finding in {file}")).unwrap();
+        }
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport = Some(MockTransport::with_handler(
+            move |request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let task = messages[0]["content"].to_string();
+                let file = ["store.py", "reader.md", "scope.py", "cli.py"]
+                    .into_iter()
+                    .find(|file| task.contains(file))
+                    .unwrap();
+                if messages.len() == 1 {
+                    return workflow_child_response(
+                        &[
+                            json!({"type":"tool_use", "id":"find_review", "name":"find", "input":{"path":repo_path,"pattern":file}}),
+                            json!({"type":"tool_use", "id":"read_review", "name":"read", "input":{"path":file}}),
+                        ],
+                        "tool_use",
+                    );
+                }
+                let finding = format!("finding in {file}");
+                assert!(
+                    messages.last().unwrap()["content"]
+                        .to_string()
+                        .contains(&finding)
+                );
+                let value = if mixed_outcomes {
+                    match file {
+                        "scope.py" => json!({"findings":42}),
+                        "cli.py" => return MockResponse::stalled(200),
+                        _ => json!({"findings":[finding]}),
+                    }
+                } else {
+                    json!({"findings":[finding]})
+                };
+                workflow_child_response(
+                    &[json!({"type":"text", "text":value.to_string()})],
+                    "end_turn",
+                )
+            },
+        ));
+        (host, repo)
+    }
+
+    #[tokio::test]
+    async fn parallel_workflow_merges_the_findings_of_four_reviewers() {
+        let (mut host, repo) = review_host(false);
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"workflow":true, "args":{"repo":repo.path()}, "code":REVIEW_SCRIPT}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains(r#"["finding in store.py","finding in reader.md","finding in scope.py","finding in cli.py"]"#),
+            "{}", result.content
+        );
+    }
+
     #[tokio::test]
     async fn workflow_edits_an_external_directory_and_reports_each_denial() {
         use crate::interaction::{InteractionKind, PermissionDecision};

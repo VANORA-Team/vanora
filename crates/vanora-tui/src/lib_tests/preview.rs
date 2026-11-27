@@ -636,9 +636,11 @@ fn preview_gallery() {
                  only spacing\n- 909 tests pass"
                     .to_owned()
             }),
+            value: None,
             error: None,
             started_at_ms: (status != StepStatus::Pending).then(|| now - seconds * 1_000),
             ended_at_ms: status.is_terminal().then(|| now - 4_000),
+            last_progress_at_ms: None,
             activity: activity.map(str::to_owned),
             log: vec![
                 "▸ grep MIN_GAP in crates/vanora-tui".to_owned(),

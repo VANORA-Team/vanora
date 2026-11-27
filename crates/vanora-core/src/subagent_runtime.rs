@@ -127,6 +127,18 @@ pub enum SubagentStepStatus {
 }
 
 impl SubagentStepStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         !matches!(self, Self::Pending | Self::Running)
     }
@@ -151,15 +163,19 @@ pub struct SubagentStepSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
-    /// What the agent is doing now: the tool it runs, or that it is thinking.
+    /// What the agent is doing now: the tool it runs, or that it is waiting for the model.
     /// Cleared once the step ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_at_ms: Option<u64>,
     /// The agent's recent activity, oldest first: the tools it called and the
     /// first line of what it wrote, at most [`MAX_SUBAGENT_STEP_LOG`] entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -217,10 +233,12 @@ fn steps_from_specs(
             model_source: task.model_source.clone(),
             branch: None,
             output: None,
+            value: None,
             error: None,
             started_at_ms: (status != SubagentStepStatus::Pending).then_some(started_at_ms),
             ended_at_ms: None,
             activity: None,
+            last_progress_at_ms: Some(started_at_ms),
             log: Vec::new(),
             turns: 0,
             tool_calls: 0,
@@ -868,7 +886,7 @@ fn read_journal(
     )
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1101,8 +1119,44 @@ impl StepProgress {
     /// Change the step and republish the run when `change` says it changed.
     fn update_step(&self, change: impl FnOnce(&mut SubagentStepSnapshot) -> bool) {
         let index = self.index;
-        self.run
-            .update(|snapshot| snapshot.steps.get_mut(index).is_some_and(change));
+        self.run.update(|snapshot| {
+            let Some(step) = snapshot.steps.get_mut(index) else {
+                return false;
+            };
+            if !change(step) {
+                return false;
+            }
+            step.last_progress_at_ms = Some(now_ms());
+            true
+        });
+    }
+
+    pub(crate) fn set_directory(&self, cwd: &Path) {
+        self.update_step(|step| {
+            step.cwd = Some(cwd.to_path_buf());
+            true
+        });
+    }
+
+    pub(crate) fn preparing(&self, activity: &str) {
+        self.update_step(|step| {
+            step.activity = Some(activity.to_owned());
+            true
+        });
+    }
+
+    pub(crate) fn awaiting_approval(&self, tool: &str) -> StepApproval {
+        let label = format!("waiting for approval: {tool}");
+        let mut previous = None;
+        self.update_step(|step| {
+            previous = step.activity.replace(label.clone());
+            true
+        });
+        StepApproval {
+            step: self.clone(),
+            label,
+            previous,
+        }
     }
 
     /// The child agent started.
@@ -1154,6 +1208,15 @@ impl StepProgress {
     /// The child agent ended with `result`; `cancelled` says the run was
     /// stopped, which outranks the error that stopping caused.
     pub(crate) fn finished(&self, result: &std::result::Result<String, String>, cancelled: bool) {
+        self.finished_with_value(result, cancelled, None);
+    }
+
+    pub(crate) fn finished_with_value(
+        &self,
+        result: &std::result::Result<String, String>,
+        cancelled: bool,
+        value: Option<serde_json::Value>,
+    ) {
         let ended = now_ms();
         self.update_step(|step| {
             step.activity = None;
@@ -1169,6 +1232,7 @@ impl StepProgress {
                         output,
                         MAX_SUBAGENT_STEP_OUTPUT_CHARS,
                     ));
+                    step.value = value;
                 }
                 Err(error) => {
                     step.status = if cancelled {
@@ -1187,6 +1251,24 @@ impl StepProgress {
     }
 }
 
+pub(crate) struct StepApproval {
+    step: StepProgress,
+    label: String,
+    previous: Option<String>,
+}
+
+impl Drop for StepApproval {
+    fn drop(&mut self) {
+        self.step.update_step(|step| {
+            if step.activity.as_deref() != Some(&self.label) {
+                return false;
+            }
+            step.activity = self.previous.take();
+            true
+        });
+    }
+}
+
 /// Apply what a child agent's event says about its progress to its step:
 /// turns, tool calls, tokens, what it does now and its recent activity.
 /// Returns whether the step changed.
@@ -1195,7 +1277,7 @@ fn observe_progress(step: &mut SubagentStepSnapshot, event: &crate::AgentEvent) 
     match event {
         AgentEvent::TurnStart { .. } => {
             step.turns = step.turns.saturating_add(1);
-            step.activity = Some("thinking".to_owned());
+            step.activity = Some("waiting for model".to_owned());
         }
         AgentEvent::ToolCallStart { name, input, .. } => {
             let activity = tool_activity(name, input);
@@ -1218,7 +1300,22 @@ fn observe_progress(step: &mut SubagentStepSnapshot, event: &crate::AgentEvent) 
                     ),
                 );
             }
-            step.activity = Some("thinking".to_owned());
+            step.activity = Some("waiting for model".to_owned());
+        }
+        AgentEvent::AutoRetryStart {
+            attempt,
+            max_attempts,
+            error_message,
+            ..
+        } => {
+            step.activity = Some(format!("retrying model request ({attempt}/{max_attempts})"));
+            push_log(
+                step,
+                activity_line(error_message, MAX_SUBAGENT_ACTIVITY_CHARS),
+            );
+        }
+        AgentEvent::AgentError { message } => {
+            push_log(step, activity_line(message, MAX_SUBAGENT_ACTIVITY_CHARS));
         }
         AgentEvent::MessageEnd { message }
             if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") =>
@@ -2089,7 +2186,7 @@ where
             validate_task(task, "single subagent task")?;
             let result = executor(0, task.clone())
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| format!("{error:#}"));
             Ok(vec![execution_result(task, result)])
         }
         SubagentInvocation::Parallel(tasks) => {
@@ -2100,7 +2197,7 @@ where
                 let futures = batch.iter().cloned().enumerate().map(|(offset, task)| {
                     let future =
                         executor(batch_index * MAX_PARALLEL_SUBAGENTS + offset, task.clone());
-                    async move { (task, future.await.map_err(|error| error.to_string())) }
+                    async move { (task, future.await.map_err(|error| format!("{error:#}"))) }
                 });
                 for (task, result) in poll_all(futures.collect()).await {
                     results.push(execution_result(&task, result));
@@ -2120,7 +2217,7 @@ where
 
                 let result = executor(index, task.clone())
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| format!("{error:#}"));
                 previous = match &result {
                     Ok(output) => output.to_string(),
                     Err(error) => format!("Subagent {} failed: {error}", task.agent),
@@ -2757,7 +2854,7 @@ mod progress_tests {
         assert_eq!(tester.status, SubagentStepStatus::Running);
         assert!(tester.started_at_ms.is_some());
         assert_eq!((tester.turns, tester.tool_calls), (1, 1));
-        assert_eq!(tester.activity.as_deref(), Some("thinking"));
+        assert_eq!(tester.activity.as_deref(), Some("waiting for model"));
         assert_eq!(
             tester.log,
             [
@@ -3028,6 +3125,7 @@ mod progress_tests {
             agent: agent.to_owned(),
             task: format!("{agent} task"),
             cwd: None,
+            isolation: None,
             owns: Vec::new(),
             context: crate::SubagentContext::Fresh,
             schema: None,

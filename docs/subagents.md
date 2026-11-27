@@ -113,6 +113,26 @@ parent session ID when available, start/end timestamps, and a truncated result
 or error summary. Worktree branch/path and delivery details live in the managed
 `subagent-worktrees` delivery manifest.
 
+`task_get` shows the effective working directory, current activity, last event,
+and any completed steps. Pass `timeoutMs` to wait briefly before returning the
+current record. The wait is capped at one second and a wait timeout leaves the
+task running.
+
+## Working directory and isolation
+
+Set `cwd` and `isolation: "direct"` on a subagent task to work in the original
+directory, including a directory without Git. `cwd` accepts an absolute path
+or a path relative to the session directory. Omit it to use the session
+directory. File tools and commands use the selected directory. The child inherits
+the session's effective permissions and stays within its role's tool restrictions.
+For an external directory, the session's policy can allow the request, prompt
+for approval, or deny it. If approval is required, the child waits before starting.
+
+Choose `isolation: "worktree"` to create a Git worktree from the selected
+repository and receive its changes as a branch and diff. Top-level calls without
+an explicit isolation setting continue to use the role's isolation defaults.
+Set the mode on individual entries when passing a `tasks` or `chain` array.
+
 Task metadata is written atomically to
 `<workspace>/.vanora/subagents/tasks.json`. The file is bounded to 64 records;
 the oldest terminal records are pruned first. Persisted tasks and results are
@@ -403,20 +423,19 @@ receive `args`. The script `agent()` helper waits for the child result so
 starts background runs by default. Runs appear in `/workflows` and use the
 same cell registry as codemode.
 
-An awaited single `agent()` step in a local workflow edits in its working directory
-by default. `cwd` accepts an absolute path or a path relative to the session's
-directory. Omit it to work in the session directory. The target can be a plain
-directory without Git. File tools and commands use that directory, and the step
-inherits the session's effective permissions and the agent's tool restrictions.
-When a step needs to write outside the session workspace, the existing approval
-policy decides whether to prompt, deny, or allow it. A denied step reports its
-target and reason. `isolation: "worktree"` creates a Git worktree from the target
-repository and delivers its changes as a branch and diff.
+Single `agent()` steps in a local workflow use direct mode by default. Set
+`cwd` to select the [working directory](#working-directory-and-isolation).
+Describing a repository path in the task text leaves the working directory
+unchanged. The same permission checks apply to top-level and workflow calls.
 
 Use separate awaited `agent()` calls when steps have different working
 directories. Within a workflow, `parallel()` waits for independent steps and
 returns each result in input order. A failed step returns an object with
 `status: "failed"` and an `error` message.
+
+An awaited single `agent()` call with `schema` in a local workflow returns the
+validated JSON value to the script. For example, an object with a `findings`
+property can be read as `result.findings`.
 
 `web_fetch` fetches an HTTP(S) URL without a system proxy. It checks the addresses
 used for each connection, including after redirects, and rejects localhost and

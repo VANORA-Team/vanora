@@ -37,12 +37,21 @@ pub enum SubagentContext {
     Fork,
 }
 
+/// Directory execution requested by the caller. An omitted mode uses the entry point's default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentExecutionMode {
+    Direct,
+    Worktree,
+}
+
 /// One requested subagent task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentTask {
     pub agent: String,
     pub task: String,
     pub cwd: Option<PathBuf>,
+    pub isolation: Option<SubagentExecutionMode>,
     /// Repository-relative paths this lane expects to own. Advisory only.
     pub owns: Vec<String>,
     pub context: SubagentContext,
@@ -65,6 +74,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
             "agent",
             "task",
             "cwd",
+            "isolation",
             "owns",
             "context",
             "schema",
@@ -80,6 +90,7 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
     let single_present = object.contains_key("agent")
         || object.contains_key("task")
         || object.contains_key("cwd")
+        || object.contains_key("isolation")
         || object.contains_key("owns")
         || object.contains_key("context")
         || object.contains_key("schema");
@@ -138,7 +149,15 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
                 .ok_or_else(|| anyhow::anyhow!("{context} must be a JSON object"))?;
             allow_fields(
                 object,
-                &["agent", "task", "cwd", "owns", "context", "schema"],
+                &[
+                    "agent",
+                    "task",
+                    "cwd",
+                    "isolation",
+                    "owns",
+                    "context",
+                    "schema",
+                ],
             )
             .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
             parse_task(object, &context)
@@ -154,6 +173,14 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         Some(Value::String(cwd)) if !cwd.trim().is_empty() => Some(PathBuf::from(cwd)),
         Some(Value::String(_)) => bail!("{context}.cwd must not be empty"),
         Some(_) => bail!("{context}.cwd must be a string"),
+    };
+    let isolation = match object.get("isolation") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("direct") => Some(SubagentExecutionMode::Direct),
+            Some("worktree") => Some(SubagentExecutionMode::Worktree),
+            _ => bail!("{context}.isolation must be `direct` or `worktree`"),
+        },
     };
     let owns = match object.get("owns") {
         None => Vec::new(),
@@ -188,6 +215,7 @@ fn parse_task(object: &Map<String, Value>, context: &str) -> Result<SubagentTask
         agent,
         task,
         cwd,
+        isolation,
         owns,
         context: agent_context,
         schema,
