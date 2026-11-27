@@ -193,7 +193,6 @@ impl SandboxExecutorConfig {
             workspace_root.into(),
             settings,
             &Overrides::from_environment(),
-            runtime::executable_directory().as_deref(),
         ))
     }
 
@@ -201,15 +200,10 @@ impl SandboxExecutorConfig {
         workspace_root: PathBuf,
         mut settings: SandboxSettings,
         overrides: &Overrides,
-        exe_dir: Option<&Path>,
     ) -> Self {
-        let runner = if cfg!(target_os = "linux") {
-            overrides.linux_runner(&settings, exe_dir)
-        } else {
-            None
-        };
+        let runner = overrides.runner_override(&settings);
+        settings.pipe_name = overrides.pipe_override(&settings);
         let git_safe_directories = if cfg!(windows) {
-            settings.pipe_name = Some(overrides.pipe_name(&settings));
             trusted_git_safe_directories(&workspace_root, &settings.git_trusted_folders)
         } else {
             Vec::new()

@@ -3,8 +3,9 @@
 Vanora runs the agent's shell commands, and the `!` commands you type, in a
 host-level sandbox on Windows and Linux. The sandbox itself lives in the
 separate Sandbox repository. Vanora checks it out as a Git submodule at
-`crates/vanora-sandbox` and links the `agent-sandbox` library. Both platforms
-enforce the same policy using their operating system’s mechanisms.
+`crates/vanora-sandbox` and uses its `agent_sandbox::Sandbox` API to open
+workspaces, run commands and probe readiness. The library selects the backend
+and its default runtime paths.
 
 | Platform | How commands are confined | Installation |
 | --- | --- | --- |
@@ -135,7 +136,7 @@ the session.
 
 | Subcommand | What it does |
 | --- | --- |
-| `status` (default) | Shows the settings, the sandbox programs, the service, its features, tool roots and Git trust, and why the sandbox is unavailable, if it is. The CLI exits with 1 while it is unavailable. |
+| `status` (default) | Shows the settings, readiness and detected features. On Windows it also shows the sandbox programs, the service, tool roots and Git trust. The CLI exits with 1 while the sandbox is unavailable. |
 | `install` | Windows: provisions the account and broker service (UAC) for the current folder with the programs next to `vanora.exe`, starts the service, then grants the tool roots. |
 | `reinstall` | Windows: provisions everything again from scratch. |
 | `upgrade` | Windows: moves the installed service to the programs next to `vanora.exe`, keeping the account, DPAPI, policy, capability and recovery state. Run it after updating Vanora. |

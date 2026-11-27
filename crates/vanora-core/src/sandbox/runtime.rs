@@ -20,7 +20,6 @@ pub(crate) const WINDOWS_PROVISIONER: &str = "sandbox-provisioner.exe";
 /// Every program the Windows service needs.
 pub(crate) const WINDOWS_PROGRAMS: [&str; 3] =
     [WINDOWS_BROKER, WINDOWS_RUNNER, WINDOWS_PROVISIONER];
-pub(crate) const LINUX_RUNNER: &str = "linux-sandbox-runner";
 
 /// Environment overrides shared by provisioning, status, and command execution.
 #[derive(Clone, Debug, Default)]
@@ -57,22 +56,19 @@ impl Overrides {
     }
 
     pub(super) fn pipe_name(&self, settings: &SandboxSettings) -> String {
-        self.pipe
-            .as_ref()
-            .or(settings.pipe_name.as_ref())
-            .map_or_else(|| DEFAULT_PIPE_NAME.to_owned(), Clone::clone)
+        self.pipe_override(settings)
+            .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_owned())
     }
 
-    pub(super) fn linux_runner(
-        &self,
-        settings: &SandboxSettings,
-        exe_dir: Option<&Path>,
-    ) -> Option<PathBuf> {
+    pub(super) fn pipe_override(&self, settings: &SandboxSettings) -> Option<String> {
+        self.pipe.as_ref().or(settings.pipe_name.as_ref()).cloned()
+    }
+
+    pub(super) fn runner_override(&self, settings: &SandboxSettings) -> Option<PathBuf> {
         self.runner
             .as_ref()
             .or(settings.runner_path.as_ref())
             .cloned()
-            .or_else(|| exe_dir.map(|dir| dir.join(LINUX_RUNNER)))
     }
 }
 

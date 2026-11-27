@@ -101,7 +101,7 @@ pub struct SandboxStatus {
     pub enabled: bool,
     pub mode: SandboxMode,
     pub network_access: bool,
-    /// Windows: the folder of the service-side programs. Linux: the runner.
+    /// Windows: the folder of the service-side programs.
     pub programs_path: Option<PathBuf>,
     pub programs: RuntimeStatus,
     /// The broker service, on Windows.
@@ -181,14 +181,14 @@ impl SandboxStatus {
             RuntimeStatus::Missing => "not found".to_owned(),
             RuntimeStatus::Incomplete(reason) => format!("incomplete ({reason})"),
         };
-        rows.push((
-            if cfg!(windows) { "Programs" } else { "Runner" },
-            match &self.programs_path {
-                Some(path) => format!("{programs} · {}", code(&path.display().to_string())),
-                None => programs,
-            },
-        ));
         if let Some((name, state)) = &self.service {
+            rows.push((
+                "Programs",
+                match &self.programs_path {
+                    Some(path) => format!("{programs} · {}", code(&path.display().to_string())),
+                    None => programs,
+                },
+            ));
             let state = match state {
                 ServiceState::Running => "running".to_owned(),
                 ServiceState::NotInstalled => "not installed".to_owned(),
@@ -476,13 +476,6 @@ impl SandboxAdmin {
         if cfg!(windows) {
             self.windows_installation_status(workspace, &mut status)
                 .await;
-        } else if cfg!(target_os = "linux") {
-            status.programs_path = self
-                .overrides
-                .linux_runner(&self.settings, self.exe_dir.as_deref());
-            if status.programs_path.as_deref().is_some_and(Path::is_file) {
-                status.programs = RuntimeStatus::Installed;
-            }
         }
         if !status.enabled || status.mode == SandboxMode::DangerFullAccess {
             status.problem = None;
@@ -541,7 +534,6 @@ impl SandboxAdmin {
             std::path::absolute(workspace).context("resolve sandbox workspace")?,
             self.settings.clone(),
             &self.overrides,
-            self.exe_dir.as_deref(),
         )
         .sdk_config(self.settings.mode)?;
         tokio::time::timeout(
@@ -1008,12 +1000,11 @@ mod tests {
     async fn linux_status_and_executor_reject_a_missing_or_non_executable_runner() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut admin = admin_in(directory.path(), "{}");
-        admin.exe_dir = Some(directory.path().to_owned());
-        let runner = directory.path().join(runtime::LINUX_RUNNER);
+        let runner = directory.path().join("linux-sandbox-runner");
+        admin.settings.runner_path = Some(runner.clone());
 
         for message in ["not usable", "not executable"] {
             let status = admin.status(directory.path()).await;
-            assert_eq!(status.programs_path.as_deref(), Some(runner.as_path()));
             assert!(!status.is_ready());
             let problem = status.problem.expect("the runner failed preflight");
             assert!(problem.reason.contains(message), "{problem:?}");
@@ -1022,7 +1013,6 @@ mod tests {
                 directory.path().to_owned(),
                 admin.settings.clone(),
                 &admin.overrides,
-                admin.exe_dir.as_deref(),
             );
             let error = super::super::SandboxCommandExecutor::with_config(config)
                 .expect_err("the same runner must fail executor construction");
