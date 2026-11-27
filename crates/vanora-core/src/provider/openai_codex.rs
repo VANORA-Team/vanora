@@ -35,6 +35,7 @@ use tokio_tungstenite::{
 };
 
 use super::callbacks::{StreamEventCallback, TextCallback};
+use super::responses_common::prepare_responses_messages;
 use super::sse::{SseFramer, SseFraming, join_data_lines};
 use crate::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
@@ -3391,10 +3392,15 @@ fn codex_input(
     supports_images: bool,
     configuration_update_effort: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let grammar_call_ids = codex_grammar_call_ids(messages, grammar_tool_input_properties);
+    let replay_messages = prepare_responses_messages(messages);
+    let grammar_call_ids = codex_grammar_call_ids(
+        replay_messages.iter().map(|message| message.as_ref()),
+        grammar_tool_input_properties,
+    );
     let mut input = Vec::new();
     let mut message_index = 0;
-    for message in messages {
+    for message in &replay_messages {
+        let message = message.as_ref();
         if let Some(checkpoint) = crate::model::codex_server_compaction_checkpoint(message) {
             if checkpoint.provider == "openai-codex"
                 && checkpoint.api == "openai-codex-responses"
@@ -3486,12 +3492,12 @@ fn codex_tool_definitions(
         .collect()
 }
 
-fn codex_grammar_call_ids(
-    messages: &[Message],
+fn codex_grammar_call_ids<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
     grammar_tool_input_properties: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     messages
-        .iter()
+        .into_iter()
         .filter_map(|message| match message {
             Message::Assistant { tool_calls, .. } => Some(tool_calls),
             _ => None,
@@ -3976,6 +3982,79 @@ mod tests {
             }),
             constrained_sampling: None,
             execution_mode: None,
+        }
+    }
+
+    #[test]
+    fn codex_drops_unexecuted_calls_from_failed_responses_before_replay() {
+        let model = "gpt-5-codex";
+        let assistant = |reason: &str, calls: &[(&str, &str)]| {
+            let completion = Completion {
+                stop_reason: Some(reason.to_owned()),
+                tool_calls: calls
+                    .iter()
+                    .map(|(id, run_id)| ToolCall {
+                        id: (*id).to_owned(),
+                        name: "workflow".to_owned(),
+                        input: json!({"action": "result", "run_id": run_id}),
+                        arguments_error: None,
+                    })
+                    .collect(),
+                ..Completion::default()
+            };
+            let replay = completion.to_pi_assistant_message(
+                "openai-codex",
+                "openai-codex-responses",
+                model,
+                None,
+                "",
+                0,
+                None,
+            );
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: completion.tool_calls,
+                stop_reason: completion.stop_reason,
+                usage: None,
+                response_id: None,
+                replay: Some(replay),
+            }
+        };
+
+        for reason in ["error", "aborted"] {
+            let messages = [
+                assistant("toolUse", &[("call_ok|fc_ok", "cell-1")]),
+                Message::ToolResult {
+                    id: "call_ok|fc_ok".to_owned(),
+                    content: "workflow completed".to_owned(),
+                    is_error: false,
+                    replay: None,
+                },
+                assistant(
+                    reason,
+                    &[
+                        ("call_unfinished_a|fc_unfinished_a", "cell-2"),
+                        ("call_unfinished_b|fc_unfinished_b", "cell-3"),
+                    ],
+                ),
+                Message::User("Continue".to_owned()),
+            ];
+
+            let input = codex_input(&messages, &BTreeMap::new(), model, false, None).unwrap();
+            let tool_items = input
+                .iter()
+                .filter_map(|item| Some((item["type"].as_str()?, item["call_id"].as_str()?)))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tool_items,
+                [
+                    ("function_call", "call_ok"),
+                    ("function_call_output", "call_ok")
+                ],
+                "{reason}: {input:?}"
+            );
+            assert_eq!(input[1]["output"], "workflow completed");
+            assert_eq!(input[2]["content"][0]["text"], "Continue");
         }
     }
 
