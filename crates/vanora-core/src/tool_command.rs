@@ -433,12 +433,14 @@ impl LocalToolCommandExecutor {
     /// A local executor used because the OS sandbox could not start, for the
     /// reason `notice` gives.
     pub fn instead_of_sandbox(notice: String) -> Self {
-        Self {
-            sessions: Arc::default(),
-            next_session_id: AtomicU64::new(0),
-            sandbox_notice: StdMutex::new(Some(notice)),
-            stands_in_for_sandbox: true,
-        }
+        Self::sandbox_fallback(Some(notice))
+    }
+
+    pub(crate) fn sandbox_fallback(notice: Option<String>) -> Self {
+        let mut executor = Self::default();
+        executor.sandbox_notice = StdMutex::new(notice);
+        executor.stands_in_for_sandbox = true;
+        executor
     }
 }
 
