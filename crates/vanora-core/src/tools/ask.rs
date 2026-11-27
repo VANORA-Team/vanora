@@ -14,7 +14,9 @@ use crate::interaction::{AskAnswer, AskOption, AskQuestion, InteractionClient, I
 
 pub(super) fn description() -> String {
     format!(
-        "Ask the user up to {MAX_QUESTIONS} related questions together. By default the questions \
+        "Ask the user up to {MAX_QUESTIONS} related questions together. If you need a decision \
+         or clarification before proceeding with part of the task, call this tool before ending \
+         the turn to wait for a reply. By default the questions \
          are posted and you keep working on whatever does not depend on them; the answers arrive \
          later as a user message naming the returned questionId. Set blocking to true when no \
          meaningful work can proceed without the answers, and they return as this call's result. \

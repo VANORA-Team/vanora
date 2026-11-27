@@ -71,7 +71,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("ask"),
-                "Use ask when an unresolved user decision blocks progress.",
+                "If part of the task needs a decision or clarification from the user, call ask before ending the turn to wait for a reply. Keep working on independent steps while waiting. Set blocking to true only when all meaningful work needs the answer.",
             ),
             (
                 has("goal"),
@@ -1394,7 +1394,7 @@ async fn run_prompt_inner(
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     let mut desktop_context_generation = None;
     if host_task && let Some(ask) = catalog.direct.iter_mut().find(|tool| tool.name == "ask") {
-        ask.description = "Ask the user on the originating Host and wait for the answer before resuming the task.".to_owned();
+        ask.description = "Use this tool before ending a turn that requires a user decision or clarification. It asks the user on the originating Host and waits for the answer before resuming the task.".to_owned();
         ask.input_schema["properties"]["blocking"]["default"] = serde_json::json!(true);
     }
     if allowed_tools.is_none()
@@ -3264,7 +3264,7 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ),
     (
         "ask",
-        "get an answer when an unresolved user decision blocks work",
+        "request a user decision or clarification before ending the turn, even when independent work can continue",
     ),
     ("agent", "delegate independent work when permitted"),
     ("list_agents", "find a suitable subagent role"),

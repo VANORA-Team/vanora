@@ -6,6 +6,9 @@ meant, whether an assumption holds. One call asks up to eight related
 questions together, so the user sees the whole decision at once and answers
 it in one go instead of being interrupted several times.
 
+When an answer is needed for part of the task, the agent calls `ask` before
+ending the turn to wait for a reply.
+
 The questions are asked in one of two modes:
 
 - **Non-blocking (the default).** The questions are posted and the call
