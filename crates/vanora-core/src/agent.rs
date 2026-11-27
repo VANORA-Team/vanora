@@ -1207,7 +1207,7 @@ pub(crate) async fn run_prompt(
         persist_review_usage: &mut |_, _, _| Ok(()),
         sink,
     };
-    match run_prompt_inner(context, callbacks).await? {
+    match run_prompt_inner(context, callbacks, None).await? {
         RunPromptOutcome::Completed(cancelled) => Ok(cancelled),
         RunPromptOutcome::PendingSwitch { .. } => {
             unreachable!("run_prompt does not install a pending-switch handle")
@@ -1234,13 +1234,19 @@ fn subagent_requests_fork(input: &Value) -> bool {
 pub(crate) async fn run_prompt_with_queue(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
+    mut workspace_undo: Option<&mut crate::session_undo::WorkspaceRecorder>,
 ) -> Result<RunPromptOutcome> {
-    run_prompt_inner(context, callbacks).await
+    let outcome = run_prompt_inner(context, callbacks, workspace_undo.as_deref_mut()).await;
+    if let Some(workspace_undo) = workspace_undo {
+        workspace_undo.finish().await?;
+    }
+    outcome
 }
 
 async fn run_prompt_inner(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
+    mut workspace_undo: Option<&mut crate::session_undo::WorkspaceRecorder>,
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
         computer_use,
@@ -1422,6 +1428,9 @@ async fn run_prompt_inner(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     loop {
+        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
+            workspace_undo.finish().await?;
+        }
         if let Some(settings) = session_permissions.as_mut() {
             settings.refresh(
                 permissions,
@@ -1509,6 +1518,9 @@ async fn run_prompt_inner(
             }
         }
 
+        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
+            workspace_undo.begin(cancellation);
+        }
         sink(AgentEvent::TurnStart { turn })?;
         for message in pending_wire_messages.drain(..) {
             emit_message_start_end(&message, sink)?;
@@ -2373,6 +2385,9 @@ async fn run_prompt_inner(
             return Ok(RunPromptOutcome::Completed(false));
         }
 
+        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
+            workspace_undo.wait_for_start().await?;
+        }
         if tool_calls
             .iter()
             .any(|call| call.name == "subagent" && subagent_requests_fork(&call.input))

@@ -58,6 +58,7 @@ mod session_search;
 pub mod session_share;
 mod session_title;
 mod session_tree;
+mod session_undo;
 mod settings;
 mod side_question;
 mod skills;
@@ -74,6 +75,7 @@ mod tool_image;
 mod tool_sampling;
 mod tool_shell;
 pub mod tools;
+mod undo_snapshot;
 pub mod workspace_resources;
 pub mod workspace_trust;
 

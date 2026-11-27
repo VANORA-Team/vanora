@@ -397,6 +397,7 @@ impl AgentSession {
         let compaction_settings = self.compaction_settings;
         let compact_tool_catalog = self.compact_tool_catalog();
         let auto_resize_images = Arc::clone(&self.auto_resize_images.enabled);
+        let mut workspace_undo = self.workspace_recorder().await?;
         let sink_failed = AtomicBool::new(false);
         let pass_turns = AtomicUsize::new(0);
         let pass_trailing_empty = AtomicUsize::new(0);
@@ -749,6 +750,7 @@ impl AgentSession {
                         persist_review_usage: &mut persist_review_usage,
                         sink: &mut tracked_sink,
                     },
+                    workspace_undo.as_mut(),
                 )
                 .await?;
                 if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
