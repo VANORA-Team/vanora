@@ -20,25 +20,33 @@ use crate::{
 #[derive(Default)]
 struct PendingQueue {
     run: QueueRunState,
-    steering: VecDeque<Arc<QueuedInput>>,
-    follow_up: VecDeque<Arc<QueuedInput>>,
+    steering: VecDeque<Arc<EnqueuedInput>>,
+    follow_up: VecDeque<Arc<EnqueuedInput>>,
     background_input: VecDeque<String>,
     background_generation: Option<u64>,
     background_tasks: usize,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
+    enqueue_order: u64,
 }
 
 impl PendingQueue {
-    fn inputs(&self, behavior: PromptBehavior) -> &VecDeque<Arc<QueuedInput>> {
+    fn push(&mut self, behavior: PromptBehavior, input: QueuedInput) {
+        self.enqueue_order += 1;
+        let order = self.enqueue_order;
+        self.inputs_mut(behavior)
+            .push_back(Arc::new(EnqueuedInput { order, input }));
+    }
+
+    fn inputs(&self, behavior: PromptBehavior) -> &VecDeque<Arc<EnqueuedInput>> {
         match behavior {
             PromptBehavior::Steer => &self.steering,
             PromptBehavior::FollowUp => &self.follow_up,
         }
     }
 
-    fn inputs_mut(&mut self, behavior: PromptBehavior) -> &mut VecDeque<Arc<QueuedInput>> {
+    fn inputs_mut(&mut self, behavior: PromptBehavior) -> &mut VecDeque<Arc<EnqueuedInput>> {
         match behavior {
             PromptBehavior::Steer => &mut self.steering,
             PromptBehavior::FollowUp => &mut self.follow_up,
@@ -162,6 +170,19 @@ impl Drop for BackgroundTaskGuard {
     }
 }
 
+struct EnqueuedInput {
+    order: u64,
+    input: QueuedInput,
+}
+
+impl std::ops::Deref for EnqueuedInput {
+    type Target = QueuedInput;
+
+    fn deref(&self) -> &QueuedInput {
+        &self.input
+    }
+}
+
 enum QueuedInput {
     Prepared(model::UserInput),
     Raw {
@@ -243,7 +264,10 @@ fn queue_snapshot(state: &PendingQueue) -> AgentQueueSnapshot {
     }
 }
 
-fn queue_has_prefix(pending: &VecDeque<Arc<QueuedInput>>, selected: &[Arc<QueuedInput>]) -> bool {
+fn queue_has_prefix(
+    pending: &VecDeque<Arc<EnqueuedInput>>,
+    selected: &[Arc<EnqueuedInput>],
+) -> bool {
     selected.len() <= pending.len() && selected.iter().zip(pending).all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
@@ -514,7 +538,7 @@ impl AgentQueueHandle {
 
     fn enqueue(&self, behavior: PromptBehavior, input: QueuedInput) -> QueuedInputDisposition {
         let mut state = queue_lock(&self.0.state);
-        state.inputs_mut(behavior).push_back(Arc::new(input));
+        state.push(behavior, input);
         self.publish(&state);
         QueuedInputDisposition::Queued
     }
@@ -555,7 +579,7 @@ impl AgentQueueHandle {
         let behavior = streaming_behavior.ok_or_else(|| {
             anyhow::anyhow!("agent is already processing; specify steer or follow-up behavior")
         })?;
-        state.inputs_mut(behavior).push_back(Arc::new(input));
+        state.push(behavior, input);
         self.publish(&state);
         Ok(PromptDisposition::Queued)
     }
@@ -633,6 +657,30 @@ impl AgentQueueHandle {
             PromptBehavior::FollowUp,
             self.queued_raw(message.into(), images)?,
         ))
+    }
+
+    /// Withdraw the most recently submitted prompt across both pending lanes.
+    pub fn take_undo_prompt(&self) -> Option<vanora_protocol::UndoPrompt> {
+        let input = {
+            let mut state = queue_lock(&self.0.state);
+            let last = |queue: &VecDeque<Arc<EnqueuedInput>>| queue.back().map(|input| input.order);
+            let input = if last(&state.steering) > last(&state.follow_up) {
+                state.steering.pop_back()
+            } else {
+                state.follow_up.pop_back()
+            }?;
+            self.publish(&state);
+            input
+        };
+        let input = input.prepare(None);
+        Some(vanora_protocol::UndoPrompt {
+            text: input.text,
+            images: input
+                .images
+                .into_iter()
+                .filter_map(|image| serde_json::to_value(image).ok())
+                .collect(),
+        })
     }
 
     /// Request cancellation of the active provider/tool operation.
@@ -774,9 +822,9 @@ impl AgentQueueHandle {
             }
 
             let mut command_prompts: Vec<model::UserInput> = Vec::new();
-            let mut message_inputs: Vec<Arc<QueuedInput>> = Vec::new();
+            let mut message_inputs: Vec<Arc<EnqueuedInput>> = Vec::new();
             for input in &selected {
-                match &**input {
+                match &input.input {
                     QueuedInput::PluginCommand { name, args } => {
                         let Some(context) = self.plugin_context() else {
                             eprintln!(
@@ -811,7 +859,7 @@ impl AgentQueueHandle {
 
             let mut prepared: Vec<model::UserInput> = if message_inputs
                 .iter()
-                .any(|input| matches!(**input, QueuedInput::Raw { .. }))
+                .any(|input| matches!(input.input, QueuedInput::Raw { .. }))
             {
                 let inputs = message_inputs.clone();
                 let image_resize = image_resize.cloned();

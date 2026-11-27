@@ -146,6 +146,68 @@ pub const COMMAND_GET_TEAM_SESSION: &str = "get_team_session";
 pub const EVENT_SUBAGENT_RUNS: &str = "subagent_runs";
 /// The active branch changed and subscribers need a fresh history snapshot.
 pub const EVENT_SESSION_HISTORY_CHANGED: &str = "session_history_changed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoDirection {
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conversation_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoFilePreview {
+    pub path: String,
+    pub action: String,
+    pub patch: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum UndoReply {
+    Applied {
+        rounds: usize,
+        files: usize,
+        prompt: Option<UndoPrompt>,
+    },
+    QueuedPrompt {
+        prompt: UndoPrompt,
+    },
+    Confirm {
+        confirmation: String,
+        message: String,
+        conversation_only: bool,
+        files: Vec<UndoFilePreview>,
+    },
+    Conflict {
+        message: String,
+        paths: Vec<String>,
+    },
+    Unavailable {
+        message: String,
+    },
+}
 /// A label on a session entry changed.
 pub const EVENT_SESSION_ENTRY_LABEL_CHANGED: &str = "session_entry_label_changed";
 /// Apply a user-requested goal mutation (set, pause, resume, clear).

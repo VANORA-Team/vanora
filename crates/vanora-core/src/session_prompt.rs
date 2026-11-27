@@ -398,6 +398,7 @@ impl AgentSession {
         let compact_tool_catalog = self.compact_tool_catalog();
         let auto_resize_images = Arc::clone(&self.auto_resize_images.enabled);
         let mut workspace_undo = self.workspace_recorder().await?;
+        self.commit_staged_undo()?;
         let sink_failed = AtomicBool::new(false);
         let pass_turns = AtomicUsize::new(0);
         let pass_trailing_empty = AtomicUsize::new(0);
