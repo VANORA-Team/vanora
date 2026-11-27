@@ -76,17 +76,21 @@ struct ParsedSource {
 #[derive(Default)]
 struct WorkerPool {
     active: usize,
-    waiters: VecDeque<(u64, oneshot::Sender<()>)>,
+    waiters: VecDeque<(u64, oneshot::Sender<WorkerSlot>)>,
 }
 
 static WORKER_POOL: OnceLock<Mutex<WorkerPool>> = OnceLock::new();
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
 
-struct WorkerSlot;
+struct WorkerSlot {
+    release_on_drop: bool,
+}
 
 impl Drop for WorkerSlot {
     fn drop(&mut self) {
-        release_worker();
+        if self.release_on_drop {
+            release_worker();
+        }
     }
 }
 
@@ -156,7 +160,9 @@ async fn acquire_worker_slot(
         let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pool.active < max_codemode_workers() {
             pool.active += 1;
-            return Ok(WorkerSlot);
+            return Ok(WorkerSlot {
+                release_on_drop: true,
+            });
         }
         pool.waiters.push_back((waiter_id, sender));
     }
@@ -174,9 +180,9 @@ async fn acquire_worker_slot(
         _ = cancellation.cancelled() => Err(WorkerAdmissionError::Aborted),
         _ = sleep_until(wait_deadline) => Err(WorkerAdmissionError::TimedOut),
         result = receiver => match result {
-            Ok(()) => {
+            Ok(slot) => {
                 waiter.granted = true;
-                Ok(WorkerSlot)
+                Ok(slot)
             }
             Err(_) => Err(WorkerAdmissionError::TimedOut),
         },
@@ -194,7 +200,12 @@ fn release_worker() {
             break;
         };
         pool.active += 1;
-        if waiter.send(()).is_err() {
+        // An unread slot is released even if cancellation or timeout wins after the send.
+        if let Err(mut slot) = waiter.send(WorkerSlot {
+            release_on_drop: true,
+        }) {
+            // A closed receiver returns the slot here while the pool is already locked.
+            slot.release_on_drop = false;
             pool.active -= 1;
         }
     }
