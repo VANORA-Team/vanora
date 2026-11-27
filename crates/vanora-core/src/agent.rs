@@ -583,6 +583,102 @@ fn reported_context_usage_exceeds_window(provider: &ProviderClient, usage: &Prov
     })
 }
 
+/// How often a response that is still streaming reports the context usage it adds to.
+const CONTEXT_USAGE_REFRESH: Duration = Duration::from_secs(3);
+
+/// The context usage a run reports while it works. Each turn starts from the tokens of the
+/// request it sends, estimated the way the session estimates its own context usage, and the
+/// response streams onto them: what it streamed is estimated as text, and reported again at most
+/// every [`CONTEXT_USAGE_REFRESH`], so a long response does not leave the figure standing.
+struct LiveContextUsage {
+    context_window: u64,
+    request_tokens: u64,
+    streamed_length: u64,
+    reported_at: Instant,
+}
+
+impl LiveContextUsage {
+    /// The usage of a request of `request_tokens` to a model with `context_window`, reported at
+    /// `now`.
+    fn new(context_window: u64, request_tokens: u64, now: Instant) -> Self {
+        Self {
+            context_window,
+            request_tokens,
+            streamed_length: 0,
+            reported_at: now,
+        }
+    }
+
+    fn event(&self) -> AgentEvent {
+        AgentEvent::ContextUsage {
+            tokens: self.request_tokens.saturating_add(
+                crate::provider::estimate::estimate_tokens_for_length(self.streamed_length),
+            ),
+            context_window: self.context_window,
+        }
+    }
+
+    /// Count `length` more of the streaming response (see
+    /// [`crate::provider::estimate::text_length`]), and return the usage to report when the last
+    /// report is [`CONTEXT_USAGE_REFRESH`] old at `now`.
+    fn streamed(&mut self, length: u64, now: Instant) -> Option<AgentEvent> {
+        self.streamed_length = self.streamed_length.saturating_add(length);
+        if now.saturating_duration_since(self.reported_at) < CONTEXT_USAGE_REFRESH {
+            return None;
+        }
+        self.reported_at = now;
+        Some(self.event())
+    }
+}
+
+#[cfg(test)]
+mod live_context_usage_tests {
+    use super::*;
+
+    fn tokens(event: &AgentEvent) -> u64 {
+        match event {
+            AgentEvent::ContextUsage { tokens, .. } => *tokens,
+            event => panic!("expected context usage, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn a_streaming_response_reports_what_it_added_every_few_seconds() {
+        let start = Instant::now();
+        let mut usage = LiveContextUsage::new(200_000, 1_000, start);
+        assert!(matches!(
+            usage.event(),
+            AgentEvent::ContextUsage {
+                tokens: 1_000,
+                context_window: 200_000
+            }
+        ));
+
+        // Within the interval the response is only counted.
+        assert!(
+            usage
+                .streamed(700, start + Duration::from_secs(1))
+                .is_none()
+        );
+        // Once the interval has passed, the report carries everything streamed so far:
+        // 1,400 units of text estimate at 400 tokens.
+        let report = usage
+            .streamed(700, start + CONTEXT_USAGE_REFRESH)
+            .expect("a report after the interval");
+        assert_eq!(tokens(&report), 1_400);
+        // The interval starts again from that report.
+        assert!(
+            usage
+                .streamed(35, start + CONTEXT_USAGE_REFRESH + Duration::from_secs(2))
+                .is_none()
+        );
+        let report = usage
+            .streamed(0, start + CONTEXT_USAGE_REFRESH * 2)
+            .expect("a report one interval later");
+        assert_eq!(tokens(&report), 1_410);
+    }
+}
+
 enum OverflowRecoveryOutcome {
     Retry,
     Cancelled,
@@ -1444,6 +1540,24 @@ async fn run_prompt_inner(
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<HashSet<_>>();
+        // The request's context is complete here: the frontends show it before the response
+        // starts, and the response streams onto it.
+        let context_window = provider.context_window();
+        let live_usage = (context_window > 0).then(|| {
+            LiveContextUsage::new(
+                context_window,
+                crate::provider::estimate::estimate_context_tokens(
+                    &context_messages,
+                    system_prompt,
+                    &tool_specs,
+                ),
+                Instant::now(),
+            )
+        });
+        if let Some(usage) = &live_usage {
+            sink(usage.event())?;
+        }
+        let live_usage = Mutex::new(live_usage);
         let (provider_id, api, model_id) = provider.history_identity();
         let assistant_timestamp = unix_timestamp_ms();
         // A plan quota read from the provider's own endpoint is fetched while the response
@@ -1477,6 +1591,34 @@ async fn run_prompt_inner(
             request_options_with_response_observer(request_options, retry_response.clone());
         observed_request_options.mid_convo = pending_mid_convo.clone();
         let completion = {
+            // What the response streams adds to the request's context; a long response reports
+            // the sum now and then instead of only once it ends.
+            let report_streamed = |length: u64| -> Result<()> {
+                if length == 0 {
+                    return Ok(());
+                }
+                let event = live_usage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                    .and_then(|usage| usage.streamed(length, Instant::now()));
+                let Some(event) = event else {
+                    return Ok(());
+                };
+                let result = (sink_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                    event
+                );
+                if let Err(error) = result {
+                    *sink_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{error:#}"));
+                    return Err(error);
+                }
+                Ok(())
+            };
             let mut on_text = |text: &str| {
                 first_token_at
                     .lock()
@@ -1504,7 +1646,7 @@ async fn run_prompt_inner(
                         Some(format!("{error:#}"));
                     return Err(error);
                 }
-                Ok(())
+                report_streamed(crate::provider::estimate::text_length(text))
             };
             let mut on_stream_event = |event| {
                 if matches!(&event, AssistantStreamEvent::Start)
@@ -1593,6 +1735,15 @@ async fn run_prompt_inner(
                     }
                     event => event,
                 };
+                // Text reaches the context count through `on_text`; the reasoning and the
+                // arguments a tool call is written with stream only here.
+                let streamed_length = match &event {
+                    AssistantStreamEvent::ThinkingDelta { delta, .. }
+                    | AssistantStreamEvent::ToolCallDelta { delta, .. } => {
+                        crate::provider::estimate::text_length(delta)
+                    }
+                    _ => 0,
+                };
                 let result = (sink_ref
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner))(
@@ -1605,7 +1756,7 @@ async fn run_prompt_inner(
                         Some(format!("{error:#}"));
                     return Err(error);
                 }
-                Ok(())
+                report_streamed(streamed_length)
             };
             loop {
                 {

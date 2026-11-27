@@ -94,6 +94,11 @@ working row keeps counting through those passes, and starts again when you send
 a message (a prompt or a steer) or when the run ends. It is not the goal's
 automatic-turn count, which `/goal` shows against the `--turns` cap.
 
+The status band's context gauge follows the run as well. Each turn updates it
+with the context its model request carries, and a response that is still
+streaming updates it at most every three seconds with what it has written so
+far. When the run ends, the session's own figure replaces the estimate.
+
 ## `/goal` command
 
 The command surface follows Codex's goal command:

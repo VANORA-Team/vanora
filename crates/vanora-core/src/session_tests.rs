@@ -461,6 +461,99 @@ module.exports = function (vanora) {
         assert_eq!(session.context_usage_computation_count(), 1);
     }
 
+    /// An Anthropic stream that answers `text`.
+    fn anthropic_text_response(text: &str) -> Vec<u8> {
+        let sse =
+            |event: &str, data: serde_json::Value| format!("event: {event}\ndata: {data}\n\n");
+        [
+            sse(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_context", "type": "message", "role": "assistant",
+                        "content": [], "model": "claude-sonnet-4-5", "stop_reason": null,
+                        "usage": {"input_tokens": 1, "output_tokens": 0}
+                    }
+                }),
+            ),
+            sse(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "text", "text": ""}}),
+            ),
+            sse(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0,
+                       "delta": {"type": "text_delta", "text": text}}),
+            ),
+            sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 0}),
+            ),
+            sse(
+                "message_delta",
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                       "usage": {"output_tokens": 1}}),
+            ),
+            sse("message_stop", json!({"type": "message_stop"})),
+        ]
+        .concat()
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_run_reports_its_context_usage_before_the_response() {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let transport: Arc<dyn crate::provider::ProviderTransport> = MockTransport::with_responses(
+            vec![MockResponse::new(200, anthropic_text_response("Done."))],
+        );
+        let mut config = run_config(directory.path());
+        config.provider = "anthropic".parse().unwrap();
+        config.api = None;
+        config.model = "claude-sonnet-4-5".into();
+        config.request_options = ProviderRequestOptions {
+            http_transport: Some(transport),
+            ..Default::default()
+        };
+        let mut session = AgentSession::new(config).unwrap();
+        let context_window = session
+            .current_model_record()
+            .unwrap()
+            .expect("a catalog model")
+            .context_window;
+        let mut events = Vec::new();
+        session
+            .prompt("Summarize the parser.".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // The turn reports the context its request carries before the response arrives.
+        let usage = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::ContextUsage { .. }))
+            .expect("the run reports its context usage");
+        let text = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::TextDelta { .. }))
+            .expect("the response streams");
+        assert!(usage < text, "{events:?}");
+        let AgentEvent::ContextUsage {
+            tokens,
+            context_window: reported_window,
+        } = &events[usage]
+        else {
+            unreachable!()
+        };
+        assert_eq!(*reported_window, context_window);
+        assert!(*tokens > 0, "the prompt and the instructions count");
+    }
+
     #[tokio::test]
     async fn full_access_sessions_read_outside_the_workspace() {
         let directory = tempfile::tempdir().unwrap();

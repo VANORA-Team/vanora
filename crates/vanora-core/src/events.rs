@@ -153,6 +153,14 @@ pub enum AgentEvent {
     PlanQuota {
         quota: crate::PlanQuota,
     },
+    /// How full the context is while a run works: the tokens of the request a turn sends,
+    /// estimated the way the session's context usage is, and again at most every few seconds
+    /// with the response streamed into it since. The session's own context usage replaces it
+    /// once the run ends.
+    ContextUsage {
+        tokens: u64,
+        context_window: u64,
+    },
     /// The durable session goal or TODO state changed during tool execution.
     /// Frontends can update state panels before the current agent turn ends.
     GoalTodoStateChanged {

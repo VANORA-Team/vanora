@@ -267,6 +267,14 @@ mod tests {
             decoder.decode(json!({"type":"turn_start"}))?,
             AgentEvent::TurnStart { turn: 1 }
         ));
+        // The context a running turn reports passes through as it is.
+        assert!(matches!(
+            decoder.decode(json!({"type":"context_usage", "tokens":512, "context_window":2048}))?,
+            AgentEvent::ContextUsage {
+                tokens: 512,
+                context_window: 2048
+            }
+        ));
         Ok(())
     }
 

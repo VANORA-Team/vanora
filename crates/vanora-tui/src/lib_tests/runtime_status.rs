@@ -661,6 +661,25 @@ fn a_draft_typed_while_the_agent_works_survives_the_end_of_the_run() {
 }
 
 #[test]
+fn the_context_gauge_follows_a_running_turn() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::ContextUsage {
+        tokens: 50_000,
+        context_window: 200_000,
+    }));
+    assert_eq!(app.context_window, Some(200_000));
+    assert_eq!(app.context_percent, Some(25.0));
+
+    // A model whose window is unknown leaves the gauge as it was.
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::ContextUsage {
+        tokens: 10,
+        context_window: 0,
+    }));
+    assert_eq!(app.context_percent, Some(25.0));
+}
+
+#[test]
 fn the_working_row_counts_model_turns_since_the_readers_message() {
     widgets::init_test_theme();
     let mut app = test_app();

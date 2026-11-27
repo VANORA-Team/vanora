@@ -1045,6 +1045,11 @@ impl ProviderClient {
         (&self.provider_id, self.api.as_str(), &self.model)
     }
 
+    /// Catalog context window of the request model; 0 when it is unknown.
+    pub(crate) fn context_window(&self) -> u64 {
+        self.model_context_window
+    }
+
     pub(crate) fn model_image_resize(
         &self,
     ) -> Option<&crate::model_catalog::ModelImageResizeOptions> {

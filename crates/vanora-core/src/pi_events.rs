@@ -265,6 +265,17 @@ impl PiJsonEventMapper {
                     todos,
                 })?);
             }
+            // A Vanora extension, like the goal state above: Pi reports context usage only in
+            // `get_session_stats`.
+            AgentEvent::ContextUsage {
+                tokens,
+                context_window,
+            } => {
+                records.push(serde_json::to_value(AgentEvent::ContextUsage {
+                    tokens,
+                    context_window,
+                })?);
+            }
             AgentEvent::SessionInfoChanged { name } => {
                 let mut record = json!({"type": "session_info_changed"});
                 if let Some(name) = name {

@@ -27,6 +27,17 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     estimate_tokens_from_chars(ecmascript_string_length(text))
 }
 
+/// The length [`estimate_text_tokens`] counts in `text`. Text that arrives in pieces adds up its
+/// lengths and estimates the total once, so each piece's rounding does not add up.
+pub(crate) fn text_length(text: &str) -> u64 {
+    ecmascript_string_length(text)
+}
+
+/// [`estimate_text_tokens`] for text of [`text_length`] `length`.
+pub(crate) fn estimate_tokens_for_length(length: u64) -> u64 {
+    estimate_tokens_from_chars(length)
+}
+
 /// Pi `calculateContextTokens`: the context a usage block describes.
 pub(crate) fn calculate_context_tokens(usage: &ProviderUsage) -> u64 {
     if usage.total_tokens > 0 {

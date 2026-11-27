@@ -273,6 +273,13 @@ Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
 and `todos` state snapshots. JSON mode and RPC both deliver this event as soon
 as a tool mutation is persisted, before the current turn ends.
 
+While a run works, `context_usage` reports how full the context is: `tokens`
+and the model's `context_window`. Each turn reports it when its request is
+built, estimated the way `get_session_stats` estimates `contextUsage`, and a
+response still streaming reports it again at most every three seconds with
+what it has streamed so far. A model whose context window is unknown sends
+none. Read `get_session_stats` for the settled figure once the run ends.
+
 ## Deliberate gaps
 
 - The JSON mapper builds `tool_execution_update` snapshots for Bash and

@@ -454,6 +454,15 @@ impl App {
                 self.follow_stream_output();
             }
             AgentEvent::PlanQuota { quota } => self.plan_quota = Some(quota),
+            // The run reports its context as it works; the session's own figure replaces this
+            // estimate when the run ends.
+            AgentEvent::ContextUsage {
+                tokens,
+                context_window,
+            } if context_window > 0 => {
+                self.context_window = Some(context_window);
+                self.context_percent = Some(tokens as f64 / context_window as f64 * 100.0);
+            }
             AgentEvent::GoalTodoStateChanged { goal, todos } => {
                 self.goal_state = goal;
                 self.todo_state = todos;
