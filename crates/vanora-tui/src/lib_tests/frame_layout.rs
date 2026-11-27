@@ -2498,3 +2498,30 @@ fn the_frame_reports_the_editor_caret_on_the_cell_its_block_cursor_covers() {
     assert_eq!(caret_of(&app).1, None);
     assert!(crate::run::park_cursor(None).is_empty());
 }
+
+#[test]
+fn pending_session_operations_keep_the_prompt_draft_and_caret_on_screen() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.state = RunState::Editing;
+    app.set_prompt("draft kept across model switch".to_owned());
+    app.model_switch_pending = true;
+    app.thinking_switch_pending = true;
+    assert!(app.has_pending_session_operation());
+
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("draft kept across model switch")),
+        "pending post-run switches must not blank the prompt input: {rows:#?}"
+    );
+    assert!(
+        drawn.caret.is_some(),
+        "the editor caret stays parked on the draft"
+    );
+}

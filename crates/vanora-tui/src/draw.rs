@@ -943,8 +943,7 @@ pub(crate) fn draw(
         && !app.show_todos
         && !app.show_info_page
         && !app.show_goal
-        && !app.is_view_only()
-        && !app.has_pending_session_operation();
+        && !app.is_view_only();
     let output_padding = app.output_pad.min(1);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
