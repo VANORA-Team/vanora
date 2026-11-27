@@ -2087,7 +2087,33 @@ fn fork_message_runs(message: &str, selected: bool, width: u16) -> Vec<RowRun> {
         text::clip_text(message, usize::from(width.max(1)).saturating_sub(2)),
     );
     message_run.bold = selected;
-    vec![cursor, message_run]
+    selected_entry_band(vec![cursor, message_run], selected, width)
+}
+
+/// The counter under a fork entry, `Message 2 of 5`, banded with its message when it is selected.
+fn fork_counter_runs(index: usize, count: usize, selected: bool, width: u16) -> Vec<RowRun> {
+    let counter = row_run(
+        Some("muted"),
+        text::clip_text(
+            &format!("  Message {} of {count}", index + 1),
+            usize::from(width.max(1)),
+        ),
+    );
+    selected_entry_band(vec![counter], selected, width)
+}
+
+/// `runs` on pi's `selectedBg` band across the whole row when `selected`, the way the session and
+/// tree pickers mark theirs, so the selected entry stands apart from the others by its colour and
+/// not only by its cursor and weight.
+fn selected_entry_band(mut runs: Vec<RowRun>, selected: bool, width: u16) -> Vec<RowRun> {
+    if selected {
+        let fill = usize::from(width.max(1)).saturating_sub(runs_width(&runs));
+        if fill > 0 {
+            runs.push(row_run(None, " ".repeat(fill)));
+        }
+        band_runs(&mut runs);
+    }
+    runs
 }
 
 /// The fork list: pi's title and explanation over two-line message entries, the window counter,
@@ -2124,10 +2150,16 @@ fn fork_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
             BranchPickerRow::Tree(_) => "",
         };
         // The message, its counter and the gap under it are one selectable entry.
+        let selected = index == picker.selected;
         rows.push_item(
             [
-                runs_row(fork_message_runs(message, index == picker.selected, width)),
-                muted_row(format!("  Message {} of {}", index + 1, picker.items.len())),
+                runs_row(fork_message_runs(message, selected, width)),
+                runs_row(fork_counter_runs(
+                    index,
+                    picker.items.len(),
+                    selected,
+                    width,
+                )),
                 blank_row(),
             ],
             index,
@@ -5753,7 +5785,7 @@ mod tests {
         let rows = branch_picker(&fork, 240);
         assert_panel_hint("fork", &rows, &["↑↓ select", "enter open", "esc cancel"]);
         assert_eq!(
-            row_text(&rows[6]),
+            row_text(&rows[6]).trim_end(),
             "› turn 1",
             "the fork list paints the selected message with pi's cursor"
         );
@@ -5938,8 +5970,30 @@ mod tests {
 
         assert_eq!(row_text(&rows[3]), "  turn 0");
         assert_eq!(row_text(&rows[4]), "  Message 1 of 3");
-        assert_eq!(row_text(&rows[6]), "› turn 1");
-        assert_eq!(row_text(&rows[7]), "  Message 2 of 3");
+        assert_eq!(row_text(&rows[6]).trim_end(), "› turn 1");
+        assert_eq!(row_text(&rows[7]).trim_end(), "  Message 2 of 3");
+        // The selected entry, its message and its counter, is on the selection band across the
+        // width; the others are not.
+        let selection = theme::bg("selectedBg").bg;
+        for row in [6, 7] {
+            assert_eq!(text::line_width(&rows[row]), 240, "row {row}");
+            assert!(
+                rows[row]
+                    .spans
+                    .iter()
+                    .all(|span| span.style.bg == selection),
+                "row {row}"
+            );
+        }
+        for row in [3, 4, 9, 10] {
+            assert!(
+                rows[row]
+                    .spans
+                    .iter()
+                    .all(|span| span.style.bg != selection),
+                "row {row}"
+            );
+        }
         assert_eq!(row_text(&rows[9]), "  turn 2");
         assert_eq!(row_text(&rows[10]), "  Message 3 of 3");
         for blank in [5, 8] {
