@@ -20,7 +20,8 @@ anyhow.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+time.workspace = true
 rquickjs.workspace = true
 rustls.workspace = true
 serde.workspace = true

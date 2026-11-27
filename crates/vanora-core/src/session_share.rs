@@ -15,16 +15,20 @@ const MAX_SESSION_BYTES: usize = 4 * 1024 * 1024;
 
 /// Publish a snapshot after the client has confirmed sharing with the user.
 pub async fn share_session(snapshot: &SessionSnapshot) -> Result<String> {
-    let key = match std::env::var("VANORA_API_KEY")
+    let key = support_credential()
+        .await?
+        .context("Sign in to Vanora with /login or set VANORA_API_KEY")?;
+    upload(snapshot, &key, ARTIFACTS_URL).await
+}
+
+pub(crate) async fn support_credential() -> Result<Option<String>> {
+    match std::env::var("VANORA_API_KEY")
         .ok()
         .filter(|key| !key.trim().is_empty())
     {
-        Some(key) => key,
-        None => resolve_pi_credential_token("vanora")
-            .await?
-            .context("Sign in to Vanora with /login or set VANORA_API_KEY")?,
-    };
-    upload(snapshot, &key, ARTIFACTS_URL).await
+        Some(key) => Ok(Some(key)),
+        None => resolve_pi_credential_token("vanora").await,
+    }
 }
 
 async fn upload(snapshot: &SessionSnapshot, key: &str, endpoint: &str) -> Result<String> {
@@ -93,7 +97,7 @@ async fn upload(snapshot: &SessionSnapshot, key: &str, endpoint: &str) -> Result
     Ok(link.into())
 }
 
-fn share_jsonl(snapshot: &SessionSnapshot, key: &str) -> Result<Vec<u8>> {
+pub(crate) fn share_jsonl(snapshot: &SessionSnapshot, key: &str) -> Result<Vec<u8>> {
     // The Pi-shaped text records work with both deployed versions of the viewer.
     let mut body = serde_json::to_vec(&json!({"type":"session", "id":snapshot.id}))?;
     body.push(b'\n');
@@ -152,7 +156,7 @@ fn message_text<'a>(payload: &'a Value, field: &str) -> Cow<'a, str> {
     )
 }
 
-fn redact(text: &str, key: &str) -> String {
+pub(crate) fn redact(text: &str, key: &str) -> String {
     static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r#"(?i)(https?://)[^\s/@]+:[^\s/@]+@|"#,
@@ -161,7 +165,11 @@ fn redact(text: &str, key: &str) -> String {
         r#"\b(?:sk-[\w-]{8,}|gh[pousr]_\w{12,}|github_pat_\w{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"#
     )).expect("valid share redaction pattern")
     });
-    let text = text.replace(key, "[redacted]");
+    let text = if key.is_empty() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace(key, "[redacted]"))
+    };
     SECRETS
         .replace_all(&text, |parts: &regex::Captures<'_>| {
             if let Some(scheme) = parts.get(1) {

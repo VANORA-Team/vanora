@@ -3,6 +3,7 @@
 mod agent;
 mod auto_review;
 mod browser;
+pub mod bug_report;
 pub mod classifier;
 mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
