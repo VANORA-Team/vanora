@@ -38,7 +38,7 @@ cd vanora
 # If you already cloned without submodules:
 git submodule update --init --recursive
 
-# Build release binaries (vanora + platform sandbox helpers)
+# Build Vanora
 cargo build --release --locked --package vanora-cli
 ```
 
@@ -48,13 +48,15 @@ cargo build --release --locked --package vanora-cli
 > cargo build -p vanora-cli --no-default-features
 > ```
 
-**Platform binaries produced by release builds & CI (`.github/workflows/ci.yml`):**
+**CI release packages**
 
-| Platform | Targets | Packaged Executables |
+| Platform | Architectures | Package contents |
 | :--- | :--- | :--- |
-| **Linux** | `x86_64`, `aarch64`, `loongarch64`, `riscv64gc` | `vanora`, `linux-sandbox-runner` |
-| **Windows** | `x86_64-pc-windows-msvc` | `vanora.exe`, `sandbox-broker.exe`, `sandbox-runner.exe`, `sandbox-provisioner.exe` |
-| **macOS** | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `vanora`, signed `VanoraDesktop.app` |
+| **Linux** | `x86_64`, `aarch64`, `loongarch64`, `riscv64gc` | `vanora` and the Linux runtime from the Sandbox submodule |
+| **Windows** | `x86_64` | `vanora.exe` and the Windows runtime from the Sandbox submodule |
+| **macOS** | `aarch64`, `x86_64` | `vanora` and signed `VanoraDesktop.app` |
+
+For source builds on Linux and Windows, build Vanora first, then build the platform's runtime from the Sandbox submodule into the same directory. [Sandbox build commands](docs/sandbox.md#building-from-source)
 
 **First run:**
 

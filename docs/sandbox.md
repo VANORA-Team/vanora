@@ -20,6 +20,25 @@ configured default mode without opening a workspace. It reports how to fix
 known startup failures. A session can use a different mode through its
 permission preset or explicit overrides.
 
+## Building from source
+
+CI packages the native sandbox programs from the pinned Sandbox workspace
+alongside Vanora. When building Vanora locally, build the sandbox programs
+for your host from the repository root so Cargo places them next to Vanora.
+
+On Linux:
+
+```sh
+cargo build --release --locked --manifest-path crates/vanora-sandbox/Cargo.toml --target-dir target --package linux-agent-sandbox --bin linux-sandbox-runner
+```
+
+On Windows:
+
+```powershell
+cargo build --release --locked --manifest-path crates/vanora-sandbox/Cargo.toml --target-dir target --package windows-agent-sandbox --bin sandbox-broker --bin sandbox-runner --bin sandbox-provisioner
+target\release\vanora.exe sandbox install
+```
+
 ## Permissions
 
 A session has two independent axes:

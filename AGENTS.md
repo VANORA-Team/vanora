@@ -23,7 +23,7 @@ server mode, an IM bridge, and a sandboxed shell.
 | Path | Contents |
 | --- | --- |
 | `crates/vanora-core` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
-| `crates/vanora-cli` | `vanora` binary: headless CLI, JSON mode, RPC mode. Also the sandbox helper binaries under `src/bin` |
+| `crates/vanora-cli` | `vanora` binary: headless CLI, JSON mode, RPC mode |
 | `crates/vanora-tui` | Terminal UI (ratatui + crossterm), themes in `themes/` |
 | `crates/vanora-server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
 | `crates/vanora-client` | Client of the server API used by other front ends |

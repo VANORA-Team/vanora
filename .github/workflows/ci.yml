@@ -117,10 +117,16 @@ jobs:
           echo "CXX=$CXX" >> "$GITHUB_ENV"
           echo "AR=$AR" >> "$GITHUB_ENV"
 
-      - name: Build Linux release binaries
+      - name: Build Linux release binary
         run: >-
           cargo build --release --locked
           --package vanora-cli --target ${{ matrix.target }}
+
+      - name: Build the sandbox runner from the sandbox workspace
+        run: >-
+          cargo build --release --locked --manifest-path crates/vanora-sandbox/Cargo.toml
+          --target-dir target --target ${{ matrix.target }}
+          --package linux-agent-sandbox --bin linux-sandbox-runner
 
       - name: Package Linux release archive
         env:
@@ -166,6 +172,12 @@ jobs:
         run: >-
           cargo build --release --locked
           --package vanora-cli
+
+      - name: Build the sandbox programs from the sandbox workspace
+        run: >-
+          cargo build --release --locked --manifest-path crates/vanora-sandbox/Cargo.toml
+          --target-dir target --package windows-agent-sandbox
+          --bin sandbox-broker --bin sandbox-runner --bin sandbox-provisioner
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4

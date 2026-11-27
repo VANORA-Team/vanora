@@ -38,7 +38,7 @@ cd vanora
 # 如果已克隆仓库但未拉取子模块：
 git submodule update --init --recursive
 
-# 构建 Release 可执行文件（包含 vanora 及对应平台的沙箱辅助程序）
+# 构建 Vanora
 cargo build --release --locked --package vanora-cli
 ```
 
@@ -50,11 +50,11 @@ cargo build --release --locked --package vanora-cli
 
 **Release 构建与 CI 产物（`.github/workflows/ci.yml`）：**
 
-| 平台 | 目标架构 | 打包可执行文件 |
+| 平台 | 目标架构 | 发布包内容 |
 | :--- | :--- | :--- |
-| **Linux** | `x86_64`、`aarch64`、`loongarch64`、`riscv64gc` | `vanora`、`linux-sandbox-runner` |
-| **Windows** | `x86_64-pc-windows-msvc` | `vanora.exe`、`sandbox-broker.exe`、`sandbox-runner.exe`、`sandbox-provisioner.exe` |
-| **macOS** | `aarch64-apple-darwin`、`x86_64-apple-darwin` | `vanora`、已签名的 `VanoraDesktop.app` |
+| **Linux** | `x86_64`、`aarch64`、`loongarch64`、`riscv64gc` | `vanora` 和 Sandbox 子模块构建的 Linux 沙箱运行组件 |
+| **Windows** | `x86_64` | `vanora.exe` 和 Sandbox 子模块构建的 Windows 沙箱运行组件 |
+| **macOS** | `aarch64`、`x86_64` | `vanora` 和已签名的 `VanoraDesktop.app` |
 
 **首次启动：**
 

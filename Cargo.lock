@@ -4598,7 +4598,6 @@ dependencies = [
 name = "vanora-cli"
 version = "0.1.0"
 dependencies = [
- "agent-sandbox",
  "anyhow",
  "base64 0.22.1",
  "clap",

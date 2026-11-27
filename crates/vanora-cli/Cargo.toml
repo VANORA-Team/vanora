@@ -8,30 +8,6 @@ version.workspace = true
 name = "vanora"
 path = "src/main.rs"
 
-# The sandbox's own programs, shipped next to `vanora` and built from
-# `agent-sandbox` like the client `vanora` links. Each requires the
-# `agent-sandbox` feature that only its platform enables (see the
-# target-specific dependencies below), so no platform builds another's.
-[[bin]]
-name = "linux-sandbox-runner"
-path = "src/bin/linux-sandbox-runner.rs"
-required-features = ["agent-sandbox/linux-programs"]
-
-[[bin]]
-name = "sandbox-broker"
-path = "src/bin/sandbox-broker.rs"
-required-features = ["agent-sandbox/windows-programs"]
-
-[[bin]]
-name = "sandbox-runner"
-path = "src/bin/sandbox-runner.rs"
-required-features = ["agent-sandbox/windows-programs"]
-
-[[bin]]
-name = "sandbox-provisioner"
-path = "src/bin/sandbox-provisioner.rs"
-required-features = ["agent-sandbox/windows-programs"]
-
 [features]
 default = ["bedrock", "vertex"]
 # Optional model providers. `cargo build -p vanora-cli --no-default-features` leaves out the AWS
@@ -40,7 +16,6 @@ bedrock = ["vanora-core/bedrock"]
 vertex = ["vanora-core/vertex"]
 
 [dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
@@ -62,12 +37,6 @@ vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }
 vanora-tui = { path = "../vanora-tui" }
 tokio.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["windows-programs"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }
 
 [dev-dependencies]
 base64.workspace = true
