@@ -1152,8 +1152,7 @@ where
                         );
                     };
                     let args = call.input.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let code = format!("const args = {args};\n{script}");
-                    let mut input = json!({"code": code, "yield_time_ms": 0});
+                    let mut input = json!({"code": script, "args": args, "yield_time_ms": 0});
                     if let Some(yield_time) = call.input.get("yield_time_ms") {
                         input["yield_time_ms"] = yield_time.clone();
                     }

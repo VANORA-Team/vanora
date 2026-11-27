@@ -132,3 +132,5 @@ directory selected by `cwd`, including a directory without Git. Use
 
 If a workflow yields, it returns a `run_id`. Use `workflow` with `status`,
 `result`, or `cancel` and that ID.
+
+Workflows also accept the first-line `@options` directive.

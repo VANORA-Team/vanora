@@ -620,10 +620,17 @@ pub(crate) async fn execute(
         Ok(yield_time) => yield_time,
         Err(error) => return error_result(format!("{error:#}")),
     };
-    let parsed = match parse_source(source) {
+    let mut parsed = match parse_source(source) {
         Ok(source) => source,
         Err(error) => return error_result(format!("{error:#}")),
     };
+    if kind == ScriptKind::Workflow {
+        let args = input
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        parsed.code = format!("const args = {args};\n{}", parsed.code);
+    }
 
     let mut definitions = match tools::definitions_for(allowed_tools) {
         Ok(definitions) => definitions,

@@ -486,6 +486,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workflow_applies_first_line_options_before_injecting_args() {
+        let mut host = TestHost::new();
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({
+                "workflow": true,
+                "args": {"message": "from args"},
+                "code": "// @options: {\"timeout_ms\": 2000}\nreturn args.message;"
+            }),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("from args"), "{}", result.content);
+    }
+
     fn workflow_child_response(blocks: &[Value], stop_reason: &str) -> MockResponse {
         let mut body = String::new();
         let mut event = |name: &str, data: Value| {
