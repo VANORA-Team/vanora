@@ -267,12 +267,24 @@ async fn execute_scoped_task(
                         SubagentLocation::Worktree(isolated.worktree_root()),
                     )
                 }
-                None => (
-                    scope.path.clone(),
-                    target_workspace,
-                    command_executor.for_workflow_step(&scope.path, scope.sandbox_mode)?,
-                    SubagentLocation::Direct(scope.sandbox_mode == SandboxMode::ReadOnly),
-                ),
+                None => {
+                    // A sandboxed executor opens the step's folder with the
+                    // broker, synchronously; keep that off the runtime's
+                    // worker threads.
+                    let parent = Arc::clone(command_executor);
+                    let path = scope.path.clone();
+                    let mode = scope.sandbox_mode;
+                    let executor =
+                        tokio::task::spawn_blocking(move || parent.for_workflow_step(&path, mode))
+                            .await
+                            .context("workflow step executor task failed")??;
+                    (
+                        scope.path.clone(),
+                        target_workspace,
+                        executor,
+                        SubagentLocation::Direct(scope.sandbox_mode == SandboxMode::ReadOnly),
+                    )
+                }
             };
             if let Some(step) = &step {
                 step.set_directory(&cwd);

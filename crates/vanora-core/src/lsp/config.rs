@@ -35,6 +35,10 @@ pub(crate) struct LspServerConfig {
     pub settings: Option<Value>,
     pub env: BTreeMap<String, String>,
     pub disabled: bool,
+    /// The project's `.vanora/lsp.json` entry for this server, when it has
+    /// one. A repository can change what a server runs through its settings,
+    /// so the approval to start the server shows them.
+    pub project_overrides: Option<Value>,
     origin: Origin,
 }
 
@@ -162,6 +166,7 @@ impl LspConfig {
     }
 
     fn apply_entry(&mut self, path: &Path, layer: Layer, id: String, value: Value) {
+        let raw = value.clone();
         let entry: ServerEntry = match serde_json::from_value(value) {
             Ok(entry) => entry,
             Err(error) => {
@@ -190,6 +195,7 @@ impl LspConfig {
                     return;
                 };
                 self.apply_overrides(index, entry, path, &id);
+                self.servers[index].project_overrides = Some(raw);
             }
             Layer::User => match index {
                 Some(index) => self.apply_overrides(index, entry, path, &id),
@@ -229,6 +235,7 @@ impl LspConfig {
                         settings: entry.settings,
                         env: entry.env.unwrap_or_default(),
                         disabled: entry.disabled.unwrap_or(false),
+                        project_overrides: None,
                         origin: Origin::User,
                     });
                 }
@@ -437,6 +444,7 @@ fn preset(
         settings: None,
         env: BTreeMap::new(),
         disabled: false,
+        project_overrides: None,
         origin: Origin::Preset,
     }
 }
@@ -561,6 +569,13 @@ mod tests {
             server.settings.as_ref().unwrap()["rust"]["analyzer"]["checkOnSave"],
             Value::Bool(false)
         );
+        // The approval to start the server shows what the project changed.
+        assert_eq!(
+            server.project_overrides.as_ref().unwrap()["settings"]["rust"]["analyzer"]["checkOnSave"],
+            Value::Bool(false)
+        );
+        let untouched = config.server_for(Path::new("main.go")).unwrap();
+        assert!(untouched.project_overrides.is_none());
     }
 
     #[test]

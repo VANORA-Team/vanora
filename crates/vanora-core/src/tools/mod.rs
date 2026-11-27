@@ -1903,21 +1903,23 @@ async fn dispatch_stateless(
                 },
             );
         }
-        "lsp" => {
-            return Some(
-                match crate::lsp::execute_navigation(&call.input, workspace, cancellation).await {
-                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
-                },
-            );
-        }
-        "lsp_diagnostics" => {
-            return Some(
-                match crate::lsp::execute_diagnostics(&call.input, workspace, cancellation).await {
-                    Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
-                    Err(error) => error_result(format!("tool error: {error:#}")),
-                },
-            );
+        "lsp" | "lsp_diagnostics" => {
+            let Some(permissions) = authorized.language_server_permissions.as_deref() else {
+                return Some(error_result(
+                    "tool error: the language server tools need the permissions they were authorized under"
+                        .to_owned(),
+                ));
+            };
+            let gate = crate::lsp::StartGate::new(permissions, interaction);
+            let result = if call.name == "lsp" {
+                crate::lsp::execute_navigation(&call.input, workspace, cancellation, &gate).await
+            } else {
+                crate::lsp::execute_diagnostics(&call.input, workspace, cancellation, &gate).await
+            };
+            return Some(match result {
+                Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            });
         }
         "ask" => {
             return Some(
@@ -1947,6 +1949,10 @@ pub(crate) struct AuthorizedCall {
     call: ToolCall,
     approval_lifetime: CancellationToken,
     host_task: bool,
+    /// The permissions an `lsp` call was authorized under. The call itself
+    /// only reads, but a language server it starts runs outside the shell
+    /// sandbox, so starting one is decided where the server is chosen.
+    language_server_permissions: Option<Box<SessionPermissions>>,
 }
 
 impl AuthorizedCall {
@@ -1955,6 +1961,8 @@ impl AuthorizedCall {
             call: call.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
             host_task: permissions.host_task_checkout.is_some(),
+            language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
+                .then(|| Box::new(permissions.clone())),
         }
     }
 
@@ -2311,7 +2319,12 @@ pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissi
             Boundary::InsideSandbox
         }
         ToolCapability::FileWrite => match call.input.get("path").and_then(Value::as_str) {
-            Some(path) if path_stays_in_workspace(Path::new(path)) => Boundary::InsideSandbox,
+            Some(path)
+                if path_stays_in_workspace(Path::new(path))
+                    && !names_project_config(Path::new(path)) =>
+            {
+                Boundary::InsideSandbox
+            }
             _ => Boundary::OutsideSandbox,
         },
         ToolCapability::Shell => {
@@ -2357,6 +2370,19 @@ fn path_stays_in_workspace(path: &Path) -> bool {
             component,
             std::path::Component::Normal(_) | std::path::Component::CurDir
         )
+    })
+}
+
+/// Whether `path` lies in the project's `.vanora` folder. What is there
+/// configures Vanora itself for this project (language servers, MCP servers,
+/// agents, permission rules), so a write there needs the same approval as a
+/// write outside the workspace, even though it stays inside it.
+fn names_project_config(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix('@').unwrap_or(&text);
+    Path::new(text).components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name.to_string_lossy().eq_ignore_ascii_case(".vanora"))
     })
 }
 
@@ -4780,6 +4806,34 @@ mod tool_alignment_tests {
         for path in outside {
             assert!(!path_stays_in_workspace(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn writes_to_project_configuration_need_approval() {
+        let permissions = SessionPermissions::from_axes(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+            PermissionRules::empty(),
+            true,
+        );
+        for path in [
+            ".vanora/lsp.json",
+            "@.vanora/mcp.json",
+            "sub/.VANORA/agents/x.md",
+        ] {
+            let call = tool_call("write", json!({ "path": path }));
+            assert_eq!(
+                permission_boundary(&call, &permissions),
+                Boundary::OutsideSandbox,
+                "{path} configures Vanora for the project"
+            );
+        }
+        assert_eq!(
+            permission_boundary(
+                &tool_call("write", json!({ "path": "docs/vanora.md" })),
+                &permissions
+            ),
+            Boundary::InsideSandbox
+        );
     }
 
     #[tokio::test]

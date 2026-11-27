@@ -452,18 +452,12 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
     fn awaits_sandbox(&self) -> bool {
         self.stands_in_for_sandbox
-            && self
+            && !self
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .values()
-                // A session whose state is busy is still producing output.
-                .all(|session| {
-                    session
-                        .state
-                        .try_lock()
-                        .is_ok_and(|state| state.exit_code.is_some())
-                })
+                .any(|session| session_is_live(session))
     }
 
     fn for_workflow_step(
@@ -882,19 +876,22 @@ impl LocalToolCommandExecutor {
 /// session a caller is about to use so a drained session can still report its
 /// final status once.
 fn prune_sessions(sessions: &mut HashMap<String, Arc<LocalCommandSession>>, keep: Option<&str>) {
-    sessions.retain(|id, session| {
-        if keep == Some(id.as_str()) || session.has_desktop_processes() {
-            return true;
+    sessions.retain(|id, session| keep == Some(id.as_str()) || session_is_live(session));
+}
+
+/// Whether ending `session` now would end something: processes on a test
+/// desktop, a running command, background processes still holding its
+/// output open, or output nobody has read. A busy state counts as live.
+fn session_is_live(session: &LocalCommandSession) -> bool {
+    if session.has_desktop_processes() {
+        return true;
+    }
+    match session.state.try_lock() {
+        Ok(state) => {
+            state.exit_code.is_none() || state.has_buffered_output() || state.readers_remaining > 0
         }
-        match session.state.try_lock() {
-            Ok(state) => {
-                state.exit_code.is_none()
-                    || state.has_buffered_output()
-                    || state.readers_remaining > 0
-            }
-            Err(_) => true,
-        }
-    });
+        Err(_) => true,
+    }
 }
 
 /// Evict the oldest exited sessions once the table is full. Running sessions,

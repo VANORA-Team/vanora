@@ -192,9 +192,20 @@ impl IsolatedSubagentWorkspace {
             &prepared.repo_root,
             &prepared.worktree_root,
             None,
-        )
-        .and_then(|tool_root| command_executor.isolated_for(&tool_root, &prepared.worktree_root))
-        {
+        ) {
+            // A sandboxed executor opens the worktree with the broker,
+            // synchronously; keep that off the runtime's worker threads.
+            Ok(tool_root) => {
+                let parent = std::sync::Arc::clone(command_executor);
+                let checkout = prepared.worktree_root.clone();
+                tokio::task::spawn_blocking(move || parent.isolated_for(&tool_root, &checkout))
+                    .await
+                    .context("subagent executor task failed")
+                    .and_then(|executor| executor)
+            }
+            Err(error) => Err(error),
+        };
+        let isolated_executor = match isolated_executor {
             Ok(executor) => executor,
             Err(error) => return Err(discard_prepared_worktree(prepared, error).await),
         };

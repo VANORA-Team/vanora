@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::CancellationToken;
+use crate::lsp::approval::StartGate;
 use crate::lsp::position::PositionEncoding;
 use crate::lsp::protocol::{Diagnostic, Position, Range};
 use crate::lsp::server::{ServerHandle, WorkspaceLsp};
@@ -109,6 +110,7 @@ pub(crate) async fn execute_navigation(
     input: &Value,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
+    gate: &StartGate<'_>,
 ) -> Result<String> {
     let input: NavigationInput =
         serde_json::from_value(input.clone()).context("invalid lsp arguments")?;
@@ -123,7 +125,7 @@ pub(crate) async fn execute_navigation(
         bail!("limit must be between 1 and 1000");
     }
     let (path, text) = prepare_file(workspace, &input.path).await?;
-    let server = lsp.server_for(&path, timeout, cancellation).await?;
+    let server = lsp.server_for(&path, timeout, cancellation, gate).await?;
     let (uri, _version) = server
         .ensure_document(&path, &text, timeout, cancellation)
         .await?;
@@ -230,6 +232,7 @@ pub(crate) async fn execute_diagnostics(
     input: &Value,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
+    gate: &StartGate<'_>,
 ) -> Result<String> {
     let input: DiagnosticsInput =
         serde_json::from_value(input.clone()).context("invalid lsp_diagnostics arguments")?;
@@ -261,7 +264,7 @@ pub(crate) async fn execute_diagnostics(
                 continue;
             }
         };
-        let server = match lsp.server_for(&path, timeout, cancellation).await {
+        let server = match lsp.server_for(&path, timeout, cancellation, gate).await {
             Ok(server) => server,
             Err(error) => {
                 sections.push(format!(
@@ -875,7 +878,21 @@ fn symbol_kind(kind: u64) -> &'static str {
 mod tests {
     use super::*;
     use crate::lsp::uri::path_to_uri;
+    use crate::permissions::{
+        ApprovalPolicy, PermissionAxes, PermissionPreset, PermissionRules, SandboxMode,
+        SessionPermissions,
+    };
     use std::fs;
+
+    /// A full-access session, whose language servers start without an
+    /// approval, as these tests' servers did before the approval existed.
+    fn unconfined() -> SessionPermissions {
+        SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
+        )
+    }
 
     fn workspace(root: &Path) -> ToolWorkspace {
         ToolWorkspace::local(root).unwrap()
@@ -1061,18 +1078,100 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let workspace = workspace(root.path());
         let cancellation = CancellationToken::new();
-        let error = execute_diagnostics(&json!({}), &workspace, &cancellation)
-            .await
-            .unwrap_err();
+        let error = execute_diagnostics(
+            &json!({}),
+            &workspace,
+            &cancellation,
+            &StartGate::new(&unconfined(), None),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("requires `path` or `paths`"));
         let error = execute_diagnostics(
             &json!({"path": "a.rs", "paths": ["a.rs"]}),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("either"));
+    }
+
+    fn sandboxed(approval: ApprovalPolicy) -> SessionPermissions {
+        SessionPermissions::from_axes(
+            PermissionAxes::new(SandboxMode::WorkspaceWrite, approval),
+            PermissionRules::empty(),
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_session_asks_before_a_server_starts() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let workspace = workspace(root.path());
+        let cancellation = CancellationToken::new();
+        let input = json!({"operation": "document_symbols", "path": "main.rs"});
+        // Nothing can answer, so the start is refused before anything runs:
+        // rust-analyzer need not be installed for this.
+        let error = execute_navigation(
+            &input,
+            &workspace,
+            &cancellation,
+            &StartGate::new(&sandboxed(ApprovalPolicy::OnRequest), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("needs approval to start"),
+            "{error:#}"
+        );
+        let error = execute_navigation(
+            &input,
+            &workspace,
+            &cancellation,
+            &StartGate::new(&sandboxed(ApprovalPolicy::Never), None),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot start"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn allowing_a_server_for_the_session_asks_once() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("x.lua"), "return 1\n").unwrap();
+        let workspace = workspace(root.path());
+        let cancellation = CancellationToken::new();
+        let (client, mut receiver) = crate::InteractionClient::channel();
+        let prompts = tokio::spawn(async move {
+            let mut prompts = 0;
+            while let Some(event) = receiver.recv().await {
+                if let crate::InteractionEvent::Request(request) = event {
+                    prompts += 1;
+                    request
+                        .respond(crate::InteractionResponse::Permission(
+                            crate::PermissionDecision::AllowSession,
+                        ))
+                        .unwrap();
+                }
+            }
+            prompts
+        });
+        let permissions = sandboxed(ApprovalPolicy::OnRequest);
+        let gate = StartGate::new(&permissions, Some(&client));
+        // Whether or not lua-language-server is installed, the second call
+        // starts (or reuses) the same server without asking again.
+        for _ in 0..2 {
+            let _ =
+                execute_diagnostics(&json!({"path": "x.lua"}), &workspace, &cancellation, &gate)
+                    .await;
+        }
+        // The prompt task ends once the last client is gone.
+        drop(client);
+        drop(workspace);
+        assert_eq!(prompts.await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1081,9 +1180,14 @@ mod tests {
         fs::write(root.path().join("notes.txt"), "hello").unwrap();
         let workspace = workspace(root.path());
         let cancellation = CancellationToken::new();
-        let error = execute_diagnostics(&json!({"path": "notes.txt"}), &workspace, &cancellation)
-            .await
-            .unwrap_err();
+        let error = execute_diagnostics(
+            &json!({"path": "notes.txt"}),
+            &workspace,
+            &cancellation,
+            &StartGate::new(&unconfined(), None),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("no LSP server is configured"));
     }
 
@@ -1147,6 +1251,7 @@ mod tests {
             &merge(base.clone(), json!({"operation": "definition"})),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1156,6 +1261,7 @@ mod tests {
             &merge(base.clone(), json!({"operation": "references"})),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1165,6 +1271,7 @@ mod tests {
             &merge(base.clone(), json!({"operation": "hover"})),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1174,6 +1281,7 @@ mod tests {
             &merge(base.clone(), json!({"operation": "document_symbols"})),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1189,6 +1297,7 @@ mod tests {
             ),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1198,6 +1307,7 @@ mod tests {
             &json!({"path": "src/main.rs", "timeoutMs": 60000}),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1221,6 +1331,7 @@ mod tests {
             &json!({"path": "main.cc", "timeoutMs": 60000}),
             &workspace,
             &cancellation,
+            &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();
@@ -1233,6 +1344,7 @@ mod tests {
             &json!({"operation": "definition", "path": "main.cc", "line": 2, "character": column, "timeoutMs": 60000}),
             &workspace,
             &cancellation,
+        &StartGate::new(&unconfined(), None),
         )
         .await
         .unwrap();

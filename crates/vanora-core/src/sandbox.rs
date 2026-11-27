@@ -8,7 +8,6 @@
 //! [`crate::tool_command::LocalToolCommandExecutor`]: when the sandbox is
 //! disabled or configured for `danger-full-access` it refuses to run instead
 //! of silently falling back to an unsandboxed process.
-#![allow(dead_code)]
 
 pub mod admin;
 mod pool;
@@ -28,8 +27,8 @@ use std::{
 };
 
 use agent_sandbox::{
-    Command, HostError, HostErrorStage, NetworkMode, Sandbox, SandboxConfig, SandboxEvent,
-    WorkloadHandle,
+    Command, ErrorStage, HostError, HostErrorStage, NetworkMode, Sandbox, SandboxConfig,
+    SandboxEvent, WorkloadHandle,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
@@ -267,20 +266,26 @@ pub struct SandboxCommandExecutor {
 }
 
 impl SandboxCommandExecutor {
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Result<Self> {
-        Self::with_config(SandboxExecutorConfig::from_environment(workspace_root)?)
+    pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
+        Self::build(config, true)
     }
 
-    pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
+    /// An executor for `config`. Opening the sandbox here makes a missing
+    /// runner or an unavailable sandbox fall back to the local executor at
+    /// session construction. With `prepare`, the opened sandbox's session is
+    /// built in the background so the first command finds it ready; without,
+    /// as for a workflow step or a subagent that may never run a command, the
+    /// sandbox waits in the pool and the first command builds the session.
+    fn build(config: SandboxExecutorConfig, prepare: bool) -> Result<Self> {
         let mode = config.settings.mode;
-        // Open the sandbox once here, so a missing runner or an unavailable
-        // sandbox falls back to the local executor at session construction.
-        // The opened sandbox then serves the first command, with its session
-        // built in the background.
         let sandbox = build_sandbox(&config, mode)?;
         let config = Arc::new(config);
         let pool = SandboxPool::new();
-        prepare_pool(&pool, &config, mode, Some(sandbox));
+        if prepare {
+            prepare_pool(&pool, &config, mode, Some(sandbox));
+        } else {
+            pool.put(mode, sandbox);
+        }
         Ok(Self {
             mode: Arc::new(StdMutex::new(mode)),
             config,
@@ -296,9 +301,9 @@ impl SandboxCommandExecutor {
     }
 
     fn session(&self, id: &str) -> Result<Arc<SandboxSession>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_sessions(&mut sessions, Some(id));
+        sessions
             .get(id)
             .cloned()
             .with_context(|| format!("unknown or expired command session {id:?}"))
@@ -345,10 +350,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         } else {
             mode
         };
-        config
-            .git_safe_directories
-            .retain(|directory| root.starts_with(Path::new(directory)));
-        Ok(Arc::new(Self::with_config(config)?))
+        // Keep the repositories that contain the step's folder. A value
+        // ending in `/*` names those below a trusted folder; compared as a
+        // path it would never match, so it is compared by that folder.
+        config.git_safe_directories.retain(|directory| {
+            let folder = directory.strip_suffix("/*").unwrap_or(directory);
+            windows::path_is_within(root, Path::new(folder))
+        });
+        Ok(Arc::new(Self::build(config, false)?))
     }
 
     fn isolated_for(
@@ -364,7 +373,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         // another account, and Git refuses a repository that account does
         // not own unless it is a safe directory.
         config.git_safe_directories = vec![git_safe_directory(git_checkout)];
-        let child = Self::with_config(config)?;
+        let child = Self::build(config, false)?;
         Ok(Arc::new(child))
     }
 
@@ -526,10 +535,11 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             .await
             .context("sandbox session task failed")??;
             let session = Arc::new(session);
-            self.sessions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(id.clone(), Arc::clone(&session));
+            {
+                let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                prune_sessions(&mut sessions, None);
+                sessions.insert(id.clone(), Arc::clone(&session));
+            }
             let mut guard = StartedSandboxSessionGuard {
                 id: id.clone(),
                 session: Arc::clone(&session),
@@ -743,11 +753,17 @@ fn prepare_pool(
     opened: Option<Sandbox>,
 ) {
     let config = Arc::clone(config);
+    let watched = Arc::clone(pool);
     pool.prepare(mode, move || {
         let sandbox = match opened {
             Some(sandbox) => sandbox,
             None => build_sandbox(&config, mode).ok()?,
         };
+        // The executor may be gone by now; a session for nobody would only
+        // hold a logon and a runner until it closes.
+        if watched.is_closed() {
+            return None;
+        }
         prepare_session(&config, &sandbox);
         // Kept even when preparing failed: the connection is sound, and the
         // first command builds the session again and reports why it fails.
@@ -990,6 +1006,19 @@ fn git_safe_directory(path: &Path) -> String {
         path.replace('\\', "/")
     } else {
         path.into_owned()
+    }
+}
+
+/// A command that ran past its timeout, in the words the local executor
+/// uses, so the model reads the same message whether or not the command was
+/// sandboxed.
+fn timeout_error(timeout: Option<Duration>) -> anyhow::Error {
+    match timeout {
+        Some(timeout) => anyhow!(
+            "shell command exceeded the {} second timeout",
+            timeout.as_secs_f64()
+        ),
+        None => anyhow!("shell command exceeded the sandbox's time limit"),
     }
 }
 
@@ -1269,6 +1298,10 @@ fn run_one_shot(
                 clean = true;
                 break;
             }
+            Ok(SandboxEvent::Failed { error, .. }) if error.stage == ErrorStage::Timeout => {
+                failure = Some(timeout_error(request.timeout));
+                break;
+            }
             Ok(SandboxEvent::Failed { error, .. }) => {
                 let message = format!("{error}");
                 let _ = sink.push(
@@ -1277,6 +1310,10 @@ fn run_one_shot(
                     format!("vanora-sandbox: {message}\n").into_bytes(),
                 );
                 failure = Some(anyhow!("sandboxed command failed: {message}"));
+                break;
+            }
+            Err(error) if error.stage == HostErrorStage::Timeout => {
+                failure = Some(timeout_error(request.timeout));
                 break;
             }
             Err(error) => {
@@ -1532,6 +1569,16 @@ impl SandboxSession {
         self.shared.is_finished()
     }
 
+    /// Whether the session still runs or has output nobody read.
+    fn is_live(&self) -> bool {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !state.finished || state.has_output()
+    }
+
     fn cancel(&self) {
         if self.is_finished() {
             return;
@@ -1561,6 +1608,14 @@ impl SandboxSession {
         })
         .await;
     }
+}
+
+/// Drops sessions that ended and whose output was all read: nothing more
+/// can come of them, and kept they would pile up for the executor's life.
+/// `keep` is the session a caller is about to read, so one whose last output
+/// was just drained still reports its end once, as the local executor's do.
+fn prune_sessions(sessions: &mut HashMap<String, Arc<SandboxSession>>, keep: Option<&str>) {
+    sessions.retain(|id, session| keep == Some(id.as_str()) || session.is_live());
 }
 
 struct StartedSandboxSessionGuard {
@@ -1595,6 +1650,9 @@ fn spawn_session_worker(
         .name("vanora-sandbox-session".to_owned())
         .spawn(move || {
             let mut clean = false;
+            // A command that was cancelled or timed out releases its session,
+            // as a one-shot command does, although its end arrives as an exit.
+            let mut ended_early = false;
             loop {
                 while let Ok(request) = input.try_recv() {
                     match request {
@@ -1605,6 +1663,7 @@ fn spawn_session_worker(
                             let _ = reply.send(result);
                         }
                         SessionInput::Cancel => {
+                            ended_early = true;
                             let _ = handle.cancel("sandbox session cancelled");
                         }
                     }
@@ -1619,15 +1678,15 @@ fn spawn_session_worker(
                     Ok(SandboxEvent::Started { .. }) | Ok(SandboxEvent::NoEvent) => {}
                     Ok(SandboxEvent::Exited { code, .. }) => {
                         shared.finish(exit_code_from_u32(code), false);
-                        clean = true;
+                        clean = !ended_early;
                         break;
                     }
                     Ok(SandboxEvent::Failed { error, .. }) => {
-                        let timed_out = error.message.contains("timed out");
-                        shared.fail(&format!("{error}"), timed_out);
+                        shared.fail(&format!("{error}"), error.stage == ErrorStage::Timeout);
                         break;
                     }
                     Err(error) if error.stage == HostErrorStage::Timeout => {
+                        ended_early = true;
                         shared.mark_timed_out();
                     }
                     Err(error) => {

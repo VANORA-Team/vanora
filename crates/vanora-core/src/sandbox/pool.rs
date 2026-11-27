@@ -48,6 +48,9 @@ struct PoolState {
     idle: Vec<IdleSandbox>,
     /// Modes whose sandbox is being opened and prepared in the background.
     preparing: Vec<SandboxMode>,
+    /// The mode commands run in now, once [`SandboxPool::retain_mode`] set
+    /// it: a sandbox of another mode that comes back is closed.
+    mode: Option<SandboxMode>,
     closed: bool,
 }
 
@@ -126,7 +129,8 @@ impl SandboxPool {
     pub(super) fn put(&self, mode: SandboxMode, sandbox: Sandbox) {
         let mut state = self.lock();
         let kept = state.idle.iter().filter(|idle| idle.mode == mode).count();
-        if state.closed || kept >= MAX_IDLE_PER_MODE {
+        let stale = state.mode.is_some_and(|current| current != mode);
+        if state.closed || stale || kept >= MAX_IDLE_PER_MODE {
             drop(state);
             close_in_background(vec![sandbox]);
             return;
@@ -178,6 +182,7 @@ impl SandboxPool {
     /// no longer use.
     pub(super) fn retain_mode(&self, mode: SandboxMode) {
         let mut state = self.lock();
+        state.mode = Some(mode);
         let mut other = Vec::new();
         let mut index = 0;
         while index < state.idle.len() {
@@ -189,6 +194,11 @@ impl SandboxPool {
         }
         drop(state);
         close_in_background(other);
+    }
+
+    /// Whether the pool keeps no sandbox any more: its executor is gone.
+    pub(super) fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// Closes the idle sandboxes whose lifetime ended.

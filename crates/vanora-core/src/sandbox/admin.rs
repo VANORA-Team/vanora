@@ -446,6 +446,20 @@ impl SandboxAdmin {
         }
     }
 
+    /// The folder of the Windows programs, for a step that runs them as
+    /// administrator: refused when sandboxed commands could have replaced
+    /// them (see [`windows::programs_writable_by_sandbox`]).
+    fn trusted_programs_dir(&self) -> Result<PathBuf> {
+        let folder = self.complete_programs_dir()?;
+        let folder = dunce::canonicalize(&folder).unwrap_or(folder);
+        if let Some(writer) = windows::programs_writable_by_sandbox(&folder, &WINDOWS_PROGRAMS) {
+            bail!(
+                "refusing to run the sandbox programs as administrator: {writer}, so sandboxed commands could have replaced them. Install from a folder outside every sandbox workspace (set VANORA_SANDBOX_BIN_DIR to it)"
+            );
+        }
+        Ok(folder)
+    }
+
     /// The tool roots as paths, with `~` expanded.
     fn tool_root_paths(&self) -> Vec<PathBuf> {
         self.settings
@@ -494,42 +508,12 @@ impl SandboxAdmin {
                 Ok(_) => {}
                 Err(error) => status.problem = Some(Problem::new(format!("{error:#}"), None)),
             }
-            // The service may refuse this folder although it runs, as when
-            // the folder is a whole profile or overlaps another workspace;
-            // sessions here would then run their commands unconfined.
-            if status.problem.is_none()
-                && cfg!(windows)
-                && let Err(error) = self.open_workspace(workspace).await
-            {
-                status.problem = Some(Problem::new(format!("{error:#}"), None));
-            }
+            // The folder itself is not opened here: opening records it as a
+            // workspace for good, and a later session in any folder below
+            // it would then run in it, writable as a whole. A session that
+            // the service refuses says why on its next prompt instead.
         }
         status
-    }
-
-    /// Opens `workspace` as a session's commands would. The service refuses
-    /// a folder that cannot be a sandbox workspace; one that is not yet a
-    /// workspace becomes one, as it would at the session's first command.
-    async fn open_workspace(&self, workspace: &Path) -> Result<()> {
-        let config = SandboxExecutorConfig::from_settings(
-            std::path::absolute(workspace).context("resolve sandbox workspace")?,
-            self.settings.clone(),
-            &self.overrides,
-            self.exe_dir.as_deref(),
-        );
-        let sdk_config = config.sdk_config(self.settings.mode)?;
-        tokio::time::timeout(
-            PROBE_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                Sandbox::open(sdk_config).map(|sandbox| {
-                    let _ = sandbox.close();
-                })
-            }),
-        )
-        .await
-        .context("opening the sandbox workspace timed out")?
-        .context("sandbox workspace task failed")?
-        .map_err(|error| anyhow!("this folder cannot run sandboxed commands: {error}"))
     }
 
     async fn windows_installation_status(&self, workspace: &Path, status: &mut SandboxStatus) {
@@ -594,7 +578,15 @@ impl SandboxAdmin {
         }
         let workspace = dunce::canonicalize(workspace)
             .with_context(|| format!("resolve the workspace {}", workspace.display()))?;
-        let folder = self.complete_programs_dir()?;
+        let folder = self.trusted_programs_dir()?;
+        // The provisioner refuses programs inside any sandbox workspace too;
+        // this says so before the UAC prompt, for the folder at hand.
+        if windows::path_is_within(&folder, &workspace) {
+            bail!(
+                "the sandbox programs in {} are inside this workspace, which sandboxed commands can write; copy them to a folder outside every sandbox workspace and set VANORA_SANDBOX_BIN_DIR to it",
+                folder.display()
+            );
+        }
         let broker = runtime::program(&folder, WINDOWS_BROKER);
         let runner = runtime::program(&folder, WINDOWS_RUNNER);
         let provisioner = runtime::program(&folder, WINDOWS_PROVISIONER);
@@ -661,7 +653,7 @@ impl SandboxAdmin {
         if !cfg!(windows) {
             return Err(windows_only("`sandbox uninstall`"));
         }
-        let provisioner = runtime::program(&self.complete_programs_dir()?, WINDOWS_PROVISIONER);
+        let provisioner = runtime::program(&self.trusted_programs_dir()?, WINDOWS_PROVISIONER);
         progress("Approve the Windows UAC prompt to remove the sandbox service and account");
         let args = windows::uninstall_args(
             &self.install_root(),

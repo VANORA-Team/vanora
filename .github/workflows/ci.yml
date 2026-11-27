@@ -49,6 +49,13 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      # The sandbox submodule is its own Cargo workspace, excluded from this
+      # one, and its repository's CI only builds releases, so its tests run
+      # here against the revision Vanora pins. Tests that need an installed
+      # broker or administrator rights are ignored by default.
+      - name: Run sandbox tests
+        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+
   linux-build:
     name: Linux build (${{ matrix.target }})
     needs: linux-checks
@@ -167,6 +174,13 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      # The sandbox submodule is its own Cargo workspace, excluded from this
+      # one, and its repository's CI only builds releases, so its tests run
+      # here against the revision Vanora pins. Tests that need an installed
+      # broker or administrator rights are ignored by default.
+      - name: Run sandbox tests
+        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
       - name: Build Windows release binary
         run: >-

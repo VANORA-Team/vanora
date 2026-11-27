@@ -1586,6 +1586,44 @@ fn approval_decision(context: &PermissionContext<'_>) -> Decision {
     }
 }
 
+/// Whether a language server may start. `call` describes the start (the
+/// `lsp` tool with the server's id and command).
+///
+/// The `lsp` tools only read, but the server they start runs as the user,
+/// outside the shell sandbox, and can run code from the workspace (build
+/// scripts, procedural macros, a workspace-local TypeScript), which a
+/// sandboxed command can write. So outside full access a start is a call
+/// outside confinement: deny and ask rules apply, a policy that disables
+/// sandbox approvals refuses it, and otherwise the user decides. Automatic
+/// review is not offered, as for project MCP configuration: what a server
+/// will run is not visible in the call.
+pub(crate) fn decide_language_server_start(
+    call: &PermissionCall<'_>,
+    context: &PermissionContext<'_>,
+) -> Decision {
+    if let Some(rule) = context.rules.deny_match(call) {
+        return Decision::deny(format!("denied by permission rule {rule}"));
+    }
+    if context.axes.sandbox_mode == SandboxMode::DangerFullAccess {
+        return Decision::allow("full access");
+    }
+    if let Some(rule) = context.rules.ask_match(call) {
+        let reason = format!("permission rule {rule} requires approval");
+        return match context.axes.approval.approval_denial(ApprovalKind::Rule) {
+            Some(denial) => Decision::deny(format!("{reason} ({denial})")),
+            None => Decision::ask(reason),
+        };
+    }
+    let reason = "a language server runs outside the session's confinement and can run code from the workspace";
+    if let Some(denial) = context.axes.approval.approval_denial(ApprovalKind::Sandbox) {
+        return Decision::deny(format!("{reason} ({denial})"));
+    }
+    if let Some(rule) = context.rules.allow_match(call) {
+        return Decision::allow(format!("allowed by permission rule {rule}"));
+    }
+    Decision::ask(reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3026,6 +3064,53 @@ mod tests {
             read_rules_file(&temp.path().join("missing.json"))
                 .expect("missing file")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn language_server_starts_need_a_human_outside_full_access() {
+        let input = json!({"server": "rust-analyzer", "command": "rust-analyzer"});
+        let call = PermissionCall::new("lsp", &input);
+        let empty = PermissionRules::empty();
+        let decide_for = |sandbox_mode, approval| {
+            let axes = PermissionAxes {
+                approval,
+                sandbox_mode,
+                auto_review: true,
+            };
+            decide_language_server_start(
+                &call,
+                &PermissionContext::new(axes, Boundary::OutsideSandbox, &empty),
+            )
+            .action
+        };
+        assert_eq!(
+            decide_for(SandboxMode::DangerFullAccess, ApprovalPolicy::Never),
+            DecisionAction::Allow
+        );
+        // Automatic review is on, but a server start is the user's decision.
+        assert_eq!(
+            decide_for(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+            DecisionAction::Ask
+        );
+        assert_eq!(
+            decide_for(SandboxMode::ReadOnly, ApprovalPolicy::OnRequest),
+            DecisionAction::Ask
+        );
+        assert_eq!(
+            decide_for(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
+            DecisionAction::Deny
+        );
+        let sandbox_off = GranularApprovalPolicy {
+            rules: true,
+            ..GranularApprovalPolicy::default()
+        };
+        assert_eq!(
+            decide_for(
+                SandboxMode::WorkspaceWrite,
+                ApprovalPolicy::Granular(sandbox_off)
+            ),
+            DecisionAction::Deny
         );
     }
 }

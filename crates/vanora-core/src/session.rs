@@ -1430,7 +1430,7 @@ impl AgentSession {
     /// while the local executor runs a command session, which the switch
     /// would end. Session approvals end with the switch, as for any change of
     /// confinement.
-    pub(crate) fn adopt_available_sandbox(&mut self) {
+    pub(crate) async fn adopt_available_sandbox(&mut self) {
         if !self.command_executor.awaits_sandbox() {
             return;
         }
@@ -1438,10 +1438,17 @@ impl AgentSession {
         if mode == SandboxMode::DangerFullAccess {
             return;
         }
-        let executor = build_command_executor(
-            self.host_task_checkout.as_deref().unwrap_or(&self.tool_dir),
-            mode,
-        );
+        // Opening the sandbox talks to the broker synchronously, and a broker
+        // that is starting or stuck must not hold a runtime worker thread.
+        let directory = self
+            .host_task_checkout
+            .clone()
+            .unwrap_or_else(|| self.tool_dir.clone());
+        let Ok(executor) =
+            tokio::task::spawn_blocking(move || build_command_executor(&directory, mode)).await
+        else {
+            return;
+        };
         if executor.confinement().is_sandboxed() {
             self.command_executor.reset_sessions();
             self.set_tool_command_executor(executor);

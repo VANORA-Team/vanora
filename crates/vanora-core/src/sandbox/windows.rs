@@ -395,55 +395,68 @@ pub(crate) fn start_service_script(service: &str) -> Vec<String> {
 /// The script that runs the provisioner elevated, then `follow_up` as the
 /// user.
 ///
-/// `Start-Process -Verb RunAs` cannot redirect output, and the elevated
-/// console closes when it exits, so the provisioner's error would be lost.
-/// The elevated PowerShell writes the output to `log` instead.
+/// The provisioner itself is what `Start-Process -Verb RunAs` starts, so the
+/// UAC prompt names the program that will run as administrator. (Starting an
+/// elevated PowerShell that ran it showed Microsoft's signed PowerShell
+/// instead, whatever provisioner that PowerShell would then run.) The
+/// elevated console cannot be redirected and closes when it exits, so the
+/// provisioner writes its output to `log` (`--output-file`).
 pub(crate) fn elevated_provisioner_script(
-    powershell: &Path,
     provisioner: &Path,
     args: &[String],
     log: &Path,
     follow_up: &[String],
 ) -> String {
-    let elevated = [
+    let command_line = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--output-file", &path_arg(log)])
+        .map(windows_command_line_argument)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec![
         "$ProgressPreference='SilentlyContinue'".to_owned(),
         format!(
-            "$provisionerArgs=@({})",
-            args.iter()
-                .map(|value| quote_powershell(value))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        format!(
-            "& {} @provisionerArgs 2>&1 | ForEach-Object {{ \"$_\" }} | Set-Content -LiteralPath {} -Encoding UTF8",
+            "$child=Start-Process -Verb RunAs -Wait -PassThru -WindowStyle Hidden -FilePath {} -ArgumentList {}",
             quote_powershell(&path_arg(provisioner)),
-            quote_powershell(&path_arg(log))
-        ),
-        "exit $LASTEXITCODE".to_owned(),
-    ]
-    .join(";");
-    let elevated_args = [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-EncodedCommand",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .chain(std::iter::once(encode_powershell(&elevated)))
-    .map(|value| quote_powershell(&value))
-    .collect::<Vec<_>>()
-    .join(",");
-    let mut lines = vec![
-        format!(
-            "$child=Start-Process -Verb RunAs -Wait -PassThru -WindowStyle Hidden -FilePath {} -ArgumentList @({elevated_args})",
-            quote_powershell(&path_arg(powershell))
+            quote_powershell(&command_line)
         ),
         "if($child.ExitCode -ne 0){exit $child.ExitCode}".to_owned(),
     ];
     lines.extend(follow_up.iter().cloned());
     script_reporting_errors_as_text(&lines)
+}
+
+/// `argument` quoted for a Windows command line as the C runtime, and Rust's
+/// `std::env::args`, split it back. `Start-Process -ArgumentList` passes one
+/// string through unchanged, while an array of them is joined with spaces and
+/// no quoting, which would split a path such as `C:\Program Files\Git`.
+pub(crate) fn windows_command_line_argument(argument: &str) -> String {
+    if !argument.is_empty() && !argument.contains([' ', '\t', '\n', '"']) {
+        return argument.to_owned();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0usize;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            other => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                quoted.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    // Backslashes before the closing quote are doubled so it stays a quote.
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    quoted
 }
 
 /// `lines` as one script that stops at the first error and writes only its
@@ -482,7 +495,7 @@ pub(crate) async fn run_elevated_provisioner(
         uuid::Uuid::new_v4()
     ));
     let powershell = powershell_program();
-    let script = elevated_provisioner_script(&powershell, provisioner, args, &log, follow_up);
+    let script = elevated_provisioner_script(provisioner, args, &log, follow_up);
     let mut command = tokio::process::Command::new(&powershell);
     command
         .args([
@@ -794,6 +807,182 @@ pub(crate) fn owned_by_current_user(_path: &Path) -> bool {
     false
 }
 
+/// Which identity of the sandbox could change one of `programs` in `folder`,
+/// as a sentence, or `None` when none can.
+///
+/// `install`, `upgrade` and `uninstall` run the provisioner as administrator,
+/// and it installs the broker as a LocalSystem service. A folder sandboxed
+/// commands can write, such as a build folder inside a sandbox workspace,
+/// would let them replace those programs first. Sandboxed tokens write only
+/// where both their account and one of their restricting identities are
+/// granted, so the identities that matter are the sandbox account, the
+/// workspace groups (`AgentSandbox-*`), `Everyone` and `RESTRICTED`.
+pub(crate) fn programs_writable_by_sandbox(folder: &Path, programs: &[&str]) -> Option<String> {
+    if let Some(writer) = sandbox_writer(folder, true) {
+        return Some(format!(
+            "{writer} can change the folder {}",
+            folder.display()
+        ));
+    }
+    programs.iter().find_map(|program| {
+        let path = folder.join(program);
+        sandbox_writer(&path, false).map(|writer| format!("{writer} can change {}", path.display()))
+    })
+}
+
+/// The first identity of the sandbox granted a right to change `path` by its
+/// own access control list, by name. An unreadable list counts as writable.
+#[cfg(windows)]
+fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_SUCCESS, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
+        },
+    };
+
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    const ACCESS_ALLOWED: u8 = 0;
+    const INHERIT_ONLY: u8 = 0x08;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    // Write data / add file, and append data / add subfolder.
+    const WRITE_CONTENT: u32 = 0x0002 | 0x0004;
+    const DELETE_CHILD: u32 = 0x0040;
+    let mut rights = GENERIC_ALL | GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER | WRITE_CONTENT;
+    if directory {
+        rights |= DELETE_CHILD;
+    }
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    // The list points into the descriptor.
+    let _descriptor = Local(descriptor);
+    if status != ERROR_SUCCESS {
+        return Some(format!(
+            "anyone (its permissions cannot be read: error {status})"
+        ));
+    }
+    if dacl.is_null() {
+        return Some("anyone (it has no access control list)".to_owned());
+    }
+    let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Some("anyone (its permissions cannot be read)".to_owned());
+    }
+    (0..size.AceCount).find_map(|index| {
+        let mut ace: *mut c_void = ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return None;
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        // Deny entries can only narrow what is granted; entries that only
+        // pass to children do not apply to `path` itself.
+        if header.AceType != ACCESS_ALLOWED || header.AceFlags & INHERIT_ONLY != 0 {
+            return None;
+        }
+        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        if allowed.Mask & rights == 0 {
+            return None;
+        }
+        let sid = (&allowed.SidStart as *const u32)
+            .cast_mut()
+            .cast::<c_void>();
+        sandbox_identity(sid)
+    })
+}
+
+#[cfg(not(windows))]
+fn sandbox_writer(_path: &Path, _directory: bool) -> Option<String> {
+    None
+}
+
+/// The name of `sid` when sandboxed commands hold it.
+#[cfg(windows)]
+fn sandbox_identity(sid: *mut std::ffi::c_void) -> Option<String> {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{Authorization::ConvertSidToStringSidW, LookupAccountSidW, SID_NAME_USE},
+    };
+
+    let mut text = ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } != 0 && !text.is_null() {
+        let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        let string = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+        unsafe { LocalFree(text.cast()) };
+        match string.as_str() {
+            "S-1-1-0" => return Some("Everyone".to_owned()),
+            "S-1-5-12" => return Some("RESTRICTED".to_owned()),
+            _ => {}
+        }
+    }
+    let mut name = vec![0u16; 256];
+    let mut name_length = name.len() as u32;
+    let mut domain = vec![0u16; 256];
+    let mut domain_length = domain.len() as u32;
+    let mut kind: SID_NAME_USE = 0;
+    if unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_length,
+            domain.as_mut_ptr(),
+            &mut domain_length,
+            &mut kind,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..name_length as usize]);
+    let sandboxed = name.eq_ignore_ascii_case("VanoraSandboxRuntime")
+        || name
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("AgentSandbox-"));
+    sandboxed.then_some(name)
+}
+
 /// The programs a shell reported it could not find in `output`: bash's
 /// `name: command not found` and PowerShell's English `The term 'name' is
 /// not recognized`. At most three, each once.
@@ -1036,11 +1225,13 @@ mod tests {
     }
 
     #[test]
-    fn the_elevated_script_logs_the_provisioner_and_runs_the_follow_up_unelevated() {
+    fn the_elevated_script_starts_the_provisioner_and_runs_the_follow_up_unelevated() {
         let script = elevated_provisioner_script(
-            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
             Path::new(r"C:\rt\sandbox-provisioner.exe"),
-            &["--install-root".to_owned(), r"C:\it's".to_owned()],
+            &[
+                "--install-root".to_owned(),
+                r"C:\Program Files\it's".to_owned(),
+            ],
             Path::new(r"C:\Temp\log.txt"),
             &start_service_script("Svc"),
         );
@@ -1052,17 +1243,40 @@ mod tests {
             script.contains("Start-Process -Verb RunAs -Wait -PassThru"),
             "{script}"
         );
+        // UAC names the provisioner, not PowerShell.
         assert!(
-            script
-                .contains(r"-FilePath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'"),
+            script.contains(r"-FilePath 'C:\rt\sandbox-provisioner.exe'"),
+            "{script}"
+        );
+        // One command line, quoted for the C runtime, then for PowerShell.
+        assert!(
+            script.contains(
+                r#"-ArgumentList '--install-root "C:\Program Files\it''s" --output-file C:\Temp\log.txt'"#
+            ),
             "{script}"
         );
         // The follow-up runs after the elevated child, in the outer script.
         let start = script.find("Start-Process").unwrap();
         let follow_up = script.find("Get-Service -Name 'Svc'").unwrap();
         assert!(follow_up > start, "{script}");
-        // The provisioner and its arguments are inside the encoded part.
-        assert!(!script.contains("sandbox-provisioner.exe"), "{script}");
+    }
+
+    #[test]
+    fn command_line_arguments_split_back_as_given() {
+        assert_eq!(windows_command_line_argument("plain"), "plain");
+        assert_eq!(windows_command_line_argument(""), r#""""#);
+        assert_eq!(
+            windows_command_line_argument(r"C:\Program Files\Git"),
+            r#""C:\Program Files\Git""#
+        );
+        // A trailing backslash would otherwise escape the closing quote.
+        assert_eq!(windows_command_line_argument(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(
+            windows_command_line_argument(r#"say "hi""#),
+            r#""say \"hi\"""#
+        );
+        assert_eq!(windows_command_line_argument(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(windows_command_line_argument(r"a\b"), r"a\b");
     }
 
     #[test]

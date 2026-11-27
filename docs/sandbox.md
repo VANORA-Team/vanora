@@ -15,12 +15,13 @@ and its default runtime paths.
 
 When the sandbox cannot start, Vanora runs commands with the local executor
 instead, under the session's approval rules, and the session's next prompt
-shows a warning with the reason. `vanora sandbox status` (or `/sandbox` in the
-TUI) uses the `agent-sandbox` readiness probe for the configured default mode;
-on Windows it then opens the current folder as a workspace, as a session's
-first command would, so it also reports a folder the service refuses. It
-reports how to fix known startup failures. A session can use a different
-mode through its permission preset or explicit overrides.
+shows a warning with the reason, such as a folder the service refuses to use
+as a workspace. `vanora sandbox status` (or `/sandbox` in the TUI) uses the
+`agent-sandbox` readiness probe for the configured default mode without
+opening a workspace: opening one records the folder for good, and later
+sessions in any folder below it would run in it. It reports how to fix known
+startup failures. A session can use a different mode through its permission
+preset or explicit overrides.
 
 A session keeps its sandbox between commands. On Windows, the first command
 in a sandbox builds a session for the sandbox account (a logon, a temporary
@@ -39,7 +40,19 @@ background processes end with it. Like unsandboxed commands, a command's
 standard input is empty and closed, so a program that reads it ends instead
 of waiting. The temporary folder (`TEMP`, `HOME`)
 persists between commands of a session. Idle sandboxes are closed after ten
-minutes and when the session ends.
+minutes and when the session ends. The Windows service lets one user hold at
+most 32 sandbox sessions at a time, since each takes a logon, a runner and a
+desktop from a limited system heap; a command beyond that fails with a
+message that says so.
+
+Only shell commands run in the sandbox. Language servers started by the
+`lsp` tools run as you, so in a sandboxed session each one asks before it
+starts (see [lsp.md](lsp.md)); writes with the `write` and `edit` tools to the
+project's `.vanora` folder ask too, because what is there configures Vanora.
+On Windows, a sandboxed command cannot connect anywhere itself, but name
+lookups go through the DNS Client service and `\\host\share` paths through
+the SMB redirector, which the sandbox's firewall filters do not cover; data
+can leak through the names a command looks up.
 
 ## Building from source
 
@@ -235,6 +248,18 @@ stages its own copies under `installRoot`; the service keeps running those
 copies when Vanora is updated, until the next `upgrade`. Nothing is
 downloaded. `VANORA_SANDBOX_BIN_DIR` names another folder that holds the three
 programs, for example a development build of them.
+
+The UAC prompt names `sandbox-provisioner.exe`, the program that runs as
+administrator. Vanora refuses to start it, and the provisioner refuses to
+install the broker and runner, when sandboxed commands could have changed
+them: when the folder lies inside a sandbox workspace, or grants write access
+to the sandbox account, a workspace group, `Everyone` or `RESTRICTED` (the
+provisioner also refuses `Users` and `Authenticated Users`, since another
+user could change them). It also checks that the staged copies match what it
+read. A
+development build made inside a repository that is a sandbox workspace
+(`target\release`) is such a folder: copy the three programs to a folder
+outside every workspace first, and point `VANORA_SANDBOX_BIN_DIR` at it.
 
 ## The shell on Windows
 

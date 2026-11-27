@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::CancellationToken;
+use crate::lsp::approval::{StartApproval, StartGate};
 use crate::lsp::config::{LspConfig, LspServerConfig};
 use crate::lsp::position::PositionEncoding;
 use crate::lsp::protocol::{
@@ -935,16 +936,36 @@ impl Drop for ServerHandle {
 
 pub(crate) struct WorkspaceLsp {
     root: PathBuf,
+    /// Loaded once, when the session starts: the server a file maps to must
+    /// not change under an approval, as it could if a later edit of the
+    /// project's `.vanora/lsp.json` were read.
     config: LspConfig,
-    servers: AsyncMutex<HashMap<String, Arc<ServerHandle>>>,
+    servers: AsyncMutex<HashMap<String, RunningServer>>,
+    /// Servers the user allowed for the rest of the session, each with the
+    /// approval lifetime it was given under; a change of permissions cancels
+    /// that lifetime and with it the grant.
+    session_grants: Mutex<HashMap<String, CancellationToken>>,
+}
+
+struct RunningServer {
+    handle: Arc<ServerHandle>,
+    /// The approval lifetime the start was approved under, or `None` when it
+    /// started without one (in a full-access session). A server is reused
+    /// without asking only while that lifetime lasts.
+    approved_under: Option<CancellationToken>,
 }
 
 impl WorkspaceLsp {
     pub(crate) fn new(root: &Path) -> Self {
+        Self::with_config(root, LspConfig::load(root))
+    }
+
+    fn with_config(root: &Path, config: LspConfig) -> Self {
         Self {
             root: root.to_path_buf(),
-            config: LspConfig::load(root),
+            config,
             servers: AsyncMutex::new(HashMap::new()),
+            session_grants: Mutex::new(HashMap::new()),
         }
     }
 
@@ -957,6 +978,7 @@ impl WorkspaceLsp {
         path: &Path,
         timeout: Duration,
         cancellation: &CancellationToken,
+        gate: &StartGate<'_>,
     ) -> Result<Arc<ServerHandle>> {
         let config = self.config.server_for(path).map_err(|error| {
             let notes = self.config.notes();
@@ -966,16 +988,77 @@ impl WorkspaceLsp {
                 anyhow::anyhow!("{error:#}; ignored LSP config: {}", notes.join("; "))
             }
         })?;
+        // The lock is held across an approval prompt on purpose: a second
+        // call for the same server waits for the answer instead of asking
+        // again.
         let mut servers = self.servers.lock().await;
-        if let Some(server) = servers.get(&config.id)
-            && server.is_alive()
+        if let Some(running) = servers.get_mut(&config.id)
+            && running.handle.is_alive()
         {
-            return Ok(Arc::clone(server));
+            if self.may_reuse(running, &config.id, gate) {
+                return Ok(Arc::clone(&running.handle));
+            }
+            // It started under other permissions, such as full access, and
+            // keeps running code outside the confinement these impose.
+            match gate.approve(config, &self.root, cancellation).await {
+                Ok(approval) => {
+                    self.record(&config.id, approval, gate);
+                    running.approved_under = Some(gate.lifetime().clone());
+                    return Ok(Arc::clone(&running.handle));
+                }
+                Err(error) => {
+                    servers.remove(&config.id);
+                    return Err(error);
+                }
+            }
         }
         servers.remove(&config.id);
-        let server = ServerHandle::spawn(config.clone(), &self.root, timeout, cancellation).await?;
-        servers.insert(config.id.clone(), Arc::clone(&server));
-        Ok(server)
+        let approved_under = if gate.needs_approval() {
+            if !self.granted(&config.id) {
+                let approval = gate.approve(config, &self.root, cancellation).await?;
+                self.record(&config.id, approval, gate);
+            }
+            Some(gate.lifetime().clone())
+        } else {
+            None
+        };
+        let handle = ServerHandle::spawn(config.clone(), &self.root, timeout, cancellation).await?;
+        servers.insert(
+            config.id.clone(),
+            RunningServer {
+                handle: Arc::clone(&handle),
+                approved_under,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn may_reuse(&self, running: &RunningServer, id: &str, gate: &StartGate<'_>) -> bool {
+        !gate.needs_approval()
+            || running
+                .approved_under
+                .as_ref()
+                .is_some_and(|lifetime| !lifetime.is_cancelled())
+            || self.granted(id)
+    }
+
+    /// Whether the user allowed `id` for the rest of the session under the
+    /// permissions still in force.
+    fn granted(&self, id: &str) -> bool {
+        self.session_grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|lifetime| !lifetime.is_cancelled())
+    }
+
+    fn record(&self, id: &str, approval: StartApproval, gate: &StartGate<'_>) {
+        if approval == StartApproval::Session {
+            self.session_grants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned(), gate.lifetime().clone());
+        }
     }
 }
 

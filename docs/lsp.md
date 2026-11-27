@@ -9,6 +9,32 @@ Servers start lazily on the first call that needs them, one process per server
 per workspace, and are reused for later calls. They are killed when the
 workspace is dropped.
 
+## Starting a server needs approval in a sandboxed session
+
+The tools only read, but the server they start does not run in the OS
+sandbox: it runs as you, and many servers run code from the workspace while
+they index it. rust-analyzer runs build scripts and procedural macros,
+typescript-language-server prefers the workspace's own TypeScript, and gopls
+may fetch the toolchain `go.mod` names. A sandboxed command can write all of
+that, so in a session whose shell commands are confined (any sandbox mode but
+`danger-full-access`, and also while the sandbox is unavailable) the first
+call that would start a server asks you first, as an escalated command does.
+
+The prompt names the server, its command and arguments, the workspace, and
+the project's `.vanora/lsp.json` entry for that server when there is one.
+**Allow once** starts the server, which then serves later calls until it
+stops; **Allow this session** also covers restarts of that server until the
+session's permissions change. Each server is asked for separately.
+Automatic review does not decide this: like project MCP configuration, it is
+your decision. An `approval_policy` of `never`, or a granular policy without
+`sandbox-approval`, refuses the start. A server that started under full access
+asks again before it serves a sandboxed session. Full-access sessions start
+servers without asking.
+
+Writes to the project's `.vanora` folder with the `write` and `edit` tools
+need approval for the same reason: what is there configures Vanora for the
+project.
+
 ## Built-in presets
 
 | ID | Command | Extensions | Default language ID |
@@ -69,7 +95,11 @@ Project configuration may only override an existing server's `settings`,
 servers that do not already exist, are rejected. Configuration diagnostics
 are included in the error when the tool cannot select a server. This keeps a
 cloned repository from introducing a command that the user did not configure;
-new servers belong in the user file.
+new servers belong in the user file. Settings can still change what a server
+runs, so in a sandboxed session the approval to start a server shows the
+project's entry for it (see above). The configuration is read once, when the
+session starts, so a later edit cannot change which server an approval
+covers.
 
 ## Tool parameters
 
