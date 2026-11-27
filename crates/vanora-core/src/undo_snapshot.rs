@@ -11,7 +11,7 @@ use std::{
     process::{Command, Output, Stdio},
     time::{Duration, SystemTime},
 };
-use tempfile::tempdir_in;
+use tempfile::{NamedTempFile, tempdir_in};
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
@@ -94,6 +94,13 @@ impl WorkspaceSnapshots {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock(&self) -> Result<File> {
+        let lock = self.open_lock()?;
+        fs2::FileExt::lock_exclusive(&lock).context("lock workspace snapshots")?;
+        Ok(lock)
+    }
+
     pub(crate) fn try_lock(&self) -> Result<Option<File>> {
         let lock = self.open_lock()?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
@@ -111,6 +118,10 @@ impl WorkspaceSnapshots {
             .create(true)
             .truncate(false)
             .open(self.directory.join("workspace.lock"))?)
+    }
+
+    pub(crate) fn journal(&self) -> PathBuf {
+        self.directory.join("restore.json")
     }
 
     fn repo(&self) -> PathBuf {
@@ -351,6 +362,39 @@ impl WorkspaceSnapshots {
         Ok(!over_budget || self.object_store_kib()? <= MAX_STORE_KIB)
     }
 
+    pub(crate) fn remove_revert_pins(
+        &self,
+        session: crate::SessionId,
+        keep: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        let directory = self.repo().join(format!("refs/vanora/reverts/{session}"));
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if let Some(operation) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| uuid::Uuid::parse_str(name).ok())
+                && Some(operation) != keep
+            {
+                self.remove_revert_pin(session, operation)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_revert_pin(
+        &self,
+        session: crate::SessionId,
+        operation: uuid::Uuid,
+    ) -> Result<()> {
+        self.update_ref(&format!("refs/vanora/reverts/{session}/{operation}"), None)
+    }
+
     fn path(&self, path: &str) -> Result<PathBuf> {
         let relative = Path::new(path);
         ensure!(
@@ -465,6 +509,10 @@ impl WorkspaceSnapshots {
         )))
     }
 
+    pub(crate) fn current(&self, path: &str) -> Result<Option<FileVersion>> {
+        Ok(self.read(path)?.map(|(version, _)| version))
+    }
+
     fn store_blob(&self, oid: &str, bytes: &[u8]) -> Result<()> {
         if self
             .repo()
@@ -483,6 +531,50 @@ impl WorkspaceSnapshots {
         );
         Ok(())
     }
+
+    pub(crate) fn restore(
+        &self,
+        relative: &str,
+        expected: Option<&FileVersion>,
+        target: Option<&FileVersion>,
+    ) -> Result<()> {
+        ensure!(
+            self.current(relative)?.as_ref() == expected,
+            "{relative} changed before restore"
+        );
+        let path = self.path(relative)?;
+        if target == expected {
+            return Ok(());
+        }
+        if let Some(version) = target {
+            ensure!(valid_oid(&version.oid), "invalid snapshot blob");
+            let bytes = checked(
+                self.snapshot_git()
+                    .args(["cat-file", "blob", &version.oid])
+                    .output()?,
+                "read file from snapshot",
+            )?;
+            ensure!(
+                blob_oid(&bytes) == version.oid,
+                "snapshot file failed verification"
+            );
+            self.parents(&path, true)?;
+            let mut temp =
+                NamedTempFile::new_in(path.parent().context("workspace file has no parent")?)?;
+            temp.write_all(&bytes)?;
+            set_permissions(temp.as_file(), version)?;
+            temp.as_file().sync_all()?;
+            ensure!(
+                self.current(relative)?.as_ref() == expected,
+                "{relative} changed before restore"
+            );
+            temp.persist(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        sync_directory(path.parent().context("workspace file has no parent")?)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
@@ -491,6 +583,14 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)?;
+    Ok(())
+}
+
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -549,6 +649,16 @@ fn has_multiple_links(metadata: &fs::Metadata) -> bool {
         let _ = metadata;
         false
     }
+}
+
+fn set_permissions(file: &File, version: &FileVersion) -> Result<()> {
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+        version.permissions & 0o777,
+    ))?;
+    #[cfg(not(unix))]
+    let _ = (file, version);
+    Ok(())
 }
 
 fn git() -> Command {

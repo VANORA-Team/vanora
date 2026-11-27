@@ -491,6 +491,9 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         session.persistence = Some(persistence);
+        if let Err(error) = session.recover_workspace_undo() {
+            eprintln!("vanora: workspace restore needs attention: {error:#}");
+        }
         session.sync_session_name_state(session_name);
         if selection_changed {
             session.persist_current_thinking_selection()?;
