@@ -107,10 +107,10 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
     }
 }
 
-/// Rank model-deferred tool definitions with the same BM25 document used by
+/// Rank model tool definitions with the same BM25 document used by
 /// CodeMode's `searchTools()`. This keeps direct model activation and script
 /// discovery consistent.
-pub(crate) fn search_tool_specs(query: &str, limit: usize, tools: &[ToolSpec]) -> Vec<usize> {
+pub(crate) fn search_tool_specs(query: &str, limit: usize, tools: &[&ToolSpec]) -> Vec<usize> {
     let entries = tools
         .iter()
         .map(|tool| ToolSearchEntry::from(&ToolManifestEntry::from_spec(tool)))
@@ -225,7 +225,7 @@ fn describe_codemode_globals() -> String {
         "Globals:",
         "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
         "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, `await describeNamespace(name)`: find unlisted tools, such as MCP tools.",
+        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Use the model's tool list or `tool_search` for top-level tools such as `workflow`.",
         "- `models`: classifiers and image generation.",
     ]
     .join("\n")

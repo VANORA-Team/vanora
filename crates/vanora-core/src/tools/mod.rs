@@ -670,12 +670,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Find tools by exact name or the action you need. Matching tools can be called from the next model request. Search only for capabilities relevant to the task.".to_owned(),
+            description: "Find tools by exact name or the action you need. Results include tools already available and load deferred matches for the next model request. Search only for capabilities relevant to the task.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "query":{"type":"string","description":"Search query for deferred tools."},
-                    "limit":{"type":"integer","minimum":1,"description":"Maximum number of tools to load. Defaults to 8."}
+                    "query":{"type":"string","description":"Tool name or action to search for."},
+                    "limit":{"type":"integer","minimum":1,"description":"Maximum number of matching tools to return. Defaults to 8."}
                 },
                 "required":["query"],
                 "additionalProperties":false

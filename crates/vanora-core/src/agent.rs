@@ -63,7 +63,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
         for (show, instruction) in [
             (
                 has("tool_search"),
-                "Check tool_search for capabilities needed by the task. If a relevant tool is missing from the current tool list, search for its exact name before using a generic workaround. Use the tools you already have for routine edits and shell commands.",
+                "Call tools directly when they are in the current tool list. If a capability you need is missing, use tool_search by exact name or action before using a generic workaround.",
             ),
             (
                 has("write_stdin"),
@@ -2847,9 +2847,10 @@ async fn run_prompt_inner(
                     )
                     .await
                     {
-                        Ok(authorized) => load_deferred_tools(
+                        Ok(authorized) => search_and_load_tools(
                             &authorized.call().input,
                             &mut tool_specs,
+                            &request_tool_names,
                             &catalog.deferred,
                         ),
                         Err(error) => Err(error.context("tool permission error")),
@@ -3569,6 +3570,46 @@ fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn tool_search_reports_workflow_before_and_after_activation() -> Result<()> {
+    let mcp = McpClientManager::empty(std::env::current_dir()?);
+    let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+    let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
+    let mut request_names = active.iter().map(|tool| tool.name.clone()).collect();
+    let query = serde_json::json!({"query": "workflow"});
+
+    let (result, loaded) =
+        search_and_load_tools(&query, &mut active, &request_names, &catalog.deferred)?;
+    assert_eq!(loaded, ["workflow"]);
+    assert!(result.contains("workflow (available on the next model request)"));
+
+    let (result, loaded) =
+        search_and_load_tools(&query, &mut active, &request_names, &catalog.deferred)?;
+    assert!(loaded.is_empty());
+    assert!(result.contains("workflow (available on the next model request)"));
+
+    request_names.insert("workflow".to_owned());
+    for query in ["workflow", "multi-stage subagent workflow"] {
+        let (result, loaded) = search_and_load_tools(
+            &serde_json::json!({"query": query}),
+            &mut active,
+            &request_names,
+            &catalog.deferred,
+        )?;
+        assert!(
+            result.contains("workflow (already available): Run a multi-stage"),
+            "{result}"
+        );
+        assert!(!loaded.iter().any(|name| name == "workflow"));
+    }
+    assert_eq!(
+        active.iter().filter(|tool| tool.name == "workflow").count(),
+        1
+    );
+    Ok(())
+}
+
 fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
@@ -3601,11 +3642,14 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
     names
 }
 
-fn load_deferred_tools(
+fn search_and_load_tools(
     input: &Value,
     active_tools: &mut Vec<crate::model::ToolSpec>,
+    request_tool_names: &HashSet<String>,
     deferred: &[crate::model::ToolSpec],
 ) -> Result<(String, Vec<String>)> {
+    use std::fmt::Write as _;
+
     const DEFAULT_LIMIT: usize = 8;
 
     let query = input
@@ -3624,47 +3668,51 @@ fn load_deferred_tools(
             .filter(|value| *value > 0)
             .context("`limit` must be a positive integer")?,
     };
-    if active_tools.iter().any(|tool| tool.name == query) {
-        return Ok((format!("{query} is already available."), Vec::new()));
-    }
-
-    let candidates = deferred
+    let active_names = active_tools
         .iter()
-        .filter(|tool| !active_tools.iter().any(|active| active.name == tool.name))
-        .cloned()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    let candidates = active_tools
+        .iter()
+        // The search description contains other tools' names and use cases.
+        .filter(|tool| tool.name != "tool_search" || tool.name == query)
+        .chain(
+            deferred
+                .iter()
+                .filter(|tool| !active_names.contains(tool.name.as_str())),
+        )
         .collect::<Vec<_>>();
     let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == query) {
         vec![index]
     } else {
         crate::codemode::search_tool_specs(query, limit, &candidates)
     };
-    let loaded = matches
-        .into_iter()
-        .filter_map(|index| candidates.get(index).cloned())
-        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        return Ok((
+            "No matching tools in this session's tool catalog.".to_owned(),
+            Vec::new(),
+        ));
+    }
+
+    let mut text = String::from("Matching tools:");
+    let mut loaded = Vec::new();
+    for index in matches {
+        let tool = candidates[index];
+        let availability = if request_tool_names.contains(&tool.name) {
+            "already available"
+        } else {
+            "available on the next model request"
+        };
+        let description = tool.description.trim().lines().next().unwrap_or_default();
+        let _ = write!(text, "\n- {} ({availability}): {description}", tool.name);
+        if !active_names.contains(tool.name.as_str()) {
+            loaded.push(tool.clone());
+        }
+    }
     let names = loaded
         .iter()
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
-    let text = if loaded.is_empty() {
-        "No matching tools found.".to_owned()
-    } else {
-        let lines = loaded
-            .iter()
-            .map(|tool| {
-                format!(
-                    "- {}: {}",
-                    tool.name,
-                    tool.description.trim().lines().next().unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Loaded {} tool(s). They are available from your next model call:\n{lines}",
-            loaded.len()
-        )
-    };
     active_tools.extend(loaded);
     Ok((text, names))
 }

@@ -131,10 +131,10 @@ MCP tool annotations are not yet mapped to Vanora permissions.
 
 Normal CLI, TUI, and server sessions start with seven direct built-in tools:
 `read`, `bash`, `edit`, `write`, `grep`, `find`, and `tool_search`.
-Use `tool_search` to load advanced built-ins such as LSP, previews, delegation,
-workflows, and CodeMode. Searching by exact name loads just that tool. The
-schema becomes callable on the next model request and follows the active
-conversation branch when resumed or forked.
+Use `tool_search` to find tools by exact name or action. Results include
+tools already available as well as deferred matches. Searching by exact name
+returns just that tool. A deferred match becomes callable on the next model
+request and follows the active conversation branch when resumed or forked.
 
 The search tool description lists available advanced capabilities by name
 with short examples of when to use them. It also lists connected MCP sources

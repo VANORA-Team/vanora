@@ -43,9 +43,11 @@ the same completion path and use `workflow result` to collect the output.
 script and aborts its cell worker, returning `Script terminated` with the
 partial output. Unknown, pruned, and terminated cell ids return a clear error. Each live session keeps up to 64 cells and prunes finished ones. Cell IDs belong to the session that started them.
 
-`ALL_TOOLS` lists callable tools and their descriptions. Tool names that are
-not JavaScript identifiers are available with underscores, and the original
-name remains available with bracket syntax. `text(value)` adds visible output;
+`ALL_TOOLS` lists tools callable from the script and their descriptions.
+`searchTools()` and `describeTool()` use that same list. Use the model's
+tool list or `tool_search` to find top-level tools such as `workflow`.
+Tool names that are not JavaScript identifiers are available with underscores,
+and the original name remains available with bracket syntax. `text(value)` adds visible output;
 `console.log()` through `console.debug()` are collected after text/return output
 in a `<console_output>` block. `return value` adds a final value, and `exit()`
 ends a script successfully. Nested tool errors reject their promises, so
