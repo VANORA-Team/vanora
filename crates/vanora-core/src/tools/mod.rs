@@ -59,7 +59,7 @@ use std::{
 };
 use tempfile::Builder as TempFileBuilder;
 
-pub(crate) use self::bash::run_rpc_bash;
+pub(crate) use self::bash::{bash_desktop_session_id, run_rpc_bash};
 pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
@@ -237,7 +237,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".to_owned(),
             description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use write_stdin with that ID to collect output, send stdin, or terminate the process group. If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"type":"string","description":"ID of an active, launch-enabled computer_use test desktop."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}],"description":"Only for launching in an active, launch-enabled computer_use test desktop. Omit or use null for an ordinary shell command."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -957,12 +957,14 @@ where
     *execution_started_at = Some(Instant::now());
     let call = authorized.call();
 
-    if call.name == "bash" && call.input.get("desktopSessionId").is_some() {
+    if call.name == "bash"
+        && let Ok(Some(desktop_session)) = bash_desktop_session_id(&call.input)
+    {
         // Keep the desktop transport and launch state off the shared tool dispatch future.
         return Box::pin(async {
-            let desktop_launch = match (desktop, call.input["desktopSessionId"].as_str()) {
-                (Some(desktop), Some(id)) => desktop.process_launch(id, cancellation).await,
-                _ => None,
+            let desktop_launch = match desktop {
+                Some(desktop) => desktop.process_launch(desktop_session, cancellation).await,
+                None => None,
             };
             match run_shell(
                 &call.input,
@@ -2078,6 +2080,7 @@ fn check_authorization(
         );
     }
     if call.name == "bash" {
+        bash_desktop_session_id(&call.input)?;
         sandbox_permissions_arg(&call.input)?;
     }
     if call.name == "exit_plan_mode" {
@@ -2207,7 +2210,7 @@ impl<'a> ExecApprovalScope<'a> {
             boundary,
             permissions,
             escalation: sandbox_permissions(&call.input).unwrap_or("use_default"),
-            desktop_session: call.input.get("desktopSessionId").and_then(Value::as_str),
+            desktop_session: bash_desktop_session_id(&call.input).ok()?,
             words,
         })
     }
@@ -2472,9 +2475,14 @@ fn session_permission_key(
         // These fields describe the requested approval but do not affect execution.
         args.remove("justification");
         args.remove("prefixRule");
+        for field in ["desktopSessionId", "timeout", "yieldMs", "tty"] {
+            if args.get(field).is_some_and(Value::is_null) {
+                args.remove(field);
+            }
+        }
         if args
             .get("sandboxPermissions")
-            .is_some_and(|value| value == "use_default")
+            .is_some_and(|value| value.is_null() || value == "use_default")
         {
             args.remove("sandboxPermissions");
         }
@@ -4313,7 +4321,7 @@ impl ToolOutputEventEmitter {
 
 fn tty_arg(input: &Value) -> Result<bool> {
     match input.get("tty") {
-        None => Ok(false),
+        None | Some(Value::Null) => Ok(false),
         Some(value) => value
             .as_bool()
             .context("tool input field `tty` must be a boolean"),
@@ -4356,6 +4364,9 @@ fn validate_escalation(input: &Value, permissions: SandboxPermissions) -> Result
 }
 
 fn bash_timeout(input: &Value) -> Result<Option<Duration>> {
+    if input.get("timeout").is_some_and(Value::is_null) {
+        return Ok(None);
+    }
     let Some(seconds) = number_arg(input, "timeout")? else {
         return Ok(None);
     };
@@ -5463,7 +5474,10 @@ mod tool_alignment_tests {
         let start = run_shell(
             &json!({
                 "command": "IFS= read -r line; printf 'received: %s' \"$line\"; sleep 5",
-                "yieldMs": 250
+                "desktopSessionId": null,
+                "timeout": null,
+                "yieldMs": null,
+                "tty": null,
             }),
             &root,
             &executor,

@@ -33,6 +33,14 @@ const BASH_YIELD_MIN_MS: u64 = 250;
 
 const BASH_YIELD_POLL: Duration = Duration::from_millis(100);
 
+pub(crate) fn bash_desktop_session_id(input: &Value) -> Result<Option<&str>> {
+    match input.get("desktopSessionId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id)),
+        Some(_) => bail!("bash field `desktopSessionId` must be a non-empty string or null"),
+    }
+}
+
 pub(super) struct BashTruncation {
     pub(super) truncated: bool,
     pub(super) truncated_by_lines: bool,
@@ -153,8 +161,7 @@ pub(super) async fn run_shell(
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
-    let desktop = if input.get("desktopSessionId").is_some() {
-        let desktop_session = string_arg(input, "desktopSessionId")?;
+    let desktop = if let Some(desktop_session) = bash_desktop_session_id(input)? {
         let grant = desktop_launch
             .as_ref()
             .context("no test desktop launch granted for this run")?;
@@ -519,7 +526,7 @@ fn push_session_output(
 
 fn bash_yield(input: &Value) -> Result<Duration> {
     match input.get("yieldMs") {
-        None => Ok(BASH_YIELD_DEFAULT),
+        None | Some(Value::Null) => Ok(BASH_YIELD_DEFAULT),
         Some(value) => {
             let milliseconds = value.as_u64().with_context(|| {
                 format!(
@@ -1110,6 +1117,11 @@ mod desktop_tests {
             "capability_unavailable"
         );
         for (id, grant, message) in [
+            (
+                "",
+                None,
+                "bash field `desktopSessionId` must be a non-empty string or null",
+            ),
             (
                 "unrelated",
                 Some(grant()),

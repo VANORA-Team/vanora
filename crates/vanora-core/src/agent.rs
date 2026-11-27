@@ -2424,7 +2424,8 @@ async fn run_prompt_inner(
                         | "ask"
                         | "web_fetch"
                         | "web_search"
-                ) && call.input.get("desktopSessionId").is_none()
+                ) && (call.name != "bash"
+                    || tools::bash_desktop_session_id(&call.input).is_ok_and(|id| id.is_none()))
                     || call.name.starts_with("mcp__")
             });
         // The budget is checked before each tool execution, but the wrap-up
