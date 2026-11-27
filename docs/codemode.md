@@ -123,9 +123,12 @@ for an array of promises; `pipeline` runs a mapper over items one at a time;
 `phase` prints a `## phase: <name>` marker. Intermediate results stay in script
 variables and only the final value and output reach the parent conversation.
 
-The separate `workflow` tool exposes `agent` and the read-only file tools
-(`read`, `grep`, `find`, `ls`) and read-only web tools. Workflow scripts cannot edit files or run shell
-commands; the child agents do the writes in their own worktrees.
+The separate `workflow` tool exposes `agent`, the read-only file tools
+(`read`, `grep`, `find`, `ls`), and read-only web tools. Its script delegates
+edits and commands to agents. An awaited single `agent()` step uses the target
+directory selected by `cwd`, including a directory without Git. Use
+`isolation: "worktree"` to have the step run in a Git worktree. See
+[workflow permissions and directory selection](subagents.md#workflow-and-web-tools).
 
 If a workflow yields, it returns a `run_id`. Use `workflow` with `status`,
 `result`, or `cancel` and that ID.

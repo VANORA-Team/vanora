@@ -403,6 +403,21 @@ receive `args`. The script `agent()` helper waits for the child result so
 starts background runs by default. Runs appear in `/workflows` and use the
 same cell registry as codemode.
 
+An awaited single `agent()` step in a local workflow edits in its working directory
+by default. `cwd` accepts an absolute path or a path relative to the session's
+directory. Omit it to work in the session directory. The target can be a plain
+directory without Git. File tools and commands use that directory, and the step
+inherits the session's effective permissions and the agent's tool restrictions.
+When a step needs to write outside the session workspace, the existing approval
+policy decides whether to prompt, deny, or allow it. A denied step reports its
+target and reason. `isolation: "worktree"` creates a Git worktree from the target
+repository and delivers its changes as a branch and diff.
+
+Use separate awaited `agent()` calls when steps have different working
+directories. Within a workflow, `parallel()` waits for independent steps and
+returns each result in input order. A failed step returns an object with
+`status: "failed"` and an `error` message.
+
 `web_fetch` fetches an HTTP(S) URL without a system proxy. It checks the addresses
 used for each connection, including after redirects, and rejects localhost and
 private or link-local addresses. It limits the response to 2 MiB and converts

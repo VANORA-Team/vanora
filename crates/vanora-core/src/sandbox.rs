@@ -327,6 +327,24 @@ impl Drop for SandboxCommandExecutor {
 }
 
 impl ToolCommandExecutor for SandboxCommandExecutor {
+    fn for_workflow_step(
+        &self,
+        root: &Path,
+        mode: SandboxMode,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
+        let mut config = (*self.config).clone();
+        config.workspace_root = root.to_path_buf();
+        config.settings.mode = if self.current_mode() == SandboxMode::ReadOnly {
+            SandboxMode::ReadOnly
+        } else {
+            mode
+        };
+        config
+            .git_safe_directories
+            .retain(|directory| root.starts_with(Path::new(directory)));
+        Ok(Arc::new(Self::with_config(config)?))
+    }
+
     fn isolated_for(
         &self,
         local_root: &Path,

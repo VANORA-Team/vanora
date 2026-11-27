@@ -400,7 +400,8 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "codemode_wait"
         | "codemode_terminate"
         | crate::html_preview::TOOL_NAME => ToolCapability::State,
-        "write" | "edit" => ToolCapability::FileWrite,
+        "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
+        "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "web_fetch" | "web_search" => ToolCapability::ReadOnly,
         "computer_use" => match input_action(input) {

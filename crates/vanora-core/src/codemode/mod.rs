@@ -95,6 +95,7 @@ mod tests {
     use crate::{
         AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions,
         SubagentConfig, TodoState,
+        classifier::test_support::{MockResponse, MockTransport},
         interaction::{InteractionClient, InteractionEvent, InteractionResponse},
         mcp::McpClientManager,
         tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
@@ -483,6 +484,273 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    fn workflow_child_response(blocks: &[Value], stop_reason: &str) -> MockResponse {
+        let mut body = String::new();
+        let mut event = |name: &str, data: Value| {
+            use std::fmt::Write as _;
+            write!(body, "event: {name}\ndata: {data}\n\n").unwrap();
+        };
+        event(
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": "msg_workflow", "model": "test-model", "usage": {"input_tokens": 1, "output_tokens": 0}
+            }}),
+        );
+        for (index, block) in blocks.iter().enumerate() {
+            event(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": index, "content_block": block}),
+            );
+            event(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": index}),
+            );
+        }
+        event(
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 1}}),
+        );
+        event("message_stop", json!({"type": "message_stop"}));
+        MockResponse::new(200, body)
+    }
+
+    #[tokio::test]
+    async fn workflow_edits_an_external_directory_and_reports_each_denial() {
+        use crate::interaction::{InteractionKind, PermissionDecision};
+        use std::fs;
+
+        let mut host = TestHost::new();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&host.root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let frontend = tempdir().unwrap();
+        let blocked = tempdir().unwrap();
+        let frontend = frontend.path().canonicalize().unwrap();
+        let blocked = blocked.path().canonicalize().unwrap();
+        host.subagent_config.api_key = "test-key".to_owned();
+        let transport = MockTransport::with_handler(|request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let Some(result) = messages
+                .last()
+                .and_then(|message| message["content"].as_array())
+                .and_then(|blocks| {
+                    blocks.iter().rev().find(|block| {
+                        block["tool_use_id"].as_str().is_some_and(|id| {
+                            id == "check_frontend" || id.starts_with("wait_frontend_")
+                        })
+                    })
+                })
+            else {
+                assert!(
+                    messages[0]["content"]
+                        .to_string()
+                        .contains("Build the frontend")
+                );
+                return workflow_child_response(
+                    &[
+                        json!({"type": "tool_use", "id": "write_frontend", "name": "write", "input": {"path": "index.html", "content": "frontend"}}),
+                        json!({"type": "tool_use", "id": "check_frontend", "name": "bash", "input": {"command": "echo frontend > shell-result.txt"}}),
+                    ],
+                    "tool_use",
+                );
+            };
+            let output = result["content"]
+                .as_str()
+                .unwrap_or_else(|| result["content"][0]["text"].as_str().unwrap());
+            if let Some(id) = output
+                .lines()
+                .find_map(|line| line.strip_prefix("Process running with session ID "))
+            {
+                return workflow_child_response(
+                    &[
+                        json!({"type": "tool_use", "id": format!("wait_frontend_{}", messages.len()), "name": "process", "input": {"action": "read", "sessionId": id, "waitMs": 1000}}),
+                    ],
+                    "tool_use",
+                );
+            }
+            let text = if result["is_error"] == true {
+                output
+            } else {
+                "frontend finished"
+            };
+            workflow_child_response(&[json!({"type": "text", "text": text})], "end_turn")
+        });
+        host.subagent_config.request_options.http_transport = Some(transport.clone());
+
+        let (interaction, mut events) = InteractionClient::channel();
+        let code = format!(
+            r#"
+            const steps = [
+              {{agent: 'worker', cwd: {}, task: 'Build the frontend'}},
+              {{agent: 'worker', cwd: {}, task: 'Edit the blocked directory'}},
+            ];
+            return await parallel(steps.map(agent));
+        "#,
+            json!(frontend),
+            json!(blocked)
+        );
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let run = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": code, "workflow": true}),
+            Some(&interaction),
+            PermissionMode::Ask,
+            &cancellation,
+        );
+        let decide = async {
+            for _ in 0..3 {
+                let request = loop {
+                    if let InteractionEvent::Request(request) =
+                        events.recv().await.expect("approval frontend closed")
+                    {
+                        break request;
+                    }
+                };
+                let InteractionKind::Permission {
+                    tool_name, input, ..
+                } = request.kind()
+                else {
+                    panic!("expected permission request");
+                };
+                let decision = match tool_name.as_str() {
+                    "workflow_directory" => {
+                        assert_eq!(input["action"], "write");
+                        if input["path"] == json!(frontend) {
+                            PermissionDecision::AllowOnce
+                        } else {
+                            assert_eq!(input["path"], json!(blocked));
+                            PermissionDecision::Deny
+                        }
+                    }
+                    "bash" => PermissionDecision::AllowOnce,
+                    other => panic!("unexpected approval for {other}"),
+                };
+                request
+                    .respond(InteractionResponse::Permission(decision))
+                    .unwrap();
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async { tokio::join!(run, decide) })
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("frontend finished"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("user denied permission"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            fs::read_to_string(frontend.join("index.html")).unwrap(),
+            "frontend"
+        );
+        assert!(!host.root.join("index.html").exists());
+        assert!(
+            frontend.join("shell-result.txt").is_file(),
+            "{:?}",
+            transport.requests()
+        );
+        assert!(!host.root.join("shell-result.txt").exists());
+        assert!(!frontend.join(".git").exists());
+        assert_eq!(fs::read_dir(&blocked).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn workflow_worktree_delivers_a_diff_from_the_selected_repository() {
+        use std::{fs, process::Command};
+
+        let build = std::env::current_exe().unwrap();
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)
+            .unwrap()
+            .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+        {
+            return;
+        }
+        let fixture = tempfile::tempdir_in(target).unwrap();
+        let frontend = fixture.path().join("frontend");
+        let src = frontend.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("index.html"), "original").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&frontend)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "src/index.html"]);
+        git(&[
+            "-c",
+            "user.name=Workflow Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial frontend",
+        ]);
+
+        let mut host = TestHost::new();
+        host.subagent_config.agent_user_dir = fixture.path().join("data/agents");
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport = Some(MockTransport::with_responses(
+            vec![
+                workflow_child_response(
+                    &[
+                        json!({"type": "tool_use", "id": "write_frontend", "name": "write", "input": {"path": "index.html", "content": "workflow change"}}),
+                    ],
+                    "tool_use",
+                ),
+                workflow_child_response(
+                    &[json!({"type": "text", "text": "isolated frontend finished"})],
+                    "end_turn",
+                ),
+            ],
+        ));
+        let result = run_codemode(
+            &mut host, &mut TestSession::default(),
+            json!({"workflow": true, "code": format!("return await agent({{agent: 'worker', cwd: {}, isolation: 'worktree', task: 'Edit the frontend'}});", json!(src))}),
+            None, PermissionMode::Allow, &CancellationToken::new(),
+        ).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("isolated frontend finished"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("src/index.html"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("index.html")).unwrap(),
+            "original"
+        );
+        assert!(!host.root.join("index.html").exists());
     }
 
     #[tokio::test]

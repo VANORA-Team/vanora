@@ -164,7 +164,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "worker".to_owned(),
             name: "worker".to_owned(),
             builtin: true,
-            description: "Use for a scoped implementation or fix that can run independently in an isolated worktree.".to_owned(),
+            description: "Use for a scoped implementation or fix that can run independently.".to_owned(),
             tools: ["read", "write", "edit", "bash", "process", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -175,7 +175,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Implement the assigned change in your worktree. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results. Do not merge into the parent checkout.".to_owned(),
+            instructions: "Implement the assigned change in your task's working directory. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results.".to_owned(),
         },
         SubagentDefinition {
             id: "explorer".to_owned(),

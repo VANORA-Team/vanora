@@ -674,6 +674,7 @@ pub(crate) async fn execute(
     let started_at = StdInstant::now();
     let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
     let job = CellJob {
+        kind,
         call_id: call_id.to_owned(),
         parsed,
         manifest,
@@ -870,6 +871,7 @@ pub(crate) async fn execute_terminate(
 }
 
 struct CellJob {
+    kind: ScriptKind,
     call_id: String,
     parsed: ParsedSource,
     manifest: Vec<ToolManifestEntry>,
@@ -1321,12 +1323,14 @@ async fn run_cell<S: CellEventSink>(
     let runtime_stopped_for_worker = Arc::clone(&runtime_stopped);
     let worker_cancellation = job.cancellation.clone();
     let code = job.parsed.code.clone();
+    let workflow = job.kind == ScriptKind::Workflow;
     let manifest = std::mem::take(&mut job.manifest);
     let codemode_store_json = job.codemode_store_json.clone();
     let script = tokio::spawn(async move {
         let _worker = worker;
         run_script(
             code,
+            workflow,
             manifest,
             codemode_store_json,
             sender,
@@ -1610,7 +1614,8 @@ async fn run_cell<S: CellEventSink>(
                         let background = job.background_subagents.clone();
                         let queue = job.queue.clone();
                         let cancellation = job.cancellation.clone();
-                        let subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
+                        let mut subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
+                        subagent_permission.workflow = job.kind == ScriptKind::Workflow;
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,

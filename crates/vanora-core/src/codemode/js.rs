@@ -980,6 +980,7 @@ impl CodeModeModelRuntime {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_script(
     code: String,
+    workflow: bool,
     manifest: Vec<ToolManifestEntry>,
     codemode_store_json: String,
     sender: mpsc::Sender<NestedToolCall>,
@@ -1031,7 +1032,7 @@ pub(super) async fn run_script(
     })?;
     let code_literal = serde_json::to_string(&code)
         .map_err(|error| ScriptFailure::Sandbox(format!("serialize CodeMode source: {error}")))?;
-    let source = runtime_source(&manifest_json, &store_json_literal, &code_literal);
+    let source = runtime_source(&manifest_json, &store_json_literal, &code_literal, workflow);
 
     context
         .async_with(async move |ctx| {
@@ -1246,7 +1247,12 @@ pub(super) fn stop_runtime(
     }
 }
 
-fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> String {
+fn runtime_source(
+    manifest_json: &str,
+    store_json_literal: &str,
+    code: &str,
+    workflow: bool,
+) -> String {
     let max_store_value_chars = MAX_STORE_VALUE_CHARS.to_string();
     let max_store_total_chars = MAX_STORE_TOTAL_CHARS.to_string();
     let max_output_chars = MAX_OUTPUT_CHARS.to_string();
@@ -1257,6 +1263,10 @@ fn runtime_source(manifest_json: &str, store_json_literal: &str, code: &str) -> 
             ("__VANORA_MANIFEST__", manifest_json),
             ("__VANORA_STORE__", store_json_literal),
             ("__VANORA_CODE__", code),
+            (
+                "__VANORA_WORKFLOW__",
+                if workflow { "true" } else { "false" },
+            ),
             ("__VANORA_MAX_STORE_VALUE_CHARS__", &max_store_value_chars),
             ("__VANORA_MAX_STORE_TOTAL_CHARS__", &max_store_total_chars),
             ("__VANORA_MAX_OUTPUT_CHARS__", &max_output_chars),

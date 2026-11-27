@@ -261,6 +261,15 @@ pub trait ToolCommandExecutor: Send + Sync {
         ))
     }
 
+    /// Give a workflow step its own process sessions in an authorized directory.
+    fn for_workflow_step(
+        &self,
+        _root: &Path,
+        _mode: crate::SandboxMode,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
+        anyhow::bail!("command executor does not support workflow working directories")
+    }
+
     /// Resolve a local working directory into this executor's path namespace.
     fn working_directory<'a>(&'a self, local_path: &'a Path) -> ToolCommandFuture<'a, ToolPath> {
         Box::pin(async move { Ok(ToolPath::new(local_path.to_string_lossy().into_owned())) })
@@ -392,6 +401,14 @@ pub struct LocalToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
+    fn for_workflow_step(
+        &self,
+        _root: &Path,
+        _mode: crate::SandboxMode,
+    ) -> Result<Arc<dyn ToolCommandExecutor>> {
+        Ok(Arc::new(Self::default()))
+    }
+
     fn isolated_for(
         &self,
         _local_root: &Path,

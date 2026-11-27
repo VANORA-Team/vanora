@@ -447,6 +447,13 @@ impl ToolWorkspace {
         self.file_system.local_path(&self.root)
     }
 
+    pub(crate) fn local_for_workflow_step(&self, root: &Path, trusted: bool) -> Result<Self> {
+        // Share mutation locks with the session, but keep access settings per step.
+        let mut workspace = Self::local_with_trust(root, trusted && self.workspace_trusted)?;
+        workspace.path_locks = Arc::clone(&self.path_locks);
+        Ok(workspace)
+    }
+
     pub(crate) fn has_local_skill_reader(&self) -> bool {
         self.skills.is_some()
     }

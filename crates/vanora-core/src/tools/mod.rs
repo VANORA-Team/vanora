@@ -11,6 +11,9 @@ mod process;
 mod read;
 mod session_search;
 mod web;
+mod workflow_step;
+
+use self::workflow_step::{execute_workflow_step, workflow_workspace_mode};
 mod write;
 
 use self::{
@@ -612,7 +615,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workflow".to_owned(),
-            description: "Run a multi-stage subagent workflow in this session. Use agent.tasks for a single independent batch or chain for a simple handoff. The workflow script receives args. Await parallel for independent calls and use pipeline to run a mapper in order. phase labels the output. The script has read-only file and web tools. Delegate edits to agents with explicit write scopes. Start yields a run_id quickly when the workflow is still running. Keep doing independent work until completion, then use result with the run_id to collect outputs. Use status for a progress check or cancel to stop the run.".to_owned(),
+            description: "Run a multi-stage subagent workflow in this session. The script receives args and has read-only file and web tools. Await agent({ agent, task, cwd?, isolation? }) for each step. An awaited single step runs directly in its working directory; use isolation: 'worktree' for a Git copy. Use parallel to collect successes and failures from independent steps, and pipeline for ordered handoffs. phase labels the output. Start yields a run_id when still running. Use result to collect outputs, status to check progress, or cancel to stop the run.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -2114,6 +2117,14 @@ fn check_authorization(
 
     let permission_call = PermissionCall::new(&call.name, &call.input);
     let mut boundary = permission_boundary(call, permissions);
+    if call.name == "workflow_directory"
+        && boundary == Boundary::OutsideSandbox
+        && call.input["path"].as_str().is_some_and(|path| {
+            dunce::simplified(Path::new(path)).starts_with(dunce::simplified(root))
+        })
+    {
+        boundary = Boundary::InsideSandbox;
+    }
     if boundary == Boundary::OutsideSandbox
         && let Some(checkout) = &permissions.host_task_checkout
         && classify_tool(&call.name, &call.input) == ToolCapability::FileWrite
@@ -2424,6 +2435,11 @@ fn session_permission_key(
     boundary: Boundary,
 ) -> String {
     let mut input = call.input.clone();
+    if call.name == "workflow_directory"
+        && let Some(args) = input.as_object_mut()
+    {
+        args.remove("agent");
+    }
     if (call.name == "bash" || (call.name == "process" && input["action"] == "start"))
         && let Some(args) = input.as_object_mut()
     {
@@ -2670,6 +2686,7 @@ pub(crate) struct ChildPermission {
     axes: crate::permissions::PermissionAxes,
     rules: PermissionRules,
     approval_lifetime: CancellationToken,
+    pub(crate) workflow: bool,
 }
 
 impl ChildPermission {
@@ -2678,6 +2695,7 @@ impl ChildPermission {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
+            workflow: false,
         }
     }
 }
@@ -2824,17 +2842,31 @@ async fn run_subagents(
         Some(other) => bail!("unknown subagent action {other:?}"),
     }
 
-    let invocation_input = if action == Some("start") {
-        let mut invocation = input.clone();
-        invocation
-            .as_object_mut()
-            .context("subagent start input must be a JSON object")?
-            .remove("action");
-        invocation
+    let mut invocation_input = input.clone();
+    let fields = invocation_input
+        .as_object_mut()
+        .context("subagent invocation must be a JSON object")?;
+    fields.remove("action");
+    let isolation = if permission.workflow {
+        fields.remove("isolation")
     } else {
-        input.clone()
+        None
     };
     let parsed = parse_subagent_invocation(&invocation_input)?;
+    let background = input
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let workflow_workspace = if permission.workflow {
+        workflow_workspace_mode(
+            &parsed.invocation,
+            isolation.as_ref(),
+            background,
+            workspace.has_local_skill_reader() && workspace.local_root().is_some(),
+        )?
+    } else {
+        None
+    };
     let (definitions, project_agent_names) = discover_agent_catalog(
         &config.agent_user_dir,
         &config.agent_project_dir,
@@ -2892,10 +2924,6 @@ async fn run_subagents(
     }
 
     let task_count = tasks.len();
-    let background = input
-        .get("background")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
@@ -2957,25 +2985,54 @@ async fn run_subagents(
     );
     // The child's whole agent loop runs inside this call. Keep its state on the
     // heap, off the stack of whatever polls the parent's turn.
-    let result = Box::pin(execute_subagent_work(
-        parsed.invocation,
-        definitions,
-        root.to_path_buf(),
-        workspace.clone(),
-        Arc::clone(command_executor),
-        config.clone(),
-        permission.clone(),
-        interaction.cloned(),
-        run_cancellation.clone(),
-        registration
-            .as_ref()
-            .map(|registration| &registration.inbox),
-        background_subagents,
-        registration
-            .as_ref()
-            .map(|registration| registration.run.clone()),
-    ))
-    .await;
+    let run = registration
+        .as_ref()
+        .map(|registration| registration.run.clone());
+    let inbox = registration
+        .as_ref()
+        .map(|registration| &registration.inbox);
+    let result = if let Some(mode) = workflow_workspace {
+        let SubagentInvocation::Single(task) = parsed.invocation else {
+            unreachable!("a workflow working directory belongs to a single task");
+        };
+        let definition = definitions
+            .get(&task.agent)
+            .expect("validated agent definition");
+        Box::pin(execute_workflow_step(
+            task,
+            definition.clone(),
+            mode,
+            root,
+            workspace,
+            command_executor,
+            config,
+            &permission,
+            interaction,
+            session_allowed_tools,
+            &run_cancellation,
+            inbox,
+            background_subagents,
+            run.as_ref().map(|run| run.step(0)),
+        ))
+        .await
+        .map(|output| (output, false))
+    } else {
+        Box::pin(execute_subagent_work(
+            parsed.invocation,
+            definitions,
+            root.to_path_buf(),
+            workspace.clone(),
+            Arc::clone(command_executor),
+            config.clone(),
+            permission.clone(),
+            interaction.cloned(),
+            run_cancellation.clone(),
+            inbox,
+            background_subagents,
+            run,
+        ))
+        .await
+    };
     if let Some(registration) = &registration {
         let run = &registration.run;
         match &result {
@@ -3422,7 +3479,7 @@ async fn execute_unisolated_work(
                 &root,
                 &workspace,
                 &command_executor,
-                None,
+                SubagentLocation::ReadOnly,
                 &config,
                 &permission,
                 interaction.as_ref(),
@@ -3466,7 +3523,7 @@ async fn run_isolated_subagent_task(
         &child_root,
         &child_workspace,
         isolated.command_executor(),
-        Some(isolated.worktree_root()),
+        SubagentLocation::Worktree(isolated.worktree_root()),
         config,
         permission,
         interaction,
@@ -3748,6 +3805,13 @@ fn definition_thinking_level(definition: &SubagentDefinition) -> Result<Option<T
     Ok(Some(level))
 }
 
+#[derive(Clone, Copy)]
+enum SubagentLocation<'a> {
+    ReadOnly,
+    Direct(bool),
+    Worktree(&'a Path),
+}
+
 /// Run one child agent, reporting its progress on `step` when the run is
 /// registered: the step starts here, follows the child's events, and ends
 /// with the child's result.
@@ -3758,7 +3822,7 @@ async fn run_one_subagent(
     child_root: &Path,
     child_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    worktree_root: Option<&Path>,
+    location: SubagentLocation<'_>,
     config: &SubagentConfig,
     permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
@@ -3776,7 +3840,7 @@ async fn run_one_subagent(
         child_root,
         child_workspace,
         command_executor,
-        worktree_root,
+        location,
         config,
         permission,
         interaction,
@@ -3803,7 +3867,7 @@ async fn run_child_agent(
     child_root: &Path,
     child_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
-    worktree_root: Option<&Path>,
+    location: SubagentLocation<'_>,
     config: &SubagentConfig,
     permission: &ChildPermission,
     interaction: Option<&InteractionClient>,
@@ -3849,29 +3913,36 @@ async fn run_child_agent(
         .iter()
         .cloned()
         .collect::<HashSet<_>>();
-    let allowed_tools = allowed_tools
+    let mut allowed_tools = allowed_tools
         .difference(&disallowed)
         .cloned()
         .collect::<HashSet<_>>();
     // Validate the definition before making a provider request. This also
     // rejects orchestration tools, which are deliberately unavailable inside children.
     definitions_for(Some(&allowed_tools))?;
+    if matches!(location, SubagentLocation::Direct(true)) {
+        allowed_tools.retain(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly);
+    }
     let provider =
         config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
     let parent_system_prompt = strip_subagent_catalog(&config.system_prompt);
-    let isolation = match worktree_root {
-        Some(worktree_root) => format!(
-            "Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original parent checkout, use absolute paths outside this worktree, or merge changes into the parent checkout. The parent receives the branch and diff for review.",
+    let isolation = match location {
+        SubagentLocation::Worktree(worktree_root) => format!(
+            "Your writable project copy is the isolated Git worktree at {} (task cwd: {}). Make project changes there. Do not access or modify the original checkout, use absolute paths outside this worktree, or merge changes into the original checkout. The parent receives the branch and diff for review. The snapshot filters known private paths but Git history remains reachable.",
             worktree_root.display(),
             child_root.display()
         ),
-        None => format!(
-            "You are running read-only in the parent working tree at {}. Do not edit files or run side-effecting commands; report findings only.",
+        SubagentLocation::ReadOnly | SubagentLocation::Direct(true) => format!(
+            "Your task working directory is {}. Use read-only tools and report findings.",
+            child_root.display()
+        ),
+        SubagentLocation::Direct(false) => format!(
+            "Your task working directory is {}. Apply the requested changes directly in this directory and run its checks there.",
             child_root.display()
         ),
     };
     let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable; do not treat this as a secrets boundary.",
+        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
         parent_system_prompt, definition.name, definition.description, isolation,
     );
     let system_prompt = if definition.instructions.is_empty() {
@@ -3891,7 +3962,12 @@ async fn run_child_agent(
     // granting the parent's writes.
     let child_permission_mode =
         definition_permission_mode(&definition, permission_mode_for(&child_permissions))?;
-    if child_permission_mode == PermissionMode::ReadOnly || worktree_root.is_none() {
+    if child_permission_mode == PermissionMode::ReadOnly
+        || matches!(
+            location,
+            SubagentLocation::ReadOnly | SubagentLocation::Direct(true)
+        )
+    {
         child_permissions.set_axes(crate::permissions::PermissionAxes {
             sandbox_mode: crate::permissions::SandboxMode::ReadOnly,
             ..child_permissions.axes
@@ -5576,6 +5652,7 @@ mod tool_alignment_tests {
             rules: PermissionRules::from_json(r#"{"allow": ["Bash(make:*)"]}"#)
                 .expect("permission rules"),
             approval_lifetime: CancellationToken::new(),
+            workflow: false,
         };
         let make = json!({"command": "make test"});
 
@@ -6617,6 +6694,7 @@ mod subagent_sync_tests {
                 axes: crate::permissions::PermissionPreset::FullAccess.axes(),
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
+                workflow: false,
             },
             None,
             &mut HashSet::new(),

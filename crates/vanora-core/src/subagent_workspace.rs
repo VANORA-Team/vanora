@@ -558,12 +558,16 @@ struct PreparedWorktree {
     snapshot_commit: String,
 }
 
+pub(crate) fn repository_root(directory: &Path) -> Result<PathBuf> {
+    let root = git_text(directory, ["rev-parse", "--show-toplevel"])
+        .with_context(|| format!("find Git repository for {}", directory.display()))?;
+    canonical_path(Path::new(root.trim())).context("resolve Git repository root")
+}
+
 fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<PreparedWorktree> {
     let parent_root = canonical_path(parent_root)
         .with_context(|| format!("resolve parent tool directory {}", parent_root.display()))?;
-    let repo_root = git_text(&parent_root, ["rev-parse", "--show-toplevel"])?;
-    let repo_root =
-        canonical_path(Path::new(repo_root.trim())).context("resolve Git repository root")?;
+    let repo_root = repository_root(&parent_root)?;
     if !parent_root.starts_with(&repo_root) {
         bail!("configured tool directory is outside its Git repository");
     }

@@ -322,7 +322,12 @@ async function agent(input) {
 }
 async function parallel(tasks) {
     if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
-    return Promise.all(tasks);
+    if (!__VANORA_WORKFLOW__) return Promise.all(tasks);
+    const results = await Promise.allSettled(tasks);
+    return results.map((result) => result.status === "fulfilled" ? result.value : {
+        status: "failed",
+        error: result.reason instanceof Error ? result.reason.message : __format(result.reason),
+    });
 }
 async function pipeline(items, mapper) {
     if (!Array.isArray(items)) throw new TypeError("pipeline expects an array");
