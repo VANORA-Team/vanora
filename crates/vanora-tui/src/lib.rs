@@ -6,6 +6,7 @@
 
 mod app;
 mod browser;
+mod bug_report;
 mod cli;
 mod commands;
 mod computer_use;

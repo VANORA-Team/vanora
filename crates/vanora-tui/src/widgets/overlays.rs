@@ -248,6 +248,14 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     push_picker_block(
         lines,
         &mut rows,
+        PickerMouseTarget::BugReport,
+        PickerMouseActivate::Select,
+        bug_report_block(app, width),
+        width,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
         PickerMouseTarget::Theme,
         PickerMouseActivate::Select,
         theme_picker_block(app, width),
@@ -929,6 +937,47 @@ fn compact_confirm_block(app: &App, width: u16) -> PickerBlock {
         );
     }
     rows.push(hint_row(app, width, &compact_confirm_hints()));
+    rows
+}
+
+fn bug_report_block(app: &App, width: u16) -> PickerBlock {
+    let Some(prompt) = &app.bug_report_prompt else {
+        return PickerBlock::default();
+    };
+    let columns = usize::from(width.max(1));
+    let mut rows = PickerBlock::new([
+        header_row("Send a private report to Vanora support?"),
+        muted_row(text::clip_text(
+            "Includes Vanora version, platform, and available model error diagnostics.",
+            columns,
+        )),
+        muted_row(text::clip_text(
+            "Signed-out reports are anonymous. Including the conversation sends its text and tool output.",
+            columns,
+        )),
+        blank_row(),
+    ]);
+    if !prompt.description.is_empty() {
+        rows.push(muted_row(text::clip_text(
+            &sanitize_single_line(&prompt.description),
+            columns,
+        )));
+    }
+    for (index, label) in prompt.choices().iter().enumerate() {
+        rows.push_item(
+            [select_row(label, "", index == prompt.selected, width)],
+            index,
+        );
+    }
+    rows.push(hint_row(
+        app,
+        width,
+        &[
+            (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+            (&[keymap::SELECT_CONFIRM], "confirm"),
+            (&[keymap::SELECT_CANCEL], "cancel"),
+        ],
+    ));
     rows
 }
 

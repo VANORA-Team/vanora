@@ -32,7 +32,7 @@ pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) 
     let events = ctx.event_tx.clone();
     tokio::spawn(async move {
         let result = async {
-            let snapshot = load(source).await?;
+            let snapshot = load_session_snapshot(source).await?;
             share_session(&snapshot).await
         }
         .await
@@ -51,7 +51,9 @@ pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) 
     true
 }
 
-async fn load(source: SessionExportSource) -> Result<Arc<SessionSnapshot>> {
+pub(crate) async fn load_session_snapshot(
+    source: SessionExportSource,
+) -> Result<Arc<SessionSnapshot>> {
     match source {
         SessionExportSource::Local(reader) => {
             tokio::task::spawn_blocking(move || reader.share_snapshot()).await?

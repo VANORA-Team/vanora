@@ -87,6 +87,49 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
     );
 }
 
+#[test]
+fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
+    let mut tabs = [test_tab(1)];
+    tabs[0].app.state = RunState::Editing;
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    tabs[0].remote_session_id = Some(SessionId::new().to_string());
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut next_tab_id = 2;
+    let mut sync_id = 1;
+    let command = "/bug something broke";
+    tabs[0].app.set_prompt(command.to_owned());
+    assert_eq!(
+        PromptSubmission::new(command.to_owned()).dispatch(CommandContext {
+            tabs: &mut tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_tab_id: &mut next_tab_id,
+            next_agent_setting_sync_id: &mut sync_id,
+        }),
+        SubmissionOutcome::Handled
+    );
+    let app = &mut tabs[0].app;
+    let prompt = app.bug_report_prompt.as_ref().unwrap();
+    assert_eq!(prompt.description, "something broke");
+    assert_eq!(prompt.choices()[prompt.selected], "Send diagnostics only");
+    assert_eq!(prompt.choices()[1], "Send with conversation");
+    assert!(!app.bug_report_pending);
+    assert!(matches!(
+        input::handle_key(app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80),
+        Action::None
+    ));
+    assert!(app.bug_report_prompt.is_none());
+    assert!(event_rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn registered_slash_arguments_use_the_existing_handlers() {
     let mut tabs = [test_tab(1)];

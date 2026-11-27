@@ -30,6 +30,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
         || app.compact_confirm.is_some()
+        || app.bug_report_prompt.is_some()
         || app.branch_picker.is_some()
         || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()
@@ -2154,6 +2155,9 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.side_question_picker.is_some() {
         return Some(PickerMouseTarget::SideQuestions);
     }
+    if app.bug_report_prompt.is_some() {
+        return Some(PickerMouseTarget::BugReport);
+    }
     if app.compact_confirm.is_some() {
         return Some(PickerMouseTarget::CompactConfirm);
     }
@@ -2208,6 +2212,10 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .as_mut()
             .map(|picker| &mut picker.selected),
         PickerMouseTarget::CompactConfirm => app.compact_confirm.as_mut(),
+        PickerMouseTarget::BugReport => app
+            .bug_report_prompt
+            .as_mut()
+            .map(|prompt| &mut prompt.selected),
     }
 }
 
@@ -2248,6 +2256,10 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|_| app.side_questions.len()),
         PickerMouseTarget::CompactConfirm => app.compact_confirm.map(|_| 2),
+        PickerMouseTarget::BugReport => app
+            .bug_report_prompt
+            .as_ref()
+            .map(|prompt| prompt.choices().len()),
     }
 }
 
@@ -3589,6 +3601,27 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             preview_theme_selection(app, setting);
         }
         app.theme_picker = Some(picker);
+        return Action::None;
+    }
+
+    if let Some(mut prompt) = app.bug_report_prompt.take() {
+        let key = remap_selection_key(&keymap, &key);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => prompt.selected = prompt.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                prompt.selected = (prompt.selected + 1).min(prompt.choices().len() - 1)
+            }
+            KeyCode::Enter => {
+                prompt.submit(app);
+                return Action::None;
+            }
+            KeyCode::Esc => {
+                app.status = "Bug report canceled".to_owned();
+                return Action::None;
+            }
+            _ => {}
+        }
+        app.bug_report_prompt = Some(prompt);
         return Action::None;
     }
 

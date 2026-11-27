@@ -175,6 +175,9 @@ pub(crate) enum UiEvent {
     SessionShareFinished {
         result: std::result::Result<String, String>,
     },
+    BugReportFinished {
+        result: std::result::Result<String, String>,
+    },
     /// What `/btw` asks with, refreshed by the session worker whenever the session's model,
     /// prompt or tools may have changed, so a side question can be asked while a turn runs.
     SideQuestionSource(Arc<vanora_core::SideQuestionSource>),

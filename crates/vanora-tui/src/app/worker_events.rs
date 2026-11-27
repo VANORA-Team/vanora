@@ -335,6 +335,16 @@ impl App {
                 }
                 self.follow_stream_output();
             }
+            UiEvent::BugReportFinished { result } => {
+                self.bug_report_pending = false;
+                self.status = match result {
+                    Ok(id) => format!("Bug report sent · {id}"),
+                    Err(error) => format!(
+                        "Could not send bug report: {}",
+                        sanitize_terminal_text(&error)
+                    ),
+                };
+            }
             UiEvent::HtmlPreviewOpened(result) => {
                 self.status = match result {
                     Ok(()) => "Opened HTML preview in the browser".to_owned(),

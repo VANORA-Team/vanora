@@ -437,6 +437,7 @@ pub(crate) enum PickerMouseTarget {
     ScopedModels,
     SideQuestions,
     CompactConfirm,
+    BugReport,
 }
 
 /// What a press on a picker's already-selected row does, which is what its confirm key does.

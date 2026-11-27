@@ -547,6 +547,13 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(session_share::share),
     )
     .requires_host_access(),
+    Command::new(
+        "bug",
+        "Send a private bug report to Vanora",
+        "[description]",
+        Session(bug_report::report_bug),
+    )
+    .view_only(),
     // Ctrl+F opens the same search; the command names it for whoever looks for it in the list,
     // and takes the text to look for.
     Command::new(

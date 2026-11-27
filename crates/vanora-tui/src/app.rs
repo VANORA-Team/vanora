@@ -327,6 +327,8 @@ pub(crate) struct App {
     /// selects, compacting first.
     pub(crate) compact_confirm: Option<usize>,
     pub(crate) session_share_pending: bool,
+    pub(crate) bug_report_prompt: Option<crate::bug_report::BugReportPrompt>,
+    pub(crate) bug_report_pending: bool,
     /// When the tab opened: the mascot's poses are timed from it.
     pub(crate) mascot_epoch: Instant,
     pub(crate) next_side_question_id: u64,
@@ -726,6 +728,8 @@ impl App {
             band_path_selection: None,
             compact_confirm: None,
             session_share_pending: false,
+            bug_report_prompt: None,
+            bug_report_pending: false,
             mascot_epoch: Instant::now(),
             next_side_question_id: 0,
             show_streaming_tool_details: false,
@@ -882,6 +886,7 @@ impl App {
             || self.trust_picker.is_some()
             || self.side_question_picker.is_some()
             || self.compact_confirm.is_some()
+            || self.bug_report_prompt.is_some()
             || self.scoped_models_editor.is_some()
             || self.branch_picker.is_some()
     }
