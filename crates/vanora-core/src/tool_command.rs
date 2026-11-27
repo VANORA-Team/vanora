@@ -245,6 +245,23 @@ pub trait ToolCommandExecutor: Send + Sync {
         CommandConfinement::Unconfined
     }
 
+    /// Why the OS sandbox does not confine this executor's commands although
+    /// the session asked for it, reported once: the first call returns the
+    /// reason and later calls return `None`, so the frontend tells the user
+    /// once per executor.
+    fn take_sandbox_notice(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this executor stands in for an OS sandbox that could not
+    /// start and may be replaced now: it runs no command session that the
+    /// replacement would end. The session tries the sandbox again before each
+    /// prompt, so a sandbox installed or repaired meanwhile takes over
+    /// without a new session.
+    fn awaits_sandbox(&self) -> bool {
+        false
+    }
+
     /// Construct an executor whose process sessions are isolated from the
     /// parent agent and whose commands use `local_root` as their working root.
     /// `git_checkout` is the Git repository Vanora made for the subagent,
@@ -404,9 +421,51 @@ pub trait ToolCommandExecutor: Send + Sync {
 pub struct LocalToolCommandExecutor {
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     next_session_id: AtomicU64,
+    /// Why this executor stands in for an OS sandbox that could not start,
+    /// until it is reported.
+    sandbox_notice: StdMutex<Option<String>>,
+    /// Whether the session wanted an OS sandbox and got this executor
+    /// because the sandbox could not start.
+    stands_in_for_sandbox: bool,
+}
+
+impl LocalToolCommandExecutor {
+    /// A local executor used because the OS sandbox could not start, for the
+    /// reason `notice` gives.
+    pub fn instead_of_sandbox(notice: String) -> Self {
+        Self {
+            sessions: Arc::default(),
+            next_session_id: AtomicU64::new(0),
+            sandbox_notice: StdMutex::new(Some(notice)),
+            stands_in_for_sandbox: true,
+        }
+    }
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
+    fn take_sandbox_notice(&self) -> Option<String> {
+        self.sandbox_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn awaits_sandbox(&self) -> bool {
+        self.stands_in_for_sandbox
+            && self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                // A session whose state is busy is still producing output.
+                .all(|session| {
+                    session
+                        .state
+                        .try_lock()
+                        .is_ok_and(|state| state.exit_code.is_some())
+                })
+    }
+
     fn for_workflow_step(
         &self,
         _root: &Path,
@@ -2056,6 +2115,24 @@ fn configure_process_group(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stand_in_for_the_sandbox_reports_its_reason_once_and_awaits_the_sandbox() {
+        let plain = LocalToolCommandExecutor::default();
+        assert_eq!(plain.take_sandbox_notice(), None);
+        assert!(!plain.awaits_sandbox());
+
+        let stand_in = LocalToolCommandExecutor::instead_of_sandbox("no service".to_owned());
+        assert_eq!(stand_in.confinement(), CommandConfinement::Unconfined);
+        // No command session runs, so the sandbox may take over.
+        assert!(stand_in.awaits_sandbox());
+        assert_eq!(
+            stand_in.take_sandbox_notice().as_deref(),
+            Some("no service")
+        );
+        assert_eq!(stand_in.take_sandbox_notice(), None);
+        assert!(stand_in.awaits_sandbox());
+    }
 
     #[test]
     fn x11_accessibility_bus_requires_a_single_local_endpoint() {

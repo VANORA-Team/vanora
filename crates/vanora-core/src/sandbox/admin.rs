@@ -494,8 +494,42 @@ impl SandboxAdmin {
                 Ok(_) => {}
                 Err(error) => status.problem = Some(Problem::new(format!("{error:#}"), None)),
             }
+            // The service may refuse this folder although it runs, as when
+            // the folder is a whole profile or overlaps another workspace;
+            // sessions here would then run their commands unconfined.
+            if status.problem.is_none()
+                && cfg!(windows)
+                && let Err(error) = self.open_workspace(workspace).await
+            {
+                status.problem = Some(Problem::new(format!("{error:#}"), None));
+            }
         }
         status
+    }
+
+    /// Opens `workspace` as a session's commands would. The service refuses
+    /// a folder that cannot be a sandbox workspace; one that is not yet a
+    /// workspace becomes one, as it would at the session's first command.
+    async fn open_workspace(&self, workspace: &Path) -> Result<()> {
+        let config = SandboxExecutorConfig::from_settings(
+            std::path::absolute(workspace).context("resolve sandbox workspace")?,
+            self.settings.clone(),
+            &self.overrides,
+            self.exe_dir.as_deref(),
+        );
+        let sdk_config = config.sdk_config(self.settings.mode)?;
+        tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                Sandbox::open(sdk_config).map(|sandbox| {
+                    let _ = sandbox.close();
+                })
+            }),
+        )
+        .await
+        .context("opening the sandbox workspace timed out")?
+        .context("sandbox workspace task failed")?
+        .map_err(|error| anyhow!("this folder cannot run sandboxed commands: {error}"))
     }
 
     async fn windows_installation_status(&self, workspace: &Path, status: &mut SandboxStatus) {

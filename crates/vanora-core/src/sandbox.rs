@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod admin;
+mod pool;
 mod runtime;
 mod windows;
 
@@ -52,6 +53,7 @@ const SESSION_TERMINATE_WAIT: Duration = Duration::from_secs(1);
 const SESSION_WRITE_WAIT: Duration = Duration::from_secs(1);
 
 use crate::permissions::SandboxMode;
+use pool::SandboxPool;
 use runtime::Overrides;
 
 /// `~/.vanora/sandbox.json` as read by this executor.
@@ -260,6 +262,8 @@ pub struct SandboxCommandExecutor {
     /// escalation. A sandbox that cannot be built never selects this executor
     /// in the first place.
     local: Arc<dyn ToolCommandExecutor>,
+    /// Sandboxes kept between commands, with their sessions.
+    pool: Arc<SandboxPool>,
 }
 
 impl SandboxCommandExecutor {
@@ -268,15 +272,22 @@ impl SandboxCommandExecutor {
     }
 
     pub fn with_config(config: SandboxExecutorConfig) -> Result<Self> {
-        // Probe the platform backend once so a missing runner or unavailable
+        let mode = config.settings.mode;
+        // Open the sandbox once here, so a missing runner or an unavailable
         // sandbox falls back to the local executor at session construction.
-        build_sandbox(&config, config.settings.mode)?;
+        // The opened sandbox then serves the first command, with its session
+        // built in the background.
+        let sandbox = build_sandbox(&config, mode)?;
+        let config = Arc::new(config);
+        let pool = SandboxPool::new();
+        prepare_pool(&pool, &config, mode, Some(sandbox));
         Ok(Self {
-            mode: Arc::new(StdMutex::new(config.settings.mode)),
-            config: Arc::new(config),
+            mode: Arc::new(StdMutex::new(mode)),
+            config,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
+            pool,
         })
     }
 
@@ -317,6 +328,7 @@ impl Drop for SandboxCommandExecutor {
     fn drop(&mut self) {
         self.cancel_all_sessions();
         self.local.reset_sessions();
+        self.pool.close();
     }
 }
 
@@ -364,6 +376,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute(request);
         }
         let config = Arc::clone(&self.config);
+        let pool = Arc::clone(&self.pool);
         let mode = self.current_mode();
         Box::pin(async move {
             let stop = StopOnDrop::new();
@@ -371,6 +384,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let output = tokio::task::spawn_blocking(move || {
                 run_one_shot(
                     &config,
+                    &pool,
                     mode,
                     &request,
                     OneShotCapture::Separate,
@@ -395,6 +409,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute_combined(request);
         }
         let config = Arc::clone(&self.config);
+        let pool = Arc::clone(&self.pool);
         let mode = self.current_mode();
         Box::pin(async move {
             let stop = StopOnDrop::new();
@@ -402,6 +417,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let output = tokio::task::spawn_blocking(move || {
                 run_one_shot(
                     &config,
+                    &pool,
                     mode,
                     &request,
                     OneShotCapture::Combined,
@@ -423,6 +439,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.local.execute_combined_stream(request, on_output);
         }
         let config = Arc::clone(&self.config);
+        let pool = Arc::clone(&self.pool);
         let mode = self.current_mode();
         Box::pin(async move {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -431,6 +448,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let worker = tokio::task::spawn_blocking(move || {
                 run_one_shot(
                     &config,
+                    &pool,
                     mode,
                     &request,
                     OneShotCapture::Stream { sender },
@@ -468,6 +486,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 self.next_session_id.fetch_add(1, Ordering::Relaxed)
             );
             let config = Arc::clone(&self.config);
+            let pool = Arc::clone(&self.pool);
             let shared = Arc::new(SandboxSessionShared::new());
             let worker_shared = Arc::clone(&shared);
             let (input, input_rx) = mpsc::unbounded_channel();
@@ -477,12 +496,28 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let timeout = request.timeout;
             let mode = self.current_mode();
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
-                let sandbox = build_sandbox(&config, mode)?;
+                let sandbox = pool
+                    .acquire(mode, || false, || build_sandbox(&config, mode))?
+                    .context("no sandbox is available for the command session")?;
                 let command = sandbox_command(&config, &command, &working_directory, tty, timeout);
-                let handle = sandbox.run(&command).map_err(start_error)?;
-                let worker = spawn_session_worker(handle, worker_shared, input_rx)?;
+                let handle = match sandbox.run(&command) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        return_after_start_error(&pool, mode, sandbox, &error);
+                        return Err(start_error(error));
+                    }
+                };
+                let worker = spawn_session_worker(
+                    handle,
+                    PooledSandbox {
+                        pool,
+                        mode,
+                        sandbox,
+                    },
+                    worker_shared,
+                    input_rx,
+                )?;
                 Ok(SandboxSession {
-                    _sandbox: sandbox,
                     shared,
                     input,
                     worker: StdMutex::new(Some(worker)),
@@ -635,7 +670,16 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         if mode == SandboxMode::DangerFullAccess {
             return false;
         }
-        *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        let previous = std::mem::replace(
+            &mut *self.mode.lock().unwrap_or_else(PoisonError::into_inner),
+            mode,
+        );
+        if previous != mode {
+            // Sessions are built for one mode, so the kept ones of the old
+            // mode serve no further command; prepare one for the new mode.
+            self.pool.retain_mode(mode);
+            prepare_pool(&self.pool, &self.config, mode, None);
+        }
         true
     }
 
@@ -674,7 +718,106 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
     Sandbox::open(config.sdk_config(mode)?)
-        .map_err(|error| host_error("cannot open the OS sandbox", error))
+        .map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
+}
+
+/// Why the sandbox did not open. Reads like any other sandbox error, and
+/// keeps the stage for [`unavailable_notice`], which names the fix.
+#[derive(Debug)]
+struct SandboxOpenError(HostError);
+
+impl std::fmt::Display for SandboxOpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "cannot open the OS sandbox: {}", self.0)
+    }
+}
+
+impl std::error::Error for SandboxOpenError {}
+
+/// Opens a sandbox for `mode`, unless `opened` is one, and builds its
+/// session on a background thread, so the next command finds it ready.
+fn prepare_pool(
+    pool: &Arc<SandboxPool>,
+    config: &Arc<SandboxExecutorConfig>,
+    mode: SandboxMode,
+    opened: Option<Sandbox>,
+) {
+    let config = Arc::clone(config);
+    pool.prepare(mode, move || {
+        let sandbox = match opened {
+            Some(sandbox) => sandbox,
+            None => build_sandbox(&config, mode).ok()?,
+        };
+        prepare_session(&config, &sandbox);
+        // Kept even when preparing failed: the connection is sound, and the
+        // first command builds the session again and reports why it fails.
+        Some(sandbox)
+    });
+}
+
+/// Builds the session the executor's commands run in without running
+/// anything: the sandbox is asked to start a command and told, at the last
+/// moment before it would start, that it was cancelled. The session stays,
+/// idle, for the first real command. Its key is the policy and the network
+/// mode, so the command carries the executor's network setting.
+fn prepare_session(config: &SandboxExecutorConfig, sandbox: &Sandbox) {
+    let workspace = ToolPath::new(config.workspace_root.to_string_lossy().into_owned());
+    let command = sandbox_command(config, "exit 0", &workspace, false, None);
+    if let Ok(workload) = sandbox.run_unless(&command, || true) {
+        // Not expected: the start was refused. Nothing may run on its own.
+        let _ = workload.release();
+    }
+}
+
+/// Whether a sandbox whose command failed to start may run the next one: the
+/// failure happened before anything ran, and left its session as it was.
+fn start_error_keeps_the_session(error: &HostError) -> bool {
+    matches!(
+        error.stage,
+        HostErrorStage::Configuration
+            | HostErrorStage::Authorization
+            | HostErrorStage::PolicyDenied
+            | HostErrorStage::ToolNotFound
+            | HostErrorStage::DependencyUnreadable
+            | HostErrorStage::Terminated
+    )
+}
+
+/// Returns `sandbox` to the pool after its command failed to start with
+/// `error`, or closes it when its session may be in an unknown state.
+fn return_after_start_error(
+    pool: &SandboxPool,
+    mode: SandboxMode,
+    sandbox: Sandbox,
+    error: &HostError,
+) {
+    if start_error_keeps_the_session(error) {
+        pool.put(mode, sandbox);
+    } else {
+        pool::discard(sandbox);
+    }
+}
+
+/// A sandbox taken from the pool, with what it takes to return it.
+struct PooledSandbox {
+    pool: Arc<SandboxPool>,
+    mode: SandboxMode,
+    sandbox: Sandbox,
+}
+
+impl PooledSandbox {
+    /// Ends `workload`'s use of the sandbox: a command that ended cleanly
+    /// leaves its session idle for the next command; any other is released
+    /// with its session.
+    fn finish(self, workload: WorkloadHandle, clean: bool) {
+        if clean {
+            drop(workload);
+            self.pool.put(self.mode, self.sandbox);
+        } else {
+            let _ = workload.release();
+            pool::discard(self.sandbox);
+        }
+    }
 }
 
 fn sandbox_command(
@@ -693,7 +836,9 @@ fn sandbox_command(
             NetworkMode::Offline
         })
         .git_safe_directories(config.git_safe_directories.iter().cloned());
-    if tty {
+    // The Windows policy does not let callers set `TERM`, so asking for it
+    // refused every terminal command; Git Bash sets the same value itself.
+    if tty && !cfg!(windows) {
         command = command.env("TERM", "xterm-256color");
     }
     if cfg!(windows)
@@ -710,6 +855,38 @@ fn sandbox_command(
         command = command.timeout(timeout);
     }
     command
+}
+
+/// What to tell the user when the sandbox could not start for a session
+/// because of `error`, or `None` on platforms without a sandbox backend,
+/// which would otherwise warn at every session.
+pub(crate) fn unavailable_notice(error: &anyhow::Error) -> Option<String> {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return None;
+    }
+    let stage = error
+        .downcast_ref::<SandboxOpenError>()
+        .map(|error| error.0.stage);
+    Some(unavailable_notice_text(&format!("{error:#}"), stage))
+}
+
+/// The notice for a sandbox that did not open at `stage` with the error
+/// text `reason`. On Windows a service that cannot be reached is most often
+/// one that was never installed, so that case names the command for it.
+fn unavailable_notice_text(reason: &str, stage: Option<HostErrorStage>) -> String {
+    let service_unreachable = cfg!(windows)
+        && matches!(
+            stage,
+            Some(HostErrorStage::Transport | HostErrorStage::BrokerUnavailable)
+        );
+    let fix = if service_unreachable {
+        "The sandbox service is not installed or not running: `vanora sandbox install` (or `/sandbox install` in the TUI) sets it up, and `vanora sandbox status` says what is wrong"
+    } else {
+        "`vanora sandbox status` (or `/sandbox` in the TUI) says what is wrong"
+    };
+    format!(
+        "The OS sandbox is unavailable, so shell commands run unconfined under the approval policy: {reason}. {fix}. Set \"enabled\": false in sandbox.json to turn the sandbox off."
+    )
 }
 
 /// The shell tool the sandbox registers for Git Bash on Windows.
@@ -750,11 +927,18 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|home| home.is_absolute())
 }
 
-/// The `safe.directory` values for the repository that contains `workspace`
-/// when it lies in one of `trusted` folders, and none otherwise.
+/// The `safe.directory` values for the repository that contains `workspace`:
+/// the repository and those below it when it lies in one of `trusted`
+/// folders; the repository alone when the user's own Git would use it; and
+/// none otherwise.
 ///
 /// On Windows sandboxed commands run as another account, and Git refuses a
 /// repository that account does not own unless it is a safe directory.
+/// Sandboxed Git runs for the user, so it trusts what the user's Git trusts:
+/// a repository the user owns, or one the user's global `safe.directory`
+/// names. The sandbox cannot write `.git`, so the configuration and hooks it
+/// honors are the user's own, and they run inside the sandbox. Repositories
+/// below it, such as submodules another account cloned, are not included.
 fn trusted_git_safe_directories(workspace: &Path, trusted: &[PathBuf]) -> Vec<String> {
     let workspace = sandbox_path(workspace);
     let Some(root) = windows::git_worktree_root(&workspace) else {
@@ -764,7 +948,21 @@ fn trusted_git_safe_directories(workspace: &Path, trusted: &[PathBuf]) -> Vec<St
         .iter()
         .any(|folder| windows::path_is_within(&root, folder))
     {
-        windows::git_safe_directories(&root)
+        return windows::git_safe_directories(&root);
+    }
+    let owned =
+        windows::owned_by_current_user(&root) && windows::owned_by_current_user(&root.join(".git"));
+    let user_trusts = || {
+        home_dir().is_some_and(|home| {
+            let values = windows::user_git_safe_directories(
+                &home,
+                std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            );
+            windows::git_safe_directory_trusts(&values, &root)
+        })
+    };
+    if owned || user_trusts() {
+        vec![git_safe_directory(&root)]
     } else {
         Vec::new()
     }
@@ -804,6 +1002,50 @@ fn host_error(context: &str, error: HostError) -> anyhow::Error {
 /// negative numbers, as `std::process::ExitStatus::code` reads them.
 fn exit_code_from_u32(code: Option<u32>) -> Option<i32> {
     code.map(|code| code as i32)
+}
+
+/// How long a streamed command waits for its sandbox before its output says
+/// why it has not started.
+const SLOW_START: Duration = Duration::from_secs(5);
+
+/// Writes one line to a streamed command's output when its sandbox is not
+/// ready after [`SLOW_START`], unless dropped first. The first command in a
+/// folder new to the Windows sandbox waits while the broker grants the
+/// sandbox access to every file below it, which takes minutes in a large
+/// tree; without a word, that looks like a hung command.
+struct SlowStartNotice {
+    ready: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+}
+
+impl SlowStartNotice {
+    fn start(sender: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        let ready = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
+        let waiting = Arc::clone(&ready);
+        let _ = std::thread::Builder::new()
+            .name("vanora-sandbox-slow-start".to_owned())
+            .spawn(move || {
+                let (lock, changed) = &*waiting;
+                let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let (guard, _) = changed
+                    .wait_timeout_while(guard, SLOW_START, |ready| !*ready)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !*guard {
+                    let _ = sender.send(
+                        b"vanora-sandbox: the sandbox is still preparing this folder. The first command in a folder new to the sandbox waits while it is granted access to every file there, which can take minutes in a large one; later commands start at once.\n"
+                            .to_vec(),
+                    );
+                }
+            });
+        Self { ready }
+    }
+}
+
+impl Drop for SlowStartNotice {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.ready;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
 }
 
 /// Asks a one-shot command's worker to stop when the command's future is
@@ -851,16 +1093,34 @@ struct OneShotOutput {
     exit_code: Option<i32>,
 }
 
+impl OneShotOutput {
+    /// A command cancelled before it started: no output and no exit code.
+    fn cancelled(capture: &OneShotCapture) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            combined: matches!(capture, OneShotCapture::Combined).then(Vec::new),
+            exit_code: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SandboxStream {
     Stdout,
     Stderr,
 }
 
+/// How much of a command's last output is kept to explain a tool the
+/// sandbox could not find.
+const OUTPUT_TAIL_BYTES: usize = 4096;
+
 struct OneShotSink {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     combined: Option<Vec<u8>>,
+    /// The end of the output in both streams, whatever the capture.
+    tail: VecDeque<u8>,
 }
 
 impl OneShotSink {
@@ -869,7 +1129,30 @@ impl OneShotSink {
             stdout: Vec::new(),
             stderr: Vec::new(),
             combined: matches!(capture, OneShotCapture::Combined).then(Vec::new),
+            tail: VecDeque::new(),
         }
+    }
+
+    /// A note for a command that failed because the shell could not find a
+    /// program that the user's own `PATH` has, in a folder sandboxed
+    /// commands cannot read. Windows only: there the sandbox runs as another
+    /// account, which cannot read tools installed under the user's profile.
+    fn missing_tool_hint(
+        &self,
+        config: &SandboxExecutorConfig,
+        exit_code: Option<i32>,
+    ) -> Option<String> {
+        if !cfg!(windows) || exit_code.is_none_or(|code| code == 0) {
+            return None;
+        }
+        let output = self.tail.iter().copied().collect::<Vec<_>>();
+        let home = home_dir()?;
+        windows::missing_tool_hint(
+            &String::from_utf8_lossy(&output),
+            std::env::var_os("PATH").as_deref(),
+            &home,
+            &config.settings.tool_roots,
+        )
     }
 
     fn push(
@@ -881,6 +1164,10 @@ impl OneShotSink {
         if bytes.is_empty() {
             return Ok(true);
         }
+        let keep = &bytes[bytes.len().saturating_sub(OUTPUT_TAIL_BYTES)..];
+        self.tail.extend(keep);
+        let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
+        self.tail.drain(..excess);
         match capture {
             OneShotCapture::Separate => match stream {
                 SandboxStream::Stdout => self.stdout.extend_from_slice(&bytes),
@@ -904,46 +1191,82 @@ impl OneShotSink {
 /// Runs one command in the sandbox until it exits, or until `stop` is set.
 /// The loop sees `stop` between events; the Windows broker reports at least
 /// one every half second, even when the command prints nothing.
+///
+/// The command runs in a sandbox from `pool`, which keeps its session for
+/// the next command when this one ends cleanly.
 fn run_one_shot(
     config: &SandboxExecutorConfig,
+    pool: &Arc<SandboxPool>,
     mode: SandboxMode,
     request: &ToolCommandRequest,
     capture: OneShotCapture,
     stop: &AtomicBool,
 ) -> Result<OneShotOutput> {
-    let sandbox = build_sandbox(config, mode)?;
+    let preparing = match &capture {
+        OneShotCapture::Stream { sender } => Some(SlowStartNotice::start(sender.clone())),
+        _ => None,
+    };
+    let cancelled = || stop.load(Ordering::Relaxed);
+    let Some(sandbox) = pool.acquire(mode, cancelled, || build_sandbox(config, mode))? else {
+        return Ok(OneShotOutput::cancelled(&capture));
+    };
+    // Empty input, closed at once, as the local executor's null stdin: a
+    // program that reads its input, or that takes the NUL device for a
+    // console and waits for a key as MSVC's `link.exe` does, sees its end
+    // instead of waiting on an open pipe until the command times out.
     let command = sandbox_command(
         config,
         &request.command,
         &request.working_directory,
         false,
         request.timeout,
-    );
-    let mut workload = sandbox.run(&command).map_err(start_error)?;
+    )
+    .stdin(Vec::new());
+    // A command cancelled while its session was being built starts nothing.
+    let started = sandbox.run_unless(&command, cancelled);
+    drop(preparing);
+    let mut workload = match started {
+        Ok(workload) => workload,
+        Err(error) if error.stage == HostErrorStage::Terminated => {
+            pool.put(mode, sandbox);
+            return Ok(OneShotOutput::cancelled(&capture));
+        }
+        Err(error) => {
+            return_after_start_error(pool, mode, sandbox, &error);
+            return Err(start_error(error));
+        }
+    };
+    let pooled = PooledSandbox {
+        pool: Arc::clone(pool),
+        mode,
+        sandbox,
+    };
     let mut sink = OneShotSink::new(&capture);
     let mut exit_code = None;
-    let mut stopped = false;
+    let mut clean = false;
+    let mut failure = None;
     loop {
         if stop.load(Ordering::Relaxed) {
-            stopped = true;
+            let _ = workload.cancel("the command was cancelled");
             break;
         }
         match workload.next_event() {
             Ok(SandboxEvent::Stdout { bytes, .. }) => {
                 if !sink.push(&capture, SandboxStream::Stdout, bytes)? {
-                    stopped = true;
+                    let _ = workload.cancel("the command was cancelled");
                     break;
                 }
             }
             Ok(SandboxEvent::Stderr { bytes, .. }) => {
                 if !sink.push(&capture, SandboxStream::Stderr, bytes)? {
-                    stopped = true;
+                    let _ = workload.cancel("the command was cancelled");
                     break;
                 }
             }
             Ok(SandboxEvent::Started { .. }) | Ok(SandboxEvent::NoEvent) => {}
             Ok(SandboxEvent::Exited { code, .. }) => {
                 exit_code = exit_code_from_u32(code);
+                clean = true;
                 break;
             }
             Ok(SandboxEvent::Failed { error, .. }) => {
@@ -953,9 +1276,8 @@ fn run_one_shot(
                     SandboxStream::Stderr,
                     format!("vanora-sandbox: {message}\n").into_bytes(),
                 );
-                let _ = workload.cancel("workload failed");
-                let _ = sandbox.close();
-                return Err(anyhow!("sandboxed command failed: {message}"));
+                failure = Some(anyhow!("sandboxed command failed: {message}"));
+                break;
             }
             Err(error) => {
                 let error = host_error("sandboxed command failed", error);
@@ -964,17 +1286,22 @@ fn run_one_shot(
                     SandboxStream::Stderr,
                     format!("{error}\n").into_bytes(),
                 );
-                let _ = workload.cancel("workload failed");
-                let _ = sandbox.close();
-                return Err(error);
+                failure = Some(error);
+                break;
             }
         }
     }
-    if stopped {
-        let _ = workload.cancel("the command was cancelled");
+    pooled.finish(workload, clean);
+    if let Some(error) = failure {
+        return Err(error);
     }
-    let _ = workload.release();
-    let _ = sandbox.close();
+    if clean && let Some(hint) = sink.missing_tool_hint(config, exit_code) {
+        let _ = sink.push(
+            &capture,
+            SandboxStream::Stderr,
+            format!("{hint}\n").into_bytes(),
+        );
+    }
     Ok(OneShotOutput {
         stdout: sink.stdout,
         stderr: sink.stderr,
@@ -1191,10 +1518,10 @@ enum SessionInput {
     Cancel,
 }
 
+/// A persistent command. Its worker thread owns the sandbox and the
+/// workload handle, which keep the sandbox host (and with it the engine and
+/// the PTY master) alive until the command ends.
 struct SandboxSession {
-    /// Keeps the sandbox host (and therefore the engine and PTY master) alive
-    /// for as long as the session table holds this session.
-    _sandbox: Sandbox,
     shared: Arc<SandboxSessionShared>,
     input: mpsc::UnboundedSender<SessionInput>,
     worker: StdMutex<Option<JoinHandle<()>>>,
@@ -1260,12 +1587,14 @@ impl Drop for StartedSandboxSessionGuard {
 
 fn spawn_session_worker(
     mut handle: WorkloadHandle,
+    sandbox: PooledSandbox,
     shared: Arc<SandboxSessionShared>,
     mut input: mpsc::UnboundedReceiver<SessionInput>,
 ) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("vanora-sandbox-session".to_owned())
         .spawn(move || {
+            let mut clean = false;
             loop {
                 while let Ok(request) = input.try_recv() {
                     match request {
@@ -1290,6 +1619,7 @@ fn spawn_session_worker(
                     Ok(SandboxEvent::Started { .. }) | Ok(SandboxEvent::NoEvent) => {}
                     Ok(SandboxEvent::Exited { code, .. }) => {
                         shared.finish(exit_code_from_u32(code), false);
+                        clean = true;
                         break;
                     }
                     Ok(SandboxEvent::Failed { error, .. }) => {
@@ -1311,7 +1641,7 @@ fn spawn_session_worker(
                     let _ = reply.send(Err("command session ended".to_owned()));
                 }
             }
-            let _ = handle.release();
+            sandbox.finish(handle, clean);
         })
         .context("spawn the sandbox session worker")
 }
@@ -1536,6 +1866,53 @@ mod tests {
     }
 
     #[test]
+    fn the_unavailable_notice_names_the_reason_and_what_fixes_it() {
+        let unreachable = unavailable_notice_text(
+            "cannot open the OS sandbox: Transport: cannot connect to the named pipe",
+            Some(HostErrorStage::Transport),
+        );
+        assert!(
+            unreachable.contains("cannot connect to the named pipe"),
+            "{unreachable}"
+        );
+        assert!(unreachable.contains("run unconfined"), "{unreachable}");
+        assert!(unreachable.contains("\"enabled\": false"), "{unreachable}");
+        assert_eq!(
+            unreachable.contains("vanora sandbox install"),
+            cfg!(windows),
+            "only a Windows service is installed: {unreachable}"
+        );
+        // A folder the service refuses is not fixed by installing anything.
+        let refused = unavailable_notice_text(
+            "cannot open the OS sandbox: Authorization: it is a whole user profile",
+            Some(HostErrorStage::Authorization),
+        );
+        assert!(!refused.contains("sandbox install"), "{refused}");
+        assert!(refused.contains("vanora sandbox status"), "{refused}");
+
+        // The error a failed open produces keeps its text and its stage.
+        let error = anyhow::Error::new(SandboxOpenError(HostError::new(
+            HostErrorStage::BrokerUnavailable,
+            "no broker",
+        )));
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot open the OS sandbox: "),
+            "{error}"
+        );
+        let notice = unavailable_notice(&error);
+        assert_eq!(
+            notice.is_some(),
+            cfg!(any(windows, target_os = "linux")),
+            "platforms without a backend do not warn"
+        );
+        if cfg!(windows) {
+            assert!(notice.unwrap().contains("vanora sandbox install"));
+        }
+    }
+
+    #[test]
     fn windows_exit_codes_read_as_the_process_reports_them() {
         assert_eq!(exit_code_from_u32(Some(3)), Some(3));
         // STATUS_ACCESS_VIOLATION, as `ExitStatus::code` reads it.
@@ -1715,6 +2092,91 @@ mod tests {
         assert_eq!(output.exit_code, Some(0));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("hello from sandbox"), "{stdout}");
+        Ok(())
+    }
+
+    /// Against the installed broker service, in a folder it can open (not
+    /// under the temp folder, which is in the profile's `AppData`):
+    /// `VANORA_SANDBOX_TEST_DIR`, or the crate's `target` folder.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the installed Windows broker service"]
+    fn pooled_sessions_run_one_shot_and_terminal_commands_in_the_windows_sandbox() -> Result<()> {
+        let base = std::env::var_os("VANORA_SANDBOX_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let workspace = base.join(format!("sandbox-pool-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&workspace)?;
+        let (settings, _) = SandboxSettings::load()?;
+        let config = SandboxExecutorConfig::from_settings(
+            workspace.clone(),
+            SandboxSettings {
+                mode: SandboxMode::WorkspaceWrite,
+                ..settings
+            },
+            &Overrides::from_environment(),
+        );
+        let executor = SandboxCommandExecutor::with_config(config)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let working_directory = ToolPath::new(workspace.to_string_lossy().into_owned());
+        let request = |command: &str| ToolCommandRequest {
+            command: command.to_owned(),
+            working_directory: working_directory.clone(),
+            timeout: Some(Duration::from_secs(30)),
+            sandbox_permissions: SandboxPermissions::UseDefault,
+        };
+        // Consecutive commands, and a program that reads its input, which
+        // must see its end rather than wait.
+        for _ in 0..3 {
+            let output = runtime.block_on(executor.execute(request("echo pooled; cat")))?;
+            assert_eq!(output.exit_code, Some(0));
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pooled");
+        }
+        // A terminal command that waits for a line, then a one-shot command
+        // beside it in another sandbox of the pool.
+        let started = runtime.block_on(executor.start_session(ToolCommandSessionStart {
+            command: "printf 'ready\\n'; read line; printf 'got:%s\\n' \"$line\"".to_owned(),
+            working_directory: working_directory.clone(),
+            initial_wait: Duration::from_secs(5),
+            timeout: Some(Duration::from_secs(30)),
+            tty: true,
+            sandbox_permissions: SandboxPermissions::UseDefault,
+        }))?;
+        let id = started.id.clone();
+        let mut text =
+            String::from_utf8_lossy(&started.combined_output.unwrap_or_default()).into_owned();
+        let beside = runtime.block_on(executor.execute(request("echo beside")))?;
+        assert_eq!(String::from_utf8_lossy(&beside.stdout).trim(), "beside");
+        // A write's snapshot drains the output that came before it.
+        let written = runtime.block_on(executor.write_session(&id, b"world\r".to_vec()))?;
+        text.push_str(&String::from_utf8_lossy(
+            &written.combined_output.unwrap_or_default(),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let snapshot =
+                runtime.block_on(executor.read_session(&id, Duration::from_millis(200)))?;
+            text.push_str(&String::from_utf8_lossy(
+                &snapshot.combined_output.unwrap_or_default(),
+            ));
+            if !matches!(snapshot.status, ToolCommandSessionStatus::Running) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the terminal command did not end: {text:?}"
+            );
+        }
+        assert!(text.contains("ready"), "{text:?}");
+        assert!(text.contains("got:world"), "{text:?}");
+        // The terminal command's sandbox went back to the pool and runs the
+        // next command.
+        let after = runtime.block_on(executor.execute(request("echo after")))?;
+        assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), "after");
+        drop(executor);
+        let _ = std::fs::remove_dir_all(&workspace);
         Ok(())
     }
 

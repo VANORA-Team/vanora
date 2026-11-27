@@ -344,6 +344,9 @@ impl AgentSession {
         if crate::is_signed_out_model(provider, model) {
             anyhow::bail!("No model is selected. Sign in to a provider and select a model first.");
         }
+        // A sandbox installed or repaired since the session fell back to the
+        // local executor takes over from this prompt on.
+        self.adopt_available_sandbox();
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
         self.goal.policy = GoalPolicy {
@@ -535,6 +538,9 @@ impl AgentSession {
                 _ = mcp.connect(permission, interaction.as_ref()) => {},
             }
             for message in mcp.take_diagnostics() {
+                tracked_sink(AgentEvent::Warning { message })?;
+            }
+            if let Some(message) = command_executor.take_sandbox_notice() {
                 tracked_sink(AgentEvent::Warning { message })?;
             }
             let persistence = persistence.as_ref();

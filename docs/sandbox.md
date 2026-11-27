@@ -14,11 +14,32 @@ and its default runtime paths.
 | Others | No sandbox: commands run with your permissions. | |
 
 When the sandbox cannot start, Vanora runs commands with the local executor
-instead, under the session's approval rules. `vanora sandbox status` (or
-`/sandbox` in the TUI) uses the `agent-sandbox` readiness probe for the
-configured default mode without opening a workspace. It reports how to fix
-known startup failures. A session can use a different mode through its
-permission preset or explicit overrides.
+instead, under the session's approval rules, and the session's next prompt
+shows a warning with the reason. `vanora sandbox status` (or `/sandbox` in the
+TUI) uses the `agent-sandbox` readiness probe for the configured default mode;
+on Windows it then opens the current folder as a workspace, as a session's
+first command would, so it also reports a folder the service refuses. It
+reports how to fix known startup failures. A session can use a different
+mode through its permission preset or explicit overrides.
+
+A session keeps its sandbox between commands. On Windows, the first command
+in a sandbox builds a session for the sandbox account (a logon, a temporary
+folder, file grants, firewall filters, a desktop and a runner process), which
+takes a tenth of a second or more; later commands reuse it and start in a few
+milliseconds. Vanora builds that session in the background when the session
+starts, so the first command finds it ready. The first session in a folder
+new to the sandbox also grants the sandbox account access to every file
+below it, once; in a large tree, such as one with build output, that takes
+minutes. A command that waits more than five seconds for its sandbox says so
+in its output. Commands that run at the same
+time each get a sandbox of their own. Only a command that ended normally
+hands its sandbox on: one that was cancelled, timed out or failed releases
+its session. Each command still gets a fresh process tree, and its
+background processes end with it. Like unsandboxed commands, a command's
+standard input is empty and closed, so a program that reads it ends instead
+of waiting. The temporary folder (`TEMP`, `HOME`)
+persists between commands of a session. Idle sandboxes are closed after ten
+minutes and when the session ends.
 
 ## Building from source
 
@@ -164,8 +185,13 @@ the session.
 | `suggest` | Windows: lists `PATH` folders under your profile that hold tools sandboxed commands cannot reach. `suggest --add` (`/sandbox suggest add`) adds them all and syncs. |
 | `trust` | Windows: lets sandboxed Git use the repository that contains the current folder (see [Git](#git-on-windows)). |
 
-A session builds its command executor when it starts, so open a new tab
-(`/new`) after `install` for its commands to run in the sandbox.
+A session whose sandbox could not start tries it again before each prompt, so
+after `install` the session's next prompt runs its commands in the sandbox.
+A session that still runs a background command keeps running it unconfined
+and switches once it has ended. The switch ends the session's approvals, as
+any change of confinement does. A session that runs sandboxed keeps working
+when the service restarts, as `upgrade` makes it: its next command connects
+again and opens the workspace.
 
 ## Settings
 
@@ -254,16 +280,46 @@ find their toolchains.
 The first grant on a large tree propagates to every file below it and can
 take minutes.
 
+When a sandboxed command fails because its shell cannot find a program that
+your own `PATH` has in a folder under your profile that no tool root covers,
+its output names the program and the folder and points to `suggest --add`.
+
+## Display language on Windows
+
+Windows tools in the sandbox (`cmd`, PowerShell, MSVC) answer in the display
+language you chose in Windows, as they do outside it: each new session copies
+your language preference into the sandbox account's profile. Before, they
+answered in the system's language, so on a system whose language differs from
+yours their messages came out in another language and code page.
+
+## Visual Studio on Windows
+
+MSVC's `link.exe` and `cl.exe` report usage to a telemetry helper,
+`VCTIP.EXE`, that cannot work in the sandbox: each link then waits about a
+third of a second, and each C or C++ compile about two thirds, for a helper
+that fails. `install` and `upgrade` deny the sandbox account read access to
+every `VCTIP.EXE` of the installed Visual Studio and Build Tools, so the tools
+skip it and run as fast as outside the sandbox. Your own builds are not
+affected. Run `vanora sandbox upgrade` after installing or updating Visual
+Studio; `uninstall` removes the entries.
+
 ## Git on Windows
 
-Because the sandbox account does not own your repositories, Git inside the
-sandbox refuses them with "detected dubious ownership". `vanora sandbox trust`
-(or `/sandbox trust`) records the repository that contains the current folder
-in `gitTrustedFolders`. Sandboxed commands in a trusted repository get its
-root and the repositories below it as Git `safe.directory` values, for those
-commands only; your own Git configuration is not changed. Trusting a
-repository lets sandboxed Git run its hooks and configuration inside the
-sandbox.
+Because the sandbox account does not own your repositories, Git would refuse
+them inside the sandbox with "detected dubious ownership". Sandboxed Git
+trusts what your own Git trusts: a repository you own, or one your global
+Git configuration lists in `safe.directory` (`~/.gitconfig` or
+`~/.config/git/config`; includes are not followed). Sandboxed commands in
+such a repository get its root as a Git `safe.directory` value, for those
+commands only; your own Git configuration is not changed. The sandbox cannot
+write `.git`, so the configuration and hooks sandboxed Git honors are yours,
+and they run inside the sandbox.
+
+For another repository, such as one created from an elevated prompt or by
+another account, `vanora sandbox trust` (or `/sandbox trust`) records the
+repository that contains the current folder in `gitTrustedFolders`.
+Sandboxed commands in a trusted repository get its root and the repositories
+below it as `safe.directory` values.
 
 Subagents that work in a repository Vanora cloned for them get that clone as a
 safe directory without asking.

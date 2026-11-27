@@ -266,8 +266,17 @@ pub(crate) fn build_command_executor(
     if sandbox_mode == SandboxMode::DangerFullAccess {
         return Arc::new(LocalToolCommandExecutor::default());
     }
-    let Ok(mut config) = SandboxExecutorConfig::from_environment(tool_dir) else {
-        return Arc::new(LocalToolCommandExecutor::default());
+    // A sandbox that cannot start leaves commands unconfined under the
+    // approval policy; the executor keeps the reason to tell the user.
+    let instead_of_sandbox = |error: anyhow::Error| -> Arc<dyn ToolCommandExecutor> {
+        match crate::sandbox::unavailable_notice(&error) {
+            Some(notice) => Arc::new(LocalToolCommandExecutor::instead_of_sandbox(notice)),
+            None => Arc::new(LocalToolCommandExecutor::default()),
+        }
+    };
+    let mut config = match SandboxExecutorConfig::from_environment(tool_dir) {
+        Ok(config) => config,
+        Err(error) => return instead_of_sandbox(error),
     };
     if !config.settings.enabled {
         return Arc::new(LocalToolCommandExecutor::default());
@@ -275,7 +284,7 @@ pub(crate) fn build_command_executor(
     config.settings.mode = sandbox_mode;
     match SandboxCommandExecutor::with_config(config) {
         Ok(executor) => Arc::new(executor),
-        Err(_) => Arc::new(LocalToolCommandExecutor::default()),
+        Err(error) => instead_of_sandbox(error),
     }
 }
 
@@ -1413,6 +1422,30 @@ impl AgentSession {
             &mut self.command_executor,
             &mut self.permission,
         );
+    }
+
+    /// Move a session whose sandbox could not start into the sandbox once it
+    /// works, as after `vanora sandbox install`, so the user needs no new
+    /// session. Nothing changes while the sandbox is still unavailable, or
+    /// while the local executor runs a command session, which the switch
+    /// would end. Session approvals end with the switch, as for any change of
+    /// confinement.
+    pub(crate) fn adopt_available_sandbox(&mut self) {
+        if !self.command_executor.awaits_sandbox() {
+            return;
+        }
+        let mode = self.permission.effective_sandbox_mode();
+        if mode == SandboxMode::DangerFullAccess {
+            return;
+        }
+        let executor = build_command_executor(
+            self.host_task_checkout.as_deref().unwrap_or(&self.tool_dir),
+            mode,
+        );
+        if executor.confinement().is_sandboxed() {
+            self.command_executor.reset_sessions();
+            self.set_tool_command_executor(executor);
+        }
     }
 
     /// Rebuild the executor only when the effective sandbox mode changed.
