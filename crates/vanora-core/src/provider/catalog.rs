@@ -463,6 +463,20 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         image_apis: &[],
     },
     ProviderSpec {
+        id: super::vanora_api::ID,
+        name: "Vanora API",
+        base_url: Some(super::vanora_api::BASE_URL),
+        chat_apis: &[
+            ChatApi::OpenAiCompletions,
+            ChatApi::OpenAiResponses,
+            ChatApi::AnthropicMessages,
+            ChatApi::GoogleGenerativeAi,
+        ],
+        api_key_env: &["VANORA_DEV_API_KEY"],
+        classifier_apis: &[],
+        image_apis: &[],
+    },
+    ProviderSpec {
         id: "vercel-ai-gateway",
         name: "Vercel AI Gateway",
         base_url: Some("https://ai-gateway.vercel.sh"),

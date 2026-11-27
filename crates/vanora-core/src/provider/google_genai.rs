@@ -152,10 +152,18 @@ impl GoogleGenAiProvider {
         apply_on_payload_hook(options.on_payload.as_ref(), &mut payload, &call_context).await?;
         let (request_model, body) = google_params_to_rest_body(&payload, "Google Generative AI")?;
         let endpoint = stream_endpoint(&self.base_url, &request_model)?;
+        let bearer_headers = HeaderMap::new();
         let response = send_google_request(SendGoogleRequestParams {
             client: &self.client,
             endpoint,
-            auth: GoogleRequestAuth::ApiKey(api_key),
+            auth: if self.provider == super::vanora_api::ID {
+                GoogleRequestAuth::BearerWithHeaders {
+                    token: api_key,
+                    headers: &bearer_headers,
+                }
+            } else {
+                GoogleRequestAuth::ApiKey(api_key)
+            },
             body: &body,
             options,
             base_url: &self.base_url,
@@ -701,9 +709,6 @@ fn google_js_string(value: &Value) -> String {
 #[derive(Clone, Copy)]
 pub(super) enum GoogleRequestAuth<'a> {
     ApiKey(&'a str),
-    // Only the Vertex AI adapter, which the `vertex` feature can leave out,
-    // authenticates with a bearer token.
-    #[cfg_attr(not(feature = "vertex"), allow(dead_code))]
     BearerWithHeaders {
         token: &'a str,
         headers: &'a HeaderMap,

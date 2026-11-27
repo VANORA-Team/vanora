@@ -38,6 +38,15 @@ mod radius;
 mod xai;
 
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;
+
+fn oauth_refresh_window_ms(provider_id: &str) -> u128 {
+    if provider_id == super::vanora_api::ID {
+        // The desktop access token can expire within the common refresh window.
+        30_000
+    } else {
+        OAUTH_REFRESH_WINDOW_MS
+    }
+}
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
@@ -98,6 +107,25 @@ enum PiCredentialAuthResolution {
 /// selected. `VANORA_API_KEY` does not identify a provider by itself and must
 /// not make every provider appear available during global model discovery.
 pub async fn resolve_provider_auth(
+    provider: ProviderKind,
+    explicit_api_key: Option<String>,
+    gateway: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<ResolvedProviderAuth> {
+    let is_vanora = provider.id() == super::vanora_api::ID;
+    let mut auth =
+        resolve_provider_auth_sources(provider, explicit_api_key, gateway, allow_generic_api_key)
+            .await?;
+    if is_vanora && auth.configured {
+        let models = super::vanora_api::models(&auth.api_key).await?;
+        super::vanora_api::remember_catalog(&auth.api_key, models);
+        // Session metadata treats the OAuth credential marker as a subscription.
+        auth.credential_type = auth.credential_type.filter(|kind| kind != "oauth");
+    }
+    Ok(auth)
+}
+
+async fn resolve_provider_auth_sources(
     provider: ProviderKind,
     explicit_api_key: Option<String>,
     gateway: Option<&str>,
@@ -639,6 +667,7 @@ fn provider_supports_credential_type(provider_id: &str, credential_type: &str) -
                 | "openai-codex"
                 | "openrouter"
                 | "radius"
+                | super::vanora_api::ID
                 | "xai"
         )),
         other => bail!("unsupported credential type {other:?} for provider {provider_id:?}"),
@@ -941,7 +970,7 @@ async fn resolve_pi_credential_token_for_gateway_with_env(
                     format!("OAuth credential for provider {provider_id:?} has invalid expiry")
                 })? as u128;
             let now = now_millis()?;
-            if expires <= now.saturating_add(OAUTH_REFRESH_WINDOW_MS) {
+            if expires <= now.saturating_add(oauth_refresh_window_ms(provider_id)) {
                 // OpenRouter's OAuth exchange produces a long-lived key and the
                 // refresh implementation returns that credential unchanged.
                 if provider_id == "openrouter" {
@@ -1024,8 +1053,13 @@ pub(crate) fn remove_provider_credential_at(path: &Path, provider_id: &str) -> R
 
 /// Remove one provider's stored credential from Vanora's current and legacy stores.
 pub async fn remove_provider_credential(provider_id: &str) -> Result<bool> {
-    remove_provider_credential_in(&auth_file_path()?, &legacy_vanora_auth_path()?, provider_id)
-        .await
+    let removed =
+        remove_provider_credential_in(&auth_file_path()?, &legacy_vanora_auth_path()?, provider_id)
+            .await?;
+    if removed && provider_id == super::vanora_api::ID {
+        super::vanora_api::forget_catalogs();
+    }
+    Ok(removed)
 }
 
 async fn remove_provider_credential_in(
@@ -1070,11 +1104,12 @@ fn stored_credentials_in(
 /// passed an explicit API key. `None` means the credential came from another
 /// source, whose kind the store does not record.
 pub(crate) fn stored_credential_type(provider_id: &str) -> Result<Option<String>> {
-    stored_credential_type_in(
+    let kind = stored_credential_type_in(
         &vanora_auth_path()?,
         &legacy_vanora_auth_path()?,
         provider_id,
-    )
+    )?;
+    Ok(kind.filter(|kind| provider_id != super::vanora_api::ID || kind != "oauth"))
 }
 
 fn stored_credential_type_in(
@@ -1152,7 +1187,7 @@ async fn refresh_provider_credential(
         if !existing_access.is_empty()
             && (existing_refresh != observed_refresh_token
                 || observed_client_id.is_some_and(|observed| existing_client_id != Some(observed))
-                || existing_expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS))
+                || existing_expires > now.saturating_add(oauth_refresh_window_ms(provider_id)))
         {
             return Ok(existing_access.to_owned());
         }
@@ -1194,7 +1229,7 @@ async fn refresh_provider_credential(
         .filter(|client_id| !client_id.trim().is_empty());
     if current_refresh != observed_refresh_token
         || observed_client_id.is_some_and(|observed| current_client_id != Some(observed))
-        || expires > now.saturating_add(OAUTH_REFRESH_WINDOW_MS)
+        || expires > now.saturating_add(oauth_refresh_window_ms(provider_id))
     {
         return Ok(current_access.to_owned());
     }
@@ -1261,9 +1296,57 @@ async fn request_provider_refresh(
             Ok(token)
         }
         "radius" => radius::request_refresh(refresh_token, radius_gateway).await,
+        super::vanora_api::ID => refresh_vanora_token(refresh_token).await,
         "xai" => xai::request_refresh(refresh_token).await,
         other => bail!("OAuth credential for provider {other:?} has no refresh adapter"),
     }
+}
+
+async fn refresh_vanora_token(refresh_token: &str) -> Result<RefreshedToken> {
+    use super::vanora_api::{CLIENT_ID, TOKEN_URL, TokenResponse};
+
+    let response = super::http_client::shared_provider_client()?
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CLIENT_ID),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .await
+        .context("refresh Vanora OAuth token")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("Vanora OAuth refresh failed ({status}); sign in again with /login vanora");
+    }
+    let token: TokenResponse = response.json().await.context("decode Vanora OAuth token")?;
+    let expires = token.expiry_ms()?;
+    Ok(match token.refresh_token {
+        Some(refresh) => RefreshedToken::new(token.access_token, refresh, expires),
+        None => RefreshedToken::retaining_refresh(token.access_token, expires),
+    })
+}
+
+pub(super) async fn live_vanora_token(session_id: &str) -> Result<Option<String>> {
+    use super::vanora_api::{ID, oauth_session_id};
+
+    let Some(location) = auth_location_for(ID)? else {
+        return Ok(None);
+    };
+    let same_session = location
+        .data
+        .get(ID)
+        .and_then(|credential| credential.get("access"))
+        .and_then(Value::as_str)
+        .and_then(oauth_session_id)
+        .is_some_and(|current| current == session_id);
+    if !same_session {
+        return Ok(None);
+    }
+    // The credential may have changed while the refresh lock was held.
+    Ok(resolve_pi_credential_token(ID)
+        .await?
+        .filter(|token| oauth_session_id(token).is_some_and(|current| current == session_id)))
 }
 
 #[allow(clippy::too_many_arguments)]

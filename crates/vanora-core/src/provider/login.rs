@@ -14,6 +14,7 @@ mod openai_codex;
 mod openrouter;
 mod radius;
 mod support;
+mod vanora_api;
 mod xai;
 
 use std::{
@@ -46,6 +47,7 @@ const OAUTH_PROVIDERS: &[(&str, bool, Option<&str>)] = &[
     ("openai-codex", true, None),
     ("openrouter", false, Some("Sign in with OpenRouter")),
     ("radius", false, None),
+    (super::vanora_api::ID, false, Some("Sign in with Vanora")),
     ("xai", true, Some("Sign in with SuperGrok or X Premium")),
 ];
 
@@ -341,6 +343,32 @@ pub async fn perform_login(
         LoginAuthType::ApiKey => api_key_credential(provider_id, interaction).await?,
         LoginAuthType::OAuth => oauth_credential(provider_id, interaction, options).await?,
     };
+    let catalog = if provider_id == super::vanora_api::ID {
+        let key = match auth_type {
+            LoginAuthType::ApiKey => credential.get("key"),
+            LoginAuthType::OAuth => credential.get("access"),
+        }
+        .and_then(Value::as_str)
+        .context("Vanora API login returned no credential")?;
+        let validate = async {
+            let models = super::vanora_api::models(key).await?;
+            if auth_type == LoginAuthType::ApiKey
+                && let Ok(summary) = super::vanora_api::api_key_summary(key).await
+                && !summary.is_empty()
+            {
+                interaction.notify(LoginNotice::info(summary));
+            }
+            Ok::<_, anyhow::Error>(models)
+        };
+        let models = tokio::select! {
+            biased;
+            _ = interaction.cancellation().cancelled() => bail!("Login cancelled"),
+            result = validate => result?,
+        };
+        Some((key.to_owned(), models))
+    } else {
+        None
+    };
     if credential.get("type").and_then(Value::as_str) != Some(auth_type.as_str()) {
         bail!("provider {provider_id:?} returned a credential with the wrong type");
     }
@@ -349,6 +377,9 @@ pub async fn perform_login(
     }
     credentials::store_provider_credential_at(&options.auth_path()?, provider_id, credential)
         .await?;
+    if let Some((key, models)) = catalog {
+        super::vanora_api::remember_catalog(&key, models);
+    }
     Ok(LoginOutcome {
         provider_id: provider_id.to_owned(),
         provider_name: provider_name.to_owned(),
@@ -539,6 +570,7 @@ async fn oauth_credential(
         "openai-codex" => openai_codex::login(interaction, options).await,
         "openrouter" => openrouter::login(interaction, options).await,
         "radius" => radius::login(interaction, options).await,
+        super::vanora_api::ID => vanora_api::login(interaction, options).await,
         "xai" => xai::login(interaction, options).await,
         other => bail!("provider {other:?} does not support account login"),
     }

@@ -33,6 +33,7 @@ mod responses_common;
 mod retry;
 mod sse;
 mod strict_tool_limits;
+mod vanora_api;
 
 use std::{
     collections::BTreeMap,
@@ -196,6 +197,25 @@ impl ProviderKind {
             .or_else(|| self.spec.and_then(|spec| spec.base_url))
     }
 
+    fn with_discovered_models(mut self, models: Vec<crate::ModelRecord>) -> Self {
+        let mut runtime =
+            self.configured_runtime()
+                .cloned()
+                .unwrap_or_else(|| ConfiguredProviderRuntime {
+                    id: self.id().to_owned(),
+                    name: None,
+                    base_url: None,
+                    api_key: None,
+                    api: None,
+                    headers: BTreeMap::new(),
+                    auth_header: false,
+                    models: Vec::new(),
+                });
+        runtime.models = models;
+        self.configured = Some(runtime.shared());
+        self
+    }
+
     pub(crate) fn configured_runtime(&self) -> Option<&ConfiguredProviderRuntime> {
         self.configured.as_deref()
     }
@@ -217,9 +237,18 @@ impl FromStr for ProviderKind {
     fn from_str(value: &str) -> Result<Self> {
         let id = value.to_ascii_lowercase();
         get_provider(&id)
-            .map(|spec| Self {
-                spec: Some(spec),
-                configured: None,
+            .map(|spec| {
+                let kind = Self {
+                    spec: Some(spec),
+                    configured: None,
+                };
+                if spec.id == vanora_api::ID
+                    && let Some(models) = vanora_api::current_catalog()
+                {
+                    kind.with_discovered_models(models)
+                } else {
+                    kind
+                }
             })
             .ok_or_else(|| anyhow::anyhow!("unknown Vanora provider {value:?}"))
     }
@@ -232,6 +261,7 @@ impl FromStr for ProviderKind {
 pub(crate) struct ProviderClient {
     adapter: std::sync::Arc<ProviderAdapter>,
     model_cost: Option<ModelCost>,
+    vanora_oauth_session: Option<String>,
     model_reasoning: bool,
     model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
@@ -280,16 +310,20 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let model_record = kind
-            .configured_runtime()
-            .and_then(|runtime| {
-                runtime
-                    .models
-                    .iter()
-                    .find(|record| record.id == model)
-                    .cloned()
-            })
-            .or_else(|| find_model(kind.id(), model));
+        let model_record = if kind.id() == vanora_api::ID {
+            vanora_api::catalog_for_credential(&api_key)
+                .and_then(|models| models.iter().find(|record| record.id == model).cloned())
+        } else {
+            kind.configured_runtime()
+                .and_then(|runtime| {
+                    runtime
+                        .models
+                        .iter()
+                        .find(|record| record.id == model)
+                        .cloned()
+                })
+                .or_else(|| find_model(kind.id(), model))
+        };
         let model_api = model_record
             .as_ref()
             .map(|record| {
@@ -354,7 +388,22 @@ impl ProviderClient {
             ChatApi::GoogleVertex | ChatApi::BedrockConverseStream => base_url.or(default_url),
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
-        let model_cost = model_record.as_ref().map(|record| record.cost.clone());
+        let vanora_oauth_session = if kind.id() == vanora_api::ID {
+            vanora_api::oauth_session_id(&api_key)
+        } else {
+            None
+        };
+        let model_cost = model_record.as_ref().and_then(|record| {
+            let cost = &record.cost;
+            // The gateway omits pricing for models that use billing rules
+            // that the client cannot estimate.
+            let has_rates = cost.input.is_some()
+                || cost.output.is_some()
+                || cost.cache_read.is_some()
+                || cost.cache_write.is_some()
+                || !cost.tiers.is_empty();
+            (kind.id() != vanora_api::ID || has_rates).then(|| cost.clone())
+        });
         let model_reasoning = model_record
             .as_ref()
             .is_some_and(|record| record.capabilities.reasoning);
@@ -569,6 +618,7 @@ impl ProviderClient {
         Ok(Self {
             adapter: std::sync::Arc::new(provider),
             model_cost,
+            vanora_oauth_session,
             model_reasoning,
             model_thinking_level_map,
             model_image_resize,
@@ -1093,6 +1143,12 @@ impl ProviderClient {
             Ok(())
         };
         let mut effective_options = options.clone();
+        if options.api_key.is_none()
+            && let Some(session_id) = self.vanora_oauth_session.as_deref()
+            && let Some(token) = credentials::live_vanora_token(session_id).await?
+        {
+            effective_options.api_key = Some(SecretString::from(token));
+        }
         if matches!(
             self.api,
             ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses | ChatApi::AzureOpenAiResponses

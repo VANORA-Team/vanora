@@ -84,15 +84,31 @@ pub async fn configured_chat_models_with_config(
             None
         };
         let auth =
-            resolve_provider_auth(provider.clone(), key, base_url, allow_generic_api_key).await?;
+            match resolve_provider_auth(provider.clone(), key, base_url, allow_generic_api_key)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(error) if provider.id() == super::vanora_api::ID && !has_provider_filter => {
+                    eprintln!("vanora: cannot resolve Vanora API credentials: {error:#}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
         if !auth.configured {
             continue;
         }
 
-        let mut models = provider
-            .configured_runtime()
-            .map(|runtime| runtime.models.clone())
-            .unwrap_or_else(|| chat_models(provider.id()));
+        let mut models = if provider.id() == super::vanora_api::ID {
+            let Some(models) = super::vanora_api::catalog_for_credential(&auth.api_key) else {
+                continue;
+            };
+            models.to_vec()
+        } else {
+            provider
+                .configured_runtime()
+                .map(|runtime| runtime.models.clone())
+                .unwrap_or_else(|| chat_models(provider.id()))
+        };
         if let Some(api) = api_filter {
             models.retain(|model| model.api == api.as_str());
         }
