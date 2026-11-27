@@ -82,10 +82,12 @@ provider APIs.
 Each execution has a 256 MiB QuickJS heap limit and a 512 KiB stack limit. A
 script may produce at most 100,000 text/image/console items or 16 Mi characters
 of output; the final tool result is bounded by `max_output_tokens` (default
-10,000), with longer text saved to a temp file. The worker limit defaults to 2
-and is bounded to 1..16. Set it process-wide with `VANORA_CODEMODE_WORKERS` or
-`codemode.workers` in `settings.json`; a configured settings value overrides
-the environment default. A script waits up to 60 seconds for a free worker.
+10,000), with longer text saved to a temp file. CodeMode and Workflow each
+have their own process-wide pool, with 2 workers by default and a range of
+1–16. Configure CodeMode with `codemode.workers` or `VANORA_CODEMODE_WORKERS`.
+Configure Workflow with `workflow.workers` or `VANORA_WORKFLOW_WORKERS`.
+A value in `settings.json` overrides its environment variable. A script
+waits up to 60 seconds for a worker in its pool.
 CodeMode and Workflow report `queued` while waiting for a slot and `running`
 once admitted. If the wait ends before admission, the result says the script
 did not start and includes `failureStage: "worker_admission"`.

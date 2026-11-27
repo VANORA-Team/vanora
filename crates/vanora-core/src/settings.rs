@@ -95,6 +95,9 @@ pub struct VanoraSettings {
     /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
     /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
     pub codemode_workers: Option<usize>,
+    /// Process-wide Workflow worker limit from `workflow.workers`, bounded to
+    /// 1..=16. `VANORA_WORKFLOW_WORKERS` supplies the default when unset.
+    pub workflow_workers: Option<usize>,
     /// Expose the full built-in tool catalog in every request.
     pub full_tool_catalog: bool,
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
@@ -138,6 +141,7 @@ impl Default for VanoraSettings {
             subagents: SubagentModels::default(),
             subagent_notify_parent: false,
             codemode_workers: None,
+            workflow_workers: None,
             full_tool_catalog: false,
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,
@@ -723,10 +727,16 @@ impl VanoraSettings {
             ) {
                 self.session_defaults.codemode_inline_budget = Some(budget);
             }
-            if let Some(workers) = read_codemode_workers(path, codemode) {
+            if let Some(workers) = read_script_workers(path, "codemode.workers", codemode) {
                 self.codemode_workers = Some(workers);
                 crate::codemode::set_codemode_worker_limit(workers);
             }
+        }
+        if let Some(workflow) = fields.get("workflow").and_then(Value::as_object)
+            && let Some(workers) = read_script_workers(path, "workflow.workers", workflow)
+        {
+            self.workflow_workers = Some(workers);
+            crate::codemode::set_workflow_worker_limit(workers);
         }
     }
 }
@@ -761,15 +771,11 @@ fn read_task_completion_notification_mode(
     )
 }
 
-fn read_codemode_workers(path: &Path, codemode: &Map<String, Value>) -> Option<usize> {
-    read_setting(
-        path,
-        "codemode.workers",
-        codemode.get("workers"),
-        "an integer",
-        |value| value.as_u64(),
-    )
-    .map(crate::codemode::normalize_codemode_workers)
+fn read_script_workers(path: &Path, key: &str, section: &Map<String, Value>) -> Option<usize> {
+    read_setting(path, key, section.get("workers"), "an integer", |value| {
+        value.as_u64()
+    })
+    .map(crate::codemode::normalize_script_workers)
 }
 
 fn model_key(provider_id: &str, model_id: &str) -> String {
@@ -1854,7 +1860,10 @@ mod tests {
                 .get("codemode")
                 .and_then(Value::as_object)
                 .expect("codemode object");
-            assert_eq!(read_codemode_workers(&path, codemode), Some(expected));
+            assert_eq!(
+                read_script_workers(&path, "codemode.workers", codemode),
+                Some(expected)
+            );
         }
         write_settings(path.clone(), r#"{"codemode":{"workers":"many"}}"#)?;
         let fields = read_settings(&path, None)?.expect("settings file");
@@ -1862,7 +1871,10 @@ mod tests {
             .get("codemode")
             .and_then(Value::as_object)
             .expect("codemode object");
-        assert_eq!(read_codemode_workers(&path, codemode), None);
+        assert_eq!(
+            read_script_workers(&path, "codemode.workers", codemode),
+            None
+        );
         Ok(())
     }
 

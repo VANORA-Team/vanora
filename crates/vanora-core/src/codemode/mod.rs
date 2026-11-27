@@ -22,7 +22,8 @@ pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
         CellRegistry, ScriptKind, execute, execute_terminate, execute_wait,
-        normalize_codemode_workers, set_codemode_worker_limit, workflow_cells, workflow_status,
+        normalize_script_workers, set_codemode_worker_limit, set_workflow_worker_limit,
+        workflow_cells, workflow_status,
     },
 };
 
@@ -105,7 +106,7 @@ mod tests {
     };
 
     use super::*;
-    use super::{declarations::tool_output_schema, runtime::parse_codemode_workers};
+    use super::{declarations::tool_output_schema, runtime::parse_script_workers};
 
     struct TestHost {
         _directory: tempfile::TempDir,
@@ -351,12 +352,12 @@ mod tests {
 
     #[test]
     fn worker_count_parsing_is_bounded() {
-        assert_eq!(parse_codemode_workers("1"), Some(1));
-        assert_eq!(parse_codemode_workers(" 7 "), Some(7));
-        assert_eq!(parse_codemode_workers("16"), Some(16));
-        assert_eq!(parse_codemode_workers("0"), Some(1));
-        assert_eq!(parse_codemode_workers("99"), Some(16));
-        assert_eq!(parse_codemode_workers("nope"), None);
+        assert_eq!(parse_script_workers("1"), Some(1));
+        assert_eq!(parse_script_workers(" 7 "), Some(7));
+        assert_eq!(parse_script_workers("16"), Some(16));
+        assert_eq!(parse_script_workers("0"), Some(1));
+        assert_eq!(parse_script_workers("99"), Some(16));
+        assert_eq!(parse_script_workers("nope"), None);
     }
 
     #[tokio::test]
@@ -441,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn workflow_scripts_only_see_read_only_tools() {
-        set_codemode_worker_limit(16);
+        set_workflow_worker_limit(16);
         let mut host = TestHost::new();
         let mut session = TestSession::default();
         let cancellation = CancellationToken::new();
@@ -1173,7 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn workflow_helpers_compose_scripts() {
-        set_codemode_worker_limit(16);
+        set_workflow_worker_limit(16);
         let mut host = TestHost::new();
         let mut session = TestSession::default();
         let cancellation = CancellationToken::new();

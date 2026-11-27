@@ -426,8 +426,9 @@ receive `args`. The script `agent()` helper waits for the child result so
 starts background runs by default. Runs appear in `/workflows` and use the
 same cell registry as codemode.
 Starting a workflow opens the sidebar on wide terminals. The sidebar shows
-the workflow as `queued` until it gets a CodeMode worker and shows its
-subagent runs once they start.
+the workflow as `queued` until its script gets a worker and shows its
+subagent runs once they start. `workflow.workers` limits concurrent
+workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
 Single `agent()` steps in a local workflow use direct mode by default. Set
 `cwd` to select the [working directory](#working-directory-and-isolation).

@@ -1,10 +1,10 @@
-//! CodeMode execution: worker admission, background cells, nested call
+//! CodeMode and Workflow execution: worker admission, background cells, nested call
 //! dispatch, timeouts, and cancellation.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant as StdInstant},
@@ -55,9 +55,9 @@ const CODEMODE_STORE_PERMISSION_KEY: &str = "codemode_store";
 const STALLED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const STALLED_IDLE_GRACE: Duration = Duration::from_millis(500);
 
-const DEFAULT_MAX_CODEMODE_WORKERS: usize = 2;
-const MAX_CODEMODE_WORKERS: usize = 16;
-const CODEMODE_WORKER_WAIT: Duration = Duration::from_secs(60);
+const DEFAULT_SCRIPT_WORKERS: usize = 2;
+const MAX_SCRIPT_WORKERS: usize = 16;
+const SCRIPT_WORKER_WAIT: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 
 const MAX_YIELD_MS: u64 = 120_000;
@@ -66,6 +66,7 @@ const CODEMODE_INITIAL_WAIT: Duration = Duration::from_millis(250);
 const MAX_CELLS: usize = 64;
 
 static CODEMODE_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static WORKFLOW_WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 struct ParsedSource {
     code: String,
@@ -79,22 +80,25 @@ struct WorkerPool {
     waiters: VecDeque<(u64, oneshot::Sender<WorkerSlot>)>,
 }
 
-static WORKER_POOL: OnceLock<Mutex<WorkerPool>> = OnceLock::new();
+static CODEMODE_WORKER_POOL: LazyLock<Mutex<WorkerPool>> = LazyLock::new(Mutex::default);
+static WORKFLOW_WORKER_POOL: LazyLock<Mutex<WorkerPool>> = LazyLock::new(Mutex::default);
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
 
 struct WorkerSlot {
+    kind: ScriptKind,
     release_on_drop: bool,
 }
 
 impl Drop for WorkerSlot {
     fn drop(&mut self) {
         if self.release_on_drop {
-            release_worker();
+            release_worker(self.kind);
         }
     }
 }
 
 struct WaiterGuard {
+    kind: ScriptKind,
     id: u64,
     granted: bool,
 }
@@ -102,46 +106,36 @@ struct WaiterGuard {
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         if !self.granted {
-            remove_waiter(self.id);
+            let mut pool = self
+                .kind
+                .worker_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.waiters.retain(|(id, _)| *id != self.id);
         }
     }
 }
 
-fn remove_waiter(id: u64) {
-    let Some(pool) = WORKER_POOL.get() else {
-        return;
-    };
-    let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    pool.waiters.retain(|(waiter_id, _)| *waiter_id != id);
+pub(crate) fn normalize_script_workers(workers: u64) -> usize {
+    workers.clamp(1, MAX_SCRIPT_WORKERS as u64) as usize
 }
 
-pub(crate) fn normalize_codemode_workers(workers: u64) -> usize {
-    workers.clamp(1, MAX_CODEMODE_WORKERS as u64) as usize
-}
-
-pub(super) fn parse_codemode_workers(value: &str) -> Option<usize> {
+pub(super) fn parse_script_workers(value: &str) -> Option<usize> {
     value
         .trim()
         .parse::<u64>()
         .ok()
-        .map(normalize_codemode_workers)
+        .map(normalize_script_workers)
 }
 
 /// Apply the process-wide CodeMode worker limit from settings.
 pub(crate) fn set_codemode_worker_limit(workers: usize) {
-    CODEMODE_WORKER_LIMIT.store(workers.clamp(1, MAX_CODEMODE_WORKERS), Ordering::Release);
+    CODEMODE_WORKER_LIMIT.store(workers.clamp(1, MAX_SCRIPT_WORKERS), Ordering::Release);
 }
 
-fn max_codemode_workers() -> usize {
-    let configured = CODEMODE_WORKER_LIMIT.load(Ordering::Acquire);
-    if configured != 0 {
-        return configured;
-    }
-    std::env::var("VANORA_CODEMODE_WORKERS")
-        .ok()
-        .as_deref()
-        .and_then(parse_codemode_workers)
-        .unwrap_or(DEFAULT_MAX_CODEMODE_WORKERS)
+/// Apply the process-wide Workflow worker limit from settings.
+pub(crate) fn set_workflow_worker_limit(workers: usize) {
+    WORKFLOW_WORKER_LIMIT.store(workers.clamp(1, MAX_SCRIPT_WORKERS), Ordering::Release);
 }
 
 enum WorkerAdmissionError {
@@ -150,30 +144,33 @@ enum WorkerAdmissionError {
 }
 
 async fn acquire_worker_slot(
+    kind: ScriptKind,
     deadline: Option<TokioInstant>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<WorkerSlot, WorkerAdmissionError> {
-    let pool = WORKER_POOL.get_or_init(|| Mutex::new(WorkerPool::default()));
+    let pool = kind.worker_pool();
     let (sender, receiver) = oneshot::channel();
     let waiter_id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
     {
         let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pool.active < max_codemode_workers() {
+        if pool.active < kind.worker_limit() {
             pool.active += 1;
             return Ok(WorkerSlot {
+                kind,
                 release_on_drop: true,
             });
         }
         pool.waiters.push_back((waiter_id, sender));
     }
     let mut waiter = WaiterGuard {
+        kind,
         id: waiter_id,
         granted: false,
     };
 
     let wait_deadline = deadline.map_or_else(
-        || TokioInstant::now() + CODEMODE_WORKER_WAIT,
-        |deadline| deadline.min(TokioInstant::now() + CODEMODE_WORKER_WAIT),
+        || TokioInstant::now() + SCRIPT_WORKER_WAIT,
+        |deadline| deadline.min(TokioInstant::now() + SCRIPT_WORKER_WAIT),
     );
     tokio::select! {
         biased;
@@ -189,19 +186,20 @@ async fn acquire_worker_slot(
     }
 }
 
-fn release_worker() {
-    let Some(pool) = WORKER_POOL.get() else {
-        return;
-    };
-    let mut pool = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+fn release_worker(kind: ScriptKind) {
+    let mut pool = kind
+        .worker_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     pool.active = pool.active.saturating_sub(1);
-    while pool.active < max_codemode_workers() {
+    while pool.active < kind.worker_limit() {
         let Some((_, waiter)) = pool.waiters.pop_front() else {
             break;
         };
         pool.active += 1;
         // An unread slot is released even if cancellation or timeout wins after the send.
         if let Err(mut slot) = waiter.send(WorkerSlot {
+            kind,
             release_on_drop: true,
         }) {
             // A closed receiver returns the slot here while the pool is already locked.
@@ -239,12 +237,51 @@ pub(crate) enum ScriptKind {
 }
 
 impl ScriptKind {
+    fn tool_name(self) -> &'static str {
+        match self {
+            Self::CodeMode => "codemode",
+            Self::Workflow => "workflow",
+        }
+    }
+
+    fn worker_pool(self) -> &'static Mutex<WorkerPool> {
+        match self {
+            Self::CodeMode => &CODEMODE_WORKER_POOL,
+            Self::Workflow => &WORKFLOW_WORKER_POOL,
+        }
+    }
+
+    fn worker_limit(self) -> usize {
+        let (limit, env_key) = match self {
+            Self::CodeMode => (&CODEMODE_WORKER_LIMIT, "VANORA_CODEMODE_WORKERS"),
+            Self::Workflow => (&WORKFLOW_WORKER_LIMIT, "VANORA_WORKFLOW_WORKERS"),
+        };
+        let configured = limit.load(Ordering::Acquire);
+        if configured != 0 {
+            return configured;
+        }
+        std::env::var(env_key)
+            .ok()
+            .as_deref()
+            .and_then(parse_script_workers)
+            .unwrap_or(DEFAULT_SCRIPT_WORKERS)
+    }
+
     fn id_field(self) -> &'static str {
         match self {
             Self::CodeMode => "cell_id",
             Self::Workflow => "run_id",
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn codemode_and_workflow_have_distinct_worker_pools() {
+    assert!(!std::ptr::eq(
+        ScriptKind::CodeMode.worker_pool(),
+        ScriptKind::Workflow.worker_pool()
+    ));
 }
 
 struct CellRecord {
@@ -1276,9 +1313,15 @@ fn pending_cell_result(record: &CellRecord) -> ToolResult {
         (shared.admitted, shared.partial_output.clone())
     };
     let (status, heading) = if admitted {
-        ("running", "Script running")
+        ("running", "Script running".to_owned())
     } else {
-        ("queued", "Script queued (waiting for a CodeMode worker)")
+        (
+            "queued",
+            format!(
+                "Script queued (waiting for a {} worker)",
+                record.kind.tool_name()
+            ),
+        )
     };
     let wall_time = record.started_at.elapsed().as_secs_f64();
     let id = &record.id;
@@ -1465,7 +1508,8 @@ async fn run_cell<S: CellEventSink>(
 ) -> CellOutcome {
     let started_at = job.started_at;
     let deadline = job.deadline;
-    let worker = match acquire_worker_slot(deadline, &job.cancellation).await {
+    let kind = job.kind;
+    let worker = match acquire_worker_slot(kind, deadline, &job.cancellation).await {
         Ok(worker) => worker,
         Err(WorkerAdmissionError::Aborted) => {
             return job.into_outcome(
@@ -1475,15 +1519,16 @@ async fn run_cell<S: CellEventSink>(
             );
         }
         Err(WorkerAdmissionError::TimedOut) => {
+            let tool = kind.tool_name();
             let message = match job.parsed.timeout {
-                Some(timeout) if timeout <= CODEMODE_WORKER_WAIT => format!(
-                    "Script timed out: Execution timed out after {} ms while waiting for a free codemode worker",
+                Some(timeout) if timeout <= SCRIPT_WORKER_WAIT => format!(
+                    "Script timed out: Execution timed out after {} ms while waiting for a free {tool} worker",
                     timeout.as_millis()
                 ),
                 _ => format!(
-                    "No codemode worker became free within {} seconds. All {} workers, shared by every session in this process, are held by other scripts. Retry after they finish.",
-                    CODEMODE_WORKER_WAIT.as_secs(),
-                    max_codemode_workers()
+                    "No {tool} worker became free within {} seconds. All {} {tool} workers in this process are busy. Retry after they finish.",
+                    SCRIPT_WORKER_WAIT.as_secs(),
+                    kind.worker_limit()
                 ),
             };
             return job.into_outcome(
