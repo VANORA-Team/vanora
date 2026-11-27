@@ -33,7 +33,8 @@ the model.
 
 The model can set, update, read, complete, block, and pause a goal:
 
-- `complete` requires an evidence statement and marks the goal `completed`.
+- `complete` requires an evidence statement and marks an unfinished goal
+  `completed`, including goals that are paused, blocked, or limited.
 - `block` requires the same blocking condition to repeat for at least three
   consecutive goal turns. A resumed blocked goal starts a fresh audit.
 - `pause` is only for an explicit user request.

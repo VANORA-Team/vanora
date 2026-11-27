@@ -447,11 +447,17 @@ impl GoalState {
                 let summary = optional_string(object, "summary")?;
                 let evidence = nonempty_string(object, "evidence")?.to_owned();
                 let goal = self
-                    .active_goal_mut()
-                    .ok_or_else(|| anyhow::anyhow!("cannot complete: no active goal"))?;
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("cannot complete: no current goal"))?;
+                if goal.status == GoalStatus::Completed {
+                    return Ok(format_goal(goal));
+                }
                 goal.summary = summary;
                 goal.completion_evidence = Some(evidence.clone());
+                goal.blocker = None;
                 goal.status = GoalStatus::Completed;
+                self.empty_turns = 0;
                 let usage = usage_line(goal);
                 let summary = goal.summary.as_deref().unwrap_or(&goal.title);
                 Ok(format!(
@@ -881,6 +887,38 @@ mod tests {
             .execute(&json!({"action": "set", "title": "Next"}))
             .expect("replace completed goal");
         assert_eq!(state.current().unwrap().title, "Next");
+    }
+
+    #[test]
+    fn goal_can_be_completed_with_evidence_while_suspended() {
+        for status in [
+            GoalStatus::Paused,
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::BudgetLimited,
+        ] {
+            let mut state = GoalState::default();
+            set_goal(&mut state);
+            let goal = state.goal.as_mut().unwrap();
+            goal.status = status;
+            goal.blocker = Some("previous blocker".to_owned());
+            let id = goal.id;
+
+            assert!(
+                state
+                    .execute_model_action(&json!({"action": "complete"}))
+                    .is_err()
+            );
+            state
+                .execute_model_action(&json!({"action": "complete", "evidence": "tests pass"}))
+                .unwrap();
+            let goal = state.current().unwrap();
+            assert_eq!(goal.id, id);
+            assert_eq!(goal.status, GoalStatus::Completed);
+            assert_eq!(goal.completion_evidence.as_deref(), Some("tests pass"));
+            assert!(goal.blocker.is_none());
+            assert!(state.active().is_none());
+        }
     }
 
     #[test]
