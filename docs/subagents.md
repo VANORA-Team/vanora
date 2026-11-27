@@ -419,19 +419,19 @@ without waiting for the turn.
 ## Workflow and web tools
 
 `workflow` runs a JavaScript orchestration script with `agent`, `parallel`,
-`pipeline`, `phase`, and the read-only tools; it cannot edit files, run shell
-commands, or fetch arbitrary URLs outside `web_fetch`/`web_search`. Scripts
-receive `args`. The script `agent()` helper waits for the child result so
-`parallel` and `pipeline` can compose it; the top-level `agent` tool still
-starts background runs by default. Workflow runs appear in `/workflows`.
-Each session retains up to 64 workflow runs.
+`pipeline`, `phase`, and read-only file and web tools. In an implementation
+workflow, the main agent assigns bounded code changes to workers and reviews
+and integrates their results. Each worker gets its file scope and checks in
+its task, with parallel write scopes recorded in `owns`. Workers use their
+usual tool permissions. Scripts receive `args`. The script `agent()` helper
+waits for the child result so `parallel` and `pipeline` can compose it.
+The top-level `agent` tool starts background runs by default. Workflow runs
+appear in `/workflows`. Each session retains up to 64 workflow runs.
 Starting a workflow opens the sidebar on wide terminals. The sidebar shows
 the workflow as `queued` until its script gets a worker and shows its
 subagent runs once they start. `workflow.workers` limits concurrent
 workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
-Single `agent()` steps in a local workflow use direct mode by default. Set
-`cwd` to select the [working directory](#working-directory-and-isolation).
 Saved conversations keep Workflow results and their run IDs on disk.
 Use the same `run_id` after reopening the conversation to query or collect
 a completed run. A run whose script stopped before it could save a result
@@ -439,6 +439,8 @@ reports `interrupted`. Reopening does not start its script or child agents
 again. Results saved this way preserve output and child summaries. Uncollected
 CodeMode store writes belong to the original live session.
 
+Single `agent()` steps in a local workflow use direct mode by default. Set
+`cwd` to select the [working directory](#working-directory-and-isolation).
 Describing a repository path in the task text leaves the working directory
 unchanged. The same permission checks apply to top-level and workflow calls.
 

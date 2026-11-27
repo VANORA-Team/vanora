@@ -87,7 +87,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("workflow"),
-                "Use workflow when results guide later stages. Within each stage, start independent agent calls together with parallel and use sequential awaits for steps that need earlier results.",
+                "Use workflow when results guide later stages. For implementation workflows, assign bounded code changes to worker agents before editing. Give each worker its deliverable, file scope, and checks. Leave assigned files to their workers. As the main agent, coordinate dependencies, review and integrate worker changes, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
             ),
             (
                 has("team_session_list"),
@@ -3279,7 +3279,7 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ("list_agents", "find a suitable subagent role"),
     (
         "workflow",
-        "start independent subagents together within a stage and use their results in later stages",
+        "delegate implementation and verification across stages with parallel workers",
     ),
     ("team_session_list", "find teammates for coordination"),
     (

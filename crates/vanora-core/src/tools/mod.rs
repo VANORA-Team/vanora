@@ -607,8 +607,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "workflow".to_owned(),
             description: concat!(
-                "Run a multi-stage subagent workflow with read-only script tools. Start all ready independent steps in a stage together. ",
-                "For example, use await parallel([agent({agent: 'explorer', task: 'Inspect the callers'}), agent({agent: 'explorer', task: 'Inspect the test coverage'})]). ",
+                "Run a multi-stage subagent workflow. The script can read files and delegate edits to worker agents under their permissions. For implementation work, give workers the code changes, with disjoint file scopes in task and owns. Start all ready independent steps in a stage together. ",
+                "For example, use await parallel([agent({agent: 'worker', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
                 "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
                 "Set cwd for each step that targets another project, schema for a JSON result, and isolation: 'worktree' for a Git copy. The script receives args. ",
