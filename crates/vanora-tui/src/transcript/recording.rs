@@ -650,3 +650,14 @@ pub(crate) fn append_user_transcript_message(
     transcript.end_markdown();
     transcript.end_theme_style();
 }
+
+pub(crate) fn append_runtime_notification(transcript: &mut Transcript, text: &str) {
+    transcript.separate_message();
+    transcript.push_theme_style("customMessageLabel", None, "[runtime] ");
+    transcript.push_theme_style(
+        "customMessageText",
+        None,
+        &crate::sanitize_terminal_text(text),
+    );
+    transcript.push_str("\n");
+}

@@ -2931,8 +2931,18 @@ pub(crate) async fn remote_history_messages(
 pub(crate) fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_json::Value> {
     entries
         .iter()
-        .filter(|entry| entry["kind"] == "message")
-        .filter_map(|entry| entry.get("data").cloned())
+        .filter_map(|entry| {
+            let data = entry.get("data")?;
+            match entry["kind"].as_str()? {
+                "message" => Some(data.clone()),
+                "custom_message"
+                    if data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE =>
+                {
+                    Some(json!({"type": "notification", "payload": {"text": data["content"]}}))
+                }
+                _ => None,
+            }
+        })
         .collect()
 }
 
@@ -2957,6 +2967,11 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
         };
         let payload = message.get("payload");
         match kind {
+            "notification" => {
+                if let Some(text) = message["payload"]["text"].as_str() {
+                    append_runtime_notification(&mut transcript, text);
+                }
+            }
             "user" | "user_with_images" => {
                 let text = payload.and_then(serde_json::Value::as_str).or_else(|| {
                     payload

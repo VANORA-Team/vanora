@@ -71,6 +71,14 @@ pub(crate) fn transcript_from_entries<'a>(
             append_branch_summary(&mut transcript, entry);
             continue;
         }
+        if entry.kind == "custom_message"
+            && entry.data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
+            && entry.data["display"] == true
+            && let Some(text) = entry.data["content"].as_str()
+        {
+            append_runtime_notification(&mut transcript, text);
+            continue;
+        }
         if entry.kind != "message" {
             continue;
         }

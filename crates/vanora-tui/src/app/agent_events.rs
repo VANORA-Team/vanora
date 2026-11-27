@@ -286,6 +286,14 @@ impl App {
                 }
             }
             AgentEvent::MessageEnd { message } => {
+                if message["role"] == "custom"
+                    && message["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
+                    && message["display"] == true
+                    && let Some(text) = message["content"].as_str()
+                {
+                    crate::append_runtime_notification(&mut self.transcript, text);
+                    self.follow_stream_output();
+                }
                 let is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
                 if is_assistant {
                     let text = message

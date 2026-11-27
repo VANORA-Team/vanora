@@ -1266,6 +1266,10 @@ pub(crate) fn session_tree_entry_text(
         }
     } else {
         match kind {
+            "custom_message" if data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE => {
+                let text = data["content"].as_str().unwrap_or_default();
+                format!("[runtime]: {}", sanitize_single_line(text))
+            }
             "model_change" => {
                 let model = data
                     .get("model_id")
@@ -1402,6 +1406,12 @@ fn session_tree_text_runs(node: &SessionTreeNode) -> Vec<TreeTextRun> {
     if let Some(rest) = text.strip_prefix("assistant: ") {
         let rest_color = matches!(rest, "(aborted)" | "(no text)").then_some("muted");
         return vec![run(Some("success"), "assistant: "), run(rest_color, rest)];
+    }
+    if let Some(rest) = text.strip_prefix("[runtime]: ") {
+        return vec![
+            run(Some("customMessageLabel"), "[runtime]: "),
+            run(None, rest),
+        ];
     }
     if text.starts_with("tool_result ") {
         return vec![run(Some("muted"), text)];
