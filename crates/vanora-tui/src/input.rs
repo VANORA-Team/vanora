@@ -2127,10 +2127,12 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.login.is_some()
         || app.im_setup.is_some()
         || app.tree_label_edit.is_some()
-        || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()
     {
         return None;
+    }
+    if app.branch_summary_picker.is_some() {
+        return Some(PickerMouseTarget::BranchSummary);
     }
     if let Some(picker) = &app.mcp_picker {
         return matches!(picker.page, mcp_picker::Page::List).then_some(PickerMouseTarget::Mcp);
@@ -2150,6 +2152,12 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     }
     if app.role_model_picker.is_some() {
         return Some(PickerMouseTarget::RoleModels);
+    }
+    if app.model_thinking_picker.is_some() {
+        return Some(PickerMouseTarget::ModelThinking);
+    }
+    if app.warnings_picker.is_some() {
+        return Some(PickerMouseTarget::Warnings);
     }
     if app.settings_picker.is_some() {
         return Some(PickerMouseTarget::Settings);
@@ -2235,6 +2243,18 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .bug_report_prompt
             .as_mut()
             .map(|prompt| &mut prompt.selected),
+        PickerMouseTarget::Warnings => app
+            .warnings_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::ModelThinking => app
+            .model_thinking_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::BranchSummary => app
+            .branch_summary_picker
+            .as_mut()
+            .map(|picker| &mut picker.selected),
     }
 }
 
@@ -2284,6 +2304,20 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .bug_report_prompt
             .as_ref()
             .map(|prompt| prompt.choices().len()),
+        PickerMouseTarget::Warnings => app.warnings_picker.as_ref().map(|_| 1),
+        PickerMouseTarget::ModelThinking => {
+            let picker = app.model_thinking_picker.as_ref()?;
+            Some(match &picker.stage {
+                ModelThinkingStage::Models => picker.models.len(),
+                ModelThinkingStage::Levels { model } => {
+                    model_thinking_level_choices(model, &picker.overrides).len()
+                }
+            })
+        }
+        PickerMouseTarget::BranchSummary => app
+            .branch_summary_picker
+            .as_ref()
+            .map(|_| BRANCH_SUMMARY_OPTIONS.len()),
     }
 }
 

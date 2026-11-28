@@ -311,13 +311,21 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         settings_picker_block(app, width),
         width,
     );
-    push_block(
+    push_picker_block(
         lines,
-        block(warnings_picker_block(app, width).framed(width).rows),
+        &mut rows,
+        PickerMouseTarget::Warnings,
+        PickerMouseActivate::Toggle,
+        warnings_picker_block(app, width),
+        width,
     );
-    push_block(
+    push_picker_block(
         lines,
-        block(model_thinking_picker_block(app, width).framed(width).rows),
+        &mut rows,
+        PickerMouseTarget::ModelThinking,
+        PickerMouseActivate::Select,
+        model_thinking_picker_block(app, width),
+        width,
     );
     push_picker_block(
         lines,
@@ -351,9 +359,13 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         scoped_models_editor_block(app, width),
         width,
     );
-    push_block(
+    push_picker_block(
         lines,
-        block(branch_summary_picker_block(app, width).framed(width).rows),
+        &mut rows,
+        PickerMouseTarget::BranchSummary,
+        PickerMouseActivate::Select,
+        branch_summary_picker_block(app, width),
+        width,
     );
     push_block(
         lines,
@@ -4319,7 +4331,7 @@ mod tests {
             ),
             (
                 "model thinking",
-                None,
+                Some(PickerMouseTarget::ModelThinking),
                 app_with(|app| {
                     app.model_thinking_picker = Some(ModelThinkingPicker {
                         settings_path: PathBuf::from("/work/vanora/settings.json"),
@@ -6345,5 +6357,52 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("Model Name:"), "{rendered}");
+    }
+
+    #[test]
+    fn warnings_model_thinking_and_branch_summary_pickers_register_mouse_hits() {
+        init_test_theme();
+
+        let mut warnings_app = test_app();
+        warnings_app.warnings_picker = Some(crate::WarningsPicker {
+            settings_path: PathBuf::from("/work/vanora/settings.json"),
+            selected: 0,
+        });
+        let (_, hits) = transcript_dock(&warnings_app, 60, 60);
+        assert!(
+            hits.items
+                .iter()
+                .any(|(_, row)| row.target == PickerMouseTarget::Warnings && row.item == 0),
+            "warnings picker must expose clickable item rows"
+        );
+
+        let mut thinking_app = test_app();
+        thinking_app.model_thinking_picker = Some(ModelThinkingPicker {
+            settings_path: PathBuf::from("/work/vanora/settings.json"),
+            models: model_items(2),
+            overrides: BTreeMap::new(),
+            stage: ModelThinkingStage::Models,
+            selected: 0,
+        });
+        let (_, hits) = transcript_dock(&thinking_app, 60, 60);
+        assert!(
+            hits.items
+                .iter()
+                .any(|(_, row)| row.target == PickerMouseTarget::ModelThinking && row.item == 1),
+            "model thinking picker must expose clickable item rows"
+        );
+
+        let mut summary_app = test_app();
+        summary_app.branch_summary_picker = Some(BranchSummaryPicker {
+            target: EntryId::new(),
+            selected: 0,
+        });
+        let (_, hits) = transcript_dock(&summary_app, 60, 60);
+        assert!(
+            hits.items
+                .iter()
+                .any(|(_, row)| row.target == PickerMouseTarget::BranchSummary && row.item == 2),
+            "branch summary picker must expose clickable item rows"
+        );
     }
 }
