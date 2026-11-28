@@ -2410,67 +2410,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_tasks && !awaiting_reader {
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            app.show_tasks = false;
-            app.sidebar_dismissed = true;
-            app.tasks_scroll_from_bottom = 0;
-            app.status = "Closed subagent runs".to_owned();
-            return Action::None;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_add(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_sub(1);
-            }
-            KeyCode::PageUp => {
-                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_add(5);
-            }
-            KeyCode::PageDown => {
-                app.tasks_scroll_from_bottom = app.tasks_scroll_from_bottom.saturating_sub(5);
-            }
-            KeyCode::Home => app.tasks_scroll_from_bottom = usize::MAX,
-            KeyCode::End => app.tasks_scroll_from_bottom = 0,
-            _ => {}
-        }
-        return Action::None;
-    }
-    if app.show_workflows && !awaiting_reader {
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            app.show_workflows = false;
-            app.workflows_scroll_from_bottom = 0;
-            app.status = "Closed workflow cells".to_owned();
-            return Action::None;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.workflows_scroll_from_bottom =
-                    app.workflows_scroll_from_bottom.saturating_add(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.workflows_scroll_from_bottom =
-                    app.workflows_scroll_from_bottom.saturating_sub(1);
-            }
-            KeyCode::PageUp => {
-                app.workflows_scroll_from_bottom =
-                    app.workflows_scroll_from_bottom.saturating_add(5);
-            }
-            KeyCode::PageDown => {
-                app.workflows_scroll_from_bottom =
-                    app.workflows_scroll_from_bottom.saturating_sub(5);
-            }
-            KeyCode::Home => app.workflows_scroll_from_bottom = usize::MAX,
-            KeyCode::End => app.workflows_scroll_from_bottom = 0,
-            _ => {}
-        }
-        return Action::None;
-    }
     if app.show_todos && !awaiting_reader {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))

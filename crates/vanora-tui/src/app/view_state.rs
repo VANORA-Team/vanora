@@ -344,10 +344,6 @@ impl App {
             TranscriptScroll::InfoPage
         } else if self.show_goal {
             TranscriptScroll::Goal
-        } else if self.show_tasks {
-            TranscriptScroll::Tasks
-        } else if self.show_workflows {
-            TranscriptScroll::Workflows
         } else if self.show_team {
             TranscriptScroll::Team
         } else {

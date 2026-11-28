@@ -1081,7 +1081,7 @@ pub(crate) fn sidebar_scroll(
     scroll.min(max)
 }
 
-/// The `/tasks` page: the sidebar's list at the page's width.
+/// The Agents sidebar list shown in the main view when the terminal is too narrow for a sidebar.
 pub(crate) fn agents_page(app: &App, width: usize, now_ms: u64) -> Vec<Line<'static>> {
     let mut lines = vec![sidebar_title(app), text::line(Vec::new())];
     lines.extend(

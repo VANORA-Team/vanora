@@ -413,8 +413,8 @@ running: a local tab uses the session's registries directly, and a remote tab
 sends `send_subagent_message`, `stop_subagent`, `get_subagent_history`,
 `get_workflows`, `get_team` or `get_team_session`, which the Core answers
 without waiting for the turn.
-`/tasks` shows the same list as a full page, and `/sidebar` and
-`/sidebar close` open and close the sidebar.
+`/sidebar` and `/sidebar close` open and close the sidebar. On narrow
+terminals, the focused sidebar appears as a full page.
 
 ## Workflow and web tools
 
@@ -426,7 +426,8 @@ its task, with parallel write scopes recorded in `owns`. Workers use their
 usual tool permissions. Scripts receive `args`. The script `agent()` helper
 waits for the child result so `parallel` and `pipeline` can compose it.
 The top-level `agent` tool starts background runs by default. Workflow runs
-appear in `/workflows`. Each session retains up to 64 workflow runs.
+appear alongside subagent runs in `/sidebar`. Each session retains up to 64
+workflow runs.
 Starting a workflow opens the sidebar on wide terminals. The sidebar shows
 the workflow as `queued` until its script gets a worker and shows its
 subagent runs once they start. `workflow.workers` limits concurrent

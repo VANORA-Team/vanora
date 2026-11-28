@@ -155,7 +155,7 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
         "Name",
         vec![match name {
             Some(name) => value("text", sanitize_single_line(&name)),
-            None => value("muted", "unnamed · /name names it"),
+            None => value("muted", "unnamed · /rename names it"),
         }],
     )];
     if let Some(id) = page

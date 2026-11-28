@@ -168,7 +168,7 @@ impl SlashCommand {
     }
 }
 
-/// Why `/name` cannot run in `app` now, worded the way a submission of it reports it.
+/// Why a command cannot run in `app` now, worded the way a submission reports it.
 #[cfg(test)]
 pub(crate) fn command_blocked(name: &str, app: &App) -> Option<String> {
     let command = find_command(name)?;
@@ -715,16 +715,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both)
     .view_only()
     .requires_settled_session(),
-    // The name is read and set through the session's own handle while the agent works.
-    Command::new(
-        "name",
-        "Show or change the session name",
-        "[name]",
-        Session(session_name),
-    )
-    .suggest_during(Both)
-    .view_only()
-    .requires_settled_session(),
     Command::new(
         "new",
         "Start a new session tab",
@@ -784,7 +774,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     ),
     Command::new(
         "rename",
-        "Rename the current session",
+        "Open the session name editor or set the name directly",
         "[name]",
         Session(session_name),
     )
@@ -899,10 +889,10 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both),
     Command::new(
         "sidebar",
-        "Open or close the subagent sidebar",
+        "Open or close the agents sidebar",
         "[close]",
         Session(|ctx, prompt, arguments| {
-            handle_tui_sidebar_command(&mut ctx.tabs[ctx.active_tab].app, prompt, arguments)
+            handle_tui_sidebar_command(&mut ctx.tabs[ctx.active_tab], prompt, arguments)
         }),
     )
     .arguments(Values(&["close"]))
@@ -915,16 +905,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .suggest_during(Both)
     .requires_settled_session(),
-    Command::new(
-        "tasks",
-        "Show subagent runs",
-        "[close]",
-        Session(|ctx, prompt, arguments| {
-            handle_tui_tasks_command(&mut ctx.tabs[ctx.active_tab].app, prompt, arguments)
-        }),
-    )
-    .arguments(Values(&["close"]))
-    .suggest_during(Both),
     Command::new(
         "team",
         "Join a team of sessions, or view and message it",
@@ -1059,21 +1039,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Values(&["status", "trust", "restrict"]))
     .suggest_during(Both)
     .requires_host_access(),
-    Command::new(
-        "workflows",
-        "Show workflow cells",
-        "[close]",
-        Session(|ctx, prompt, arguments| {
-            let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_workflows_command(&mut tab.app, Some(&tab.setting_tx), prompt, arguments)
-        }),
-    )
-    .arguments(Values(&["close"]))
-    .suggest_during(Both),
 ];
 
-/// `/name` and `/rename`. A local session's worker answers nothing until its run ends, so while
-/// the agent works the name goes through the session's own handle on it instead.
+/// `/rename` uses the local session's own name handle while its worker is busy with a run.
 fn session_name(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
     let tab = &mut context.tabs[context.active_tab];
     let control = tab.session_name_control.clone();

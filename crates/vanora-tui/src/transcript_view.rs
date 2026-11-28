@@ -455,8 +455,6 @@ pub(crate) enum TranscriptScroll {
     /// The `/session` page.
     InfoPage,
     Goal,
-    Tasks,
-    Workflows,
     Preview,
     Team,
 }
@@ -468,8 +466,6 @@ impl TranscriptScroll {
             Self::Todos => app.todos_scroll_from_bottom,
             Self::InfoPage => app.info_page_scroll_from_bottom,
             Self::Goal => app.goal_scroll_from_bottom,
-            Self::Tasks => app.tasks_scroll_from_bottom,
-            Self::Workflows => app.workflows_scroll_from_bottom,
             Self::Preview => app.sidebar_preview_scroll_from_bottom,
             Self::Team => app.team_scroll_from_bottom,
         }
@@ -481,8 +477,6 @@ impl TranscriptScroll {
             Self::Todos => app.todos_scroll_from_bottom = rows,
             Self::InfoPage => app.info_page_scroll_from_bottom = rows,
             Self::Goal => app.goal_scroll_from_bottom = rows,
-            Self::Tasks => app.tasks_scroll_from_bottom = rows,
-            Self::Workflows => app.workflows_scroll_from_bottom = rows,
             Self::Preview => app.sidebar_preview_scroll_from_bottom = rows,
             Self::Team => app.team_scroll_from_bottom = rows,
         }

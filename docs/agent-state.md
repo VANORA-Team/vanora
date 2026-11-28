@@ -115,7 +115,8 @@ Most commands work while the agent works:
   `/trust`, `/workspace-trust` and `/im`.
 - **The next message:** `/image` attaches an image to the next message, which
   may be a steer or a follow-up.
-- **The name:** `/name` and `/rename` read and change the session name at once.
+- **The name:** `/rename` opens the session name for editing, and
+  `/rename <name>` changes it directly.
 - **Permissions:** `/permissions` updates the preset for subsequent tool calls
   and expires pending approvals made under the previous settings.
 - **The next run:** a model or thinking level chosen with `/model`,

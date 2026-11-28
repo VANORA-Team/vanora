@@ -2,9 +2,32 @@
 
 use super::*;
 use crate::slash_commands::{
-    COMMANDS, CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome, command_blocked,
-    find_command,
+    COMMANDS, CommandContext, PromptSubmission, SubmissionOutcome, command_blocked, find_command,
 };
+
+fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome {
+    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        host: None,
+        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: keymap::KeymapCell::new(None),
+    }));
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let mut next_tab_id = 2;
+    let mut sync_id = 1;
+    move |tabs, prompt| {
+        tabs[0].app.set_prompt(prompt.to_owned());
+        PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
+            tabs,
+            active_tab: 0,
+            mode: &mut mode,
+            event_tx: &event_tx,
+            next_tab_id: &mut next_tab_id,
+            next_agent_setting_sync_id: &mut sync_id,
+        })
+    }
+}
 
 #[test]
 fn workspace_undo_uses_a_dedicated_confirmation_and_preserves_the_draft() {
@@ -181,35 +204,8 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     tabs[0].queue_tx = queue_tx;
     tabs[0].setting_tx = setting_tx;
     tabs[0].app.state = RunState::Running;
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
-        host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
-        access: RemoteAccess::Owner,
-        model_catalog: Default::default(),
-        keymap: keymap::KeymapCell::new(None),
-    }));
-    let (event_tx, _) = mpsc::unbounded_channel();
-    let mut next_tab_id = 1;
-    let mut sync_id = 1;
-    let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
-        tabs[0].app.set_prompt(prompt.to_owned());
-        PromptSubmission::new(prompt.to_owned()).dispatch(CommandContext {
-            tabs,
-            active_tab: 0,
-            mode: &mut mode,
-            event_tx: &event_tx,
-            next_tab_id: &mut next_tab_id,
-            next_agent_setting_sync_id: &mut sync_id,
-        })
-    };
+    let mut dispatch = test_slash_dispatcher();
 
-    assert_eq!(dispatch(&mut tabs, "/sidebar"), SubmissionOutcome::Handled);
-    assert!(tabs[0].app.sidebar_forced);
-    assert_eq!(
-        dispatch(&mut tabs, "/sidebar close"),
-        SubmissionOutcome::Handled
-    );
-    assert!(!tabs[0].app.sidebar_forced);
     assert_eq!(
         dispatch(&mut tabs, "/team message worker one  two"),
         SubmissionOutcome::Handled
@@ -235,7 +231,6 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         SubmissionOutcome::Blocked
     );
     assert!(queue_rx.try_recv().is_err());
-    assert_eq!(dispatch(&mut tabs, "/sidebar"), SubmissionOutcome::Handled);
 
     tabs[0].app.model_switch_pending = false;
     tabs[0].app.state = RunState::Editing;
@@ -308,18 +303,6 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::Team)
     ));
-    assert_eq!(
-        dispatch(&mut tabs, "/workflows"),
-        SubmissionOutcome::Handled
-    );
-    assert!(matches!(
-        setting_rx.try_recv(),
-        Ok(SessionSettingRequest::Workflows)
-    ));
-    let suggestions = prompt_command_suggestions("", CommandAccess::from(&tabs[0].app), &[]);
-    for name in ["team", "workflows"] {
-        assert!(suggestions.iter().any(|item| item.value == name));
-    }
     assert!(queue_rx.try_recv().is_err());
 
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
@@ -340,14 +323,48 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     assert_eq!(dispatch(&mut tabs, "/todos"), SubmissionOutcome::Handled);
 }
 
+#[tokio::test]
+async fn sidebar_open_refreshes_workflows_and_close_does_not() {
+    let mut tabs = [test_tab(1)];
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tabs[0].setting_tx = setting_tx;
+    tabs[0].app.state = RunState::Running;
+    tabs[0].app.model_switch_pending = true;
+    let mut dispatch = test_slash_dispatcher();
+
+    assert_eq!(dispatch(&mut tabs, "/sidebar"), SubmissionOutcome::Handled);
+    assert!(tabs[0].app.sidebar_focused);
+    assert!(tabs[0].app.sidebar_forced);
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Workflows)
+    ));
+    assert_eq!(
+        dispatch(&mut tabs, "/sidebar close"),
+        SubmissionOutcome::Handled
+    );
+    assert!(!tabs[0].app.sidebar_focused);
+    assert!(!tabs[0].app.sidebar_forced);
+    assert!(setting_rx.try_recv().is_err());
+
+    for command in ["/sidebar tasks", "/sidebar workflows"] {
+        assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Handled);
+        assert_eq!(tabs[0].app.status, "Usage: /sidebar or /sidebar close");
+        assert!(!tabs[0].app.sidebar_focused);
+        assert!(setting_rx.try_recv().is_err());
+    }
+}
+
 #[test]
 fn registered_argument_completion_works_for_subcommands_and_aliases() {
     let mut app = test_app();
     app.state = RunState::Running;
-    app.set_prompt("/team st".to_owned());
     let (event_tx, _) = mpsc::unbounded_channel();
-    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
-    assert_eq!(app.prompt, "/team stop");
+    for (draft, completed) in [("/team st", "/team stop"), ("/sidebar ", "/sidebar close")] {
+        app.set_prompt(draft.to_owned());
+        schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
+        assert_eq!(app.prompt, completed);
+    }
 
     let key = extract_prompt_tab_autocomplete_key("/think ", 7, RunState::Editing, None).unwrap();
     assert!(matches!(
@@ -502,7 +519,7 @@ fn session_page_names_the_session_file_or_in_memory_storage() {
         "{rows:?}"
     );
     assert!(
-        row_with(&rows, "Name").ends_with("unnamed · /name names it"),
+        row_with(&rows, "Name").ends_with("unnamed · /rename names it"),
         "{rows:?}"
     );
 }
@@ -952,13 +969,31 @@ fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
     let editing = prompt_command_suggestions("", RunState::Editing, &[]);
     let running = prompt_command_suggestions("", RunState::Running, &[]);
     for items in [&editing, &running] {
-        for name in ["sidebar", "tasks", "team", "workflows"] {
+        for name in ["rename", "sidebar", "team"] {
             let label = format!("/{name}");
             assert!(items.iter().any(|item| item.label == label), "{label}");
+        }
+        for name in ["name", "tasks", "workflows"] {
+            assert!(!items.iter().any(|item| item.value == name), "/{name}");
         }
     }
     assert_eq!(editing, running);
     assert!(running.iter().any(|item| item.value == "permissions"));
+}
+
+#[tokio::test]
+async fn removed_slash_commands_are_unregistered() {
+    let mut tabs = [test_tab(1)];
+    tabs[0].app.state = RunState::Editing;
+    let mut dispatch = test_slash_dispatcher();
+    for name in ["name", "tasks", "workflows"] {
+        assert!(find_command(name).is_none(), "/{name}");
+        assert_eq!(
+            dispatch(&mut tabs, &format!("/{name}")),
+            SubmissionOutcome::Prompt,
+            "/{name}"
+        );
+    }
 }
 
 #[test]
@@ -984,7 +1019,6 @@ fn tree_and_other_live_commands_are_available_while_running() {
         "import",
         "login",
         "model",
-        "name",
         "permissions",
         "rename",
         "session",
@@ -1106,7 +1140,7 @@ fn a_running_local_session_is_named_through_its_own_handle() {
         &mut tabs[0].app,
         &setting_tx,
         Some(live(&control)),
-        "/name Parser fixes",
+        "/rename Parser fixes",
     ));
     assert!(setting_rx.try_recv().is_err());
     assert_eq!(control.get().as_deref(), Some("Parser fixes"));
@@ -1122,14 +1156,8 @@ fn a_running_local_session_is_named_through_its_own_handle() {
         tabs[0].title
     );
 
-    // Asking for the name reads it the same way.
-    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, Some(live(&control)), "/name");
-    let (_, event) = event_rx.try_recv().expect("the name is reported");
-    dispatch_worker_event_with_notification(&mut tabs, 1, event, false, &event_tx_for_tabs);
-    assert_eq!(tabs[0].app.status, "Session name: Parser fixes");
-
     // A remote session's Core answers during a run, so its request goes out as usual.
-    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, None, "/name Lexer");
+    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, None, "/rename Lexer");
     assert!(matches!(
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::Name(request)) if request.name.as_deref() == Some("Lexer")

@@ -376,14 +376,10 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Transcript
     } else if app.show_team {
         TranscriptScroll::Team
-    } else if app.show_tasks {
-        TranscriptScroll::Tasks
     } else if app.agent_view.is_some()
         || (app.sidebar_focused && !crate::subagent_sidebar_visible(app, frame.area().width))
     {
         TranscriptScroll::Preview
-    } else if app.show_workflows {
-        TranscriptScroll::Workflows
     } else if app.show_todos {
         TranscriptScroll::Todos
     } else if app.show_info_page {
@@ -1114,8 +1110,6 @@ pub(crate) fn draw(
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let info_body = app.show_info_page && app.durable_panel.is_none() && !todos_body;
     let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !info_body;
-    let tasks_body = app.show_tasks && app.durable_panel.is_none();
-    let workflows_body = app.show_workflows && app.durable_panel.is_none();
     let team_body = app.show_team && app.durable_panel.is_none();
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
@@ -1133,13 +1127,8 @@ pub(crate) fn draw(
     // stay in view instead of scrolling away with the history. A docked picker takes its rows
     // while it is open, and the plan keeps the transcript a few rows, folding to its one-row rule
     // when it has no room for steps.
-    let transcript_body = base_lines.is_none()
-        && !todos_body
-        && !info_body
-        && !goal_body
-        && !tasks_body
-        && !workflows_body
-        && !team_body;
+    let transcript_body =
+        base_lines.is_none() && !todos_body && !info_body && !goal_body && !team_body;
     // A `/btw` card sits closest to the editor it was asked from, under the plan, and leaves the
     // transcript the same few rows; an answer taller than two fifths of the screen scrolls.
     let side_question_lines = if transcript_body && dock_overlay.is_empty() {
@@ -1223,45 +1212,6 @@ pub(crate) fn draw(
         let lines = TranscriptLines::from_text(
             document_prefix,
             widgets::text::wrap_lines(&crate::render_team_panel(app), output_width),
-        );
-        draw_transcript_lines(
-            frame,
-            app,
-            &lines,
-            None,
-            TranscriptWindow {
-                start_row: transcript_start,
-                rows: output_rows,
-                left_pad: output_padding,
-                image_protocol,
-                selectable: false,
-            },
-        )
-    } else if tasks_body {
-        let lines = TranscriptLines::from_text(
-            document_prefix,
-            widgets::text::wrap_lines(
-                &widgets::agents::agents_page(app, output_width, widgets::agents::now_ms()),
-                output_width,
-            ),
-        );
-        draw_transcript_lines(
-            frame,
-            app,
-            &lines,
-            None,
-            TranscriptWindow {
-                start_row: transcript_start,
-                rows: output_rows,
-                left_pad: output_padding,
-                image_protocol,
-                selectable: false,
-            },
-        )
-    } else if workflows_body {
-        let lines = TranscriptLines::from_text(
-            document_prefix,
-            widgets::text::wrap_lines(&crate::render_workflows_panel(app), output_width),
         );
         draw_transcript_lines(
             frame,

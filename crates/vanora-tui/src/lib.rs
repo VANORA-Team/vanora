@@ -171,60 +171,6 @@ pub fn is_interactive_invocation(argv: impl IntoIterator<Item = OsString>) -> bo
         .unwrap_or(false)
 }
 
-pub(crate) fn render_workflows_panel(app: &App) -> Vec<Line<'static>> {
-    let mut lines = vec![text::line(vec![
-        text::span(theme::fg("dim"), "•"),
-        text::plain(" "),
-        text::span(theme::fg("text"), "Workflow cells"),
-        text::plain(format!("  {}", app.workflow_cells.len())),
-    ])];
-    if app.workflow_cells.is_empty() {
-        lines.push(text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("dim"), "└ (no background codemode cells)"),
-        ]));
-        return lines;
-    }
-    for cell in &app.workflow_cells {
-        let (glyph, status) = if cell.queued {
-            ("○", " queued")
-        } else if cell.running {
-            ("●", "")
-        } else {
-            ("✓", "")
-        };
-        lines.push(text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("text"), glyph),
-            text::plain(format!(" {}{status}  {}s", cell.id, cell.elapsed_ms / 1000)),
-        ]));
-        let mut phases = Vec::<(String, usize)>::new();
-        for line in cell
-            .output
-            .lines()
-            .filter(|line| line.starts_with("## phase:"))
-        {
-            let name = line.trim_start_matches("## phase:").trim().to_owned();
-            if let Some(entry) = phases.iter_mut().find(|(phase, _)| phase == &name) {
-                entry.1 += 1;
-            } else {
-                phases.push((name, 1));
-            }
-        }
-        for (name, count) in phases.into_iter().take(6) {
-            lines.push(text::line(vec![
-                text::plain("    "),
-                text::plain(if count > 1 {
-                    format!("{name} ×{count}")
-                } else {
-                    name
-                }),
-            ]));
-        }
-    }
-    lines
-}
-
 /// Whether the agents sidebar takes the right of the screen: on a terminal wide enough for it,
 /// while a run is going, while the reader keeps it open or has it focused, and while no page
 /// takes the whole screen. The agent page shows beside it, so it stays with that page open.
@@ -243,8 +189,6 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
         && !app.show_todos
         && !app.show_info_page
         && !app.show_goal
-        && !app.show_workflows
-        && !app.show_tasks
         && !app.show_team
 }
 

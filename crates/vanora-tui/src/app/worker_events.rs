@@ -386,7 +386,11 @@ impl App {
                     }
                 } else if error.is_none() {
                     self.session_name = None;
-                    self.status = "Usage: /name <name>".to_owned();
+                    self.status = if self.is_view_only() {
+                        "Session is unnamed".to_owned()
+                    } else {
+                        "Session is unnamed · /rename opens the name editor".to_owned()
+                    };
                     if self.prompt_matches(&command) {
                         self.clear_prompt_text();
                         self.cursor = 0;

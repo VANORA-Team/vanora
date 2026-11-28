@@ -309,51 +309,26 @@ pub(crate) fn handle_tui_btw_command(
     true
 }
 
-pub(crate) fn handle_tui_tasks_command(app: &mut App, prompt: &str, argument: &str) -> bool {
+pub(crate) fn handle_tui_sidebar_command(tab: &mut Tab, prompt: &str, argument: &str) -> bool {
     let argument = argument.trim();
-    if argument.eq_ignore_ascii_case("close") {
-        app.show_tasks = false;
-        app.sidebar_dismissed = true;
-        app.tasks_scroll_from_bottom = 0;
-        app.status = "Closed subagent runs".to_owned();
-    } else if argument.is_empty() {
-        app.show_tasks = true;
-        app.show_workflows = false;
-        app.sidebar_dismissed = false;
-        app.unread_subagent_runs.clear();
-        app.tasks_scroll_from_bottom = 0;
-        app.show_todos = false;
-        app.show_info_page = false;
-        app.show_goal = false;
-        app.status =
-            "Agents · ↑/↓ scroll · Ctrl+B to select and manage them · Esc close".to_owned();
-    } else {
-        app.status = "Usage: /tasks or /tasks close".to_owned();
-    }
-    clear_submitted_command(app, prompt);
-    true
-}
-
-pub(crate) fn handle_tui_sidebar_command(app: &mut App, prompt: &str, argument: &str) -> bool {
-    let argument = argument.trim();
+    let app = &mut tab.app;
     if argument.eq_ignore_ascii_case("close") {
         app.blur_agents();
         app.sidebar_forced = false;
         app.sidebar_dismissed = true;
         app.status = "Closed the agents sidebar".to_owned();
     } else if argument.is_empty() {
-        app.show_tasks = false;
-        app.show_workflows = false;
         app.show_team = false;
         app.show_todos = false;
         app.show_info_page = false;
         app.show_goal = false;
-        // The workflow cells refresh with `r` in the sidebar, or on Ctrl+B.
-        let _ = app.focus_agents();
+        if let Some(Action::Subagent(request)) = app.focus_agents() {
+            crate::run::send_subagent_request(tab, request);
+        }
     } else {
         app.status = "Usage: /sidebar or /sidebar close".to_owned();
     }
-    clear_submitted_command(app, prompt);
+    clear_submitted_command(&mut tab.app, prompt);
     true
 }
 
@@ -451,8 +426,6 @@ pub(crate) fn handle_tui_team_command(
         app.status = "Closed team view".to_owned();
     } else if argument.is_empty() {
         app.show_team = true;
-        app.show_tasks = false;
-        app.show_workflows = false;
         app.show_todos = false;
         app.show_info_page = false;
         app.show_goal = false;
@@ -464,35 +437,6 @@ pub(crate) fn handle_tui_team_command(
     } else {
         app.status = "Usage: /team [join [name] | leave | message <session> <text> | stop <session> | close]"
             .to_owned();
-    }
-    clear_submitted_command(app, prompt);
-    true
-}
-
-pub(crate) fn handle_tui_workflows_command(
-    app: &mut App,
-    setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
-    prompt: &str,
-    argument: &str,
-) -> bool {
-    let argument = argument.trim();
-    if argument.eq_ignore_ascii_case("close") {
-        app.show_workflows = false;
-        app.workflows_scroll_from_bottom = 0;
-        app.status = "Closed workflow cells".to_owned();
-    } else if argument.is_empty() {
-        app.show_workflows = true;
-        app.show_tasks = false;
-        app.show_todos = false;
-        app.show_info_page = false;
-        app.show_goal = false;
-        app.workflows_scroll_from_bottom = 0;
-        app.status = "Workflow cells · ↑/↓ scroll · Esc close".to_owned();
-        if let Some(tx) = setting_tx {
-            let _ = tx.send(SessionSettingRequest::Workflows);
-        }
-    } else {
-        app.status = "Usage: /workflows or /workflows close".to_owned();
     }
     clear_submitted_command(app, prompt);
     true
@@ -4947,7 +4891,7 @@ pub(crate) fn handle_tui_reload_command(
 pub(crate) fn parse_tui_session_name_command(prompt: &str) -> Option<SessionNameRequest> {
     let command = prompt.trim();
     let (name, end) = crate::slash_commands::slash_input(command)?;
-    if !matches!(name, "name" | "rename") {
+    if name != "rename" {
         return None;
     }
     let (name, normalized) = normalize_session_name(command[end..].trim());
@@ -5094,9 +5038,7 @@ pub(crate) fn handle_tui_session_name_command(
     let Some(request) = parse_tui_session_name_command(prompt) else {
         return false;
     };
-    let rename =
-        crate::slash_commands::slash_input(prompt).is_some_and(|(name, _)| name == "rename");
-    if (rename || request.name.is_some()) && app.is_view_only() {
+    if app.is_view_only() {
         app.status = "View-only guest · session name changes are disabled".to_owned();
         return true;
     }
@@ -5109,49 +5051,42 @@ pub(crate) fn handle_tui_session_name_command(
         app.status = "Session names are available once the session is ready".to_owned();
         return true;
     }
-    if rename && request.name.is_none() {
+    let Some(name) = request.name.as_deref() else {
         if app.rename_prefill {
             app.status = "Session name cannot be empty · Esc cancels".to_owned();
         } else {
             open_session_rename(app);
         }
         return true;
-    }
-    // A local session's worker reads no request while its run goes on, so the name is read and
-    // set through the session's own handle, which keeps the change in order with what the run
-    // saves. A remote session's Core answers at once, run or not.
+    };
+    // A local session's worker reads no request while its run goes on, so set the name through
+    // the session's own handle, which keeps the change in order with what the run saves. A remote
+    // session's Core answers at once, run or not.
     if app.state != RunState::Editing
         && let Some(live) = live
     {
-        let (name, error, changed) = match &request.name {
-            None => (live.control.get(), None, false),
-            Some(name) => match live.control.set(name) {
-                Ok(()) => (live.control.get(), None, true),
-                Err(error) => (None, Some(format!("{error:#}")), true),
-            },
+        let (name, error) = match live.control.set(name) {
+            Ok(()) => (live.control.get(), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
         };
         app.rename_prefill = false;
         let _ = live.event_tx.send((
             live.tab_id,
             UiEvent::SessionNameFinished {
-                command: prompt.trim().to_owned(),
+                command: request.command,
                 name,
                 error,
                 uncertain: false,
-                changed,
+                changed: true,
             },
         ));
         return true;
     }
-    match setting_tx.send(SessionSettingRequest::Name(request.clone())) {
+    match setting_tx.send(SessionSettingRequest::Name(request)) {
         Ok(()) => {
             app.rename_prefill = false;
             app.session_name_pending = true;
-            app.status = if request.name.is_some() {
-                "Setting session name…".to_owned()
-            } else {
-                "Reading session name…".to_owned()
-            };
+            app.status = "Setting session name…".to_owned();
         }
         Err(_) => {
             app.status = "Session unavailable · session name request was not sent".to_owned();
