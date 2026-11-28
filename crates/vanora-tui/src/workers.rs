@@ -541,6 +541,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             ));
                         }
                         SessionSettingRequest::ReloadResources { .. }
+                        | SessionSettingRequest::SubagentRoleModel { .. }
                         | SessionSettingRequest::Transport(_)
                         | SessionSettingRequest::InstallTelemetry(_) => {}
                     }
@@ -1336,6 +1337,7 @@ pub(crate) async fn run_remote_session_connection(
                             pending_settings.insert(id.clone(), SessionSettingRequest::LoadScopedModels);
                             writer.send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels { id: Some(id) })).await?;
                         }
+                        SessionSettingRequest::SubagentRoleModel { .. } => {}
                         SessionSettingRequest::ScopedModels { models, save_default } => {
                             let command = RpcCommand::SetScopedModels {
                                 id: Some(id.clone()),
@@ -4393,6 +4395,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         }
                         SessionSettingRequest::ScopedModels { models, .. } => {
                             session.set_scoped_models(models);
+                        }
+                        SessionSettingRequest::SubagentRoleModel { role, model } => {
+                            session.set_user_subagent_role_model(&role, model.as_deref());
                         }
                     }
                     if start_goal {

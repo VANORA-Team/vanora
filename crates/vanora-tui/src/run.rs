@@ -2944,6 +2944,9 @@ async fn run_with_args(
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value, speed);
                         }
+                        Action::SaveRoleModel(model) => {
+                            role_models::save(mode, &mut tabs, active_tab, model);
+                        }
                         Action::PasteClipboard => {
                             let tab_id = tabs[active_tab].id;
                             request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);

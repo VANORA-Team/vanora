@@ -238,9 +238,9 @@ pub use subagent_runtime::{
     SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus, execute_subagent_invocation,
 };
 pub use subagents::{
-    AgentScope, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation, SubagentModelSource,
-    SubagentModels, SubagentRoleModel, available_subagents_prompt, discover_agents,
-    strip_subagent_catalog, validate_definition_isolation,
+    AgentScope, BUILTIN_AGENT_IDS, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation,
+    SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,
+    discover_agents, strip_subagent_catalog, validate_definition_isolation,
 };
 pub use team::{TeamSession, TeamSessionHistory, TeamSessionStatus, TeamSnapshot, TeamTask};
 pub use todo::{TodoItem, TodoState, TodoStatus};

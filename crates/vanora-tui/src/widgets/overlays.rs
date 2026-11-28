@@ -328,6 +328,14 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
     push_picker_block(
         lines,
         &mut rows,
+        PickerMouseTarget::RoleModels,
+        PickerMouseActivate::Select,
+        role_model_picker_block(app, width),
+        width,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
         PickerMouseTarget::ScopedModels,
         PickerMouseActivate::Toggle,
         scoped_models_editor_block(app, width),
@@ -2831,6 +2839,89 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
         None => {}
     }
     rows.push(hint_row(app, width, &model_picker_hints(app)));
+    rows
+}
+
+fn role_model_picker_block(app: &App, width: u16) -> PickerBlock {
+    let Some(picker) = &app.role_model_picker else {
+        return PickerBlock::default();
+    };
+    let choices = picker.choices();
+    let role = picker.role_for_model_list();
+    let parent = app
+        .current_model_value
+        .as_deref()
+        .unwrap_or(&app.model_label);
+    let mut rows = PickerBlock::new([header_row(match role {
+        Some(role) => format!("Model for {role}"),
+        None => "Subagent role models".to_owned(),
+    })]);
+    if let Some(role) = role {
+        rows.push(muted_row(format!(
+            "Current model · {}",
+            picker.role_model_label(role, parent)
+        )));
+    }
+    rows.push(runs_row(query_row_runs(&choices.query, width, true)));
+    let visible = crate::role_models::VISIBLE_ROWS;
+    let start = choices
+        .selected
+        .saturating_sub(visible / 2)
+        .min(choices.filtered.len().saturating_sub(visible));
+    for (index, item) in choices
+        .filtered
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible)
+    {
+        let item = &choices.items[*item];
+        let (label, description) = match role {
+            Some(role) => {
+                let label = if picker.saved_model(role) == item.value {
+                    format!("✓ {}", item.label)
+                } else {
+                    item.label.clone()
+                };
+                (label, item.description.clone())
+            }
+            None => (
+                item.label.clone(),
+                picker.role_model_label(&item.value, parent),
+            ),
+        };
+        rows.push_item(
+            [select_row(
+                &label,
+                &description,
+                choices.selected == index,
+                width,
+            )],
+            index,
+        );
+    }
+    if choices.filtered.is_empty() {
+        rows.push(muted_row(if role.is_some() {
+            "No matching models"
+        } else {
+            "No matching roles"
+        }));
+    }
+    rows.push(hint_row(
+        app,
+        width,
+        &[
+            (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
+            (
+                &[keymap::SELECT_CONFIRM],
+                if role.is_some() { "apply" } else { "open" },
+            ),
+            (
+                &[keymap::SELECT_CANCEL],
+                if role.is_some() { "back" } else { "close" },
+            ),
+        ],
+    ));
     rows
 }
 

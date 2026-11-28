@@ -375,6 +375,15 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
 }
 
 #[test]
+fn role_model_completion_fills_the_optional_role() {
+    let mut app = test_app();
+    let (event_tx, _) = mpsc::unbounded_channel();
+    app.set_prompt("/role-models expl".to_owned());
+    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
+    assert_eq!(app.prompt, "/role-models explorer");
+}
+
+#[test]
 fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
     let draft = "A regular prompt\n/model";
     assert!(!matches!(

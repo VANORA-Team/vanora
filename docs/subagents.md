@@ -40,10 +40,17 @@ accepted only when `tools` is a non-empty read-only list (`read`, `grep`,
 
 ## Role models
 
-A model in the role's TOML definition takes precedence, followed by the
-project's role setting, the user's role setting, `subagents.model`, and the
-parent model. A bare model ID uses the parent provider. A qualified selector
-can use a different configured provider.
+In the local TUI, `/role-models` opens the role picker and shows each role's
+effective model. `/role-models worker` opens the model picker for `worker`
+directly. Use the arrow keys or type to filter either list, then press Enter
+to select. Roles inherit by default. Choose **Inherit** to remove a saved user
+override. Changes apply to subagents started by subsequent turns.
+
+Vanora saves user role choices under `subagents.roles.<role>.model` in
+`~/.vanora/settings.json`. A model in the role's TOML definition takes
+precedence, followed by the project's role setting, the user's role setting,
+`subagents.model`, and the parent model. A bare model ID uses the parent
+provider. A qualified selector can use a different configured provider.
 
 ## Tool access
 

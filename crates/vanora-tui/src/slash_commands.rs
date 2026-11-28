@@ -806,6 +806,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .suggest_during(Both),
     Command::new(
+        "role-models",
+        "Choose the models used by subagent roles",
+        "[role]",
+        Session(role_models::handle_command),
+    )
+    .arguments(Values(&vanora_core::BUILTIN_AGENT_IDS))
+    .local_only()
+    .requires_settled_session(),
+    Command::new(
         "sandbox",
         "Show or manage the OS sandbox for shell commands",
         "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",

@@ -434,6 +434,7 @@ pub(crate) enum PickerMouseTarget {
     Settings,
     Trust,
     Model,
+    RoleModels,
     ScopedModels,
     SideQuestions,
     CompactConfirm,

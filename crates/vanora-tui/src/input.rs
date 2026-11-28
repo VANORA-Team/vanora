@@ -19,6 +19,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.host_picker.is_some()
         || app.host_tasks.is_open()
         || app.model_picker.is_some()
+        || app.role_model_picker.is_some()
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
@@ -2138,6 +2139,9 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     if app.model_picker.is_some() {
         return Some(PickerMouseTarget::Model);
     }
+    if app.role_model_picker.is_some() {
+        return Some(PickerMouseTarget::RoleModels);
+    }
     if app.settings_picker.is_some() {
         return Some(PickerMouseTarget::Settings);
     }
@@ -2204,6 +2208,10 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
                 None => &mut picker.selected,
             })
         }
+        PickerMouseTarget::RoleModels => app
+            .role_model_picker
+            .as_mut()
+            .map(|picker| &mut picker.choices_mut().selected),
         PickerMouseTarget::ScopedModels => app
             .scoped_models_editor
             .as_mut()
@@ -2249,6 +2257,10 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
                 picker.filtered.len()
             })
         }
+        PickerMouseTarget::RoleModels => app
+            .role_model_picker
+            .as_ref()
+            .map(|picker| picker.choices().filtered.len()),
         PickerMouseTarget::ScopedModels => app.scoped_models_editor.as_ref().map(|editor| {
             filtered_scoped_models_indices(&editor.items, &app.scoped_models_query).len()
         }),
@@ -3070,6 +3082,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
+    if app.role_model_picker.is_some() {
+        return role_models::handle_key(app, &keymap, remap_selection_key(&keymap, &key));
+    }
     if let Some(mut picker) = app.model_picker.take() {
         let key = remap_selection_key(&keymap, &key);
         if let Some(mut speed) = picker.speed.take() {

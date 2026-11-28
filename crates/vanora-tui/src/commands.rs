@@ -2612,6 +2612,7 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
         || app.im_setup.is_some()
         || app.access_panel.is_some()
         || app.model_picker.is_some()
+        || app.role_model_picker.is_some()
         || app.theme_picker.is_some()
         || app.thinking_picker.is_some()
         || app.side_question_picker.is_some()

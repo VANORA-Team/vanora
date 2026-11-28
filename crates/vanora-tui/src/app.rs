@@ -419,6 +419,7 @@ pub(crate) struct App {
     pub(crate) remote_provider_auth: Option<super::login::RemoteProviderAuth>,
     pub(crate) access_panel: Option<AccessPanel>,
     pub(crate) model_picker: Option<ModelPicker>,
+    pub(crate) role_model_picker: Option<role_models::RoleModelPicker>,
     pub(crate) model_picker_scope: ModelScope,
     pub(crate) model_catalog_refresh: Option<ModelCatalogRefreshRequest>,
     pub(crate) next_model_catalog_refresh_id: u64,
@@ -774,6 +775,7 @@ impl App {
             remote_provider_auth: None,
             access_panel: None,
             model_picker: None,
+            role_model_picker: None,
             model_picker_scope: ModelScope::All,
             model_catalog_refresh: None,
             next_model_catalog_refresh_id: 1,
@@ -878,6 +880,7 @@ impl App {
             || self.host_picker.is_some()
             || self.host_tasks.is_open()
             || self.model_picker.is_some()
+            || self.role_model_picker.is_some()
             || self.theme_picker.is_some()
             || self.permission_preset_picker.is_some()
             || self.thinking_picker.is_some()

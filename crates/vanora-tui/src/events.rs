@@ -709,6 +709,10 @@ pub(crate) enum SessionSettingRequest {
         skills: Arc<SkillCatalog>,
     },
     LoadScopedModels,
+    SubagentRoleModel {
+        role: String,
+        model: Option<String>,
+    },
     ScopedModels {
         models: Vec<ScopedModel>,
         save_default: bool,
@@ -845,6 +849,7 @@ pub(crate) enum Action {
         value: String,
         speed: ModelSpeed,
     },
+    SaveRoleModel(Option<String>),
     PasteClipboard,
     ToggleProgressDetails,
     ToggleToolDetails,
