@@ -11,15 +11,15 @@ mod normalize;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::{
     io::{BufReader, stdin, stdout},
     sync::mpsc,
     time::Instant,
 };
 use vanora_im::channel::{
-    ActionError, AdapterSession, BridgeRecord, error_code,
-    sdk::{self, InboundFilter, Performed, Platform, ServeOptions},
+    ActionError, AdapterNotice, AdapterSession, BridgeRecord, NoticeLevel, error_code,
+    sdk::{self, Inbound, InboundFilter, Performed, Platform, ServeOptions},
 };
 
 use crate::{
@@ -57,14 +57,43 @@ async fn run_with(config: DiscordConfig, api: DiscordApi) -> Result<()> {
         spool_dir: session.hello_ok().spool_dir.clone(),
         filter: InboundFilter::new(&config.instance, session.hello_ok()),
     };
-    let (records, inbox) = mpsc::channel(RECORD_QUEUE);
-    let mut gateway = tokio::spawn(Gateway::new(api.clone(), gateway_config, records).run());
+    let (records, mut gateway_records) = mpsc::channel(RECORD_QUEUE);
+    let (inbound, inbox) = mpsc::channel(RECORD_QUEUE);
+    let gateway = tokio::spawn(Gateway::new(api.clone(), gateway_config, records).run());
+    // Forward gateway records into the SDK runner and surface fatal gateway
+    // errors (such as bad credentials or missing intents) as a fatal error
+    // notice before stopping so the bridge supervisor does not tight-loop.
+    tokio::spawn(async move {
+        while let Some(record) = gateway_records.recv().await {
+            if inbound.send(Inbound::Record(record)).await.is_err() {
+                return;
+            }
+        }
+        match gateway.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = inbound
+                    .send(Inbound::Fatal(AdapterNotice {
+                        level: NoticeLevel::Error,
+                        message: format!("{error:#}"),
+                        chat: None,
+                    }))
+                    .await;
+            }
+            Err(error) => {
+                let _ = inbound
+                    .send(Inbound::Fatal(AdapterNotice {
+                        level: NoticeLevel::Error,
+                        message: format!("discord gateway task failed: {error}"),
+                        chat: None,
+                    }))
+                    .await;
+            }
+        }
+    });
     // The bridge sends one action per chat at a time, so actions for
     // different chats run side by side without reordering.
-    tokio::select! {
-        result = &mut gateway => result.context("join the discord gateway task")?,
-        result = sdk::serve(session, Arc::new(api), inbox, serve_options()) => result,
-    }
+    sdk::serve(session, Arc::new(api), inbox, serve_options()).await
 }
 
 fn serve_options() -> ServeOptions {
@@ -98,9 +127,12 @@ async fn perform_action(api: &DiscordApi, action: BridgeRecord) -> Performed {
             .map(|()| None),
         BridgeRecord::Typing(typing) => api.trigger_typing(&typing.chat).await.map(|()| None),
         // The deferred component callback was already posted when the press
-        // arrived and Discord's type-6 callback carries no body, so answering
-        // only correlates the action.
-        BridgeRecord::AnswerAction(_) => Ok(None),
+        // arrived; when the bridge provides feedback text (such as an expired
+        // button notice), forward it via an ephemeral interaction followup.
+        BridgeRecord::AnswerAction(answer) => {
+            api.answer_interaction(&answer.action_id, answer.text.as_deref())
+                .await
+        }
         BridgeRecord::HelloOk(_) => Err(ActionError {
             code: error_code::INVALID_REQUEST.to_owned(),
             message: "hello_ok is not an action".to_owned(),
@@ -312,5 +344,53 @@ mod tests {
             .await
             .expect("an answer needs no Discord call");
         assert_eq!(performed.result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn answers_with_feedback_text_post_ephemeral_followup() {
+        use axum::{Router, body::Body, http::Request};
+
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let sent_tx = sent_tx.clone();
+            async move {
+                let path = request.uri().path().to_owned();
+                let body = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let _ = sent_tx.send((path, payload));
+                axum::Json(serde_json::json!({ "id": "1180000000000000998" }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api = DiscordApi::from_client(reqwest::Client::new(), &base, "bot-token");
+        api.remember_interaction(
+            "1180000000000000600".to_owned(),
+            Some("1180000000000000100".to_owned()),
+            Some("tok-expired".to_owned()),
+            chat(),
+        );
+        let answer = BridgeRecord::AnswerAction(AnswerAction {
+            id: "answer-2".to_owned(),
+            action_id: "1180000000000000600".to_owned(),
+            text: Some("This request is no longer active.".to_owned()),
+            alert: true,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let performed = api.perform(answer, deadline).await;
+        assert_eq!(performed.result, Ok(Some("1180000000000000998".to_owned())));
+        let (path, payload) = sent_rx.recv().await.expect("webhook followup sent");
+        assert_eq!(path, "/webhooks/1180000000000000100/tok-expired");
+        assert_eq!(payload["content"], "This request is no longer active.");
+        assert_eq!(payload["flags"], 64);
     }
 }

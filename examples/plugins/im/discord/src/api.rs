@@ -1,6 +1,11 @@
 //! Discord REST calls used for inbound downloads and outbound actions.
 
-use std::{path::Path, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow};
 use reqwest::Method;
@@ -18,9 +23,49 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Discord interaction callback type for a deferred component update.
 const DEFERRED_UPDATE_MESSAGE: u8 = 6;
+/// Discord message flag that makes an interaction followup visible only to the
+/// user who pressed the button.
+const EPHEMERAL_MESSAGE_FLAG: u32 = 1 << 6;
+/// Maximum number of recent button interactions remembered for followup answers.
+const RECENT_INTERACTION_LIMIT: usize = 128;
 
 /// Result of one Discord call, reported back to the bridge on failure.
 pub type ApiResult<T> = std::result::Result<T, ActionError>;
+
+#[derive(Clone, Debug)]
+struct InteractionContext {
+    application_id: Option<String>,
+    token: Option<String>,
+    chat: ChatRef,
+}
+
+#[derive(Debug, Default)]
+struct RecentInteractions {
+    entries: HashMap<String, InteractionContext>,
+    order: VecDeque<String>,
+}
+
+impl RecentInteractions {
+    fn insert(&mut self, action_id: String, context: InteractionContext) {
+        if let Some(existing) = self.entries.get_mut(&action_id) {
+            *existing = context;
+            return;
+        }
+        if self.entries.len() >= RECENT_INTERACTION_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(action_id.clone(), context);
+        self.order.push_back(action_id);
+    }
+
+    fn remove(&mut self, action_id: &str) -> Option<InteractionContext> {
+        let context = self.entries.remove(action_id)?;
+        self.order.retain(|id| id != action_id);
+        Some(context)
+    }
+}
 
 /// A minimal Discord REST client.
 #[derive(Clone, Debug)]
@@ -28,6 +73,7 @@ pub struct DiscordApi {
     http: reqwest::Client,
     base: String,
     token: String,
+    interactions: Arc<Mutex<RecentInteractions>>,
 }
 
 impl DiscordApi {
@@ -48,7 +94,30 @@ impl DiscordApi {
             http,
             base: base.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
+            interactions: Arc::new(Mutex::new(RecentInteractions::default())),
         }
+    }
+
+    /// Remember an interaction so a later [`Self::answer_interaction`] with
+    /// feedback text can post an ephemeral followup message.
+    pub fn remember_interaction(
+        &self,
+        action_id: String,
+        application_id: Option<String>,
+        token: Option<String>,
+        chat: ChatRef,
+    ) {
+        self.interactions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                action_id,
+                InteractionContext {
+                    application_id,
+                    token,
+                    chat,
+                },
+            );
     }
 
     /// Resolve the gateway websocket URL from `GET /gateway/bot`.
@@ -79,7 +148,11 @@ impl DiscordApi {
             .get("url")
             .and_then(Value::as_str)
             .context("the discord gateway response has no url")?;
-        Ok(gateway_connect_url(url))
+        let allow_loopback_ws = reqwest::Url::parse(&self.base)
+            .ok()
+            .and_then(|base| base.host_str().map(is_loopback_host))
+            .unwrap_or(false);
+        validate_gateway_url(url, allow_loopback_ws)
     }
 
     /// Publish a message and return its id.
@@ -181,6 +254,75 @@ impl DiscordApi {
             .await
             .map_err(|error| transport_error(error, Retry::Safe))?;
         complete(response, Retry::Safe).await.map(|_| ())
+    }
+
+    /// Deliver optional feedback text for a previously deferred button press
+    /// (such as `"This request is no longer active."` on expired buttons) via
+    /// an ephemeral Discord interaction followup message.
+    pub async fn answer_interaction(
+        &self,
+        action_id: &str,
+        text: Option<&str>,
+    ) -> ApiResult<Option<String>> {
+        let context = self
+            .interactions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(action_id);
+        let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(context) = context else {
+            return Ok(None);
+        };
+        if let (Some(application_id), Some(token)) = (
+            context
+                .application_id
+                .as_deref()
+                .filter(|id| !id.is_empty()),
+            context.token.as_deref().filter(|tok| !tok.is_empty()),
+        ) {
+            return self
+                .create_interaction_followup(application_id, token, text)
+                .await;
+        }
+        let document = Document {
+            markdown: text.to_owned(),
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        };
+        self.post_message(&context.chat, &document, None)
+            .await
+            .map(Some)
+    }
+
+    /// Post an ephemeral followup message on an already-deferred interaction.
+    ///
+    /// The webhook path carries `interaction_token`, so failures omit the URL.
+    pub async fn create_interaction_followup(
+        &self,
+        application_id: &str,
+        interaction_token: &str,
+        text: &str,
+    ) -> ApiResult<Option<String>> {
+        let url = format!(
+            "{}/webhooks/{application_id}/{interaction_token}",
+            self.base
+        );
+        let payload = json!({
+            "content": text,
+            "flags": EPHEMERAL_MESSAGE_FLAG,
+            "allowed_mentions": { "parse": [] },
+        });
+        let response = self
+            .http
+            .post(url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| transport_error(error, Retry::Unsafe))?;
+        let body = complete(response, Retry::Unsafe).await?;
+        Ok(body.get("id").and_then(Value::as_str).map(str::to_owned))
     }
 
     /// Download an attachment into the spool directory and report its size.
@@ -304,6 +446,23 @@ fn target_channel_id(chat: &ChatRef) -> &str {
 pub fn gateway_connect_url(url: &str) -> String {
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}v=10&encoding=json")
+}
+
+/// Validate a gateway URL returned by Discord before connecting and sending
+/// the bot token over it. Only `wss://` is accepted (or `ws://` to loopback
+/// when talking to a local test server).
+pub fn validate_gateway_url(url: &str, allow_loopback_ws: bool) -> Result<String> {
+    let parsed = reqwest::Url::parse(url).context("parse the discord gateway url")?;
+    let host = parsed
+        .host_str()
+        .context("the discord gateway url has no host")?;
+    match parsed.scheme() {
+        "wss" => Ok(gateway_connect_url(url)),
+        "ws" if allow_loopback_ws && is_loopback_host(host) => Ok(gateway_connect_url(url)),
+        scheme => Err(anyhow!(
+            "refusing insecure discord gateway url scheme {scheme:?}"
+        )),
+    }
 }
 
 fn document_payload(document: &Document, kind: PayloadKind<'_>) -> Value {
@@ -1015,6 +1174,72 @@ mod tests {
             gateway_connect_url("ws://127.0.0.1:8081/socket?compress=zlib"),
             "ws://127.0.0.1:8081/socket?compress=zlib&v=10&encoding=json"
         );
+    }
+
+    #[tokio::test]
+    async fn gateway_url_lookup_enforces_wss_scheme() {
+        assert_eq!(
+            validate_gateway_url("wss://gateway.discord.gg", false).expect("wss"),
+            "wss://gateway.discord.gg?v=10&encoding=json"
+        );
+        assert!(validate_gateway_url("ws://gateway.discord.gg", false).is_err());
+        assert!(validate_gateway_url("ws://gateway.discord.gg", true).is_err());
+        assert!(validate_gateway_url("ws://127.0.0.1:9000", false).is_err());
+        assert!(validate_gateway_url("ws://127.0.0.1:9000", true).is_ok());
+        assert!(validate_gateway_url("https://gateway.discord.gg", false).is_err());
+
+        let insecure_mock = MockDiscord::start(
+            200,
+            &json!({ "url": "ws://gateway.discord.gg" }).to_string(),
+        )
+        .await;
+        let error = insecure_mock
+            .api()
+            .gateway_url()
+            .await
+            .expect_err("non-wss gateway url must be rejected");
+        assert!(error.to_string().contains("scheme"), "{error:#}");
+
+        let secure_mock = MockDiscord::start(
+            200,
+            &json!({ "url": "wss://gateway.discord.gg" }).to_string(),
+        )
+        .await;
+        assert_eq!(
+            secure_mock.api().gateway_url().await.expect("wss gateway"),
+            "wss://gateway.discord.gg?v=10&encoding=json"
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_interaction_sends_ephemeral_followup_when_text_is_present() {
+        let mock =
+            MockDiscord::start(200, &json!({ "id": "1180000000000000999" }).to_string()).await;
+        let api = mock.api();
+        api.remember_interaction(
+            "1180000000000000600".into(),
+            Some("1180000000000000100".into()),
+            Some("secret-interaction-token".into()),
+            channel(),
+        );
+        let id = api
+            .answer_interaction(
+                "1180000000000000600",
+                Some("This request is no longer active."),
+            )
+            .await
+            .expect("followup");
+        assert_eq!(id.as_deref(), Some("1180000000000000999"));
+        let request = mock.only_request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.path,
+            "/webhooks/1180000000000000100/secret-interaction-token"
+        );
+        let body: Value = serde_json::from_slice(&request.body).expect("json body");
+        assert_eq!(body["content"], "This request is no longer active.");
+        assert_eq!(body["flags"], EPHEMERAL_MESSAGE_FLAG);
+        assert_eq!(body["allowed_mentions"], json!({ "parse": [] }));
     }
 
     #[tokio::test]

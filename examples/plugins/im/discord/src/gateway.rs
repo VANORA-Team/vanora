@@ -660,6 +660,15 @@ impl Gateway {
         let Some(action) = self.normalizer.interaction(&raw) else {
             return;
         };
+        // Remember the interaction before handing it to the bridge so an
+        // `answer_action` with feedback text (for example on an expired button)
+        // can post an ephemeral followup message.
+        self.api.remember_interaction(
+            action.event.action_id.clone(),
+            action.application_id.clone(),
+            action.token.clone(),
+            action.event.chat.clone(),
+        );
         // Spawned now, so the acknowledgement does not wait for earlier
         // records; only the bridge delivery keeps the chat's order.
         let lane = lane_key(&action.event.chat);

@@ -3,7 +3,7 @@
 //! Canonical markdown from the bridge is already Discord markdown, so text is
 //! forwarded verbatim in both directions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use vanora_im::channel::{
@@ -51,6 +51,8 @@ pub struct RawAttachment {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RawThread {
     pub id: String,
+    #[serde(default)]
+    pub owner_id: Option<String>,
 }
 
 /// A channel object from `GUILD_CREATE` or a thread event.
@@ -59,6 +61,8 @@ pub struct RawChannel {
     pub id: String,
     #[serde(default, rename = "type")]
     pub kind: u8,
+    #[serde(default)]
+    pub owner_id: Option<String>,
 }
 
 /// Role tags; `bot_id` marks the role Discord manages for a bot.
@@ -118,6 +122,8 @@ pub struct RawInteractionData {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RawInteraction {
     pub id: String,
+    #[serde(default)]
+    pub application_id: Option<String>,
     #[serde(default, rename = "type")]
     pub kind: u8,
     #[serde(default)]
@@ -155,6 +161,7 @@ pub struct NormalizedMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizedAction {
     pub event: ActionEvent,
+    pub application_id: Option<String>,
     pub token: Option<String>,
 }
 
@@ -164,11 +171,14 @@ pub struct NormalizedAction {
 /// does not name the parent channel, so the adapter remembers which channel ids
 /// are threads and reports them as both the chat and its thread id. Threads
 /// are learned from `GUILD_CREATE`, thread events, and thread-starting
-/// messages.
+/// messages. Guild threads still require an explicit mention unless the bot
+/// itself owns the thread, so general team chatter never wakes the agent.
 #[derive(Debug, Default)]
 pub struct Normalizer {
     bot_id: Option<String>,
     threads: HashSet<String>,
+    /// Owner user ID for threads whose creator was announced by Discord.
+    thread_owners: HashMap<String, String>,
     /// Roles Discord manages for this bot; mentioning one addresses the bot.
     bot_roles: HashSet<String>,
 }
@@ -214,12 +224,23 @@ impl Normalizer {
     pub fn observe_channel(&mut self, channel: &RawChannel) {
         if THREAD_CHANNEL_TYPES.contains(&channel.kind) {
             self.threads.insert(channel.id.clone());
+            if let Some(owner_id) = channel.owner_id.as_deref().filter(|id| !id.is_empty()) {
+                self.thread_owners
+                    .insert(channel.id.clone(), owner_id.to_owned());
+            }
         }
     }
 
     /// Whether `channel_id` was observed as a thread channel.
     pub fn is_thread(&self, channel_id: &str) -> bool {
         self.threads.contains(channel_id)
+    }
+
+    /// Whether `channel_id` is a thread created by this bot.
+    fn is_bot_owned_thread(&self, channel_id: &str) -> bool {
+        self.bot_id.as_deref().is_some_and(|bot_id| {
+            self.thread_owners.get(channel_id).map(String::as_str) == Some(bot_id)
+        })
     }
 
     /// Normalize one `MESSAGE_CREATE` payload, or `None` when it carries nothing
@@ -230,6 +251,10 @@ impl Normalizer {
         }
         if let Some(thread) = &raw.thread {
             self.threads.insert(thread.id.clone());
+            if let Some(owner_id) = thread.owner_id.as_deref().filter(|id| !id.is_empty()) {
+                self.thread_owners
+                    .insert(thread.id.clone(), owner_id.to_owned());
+            }
         }
         if raw.content.trim().is_empty() && raw.attachments.is_empty() {
             return None;
@@ -277,6 +302,7 @@ impl Normalizer {
                 value,
                 timestamp_ms: snowflake_timestamp_ms(&raw.id).unwrap_or_default(),
             },
+            application_id: raw.application_id.clone().or_else(|| self.bot_id.clone()),
             token: raw.token.clone(),
         })
     }
@@ -285,8 +311,11 @@ impl Normalizer {
         let thread_id = self.is_thread(channel_id).then(|| channel_id.to_owned());
         let kind = match (guild_id, &thread_id) {
             (None, _) => ChatKind::Dm,
-            (Some(_), Some(_)) => ChatKind::Thread,
-            (Some(_), None) => ChatKind::Group,
+            // Only threads explicitly owned by the bot receive mention-free
+            // messages; general guild threads behave as groups so normal team
+            // chatter does not wake the bot without an @mention or reply.
+            (Some(_), Some(_)) if self.is_bot_owned_thread(channel_id) => ChatKind::Thread,
+            (Some(_), _) => ChatKind::Group,
         };
         ChatRef {
             id: channel_id.to_owned(),
@@ -491,21 +520,30 @@ mod tests {
     }
 
     #[test]
-    fn thread_messages_report_the_thread_id_and_keep_it_for_later_messages() {
+    fn thread_messages_report_the_thread_id_and_require_mention_unless_bot_owned() {
         let mut normalizer = normalizer();
         let mut fixture = guild_message("starting a thread");
-        fixture["thread"] = json!({ "id": THREAD_ID });
+        fixture["thread"] = json!({ "id": THREAD_ID, "owner_id": VERIFIED_USER_ID });
         fixture["channel_id"] = json!(THREAD_ID);
         let normalized = normalizer.message(&message(fixture)).expect("message");
         assert_eq!(normalized.event.chat.id, THREAD_ID);
         assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
-        assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
+        assert_eq!(normalized.event.chat.kind, ChatKind::Group);
+        assert!(!normalized.event.mention);
 
         let mut follow_up = guild_message("inside the thread");
         follow_up["channel_id"] = json!(THREAD_ID);
         let normalized = normalizer.message(&message(follow_up)).expect("message");
         assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
-        assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
+        assert_eq!(normalized.event.chat.kind, ChatKind::Group);
+        assert!(!normalized.event.mention);
+
+        let mut addressed = guild_message(&format!("<@{BOT_ID}> help in thread"));
+        addressed["channel_id"] = json!(THREAD_ID);
+        let normalized = normalizer.message(&message(addressed)).expect("message");
+        assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
+        assert_eq!(normalized.event.chat.kind, ChatKind::Group);
+        assert!(normalized.event.mention);
     }
 
     #[test]
@@ -556,29 +594,64 @@ mod tests {
     }
 
     #[test]
-    fn threads_announced_by_the_gateway_are_reported_as_threads() {
-        const ARCHIVED_THREAD: &str = "1180000000000000401";
+    fn threads_announced_by_the_gateway_require_mention_unless_owned_by_the_bot() {
+        const BOT_OWNED_THREAD: &str = "1180000000000000401";
         const TEXT_CHANNEL: &str = "1180000000000000402";
         let mut normalizer = normalizer();
         let guild: RawGuild = serde_json::from_value(json!({
             "id": GUILD_ID,
-            "threads": [{ "id": THREAD_ID, "type": 11, "parent_id": CHANNEL_ID }]
+            "threads": [{
+                "id": THREAD_ID,
+                "type": 11,
+                "parent_id": CHANNEL_ID,
+                "owner_id": VERIFIED_USER_ID
+            }]
         }))
         .expect("decode guild fixture");
         normalizer.observe_guild(&guild);
-        for (id, kind) in [(ARCHIVED_THREAD, 12), (TEXT_CHANNEL, 0)] {
-            let channel: RawChannel =
-                serde_json::from_value(json!({ "id": id, "type": kind })).expect("channel");
-            normalizer.observe_channel(&channel);
-        }
+        let bot_thread: RawChannel = serde_json::from_value(json!({
+            "id": BOT_OWNED_THREAD,
+            "type": 12,
+            "owner_id": BOT_ID
+        }))
+        .expect("bot thread");
+        normalizer.observe_channel(&bot_thread);
+        let text_channel: RawChannel =
+            serde_json::from_value(json!({ "id": TEXT_CHANNEL, "type": 0 })).expect("channel");
+        normalizer.observe_channel(&text_channel);
 
-        for thread in [THREAD_ID, ARCHIVED_THREAD] {
-            let mut fixture = guild_message("inside an existing thread");
-            fixture["channel_id"] = json!(thread);
-            let normalized = normalizer.message(&message(fixture)).expect("message");
-            assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
-            assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(thread));
-        }
+        let filter = vanora_im::channel::sdk::InboundFilter::new(
+            "discord",
+            &vanora_im::channel::HelloOk {
+                protocol: vanora_im::channel::PROTOCOL_VERSION,
+                durable_inbound: false,
+                bridge: "test".into(),
+                spool_dir: std::path::PathBuf::from("."),
+                locale: "en".into(),
+                allowed_senders: Some(vec![VERIFIED_USER_ID.into()]),
+            },
+        );
+
+        let mut chatter = guild_message("team chatter in public thread");
+        chatter["channel_id"] = json!(THREAD_ID);
+        let normalized = normalizer.message(&message(chatter)).expect("message");
+        assert_eq!(normalized.event.chat.kind, ChatKind::Group);
+        assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
+        assert!(
+            !filter.admits_message(&normalized.event),
+            "unmentioned chatter in a public guild thread must not wake the bot"
+        );
+
+        let mut bot_owned = guild_message("follow-up in bot thread");
+        bot_owned["channel_id"] = json!(BOT_OWNED_THREAD);
+        let normalized = normalizer.message(&message(bot_owned)).expect("message");
+        assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
+        assert_eq!(
+            normalized.event.chat.thread_id.as_deref(),
+            Some(BOT_OWNED_THREAD)
+        );
+        assert!(filter.admits_message(&normalized.event));
+
         let mut fixture = guild_message("in a plain channel");
         fixture["channel_id"] = json!(TEXT_CHANNEL);
         let normalized = normalizer.message(&message(fixture)).expect("message");
