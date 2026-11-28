@@ -1076,15 +1076,27 @@ fn read_git_branch(dir: &Path) -> Option<String> {
 }
 
 pub(crate) fn tab_title(prompt: &str, id: usize) -> String {
+    const MAX_TAB_TITLE_WIDTH: usize = 18;
     let prompt = sanitize_single_line(prompt);
-    let title = prompt.chars().take(18).collect::<String>();
-    if title.is_empty() {
-        format!("Session {id}")
-    } else if prompt.graphemes(true).count() > 18 {
-        format!("{title}…")
-    } else {
-        title
+    if prompt.is_empty() {
+        return format!("Session {id}");
     }
+    if display_width(&prompt) <= MAX_TAB_TITLE_WIDTH {
+        return prompt;
+    }
+    let ellipsis = "…";
+    let budget = MAX_TAB_TITLE_WIDTH.saturating_sub(display_width(ellipsis));
+    let mut title = String::new();
+    let mut width = 0usize;
+    for grapheme in prompt.graphemes(true) {
+        let grapheme_width = grapheme_width(grapheme);
+        if width.saturating_add(grapheme_width) > budget {
+            break;
+        }
+        title.push_str(grapheme);
+        width = width.saturating_add(grapheme_width);
+    }
+    format!("{title}{ellipsis}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1376,4 +1388,46 @@ pub(crate) async fn close_tab_at(
     }
 
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_title_truncates_by_grapheme_display_width() {
+        assert_eq!(tab_title("", 3), "Session 3");
+        assert_eq!(tab_title("123456789012345678", 1), "123456789012345678");
+        let ascii_long = tab_title("1234567890123456789", 1);
+        assert_eq!(ascii_long, "12345678901234567…");
+        assert!(display_width(&ascii_long) <= 18);
+
+        // Nine full-width CJK characters occupy exactly 18 columns and fit untouched.
+        let nine_cjk = "日本語日本語日本語";
+        assert_eq!(tab_title(nine_cjk, 1), nine_cjk);
+        assert_eq!(display_width(&tab_title(nine_cjk, 1)), 18);
+
+        // Eighteen CJK characters must not expand to 36 columns.
+        let eighteen_cjk = "日本語日本語日本語日本語日本語日本語";
+        let truncated_cjk = tab_title(eighteen_cjk, 1);
+        assert_eq!(truncated_cjk, "日本語日本語日本…");
+        assert!(display_width(&truncated_cjk) <= 18);
+
+        // ZWJ emoji sequences and combining marks stay intact as whole grapheme clusters.
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let mixed = format!("{family}e\u{0301}日本語テスト{family}末尾");
+        let truncated_mixed = tab_title(&mixed, 2);
+        assert!(truncated_mixed.ends_with('…'));
+        assert!(
+            display_width(&truncated_mixed) <= 18,
+            "width={} for {truncated_mixed:?}",
+            display_width(&truncated_mixed)
+        );
+        let kept = truncated_mixed.trim_end_matches('…');
+        let kept_graphemes = kept.graphemes(true).collect::<Vec<_>>();
+        let source_graphemes = mixed.graphemes(true).collect::<Vec<_>>();
+        assert_eq!(kept_graphemes, &source_graphemes[..kept_graphemes.len()]);
+        assert_eq!(kept_graphemes[0], family);
+        assert_eq!(kept_graphemes[1], "e\u{0301}");
+    }
 }

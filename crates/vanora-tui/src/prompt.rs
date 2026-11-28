@@ -229,6 +229,16 @@ pub(crate) struct PromptLayout {
     pub(crate) cursor_positions: Vec<(usize, usize)>,
 }
 
+/// Display column width of one prompt grapheme matching `widgets::composer`'s
+/// `sanitize_single_line` rendering, where `\t` and other control characters occupy 1 cell as `' '`.
+fn prompt_grapheme_width(grapheme: &str) -> usize {
+    if grapheme == "\t" || grapheme.chars().any(char::is_control) {
+        sanitize_single_line(grapheme).width()
+    } else {
+        grapheme.width()
+    }
+}
+
 pub(crate) fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayout {
     let width = width.max(1);
     let graphemes = prompt.graphemes(true).collect::<Vec<_>>();
@@ -249,7 +259,7 @@ pub(crate) fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> 
             continue;
         }
 
-        let grapheme_width = grapheme.width();
+        let grapheme_width = prompt_grapheme_width(grapheme);
         if line_width > 0 && line_width.saturating_add(grapheme_width) > width {
             lines.push(String::new());
             line_width = 0;
@@ -290,10 +300,9 @@ pub(crate) fn prompt_grapheme_at(
         usize::from(mouse.row.saturating_sub(hit.first_row)).min(hit.rows.saturating_sub(1));
     let line_index = (hit.scroll + visible_row).min(layout.lines.len().saturating_sub(1));
     let target = usize::from(mouse.column).saturating_sub(hit.padding);
-    let target = layout
-        .lines
-        .get(line_index)
-        .map_or(0, |line| target.min(display_width(line)));
+    let target = layout.lines.get(line_index).map_or(0, |line| {
+        target.min(display_width(&sanitize_single_line(line)))
+    });
     layout
         .cursor_positions
         .iter()
@@ -328,7 +337,7 @@ pub(crate) fn prompt_selection_columns(
         if row != line_index {
             continue;
         }
-        let width = grapheme_width(grapheme);
+        let width = prompt_grapheme_width(grapheme);
         if width == 0 {
             continue;
         }
@@ -463,4 +472,41 @@ pub(crate) fn renumber_prompt_paste_markers(text: &str, removed_id: u64) -> Stri
     }
     output.push_str(&text[copied_through..]);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_before_cjk_aligns_cursor_columns_with_sanitized_composer_rows() {
+        let prompt = "\t日本";
+        for cursor in 0..=prompt.graphemes(true).count() {
+            let layout = layout_prompt_input(prompt, cursor, 80);
+            let sanitized = sanitize_single_line(&layout.lines[layout.cursor_row]);
+            let mut valid_columns = Vec::new();
+            let mut col = 0usize;
+            for grapheme in sanitized.graphemes(true) {
+                valid_columns.push(col);
+                col = col.saturating_add(grapheme.width());
+            }
+            valid_columns.push(col);
+            assert!(
+                valid_columns.contains(&layout.cursor_column),
+                "cursor={cursor} column={} not in sanitized boundaries {valid_columns:?}",
+                layout.cursor_column
+            );
+        }
+
+        // Cursor between 日 and 本 sits after '\t' (1 cell) + '日' (2 cells) = column 3.
+        let between = layout_prompt_input(prompt, 2, 80);
+        assert_eq!(between.cursor_row, 0);
+        assert_eq!(between.cursor_column, 3);
+
+        // Wrapping also accounts for '\t' taking 1 cell, so "\t日" (3 cells) wraps before '本' at width 4.
+        let wrapped = layout_prompt_input(prompt, 2, 4);
+        assert_eq!(wrapped.lines, vec!["\t日", "本"]);
+        assert_eq!(wrapped.cursor_row, 1);
+        assert_eq!(wrapped.cursor_column, 0);
+    }
 }
