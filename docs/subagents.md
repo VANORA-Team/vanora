@@ -56,7 +56,12 @@ executor actually enforces.
 ## Coordinating multiple tasks
 
 Before editing on a substantial task, identify the critical path and the
-research, implementation, or verification that can start independently.
+research, implementation, or verification that can start independently. Match
+each delegated assignment to its role: `explorer` for read-only code mapping and
+evidence gathering, `worker` for bounded edits once target files and interfaces
+are known, and `reviewer` for read-only verification. Explore unknown code paths
+before dispatching workers rather than bundling open-ended investigation into a
+`worker` task or appending new exploration via `send_message`.
 Start ready independent assignments together early. Use `agent` for one
 assignment, `agent.tasks` for one independent batch, and `chain` for an
 ordered handoff. Prefer `workflow` when parallel results guide or are checked
@@ -424,12 +429,14 @@ terminals, the focused sidebar appears as a full page.
 ## Workflow and web tools
 
 `workflow` runs a JavaScript orchestration script with `agent`, `parallel`,
-`pipeline`, `phase`, and read-only file and web tools. In an implementation
-workflow, the main agent assigns bounded code changes to workers and reviews
-and integrates their results. Each worker gets its file scope and checks in
-its task, with parallel write scopes recorded in `owns`. Workers use their
-usual tool permissions. Scripts receive `args`. The script `agent()` helper
-waits for the child result so `parallel` and `pipeline` can compose it.
+`pipeline`, `phase`, and read-only file and web tools. When target files or
+interfaces are not yet clear, run `explorer` agents first and pass their
+findings into later stages. For implementation stages, the main agent assigns
+bounded code changes to `worker` agents and reviews and integrates their
+results. Each worker gets its file scope and checks in its task, with parallel
+write scopes recorded in `owns`. Workers use their usual tool permissions.
+Scripts receive `args`. The script `agent()` helper waits for the child result
+so `parallel` and `pipeline` can compose it.
 The top-level `agent` tool starts background runs by default. Workflow runs
 appear alongside subagent runs in `/sidebar`. Each session retains up to 64
 workflow runs.

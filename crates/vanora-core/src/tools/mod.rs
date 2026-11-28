@@ -472,13 +472,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Delegate a bounded task to a subagent. Use list_agents to find a suitable role. ",
-                "For substantial work, identify independent assignments early. Pass all ready independent assignments in one tasks batch with separate write scopes. Use agent and task for a single assignment, or chain when each assignment needs the previous result. ",
+                "Delegate a bounded task to a subagent. Match the role to the task: explorer for read-only investigation, worker for scoped edits once target files and interfaces are known, reviewer for read-only review, or call list_agents to inspect configured roles. ",
+                "Explore unknown code paths before dispatching workers; do not use worker for read-only exploration or bundle open-ended investigation into a worker task. ",
+                "For substantial work, pass ready independent assignments together in one tasks batch with separate write scopes. Use agent and task for a single assignment, or chain when each assignment needs the previous result. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
                 "Background runs return a taskId for task_get, send_message, and task_stop. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
                 "Keep working on independent steps while they run, then review and integrate the results. ",
-                "Set cwd and isolation: direct for in-place work, including outside Git. Set isolation: worktree to isolate the target repository. Omitted isolation preserves the legacy agent role behavior. ",
+                "explorer runs read-only in place by default (and follows cwd, including outside Git); pass isolation: worktree when read-only work needs an isolated Git snapshot away from concurrent edits. Writable roles isolate in a Git worktree by default; set cwd and isolation: direct only for intentional in-place work. ",
                 "Project-defined roles require confirmation. Child agents cannot spawn agents."
             ).to_owned(),
             input_schema: json!({
@@ -529,7 +530,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Queue input for a running subagent (taskId) or an independent Team session (session from team_session_list). Steer redirects at a turn boundary and is the default. Use follow_up for work that should follow the current task. An idle Team session reads messages on its next run.".to_owned(),
+            description: "Queue input for a running subagent (taskId) or an independent Team session (session from team_session_list). Steer redirects at a turn boundary and is the default; use follow_up to start another turn when the target would otherwise stop. Keep subagent messages within that agent's role and assigned scope—do not append new exploration work to a worker. Parallel tasks runs share one inbox (whichever running child reaches a turn boundary next consumes queued input), so start tasks separately when they may need individual steering. An idle Team session reads messages on its next run.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -607,11 +608,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "workflow".to_owned(),
             description: concat!(
-                "Run a multi-stage subagent workflow. The script can read files and delegate edits to worker agents under their permissions. For implementation work, give workers the code changes, with disjoint file scopes in task and owns. Start all ready independent steps in a stage together. ",
-                "For example, use await parallel([agent({agent: 'worker', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
+                "Run a multi-stage subagent workflow. The script can read files and coordinate explorer, worker, and reviewer stages under their permissions. When target files or interfaces are not yet known, run explorer agents first and pass their findings to later stages; give worker agents only bounded code changes with disjoint file scopes in task and owns, not open-ended exploration. Start all ready independent steps in a stage together. ",
+                "For example, map unknown context with await parallel([agent({agent: 'explorer', task: 'Trace validation callers'}), agent({agent: 'explorer', task: 'Inspect config fallback tests'})]), then delegate edits with await parallel([agent({agent: 'worker', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
                 "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
-                "Set cwd for each step that targets another project, schema for a JSON result, and isolation: 'worktree' for a Git copy. The script receives args. ",
+                "Set cwd for each step that targets another directory or project, schema for a JSON result, and isolation: 'worktree' for an isolated Git copy (or 'direct' for in-place execution). The script receives args. ",
                 "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
             ).to_owned(),
             input_schema: json!({

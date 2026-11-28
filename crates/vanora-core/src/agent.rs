@@ -83,11 +83,11 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("agent") || has("workflow"),
-                "For substantial work, identify independent investigation, implementation, or verification with useful deliverables. Start ready independent assignments together early, with disjoint write scopes for edits. Advance the critical path while they run and verify their results.",
+                "For substantial work, match each delegated task to its role: explorer for read-only investigation, worker for bounded edits once target files and interfaces are known, and reviewer for read-only verification. Explore unknown code paths before dispatching workers instead of bundling open-ended investigation into a worker task. Start ready independent assignments together early, with disjoint write scopes for edits, advance the critical path while they run, and verify their results.",
             ),
             (
                 has("workflow"),
-                "Use workflow when results guide later stages. For implementation workflows, assign bounded code changes to worker agents before editing. Give each worker its deliverable, file scope, and checks. Leave assigned files to their workers. As the main agent, coordinate dependencies, review and integrate worker changes, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
+                "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. Assign worker agents only bounded code changes with a clear deliverable, file scope, and checks; leave assigned files to their workers. As the main agent, coordinate dependencies, review and integrate worker changes, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
             ),
             (
                 has("team_session_list"),
@@ -3279,7 +3279,7 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ("list_agents", "find a suitable subagent role"),
     (
         "workflow",
-        "delegate implementation and verification across stages with parallel workers",
+        "coordinate multi-stage exploration, implementation, and verification across subagents",
     ),
     ("team_session_list", "find teammates for coordination"),
     (

@@ -150,7 +150,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "default".to_owned(),
             name: "default".to_owned(),
             builtin: true,
-            description: "Use for independent general-purpose work when no specialized role fits.".to_owned(),
+            description: "Use for independent general-purpose work only when explorer, worker, or reviewer does not fit.".to_owned(),
             tools: Vec::new(),
             model: None,
             isolation: SubagentIsolation::Worktree,
@@ -164,7 +164,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "worker".to_owned(),
             name: "worker".to_owned(),
             builtin: true,
-            description: "Use for a scoped implementation or fix that can run independently.".to_owned(),
+            description: "Use for a scoped implementation or fix once target files and interfaces are known. Do not use for read-only exploration or open-ended investigation.".to_owned(),
             tools: ["read", "write", "edit", "bash", "write_stdin", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -175,13 +175,13 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Implement the assigned change in your task's working directory. Read the surrounding code first, keep the diff minimal, and run focused checks. Report changed files and test results.".to_owned(),
+            instructions: "Implement the assigned change in your task's working directory. Read the surrounding code first, stay within the assigned scope, keep the diff minimal, and run focused checks. Report changed files and test results.".to_owned(),
         },
         SubagentDefinition {
             id: "explorer".to_owned(),
             name: "explorer".to_owned(),
             builtin: true,
-            description: "Use to map unfamiliar code, trace a flow, or gather evidence without editing.".to_owned(),
+            description: "Read-only investigator. Use to locate files, map callers and tests, trace execution flows, or gather evidence before planning edits; never edits files.".to_owned(),
             tools: ["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"]
                 .into_iter()
                 .map(str::to_owned)
@@ -192,13 +192,13 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report risks. Do not edit files.".to_owned(),
+            instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report constraints or risks needed for downstream decisions. Do not edit files.".to_owned(),
         },
         SubagentDefinition {
             id: "reviewer".to_owned(),
             name: "reviewer".to_owned(),
             builtin: true,
-            description: "Use to review a diff for correctness, regressions, and missing tests.".to_owned(),
+            description: "Use to review a diff or branch for correctness, regressions, and missing tests; read-only, never edits files.".to_owned(),
             tools: ["read", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -694,7 +694,9 @@ mod tests {
         let catalog = available_subagents_prompt(&builtins);
         assert!(catalog.starts_with("<available_subagents>"));
         assert!(catalog.ends_with("</available_subagents>"));
+        assert!(catalog.contains("- explorer: Read-only investigator."));
         assert!(catalog.contains("- worker: Use for a scoped implementation"));
+        assert!(catalog.contains("Do not use for read-only exploration"));
         assert!(catalog.contains("- reviewer: Use to review"));
         assert_eq!(catalog.lines().count(), 6);
     }
