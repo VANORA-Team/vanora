@@ -1819,28 +1819,56 @@ async fn run_cell<S: CellEventSink>(
     let workflow = job.kind == ScriptKind::Workflow;
     let manifest = std::mem::take(&mut job.manifest);
     let codemode_store_json = job.codemode_store_json.clone();
-    let script = tokio::spawn(async move {
-        let _worker = worker;
-        run_script(
-            code,
-            workflow,
-            manifest,
-            codemode_store_json,
-            sender,
-            model_sender,
-            output_sender,
-            pending_calls_for_worker,
-            call_ids_for_worker,
-            started_for_worker,
-            last_activity_for_worker,
-            activity_epoch,
-            worker_cancellation,
-            deadline,
-            runtime_stopped_for_worker,
-            stop_receiver,
-        )
-        .await
-    });
+    struct StopRuntimeOnDrop(Arc<AtomicBool>);
+    impl Drop for StopRuntimeOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _stop_on_drop = StopRuntimeOnDrop(Arc::clone(&runtime_stopped));
+    // Run QuickJS on a dedicated OS thread with its own single-threaded Tokio
+    // runtime so synchronous bytecode evaluation (such as tight loops) can
+    // never starve the caller's Tokio worker threads.
+    let (script_tx, script) = oneshot::channel();
+    let spawn_result = std::thread::Builder::new()
+        .name("vanora-codemode-js".to_owned())
+        .spawn(move || {
+            let _worker = worker;
+            let outcome = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(run_script(
+                    code,
+                    workflow,
+                    manifest,
+                    codemode_store_json,
+                    sender,
+                    model_sender,
+                    output_sender,
+                    pending_calls_for_worker,
+                    call_ids_for_worker,
+                    started_for_worker,
+                    last_activity_for_worker,
+                    activity_epoch,
+                    worker_cancellation,
+                    deadline,
+                    runtime_stopped_for_worker,
+                    stop_receiver,
+                )),
+                Err(error) => Err(ScriptFailure::Sandbox(format!(
+                    "create isolated script runtime: {error}"
+                ))),
+            };
+            let _ = script_tx.send(outcome);
+        });
+    if let Err(error) = spawn_result {
+        return job.into_outcome(
+            error_result(format!("could not spawn CodeMode worker thread: {error}")),
+            StoreWrites::default(),
+            sink.into_events(),
+        );
+    }
     tokio::pin!(script);
     let mut stop_sender = Some(stop_sender);
     let mut output_events = ToolOutputEventEmitter::new(&job.call_id);

@@ -42,7 +42,35 @@ const MAX_STACK_BYTES: usize = 512 * 1024;
 pub(super) const MAX_TOOL_QUEUE: usize = 8;
 const MAX_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_ITEMS: usize = 100_000;
+/// Maximum continuous synchronous JavaScript execution allowed without yielding
+/// to an async host tool/model call. Prevents infinite synchronous loops such as
+/// `while (true) {}` from running forever when no explicit `timeout_ms` is set.
+const DEFAULT_SYNC_CPU_LIMIT: Duration = Duration::from_secs(30);
 const PRELUDE_SOURCE: &str = include_str!("../codemode_prelude.js");
+
+#[cfg(test)]
+static TEST_SYNC_CPU_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn set_test_sync_cpu_limit(limit: Option<Duration>) {
+    TEST_SYNC_CPU_LIMIT_MS.store(
+        limit.map_or(0, |duration| {
+            duration.as_millis().min(u128::from(u64::MAX)) as u64
+        }),
+        Ordering::Release,
+    );
+}
+
+fn sync_cpu_limit() -> Duration {
+    #[cfg(test)]
+    {
+        let override_ms = TEST_SYNC_CPU_LIMIT_MS.load(Ordering::Acquire);
+        if override_ms > 0 {
+            return Duration::from_millis(override_ms);
+        }
+    }
+    DEFAULT_SYNC_CPU_LIMIT
+}
 
 pub(super) enum ScriptFailure {
     Script(String),
@@ -1030,19 +1058,43 @@ pub(super) async fn run_script(
         .map_err(|error| ScriptFailure::Sandbox(format!("create QuickJS runtime: {error}")))?;
     runtime.set_memory_limit(MAX_MEMORY_BYTES).await;
     runtime.set_max_stack_size(MAX_STACK_BYTES).await;
+    let std_deadline = deadline.map(TokioInstant::into_std);
+    let sync_limit = sync_cpu_limit();
+    let bridge_activity_gen = Arc::new(AtomicU64::new(0));
+    let sync_timed_out = Arc::new(AtomicBool::new(false));
     let last_activity_for_interrupt = Arc::clone(&last_activity);
+    let bridge_activity_for_interrupt = Arc::clone(&bridge_activity_gen);
+    let sync_timed_out_for_interrupt = Arc::clone(&sync_timed_out);
+    let cancellation_for_interrupt = cancellation.clone();
+    let runtime_stopped_for_interrupt = Arc::clone(&runtime_stopped);
+    let mut burst_start: Option<StdInstant> = None;
+    let mut seen_bridge_gen = 0_u64;
     runtime
         .set_interrupt_handler(Some(Box::new(move || {
-            last_activity_for_interrupt.store(
-                activity_epoch
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-                Ordering::Release,
-            );
-            cancellation.is_cancelled()
-                || runtime_stopped.load(Ordering::Acquire)
-                || deadline.is_some_and(|deadline| TokioInstant::now() >= deadline)
+            let now = StdInstant::now();
+            let current_gen = bridge_activity_for_interrupt.load(Ordering::Acquire);
+            if current_gen != seen_bridge_gen {
+                seen_bridge_gen = current_gen;
+                burst_start = Some(now);
+            }
+            let start = *burst_start.get_or_insert(now);
+            if now.duration_since(start) >= sync_limit {
+                sync_timed_out_for_interrupt.store(true, Ordering::Release);
+                return true;
+            }
+            let should_stop = cancellation_for_interrupt.is_cancelled()
+                || runtime_stopped_for_interrupt.load(Ordering::Acquire)
+                || std_deadline.is_some_and(|deadline| now >= deadline);
+            if !should_stop {
+                last_activity_for_interrupt.store(
+                    activity_epoch
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64,
+                    Ordering::Release,
+                );
+            }
+            should_stop
         })))
         .await;
     let context = AsyncContext::full(&runtime).await.map_err(|error| {
@@ -1064,7 +1116,9 @@ pub(super) async fn run_script(
         .map_err(|error| ScriptFailure::Sandbox(format!("serialize CodeMode source: {error}")))?;
     let source = runtime_source(&manifest_json, &store_json_literal, &code_literal, workflow);
 
-    context
+    let tool_bridge_gen = Arc::clone(&bridge_activity_gen);
+    let model_bridge_gen = Arc::clone(&bridge_activity_gen);
+    let outcome = context
         .async_with(async move |ctx| {
             let output_sender = output_sender.clone();
             let output_bridge = Function::new(ctx.clone(), move |output: String| {
@@ -1081,6 +1135,7 @@ pub(super) async fn run_script(
                         sender.clone(),
                         Arc::clone(&pending_calls),
                         Arc::clone(&call_ids),
+                        Arc::clone(&tool_bridge_gen),
                     )
                 }),
             )
@@ -1093,6 +1148,7 @@ pub(super) async fn run_script(
                         arguments_json,
                         model_sender.clone(),
                         Arc::clone(&model_pending_calls),
+                        Arc::clone(&model_bridge_gen),
                     )
                 }),
             )
@@ -1180,7 +1236,21 @@ pub(super) async fn run_script(
                     .map_err(|error| ScriptFailure::Script(error.to_string()))
             }
         })
-        .await
+        .await;
+
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(ScriptFailure::Script(_)) if sync_timed_out.load(Ordering::Acquire) => {
+            Err(ScriptFailure::Timeout)
+        }
+        Err(ScriptFailure::Script(_))
+            if std_deadline.is_some_and(|deadline| StdInstant::now() >= deadline) =>
+        {
+            Err(ScriptFailure::Timeout)
+        }
+        Err(ScriptFailure::Script(_)) if cancellation.is_cancelled() => Err(ScriptFailure::Aborted),
+        Err(other) => Err(other),
+    }
 }
 
 async fn invoke_tool(
@@ -1189,6 +1259,7 @@ async fn invoke_tool(
     sender: mpsc::Sender<NestedToolCall>,
     pending_calls: Arc<AtomicUsize>,
     call_ids: Arc<AtomicUsize>,
+    bridge_activity_gen: Arc<AtomicU64>,
 ) -> rquickjs::Result<String> {
     let input = match serde_json::from_str::<Value>(&arguments_json) {
         Ok(Value::Object(input)) => Value::Object(input),
@@ -1229,6 +1300,7 @@ async fn invoke_tool(
         value: None,
         error: Some("nested tool call was cancelled".to_owned()),
     });
+    bridge_activity_gen.fetch_add(1, Ordering::AcqRel);
     Ok(encode_bridge_reply(reply))
 }
 
@@ -1237,6 +1309,7 @@ async fn invoke_model(
     arguments_json: String,
     sender: mpsc::Sender<ModelCall>,
     pending_calls: Arc<AtomicUsize>,
+    bridge_activity_gen: Arc<AtomicU64>,
 ) -> rquickjs::Result<String> {
     let arguments = serde_json::from_str::<Value>(&arguments_json).unwrap_or(Value::Null);
     let _pending = PendingCallGuard::new(pending_calls);
@@ -1258,6 +1331,7 @@ async fn invoke_model(
         value: None,
         error: Some("model call was cancelled".to_owned()),
     });
+    bridge_activity_gen.fetch_add(1, Ordering::AcqRel);
     Ok(encode_bridge_reply(reply))
 }
 

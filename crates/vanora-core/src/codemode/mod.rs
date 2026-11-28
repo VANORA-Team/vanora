@@ -1726,4 +1726,58 @@ mod tests {
         );
         drop(request);
     }
+
+    #[tokio::test]
+    async fn infinite_sync_loop_terminates_cleanly_without_starving_tokio_runtime() {
+        set_codemode_worker_limit(16);
+        struct ResetLimit;
+        impl Drop for ResetLimit {
+            fn drop(&mut self) {
+                super::js::set_test_sync_cpu_limit(None);
+            }
+        }
+        super::js::set_test_sync_cpu_limit(Some(Duration::from_millis(120)));
+        let _reset = ResetLimit;
+
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+
+        // Spawn a sibling task on the same current_thread Tokio runtime and
+        // assert it keeps making progress while `while (true) {}` spins.
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_for_task = std::sync::Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                ticks_for_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+
+        let result = timeout(
+            Duration::from_secs(5),
+            run_codemode(
+                &mut host,
+                &mut session,
+                json!({ "code": "while (true) {}" }),
+                None,
+                PermissionMode::Allow,
+                &cancellation,
+            ),
+        )
+        .await
+        .expect("infinite synchronous loop must terminate cleanly");
+        ticker.await.expect("ticker task must not be starved");
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("Script timed out"),
+            "{}",
+            result.content
+        );
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed) >= 3,
+            "sibling Tokio task should advance while QuickJS executes synchronously"
+        );
+    }
 }

@@ -362,11 +362,11 @@ fn truncate_codemode_output(
     if total <= budget {
         return (text, None, false);
     }
-    let head_chars = budget / 2;
-    let tail_chars = budget - head_chars;
-    let removed = total.saturating_sub(head_chars + tail_chars);
-    let head = slice_head(&text, head_chars);
-    let tail = slice_tail(&text, tail_chars);
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let (head, head_units) = slice_head_utf16(&text, head_budget);
+    let (tail, tail_units) = slice_tail_utf16(&text[head.len()..], tail_budget);
+    let removed = total.saturating_sub(head_units + tail_units);
     let mut truncated = format!(
         "Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}…{} tokens truncated…{}",
         total.div_ceil(CHARS_PER_TOKEN),
@@ -389,27 +389,30 @@ fn truncate_codemode_output(
     }
 }
 
-fn slice_head(text: &str, max_chars: usize) -> &str {
-    for (count, (index, _)) in text.char_indices().enumerate() {
-        if count == max_chars {
-            return &text[..index];
+fn slice_head_utf16(text: &str, max_units: usize) -> (&str, usize) {
+    let mut units = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = units.saturating_add(ch.len_utf16());
+        if next > max_units {
+            return (&text[..index], units);
         }
+        units = next;
     }
-    text
+    (text, units)
 }
 
-fn slice_tail(text: &str, max_chars: usize) -> &str {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text;
+fn slice_tail_utf16(text: &str, max_units: usize) -> (&str, usize) {
+    let mut units = 0usize;
+    let mut start = text.len();
+    for (index, ch) in text.char_indices().rev() {
+        let next = units.saturating_add(ch.len_utf16());
+        if next > max_units {
+            break;
+        }
+        units = next;
+        start = index;
     }
-    let skip = total - max_chars;
-    let index = text
-        .char_indices()
-        .nth(skip)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len());
-    &text[index..]
+    (&text[start..], units)
 }
 
 fn write_codemode_output_file(text: &str) -> std::io::Result<String> {
@@ -486,5 +489,41 @@ pub(super) fn model_args_preview(arguments: &Value) -> String {
         String::new()
     } else {
         format!("{provider}/{id}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_codemode_output_does_not_duplicate_surrogate_pair_emojis() {
+        // Each emoji is 1 scalar char but 2 UTF-16 code units: 3 emojis = 6 UTF-16 units.
+        // With budget = 4 UTF-16 units (1 token), head takes 1 emoji (2 units) and tail takes
+        // 1 emoji (2 units), dropping the middle emoji without overlap or duplication.
+        let text = "😀🚀🎉".to_owned();
+        let (truncated, path, was_truncated) = truncate_codemode_output(text.clone(), 1);
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(was_truncated);
+        assert!(
+            truncated.contains("😀…1 tokens truncated…🎉"),
+            "{truncated}"
+        );
+        assert!(
+            !truncated.contains('🚀'),
+            "middle emoji must be removed, not duplicated: {truncated}"
+        );
+
+        // Even with many emojis, kept head + tail UTF-16 length never exceeds the budget.
+        let many = "😀".repeat(20);
+        let (head, head_units) = slice_head_utf16(&many, 5);
+        let (tail, tail_units) = slice_tail_utf16(&many[head.len()..], 5);
+        assert_eq!(head, "😀😀");
+        assert_eq!(head_units, 4);
+        assert_eq!(tail, "😀😀");
+        assert_eq!(tail_units, 4);
+        assert!(head.len() + tail.len() < many.len());
     }
 }
