@@ -224,11 +224,12 @@ impl LiveSession {
         replay: bool,
         cancellation: RequestCancellation,
     ) -> RpcResult<Value> {
+        let canonical_additional =
+            sessions::canonical_roots(&self.setup.cwd, params.additional_directories).ok();
         if !params.cwd.is_absolute()
             || params.cwd.canonicalize().ok().as_ref() != Some(&self.setup.cwd)
-            || (!params.additional_directories.is_empty()
-                && params.additional_directories != self.setup.additional_directories)
-            || (!params.mcp_servers.is_empty() && params.mcp_servers != self.setup.mcp_servers)
+            || canonical_additional.as_ref() != Some(&self.setup.additional_directories)
+            || params.mcp_servers != self.setup.mcp_servers
         {
             return Err(Error::new(
                 -32602,

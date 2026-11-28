@@ -448,12 +448,12 @@ async fn open(
     replay: bool,
 ) -> RpcResult<Opened> {
     let (interaction, receiver) = vanora_core::InteractionClient::channel();
-    let mut setup = live::WorkspaceSetup {
-        cwd: params.cwd.clone(),
-        additional_directories: params.additional_directories.clone(),
-        mcp_servers: params.mcp_servers.clone(),
-    };
-    let agent = factory
+    let mcp_servers = params.mcp_servers.clone();
+    let sessions::OpenedSession {
+        agent,
+        cwd,
+        additional_directories,
+    } = factory
         .open(
             params.cwd,
             params.additional_directories,
@@ -463,6 +463,11 @@ async fn open(
         )
         .await
         .map_err(open_error)?;
+    let mut setup = live::WorkspaceSetup {
+        cwd,
+        additional_directories,
+        mcp_servers,
+    };
     let id = agent.session_id().unwrap_or_default();
     if let Some(reader) = agent.session_read_handle() {
         setup.cwd = reader.working_directory().to_path_buf();

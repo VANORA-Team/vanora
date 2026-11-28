@@ -76,6 +76,12 @@ struct NamedValue {
     value: String,
 }
 
+pub(super) struct OpenedSession {
+    pub(super) agent: AgentSession,
+    pub(super) cwd: PathBuf,
+    pub(super) additional_directories: Vec<PathBuf>,
+}
+
 impl SessionFactory {
     pub(super) fn new(runtime: RuntimeArgs, store: SessionStore) -> Self {
         Self { runtime, store }
@@ -88,7 +94,7 @@ impl SessionFactory {
         forwarded_servers: Vec<ForwardedMcpServer>,
         id: Option<SessionId>,
         interaction: InteractionClient,
-    ) -> Result<AgentSession> {
+    ) -> Result<OpenedSession> {
         let cwd = canonical_directory(&cwd)?;
         let mut additional_directories = canonical_roots(&cwd, additional_directories)?;
         if let Some(id) = id {
@@ -152,11 +158,15 @@ impl SessionFactory {
         };
         resources.install(&mut agent);
         agent.hold_session_writer()?;
-        agent.set_additional_workspace_directories(additional_directories)?;
+        agent.set_additional_workspace_directories(additional_directories.clone())?;
         agent.set_workspace_resource_options(options);
         agent.enable_session_search();
         agent.set_interaction_client(interaction);
-        Ok(agent)
+        Ok(OpenedSession {
+            agent,
+            cwd,
+            additional_directories,
+        })
     }
 
     pub(super) fn list(&self, cwd: Option<&Path>, cursor: Option<&str>) -> Result<SessionPage> {
@@ -250,7 +260,7 @@ fn canonical_directory(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn canonical_roots(cwd: &Path, roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+pub(super) fn canonical_roots(cwd: &Path, roots: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if roots.len() > 32 {
         return Err(OpenError::InvalidParams(
             "a session supports up to 32 additional directories".into(),

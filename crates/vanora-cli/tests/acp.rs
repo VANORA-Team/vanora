@@ -643,3 +643,89 @@ done
     client.result("close").await;
     client.close_process().await;
 }
+
+#[tokio::test]
+async fn active_session_load_rejects_empty_or_mismatched_directories_and_mcp_servers() {
+    let project = TempDir::new().unwrap();
+    let extra = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    let mcp_servers = json!([{
+        "name": "fixture",
+        "type": "http",
+        "url": "http://127.0.0.1:9/mcp"
+    }]);
+
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({})).await;
+    client
+        .request(
+            "new",
+            "session/new",
+            json!({
+                "cwd": project.path(),
+                "additionalDirectories": [extra.path()],
+                "mcpServers": mcp_servers,
+            }),
+        )
+        .await;
+    let id = client.result("new").await["sessionId"].clone();
+
+    // Matching setup succeeds when reattaching to the active session.
+    client
+        .request(
+            "load-match",
+            "session/load",
+            json!({
+                "sessionId": id,
+                "cwd": project.path(),
+                "additionalDirectories": [extra.path()],
+                "mcpServers": mcp_servers,
+            }),
+        )
+        .await;
+    client.result("load-match").await;
+
+    // Empty additionalDirectories, empty mcpServers, or different additionalDirectories must fail.
+    for (req_id, params) in [
+        (
+            "load-empty-dirs",
+            json!({
+                "sessionId": id,
+                "cwd": project.path(),
+                "additionalDirectories": [],
+                "mcpServers": mcp_servers,
+            }),
+        ),
+        (
+            "load-empty-mcp",
+            json!({
+                "sessionId": id,
+                "cwd": project.path(),
+                "additionalDirectories": [extra.path()],
+                "mcpServers": [],
+            }),
+        ),
+        (
+            "load-other-dir",
+            json!({
+                "sessionId": id,
+                "cwd": project.path(),
+                "additionalDirectories": [other.path()],
+                "mcpServers": mcp_servers,
+            }),
+        ),
+    ] {
+        client.request(req_id, "session/load", params).await;
+        let (response, _) = client.response(req_id).await;
+        assert_eq!(response["error"]["code"], -32602, "{req_id}: {response}");
+    }
+
+    client
+        .request("close", "session/close", json!({"sessionId": id}))
+        .await;
+    client.result("close").await;
+    client.close_process().await;
+}
