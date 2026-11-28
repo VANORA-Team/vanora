@@ -99,6 +99,11 @@ working sandbox also runs outside its network policy. Ordinary approvals do
 not turn a blocked executor into a local one. Protected paths and explicit
 permission rules still apply.
 
+In `workspace-write` mode, `write` and `edit` can use either a relative path
+or an absolute path within the workspace. Both forms match the same workspace
+path rules. Paths outside the workspace and writes to `.vanora` follow the
+session's approval policy.
+
 When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when
 one is supplied. **Allow once** approves one call. **Allow this session**

@@ -1217,6 +1217,23 @@ pub(crate) fn task_path_within_checkout(cwd: &Path, checkout: &Path, input: &str
     )
 }
 
+/// Give an absolute tool path the same policy name as its workspace-relative
+/// spelling. Keep paths with parent traversal on the outside approval route.
+pub(crate) fn workspace_relative_absolute_path(root: &Path, input: &str) -> Option<PathBuf> {
+    let input = normalize_tool_path_with_home(input, None);
+    let path = dunce::simplified(Path::new(&input));
+    if !path.is_absolute() {
+        return None;
+    }
+    let relative = path.strip_prefix(dunce::simplified(root)).ok()?;
+    relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+        // Keep a literal leading `@` in the relative name from being stripped
+        // again by the permission rule matcher.
+        .then(|| Path::new(".").join(relative))
+}
+
 fn starts_with_native(path: &Path, root: &Path) -> bool {
     dunce::simplified(path).starts_with(dunce::simplified(root))
 }

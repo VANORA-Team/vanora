@@ -45,7 +45,7 @@ use crate::{
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
     tool_command::{SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor},
-    tool_fs::{ToolWorkspace, task_path_within_checkout},
+    tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -2132,8 +2132,26 @@ fn check_authorization(
         return Ok(None);
     }
 
-    let permission_call = PermissionCall::new(&call.name, &call.input);
+    let workspace_path = if matches!(call.name.as_str(), "write" | "edit") {
+        call.input["path"]
+            .as_str()
+            .and_then(|path| workspace_relative_absolute_path(root, path))
+    } else {
+        None
+    };
+    // Match workspace path rules against the same name for both spellings.
+    // Keep the original call for execution and approval details.
+    let policy_input = workspace_path.as_ref().map(|path| json!({"path": path}));
+    let permission_call =
+        PermissionCall::new(&call.name, policy_input.as_ref().unwrap_or(&call.input));
     let mut boundary = permission_boundary(call, permissions);
+    if boundary == Boundary::OutsideSandbox
+        && workspace_path
+            .as_deref()
+            .is_some_and(|path| !names_project_config(path))
+    {
+        boundary = Boundary::InsideSandbox;
+    }
     if call.name == "workflow_directory"
         && boundary == Boundary::OutsideSandbox
         && call.input["path"].as_str().is_some_and(|path| {
@@ -4905,6 +4923,83 @@ mod tool_alignment_tests {
         for path in outside {
             assert!(!path_stays_in_workspace(Path::new(path)), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn absolute_workspace_writes_and_edits_run_without_approval() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let workspace = ToolWorkspace::local(&root)?;
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mcp = McpClientManager::empty(root.clone());
+        let cancellation = CancellationToken::new();
+        let permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            false,
+        );
+        let target = root.join("new").join("notes.txt");
+        for call in [
+            tool_call("write", json!({"path": target, "content": "before\n"})),
+            tool_call(
+                "edit",
+                json!({"path": target, "edits": [{"oldText": "before", "newText": "after"}]}),
+            ),
+        ] {
+            let authorized = authorize_without_wait(&call, &root, &permissions, &HashSet::new())?
+                .context("workspace file operation unexpectedly needs approval")?;
+            let result = execute_parallel_tool(
+                authorized,
+                &root,
+                &workspace,
+                &executor,
+                None,
+                None,
+                &mcp,
+                &cancellation,
+                None,
+                &mut |_| Ok(()),
+            )
+            .await;
+            assert!(!result.is_error, "{}: {}", call.name, result.content);
+        }
+        assert_eq!(fs::read_to_string(target)?, "after\n");
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_workspace_writes_and_edits_keep_path_rules() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join("workspace");
+        let rules = PermissionRules::from_value(&json!({
+            "ask": ["Write(notes.txt)", "Edit(notes.txt)"],
+            "deny": ["Write(private/**)", "Edit(private/**)"]
+        }))?;
+        let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
+        let grants = HashSet::new();
+        for name in ["write", "edit"] {
+            for path in [
+                root.join("notes.txt"),
+                root.join(".vanora/lsp.json"),
+                root.join("nested/../../outside.txt"),
+                base.join("workspace-other/notes.txt"),
+            ] {
+                let call = tool_call(name, json!({"path": path}));
+                assert!(
+                    authorize_without_wait(&call, &root, &permissions, &grants)?.is_none(),
+                    "{name} {path:?} should require approval"
+                );
+            }
+            for path in [root.join("private/notes.txt"), root.join(".env")] {
+                let call = tool_call(name, json!({"path": path}));
+                assert!(
+                    authorize_without_wait(&call, &root, &permissions, &grants).is_err(),
+                    "{name} {path:?} should be denied"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
