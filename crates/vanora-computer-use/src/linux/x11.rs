@@ -847,6 +847,8 @@ impl Backend for X11Backend {
 
     fn release(&mut self) -> Result<()> {
         self.semantic_snapshot = None;
+        // Stop serving clipboard selections while paused or recovering from input errors.
+        self.clipboard = None;
         let mut result = Ok(());
         for button in self.held_buttons.clone().into_iter().rev() {
             if let Err(error) = self.button(button, false) {
@@ -862,7 +864,6 @@ impl Backend for X11Backend {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.clipboard = None;
         self.release()
     }
 }

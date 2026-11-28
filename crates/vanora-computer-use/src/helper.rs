@@ -179,13 +179,19 @@ impl Interruption {
 }
 
 impl Signals {
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Pending>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn register(
         &self,
         id: u64,
         desktop_session_id: Option<String>,
         pausable: bool,
     ) -> Arc<Interruption> {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self.lock_pending();
         let interruption = Arc::new(Interruption::default());
         if self.disconnected.load(Ordering::Acquire) {
             interruption.cancel();
@@ -202,7 +208,7 @@ impl Signals {
     }
 
     fn cancel(&self, target: &str) {
-        for pending in self.pending.lock().unwrap().values() {
+        for pending in self.lock_pending().values() {
             if pending.desktop_session_id.as_deref() == Some(target) {
                 pending.interruption.cancel();
             }
@@ -210,7 +216,7 @@ impl Signals {
     }
 
     fn pause(&self, target: &str) {
-        for pending in self.pending.lock().unwrap().values() {
+        for pending in self.lock_pending().values() {
             if pending.pausable && pending.desktop_session_id.as_deref() == Some(target) {
                 pending
                     .interruption
@@ -221,12 +227,12 @@ impl Signals {
     }
 
     fn finish(&self, id: u64) {
-        self.pending.lock().unwrap().remove(&id);
+        self.lock_pending().remove(&id);
     }
 
     fn disconnect(&self) {
         self.disconnected.store(true, Ordering::Release);
-        for pending in self.pending.lock().unwrap().values() {
+        for pending in self.lock_pending().values() {
             pending.interruption.cancel();
         }
     }
@@ -1717,5 +1723,34 @@ mod tests {
             WorkCommand::Dispatch { .. }
         ));
         assert!(!interruption.interrupted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn poisoned_signals_lock_does_not_panic_emergency_stop_paths() {
+        let signals = Arc::new(Signals::default());
+        let pausable = signals.register(1, Some("desktop".to_owned()), true);
+        let non_pausable = signals.register(2, Some("desktop".to_owned()), false);
+
+        let poison = Arc::clone(&signals);
+        let _ = thread::spawn(move || {
+            let _guard = poison.pending.lock().unwrap();
+            panic!("simulate panic while holding signals lock");
+        })
+        .join();
+        assert!(signals.pending.is_poisoned());
+
+        signals.pause("desktop");
+        assert!(pausable.interrupted.load(Ordering::Acquire));
+        assert!(!pausable.hard.load(Ordering::Acquire));
+        assert!(!non_pausable.interrupted.load(Ordering::Acquire));
+
+        signals.cancel("desktop");
+        assert!(pausable.hard.load(Ordering::Acquire));
+        assert!(non_pausable.hard.load(Ordering::Acquire));
+
+        signals.finish(1);
+        signals.disconnect();
+        let after_disconnect = signals.register(3, Some("desktop".to_owned()), true);
+        assert!(after_disconnect.hard.load(Ordering::Acquire));
     }
 }

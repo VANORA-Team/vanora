@@ -174,6 +174,8 @@ impl Selection {
                 Ok(Some(_)) => {}
             }
         }
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.flush();
     }
 
     fn respond(&self, request: SelectionRequestEvent) -> Result<()> {

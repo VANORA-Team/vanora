@@ -95,10 +95,19 @@ pub(super) fn perform(
             context.ensure_keys_free(&[key])?;
             let motion = context.motion(*start)?;
             held.press(&mut context, &[motion, down], up)?;
-            for point in rest {
-                context.move_to(*point)?;
+            let drag = (|| -> Result<()> {
+                for point in rest {
+                    context.move_to(*point)?;
+                }
+                Ok(())
+            })();
+            // Always release the held mouse button even if an intermediate move fails.
+            let release = context.release(held);
+            if held.has_pending_releases() {
+                release?;
             }
-            context.release(held)
+            drag?;
+            release
         }
         Input::Scroll {
             point,
