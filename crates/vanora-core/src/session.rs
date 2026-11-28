@@ -40,6 +40,7 @@ pub struct AgentSession {
     pub(crate) compaction_active: Arc<AtomicBool>,
     pub(crate) retry_excluded_messages: std::collections::HashSet<usize>,
     pub(crate) persistence: Option<Persistence>,
+    pub(crate) exclusive_writer: Option<Arc<vanora_session::SessionWriter>>,
     pub(crate) session_search_enabled: bool,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) permission: SessionPermissions,
@@ -536,6 +537,7 @@ impl AgentSession {
             compaction_active: Arc::new(AtomicBool::new(false)),
             retry_excluded_messages: std::collections::HashSet::new(),
             persistence: None,
+            exclusive_writer: None,
             session_search_enabled: false,
             permission_mode: legacy_permission_mode,
             live_permissions: None,
@@ -1373,6 +1375,52 @@ impl AgentSession {
         self.invalidate_context_usage();
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
+    }
+
+    /// Let built-in text tools read the connected editor's unsaved buffers.
+    /// File writes still pass through the configured workspace filesystem.
+    pub fn set_editor_buffers(&mut self, editor: Arc<dyn crate::EditorBuffers>) {
+        self.tool_workspace.set_editor_buffers(editor);
+    }
+
+    /// Add native roots explicitly selected by the frontend. Relative tool
+    /// paths and sandboxed shell commands continue to start in the primary root.
+    pub fn set_additional_workspace_directories(&mut self, roots: Vec<PathBuf>) -> Result<()> {
+        let mut canonical = Vec::new();
+        for root in roots {
+            anyhow::ensure!(
+                root.is_absolute(),
+                "additional workspace paths must be absolute"
+            );
+            let root = root.canonicalize()?;
+            anyhow::ensure!(
+                root.is_dir(),
+                "additional workspace paths must be directories"
+            );
+            if root != self.tool_dir && !canonical.contains(&root) {
+                canonical.push(root);
+            }
+        }
+        let stored = {
+            let snapshot = self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::session_additional_workspace_directories(&snapshot)?
+        };
+        if stored != canonical {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "workspace_additional_directories",
+                serde_json::to_value(&canonical)?,
+            )?;
+        }
+        let canonical = Arc::<[PathBuf]>::from(canonical);
+        self.tool_workspace
+            .set_additional_roots(Arc::clone(&canonical))?;
+        self.permission.additional_workspace_roots = canonical;
+        Ok(())
     }
 
     /// Limit model tool use to the named tools for this session. An empty list disables tools.

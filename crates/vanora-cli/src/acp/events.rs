@@ -1,0 +1,679 @@
+//! Projection of runtime events and interactions into ACP session updates.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Result;
+use serde_json::{Map, Value, json};
+use vanora_core::{
+    AgentEvent, AssistantStreamEvent, InteractionKind, InteractionRequest, InteractionResponse,
+    PermissionDecision, PlanDecision, SessionSnapshot, TodoStatus,
+};
+use vanora_protocol::ask::AskAnswer;
+
+mod prompt;
+pub(super) use prompt::{Prompt, parse_prompt};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClientFeatures {
+    pub(super) notices: bool,
+    pub(super) compaction: bool,
+    pub(super) elicitation_form: bool,
+}
+
+pub(super) struct TurnEvents {
+    cwd: PathBuf,
+    client: ClientFeatures,
+    tools: BTreeMap<String, String>,
+    turn_id: vanora_core::SessionId,
+    streamed_text: bool,
+    streamed_thought: bool,
+    stop_reason: Option<&'static str>,
+    error: Option<String>,
+    compaction: Option<String>,
+}
+
+pub(super) struct TurnCompletion {
+    pub(super) updates: Vec<Value>,
+    pub(super) stop_reason: &'static str,
+    pub(super) error: Option<String>,
+}
+
+impl TurnEvents {
+    pub(super) fn new(cwd: PathBuf, client: ClientFeatures) -> Self {
+        Self {
+            cwd,
+            client,
+            tools: BTreeMap::new(),
+            turn_id: vanora_core::SessionId::new(),
+            streamed_text: false,
+            streamed_thought: false,
+            stop_reason: None,
+            error: None,
+            compaction: None,
+        }
+    }
+
+    pub(super) fn map(&mut self, event: AgentEvent) -> Vec<Value> {
+        match event {
+            AgentEvent::AgentStart => {
+                self.turn_id = vanora_core::SessionId::new();
+                self.stop_reason = None;
+                self.error = None;
+                self.streamed_text = false;
+                self.streamed_thought = false;
+            }
+            AgentEvent::MessageStart { message } if message["role"] == "assistant" => {
+                self.streamed_text = false;
+                self.streamed_thought = false;
+            }
+            AgentEvent::TextDelta { text } if !text.is_empty() => {
+                self.streamed_text = true;
+                return vec![chunk("agent_message_chunk", &text)];
+            }
+            AgentEvent::AssistantStream {
+                event: AssistantStreamEvent::ThinkingDelta { delta, .. },
+            } if !delta.is_empty() => {
+                self.streamed_thought = true;
+                return vec![chunk("agent_thought_chunk", &delta)];
+            }
+            AgentEvent::MessageEnd { message } if message["role"] == "assistant" => {
+                return message_chunks(&message, None)
+                    .into_iter()
+                    .filter(|update| {
+                        (update["sessionUpdate"] == "agent_message_chunk" && !self.streamed_text)
+                            || (update["sessionUpdate"] == "agent_thought_chunk"
+                                && !self.streamed_thought)
+                    })
+                    .collect();
+            }
+            AgentEvent::ToolCallStart {
+                id, name, input, ..
+            } => {
+                let id = self.tool_id(&id);
+                let declaration = tool_call(&self.cwd, &id, &name, &input);
+                self.tools.insert(id, String::new());
+                return vec![declaration];
+            }
+            AgentEvent::ToolCallOutput {
+                id,
+                delta,
+                truncated,
+            } => {
+                let id = self.tool_id(&id);
+                if let Some(output) = self.tools.get_mut(&id) {
+                    if truncated {
+                        output.clear();
+                    }
+                    output.push_str(&delta);
+                    trim_output(output);
+                    return vec![tool_update(&id, "in_progress", vec![tool_text(output)])];
+                }
+            }
+            AgentEvent::ToolCallPreview { id, details }
+                if self.tools.contains_key(&self.tool_id(&id)) =>
+            {
+                let id = self.tool_id(&id);
+                if let Some(path) = details.pointer("/editDiff/path").and_then(Value::as_str) {
+                    return vec![
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                       "status": "in_progress", "locations": [{"path": self.cwd.join(path)}]}),
+                    ];
+                }
+            }
+            AgentEvent::ToolCallEnd {
+                id,
+                name,
+                content,
+                is_error,
+                details,
+                ..
+            } => {
+                let id = self.tool_id(&id);
+                let mut updates = Vec::new();
+                if self.tools.remove(&id).is_none() {
+                    updates.push(tool_call(&self.cwd, &id, &name, &Value::Null));
+                }
+                updates.push(tool_update(
+                    &id,
+                    if is_error { "failed" } else { "completed" },
+                    tool_content(&self.cwd, &content, details.as_ref()),
+                ));
+                return updates;
+            }
+            AgentEvent::Warning { message } if self.client.notices => {
+                return vec![
+                    json!({"sessionUpdate": "notice", "severity": "warning", "title": "Vanora", "description": message}),
+                ];
+            }
+            AgentEvent::ContextUsage {
+                tokens,
+                context_window,
+            } if context_window > 0 => {
+                return vec![
+                    json!({"sessionUpdate": "usage_update", "used": tokens, "size": context_window}),
+                ];
+            }
+            AgentEvent::SessionInfoChanged { name } => {
+                return vec![json!({"sessionUpdate": "session_info_update", "title": name})];
+            }
+            AgentEvent::GoalTodoStateChanged { todos, .. } => {
+                let entries = todos
+                    .items()
+                    .iter()
+                    .map(|item| {
+                        let status = match item.status {
+                            TodoStatus::Pending | TodoStatus::Blocked => "pending",
+                            TodoStatus::InProgress => "in_progress",
+                            TodoStatus::Completed => "completed",
+                        };
+                        json!({"content": item.title, "status": status, "priority": "medium"})
+                    })
+                    .collect::<Vec<_>>();
+                return vec![json!({"sessionUpdate": "plan", "entries": entries})];
+            }
+            AgentEvent::CompactionStart { .. } if self.client.compaction => {
+                let id = vanora_core::SessionId::new().to_string();
+                let update = json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": "in_progress"});
+                self.compaction = Some(id);
+                return vec![update];
+            }
+            AgentEvent::CompactionEnd {
+                result,
+                aborted,
+                error_message,
+                ..
+            } if self.client.compaction => {
+                if let Some(id) = self.compaction.take() {
+                    let status = if aborted {
+                        "cancelled"
+                    } else if error_message.is_some() {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    let mut update = json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": status});
+                    if let Some(summary) = result.and_then(|result| result.summary) {
+                        update["summary"] = json!([text_block(&summary)]);
+                    }
+                    if let Some(error) = error_message {
+                        update["error"] = json!(error);
+                    }
+                    return vec![update];
+                }
+            }
+            AgentEvent::TurnEnd {
+                stop_reason,
+                tool_calls: 0,
+                ..
+            } => {
+                self.stop_reason = match stop_reason.as_deref() {
+                    Some("length" | "max_tokens" | "max_output_tokens") => Some("max_tokens"),
+                    Some("refusal" | "content_filter") => Some("refusal"),
+                    Some("max_turn_requests") => Some("max_turn_requests"),
+                    Some("aborted" | "cancelled") => Some("cancelled"),
+                    _ => None,
+                };
+            }
+            AgentEvent::AgentError { message } => self.error = Some(message),
+            AgentEvent::AgentCancelled | AgentEvent::AgentSettled { aborted: true } => {
+                self.stop_reason = Some("cancelled");
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    pub(super) fn complete(&mut self, cancelled: bool) -> TurnCompletion {
+        let stop = self.stop_reason.take().unwrap_or("end_turn");
+        let updates = std::mem::take(&mut self.tools)
+            .into_keys()
+            .map(|id| tool_update(&id, "failed", Vec::new()))
+            .collect();
+        TurnCompletion {
+            updates,
+            stop_reason: if cancelled { "cancelled" } else { stop },
+            error: self.error.take(),
+        }
+    }
+
+    pub(super) fn interaction(
+        &mut self,
+        session_id: &str,
+        request: &InteractionRequest,
+    ) -> Interaction {
+        let parent_id = request.tool_call_id().map(|id| self.tool_id(id));
+        let id = parent_id
+            .filter(|id| self.tools.contains_key(id))
+            .unwrap_or_else(|| format!("vanora-interaction-{}", request.id()));
+        match request.kind() {
+            InteractionKind::Permission {
+                tool_name,
+                input,
+                reason,
+                prefix_rule,
+            } => {
+                let mut options = vec![
+                    permission_option("once", "Allow once", "allow_once"),
+                    permission_option("session", "Allow for this session", "allow_always"),
+                    permission_option("deny", "Reject", "reject_once"),
+                ];
+                if let Some(prefix) = prefix_rule {
+                    options.insert(
+                        2,
+                        permission_option(
+                            "prefix",
+                            &format!("Allow prefix for this session: {}", prefix.join(" ")),
+                            "allow_always",
+                        ),
+                    );
+                }
+                let title = reason.as_deref().unwrap_or(tool_name);
+                self.permission_interaction(
+                    session_id,
+                    id,
+                    tool_name,
+                    title,
+                    input,
+                    options,
+                    ReplyKind::Permission {
+                        prefix: prefix_rule.is_some(),
+                    },
+                )
+            }
+            InteractionKind::PlanApproval { plan } => {
+                let options = vec![
+                    permission_option("execute", "Execute plan", "allow_once"),
+                    permission_option("continue", "Keep planning", "reject_once"),
+                    permission_option("deny", "Reject plan", "reject_once"),
+                ];
+                self.permission_interaction(
+                    session_id,
+                    id,
+                    "exit_plan_mode",
+                    plan,
+                    &Value::Null,
+                    options,
+                    ReplyKind::Plan,
+                )
+            }
+            InteractionKind::Question { .. } if self.client.elicitation_form => {
+                let questions = request
+                    .kind()
+                    .questions()
+                    .expect("question interaction has questions");
+                let mut properties = Map::new();
+                let mut required = Vec::new();
+                for (index, question) in questions.iter().enumerate() {
+                    let key = format!("answer{index}");
+                    let labels = question.labels();
+                    let title = question.header.as_deref().unwrap_or(&question.question);
+                    let mut field = if labels.is_empty() {
+                        json!({"type": "string"})
+                    } else if question.multi_select {
+                        json!({"type": "array", "minItems": 1, "items": {"type": "string", "enum": labels}})
+                    } else {
+                        json!({"type": "string", "enum": labels})
+                    };
+                    field["title"] = json!(title);
+                    field["description"] = json!(question.question);
+                    properties.insert(key.clone(), field);
+                    required.push(key);
+                }
+                let mut params = json!({"sessionId": session_id, "mode": "form", "message": "Vanora needs your input", "requestedSchema": {
+                    "type": "object", "properties": properties, "required": required
+                }});
+                if self.tools.contains_key(&id) {
+                    params["toolCallId"] = json!(id);
+                }
+                Interaction {
+                    updates: Vec::new(),
+                    call: Some(InteractionCall {
+                        method: "elicitation/create",
+                        params,
+                        reply: ReplyKind::Question(
+                            questions
+                                .iter()
+                                .map(|question| question.options.is_empty())
+                                .collect(),
+                        ),
+                        synthetic: None,
+                    }),
+                }
+            }
+            InteractionKind::Question { question, .. } => Interaction {
+                updates: vec![chunk("agent_message_chunk", question)],
+                call: None,
+            },
+            _ => Interaction {
+                updates: Vec::new(),
+                call: None,
+            },
+        }
+    }
+
+    fn tool_id(&self, provider_id: &str) -> String {
+        format!("{}:{provider_id}", self.turn_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn permission_interaction(
+        &self,
+        session_id: &str,
+        id: String,
+        tool: &str,
+        title: &str,
+        input: &Value,
+        options: Vec<Value>,
+        reply: ReplyKind,
+    ) -> Interaction {
+        let synthetic = !self.tools.contains_key(&id);
+        let mut declaration = tool_call(&self.cwd, &id, tool, input);
+        let description = if title.is_empty() { tool } else { title };
+        let mut summary = description.to_owned();
+        if let Some(command) = input["command"].as_str() {
+            summary.push_str("\n\n");
+            summary.push_str(command);
+        } else if let Some(servers) = input.get("servers")
+            && let Ok(servers) = serde_json::to_string_pretty(servers)
+        {
+            // Core constructs this review projection with names instead of
+            // environment and header values.
+            summary.push_str("\n\n");
+            summary.push_str(&servers);
+        }
+        trim_output(&mut summary);
+        declaration["content"] = json!([tool_text(&summary)]);
+        if matches!(reply, ReplyKind::Plan) {
+            declaration["title"] = json!("Review plan");
+        }
+        let mut tool_call = declaration.clone();
+        tool_call
+            .as_object_mut()
+            .expect("tool declaration is an object")
+            .remove("sessionUpdate");
+        Interaction {
+            updates: if synthetic {
+                vec![declaration]
+            } else {
+                Vec::new()
+            },
+            call: Some(InteractionCall {
+                method: "session/request_permission",
+                params: json!({"sessionId": session_id, "toolCall": tool_call, "options": options}),
+                reply,
+                synthetic: synthetic.then_some(id),
+            }),
+        }
+    }
+}
+
+pub(super) struct Interaction {
+    pub(super) updates: Vec<Value>,
+    pub(super) call: Option<InteractionCall>,
+}
+
+pub(super) struct InteractionCall {
+    pub(super) method: &'static str,
+    pub(super) params: Value,
+    reply: ReplyKind,
+    synthetic: Option<String>,
+}
+
+enum ReplyKind {
+    Permission { prefix: bool },
+    Plan,
+    Question(Vec<bool>),
+}
+
+impl InteractionCall {
+    pub(super) fn resolve(&self, response: Option<&Value>) -> Option<InteractionResponse> {
+        let selected = response.and_then(|response| {
+            (response["outcome"]["outcome"] == "selected")
+                .then(|| response["outcome"]["optionId"].as_str())
+                .flatten()
+        });
+        Some(match &self.reply {
+            ReplyKind::Permission { prefix } => InteractionResponse::Permission(match selected {
+                Some("once") => PermissionDecision::AllowOnce,
+                Some("session") => PermissionDecision::AllowSession,
+                Some("prefix") if *prefix => PermissionDecision::AllowPrefix,
+                _ => PermissionDecision::Deny,
+            }),
+            ReplyKind::Plan => InteractionResponse::Plan(match selected {
+                Some("execute") => PlanDecision::Execute,
+                Some("continue") => PlanDecision::KeepPlanning,
+                _ => PlanDecision::Deny,
+            }),
+            ReplyKind::Question(fields) => {
+                let response = response.filter(|response| response["action"] == "accept")?;
+                let content = &response["content"];
+                let answers = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, free_text)| {
+                        let value = &content[format!("answer{index}")];
+                        if *free_text {
+                            value.as_str().map(AskAnswer::text)
+                        } else if let Some(selected) = value.as_str() {
+                            Some(AskAnswer::option(selected))
+                        } else {
+                            let selected = value
+                                .as_array()?
+                                .iter()
+                                .map(|value| value.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()?;
+                            Some(AskAnswer {
+                                selected,
+                                text: None,
+                            })
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                InteractionResponse::Answers(answers)
+            }
+        })
+    }
+
+    pub(super) fn finish(&self, success: bool) -> Option<Value> {
+        self.synthetic
+            .as_deref()
+            .map(|id| tool_update(id, if success { "completed" } else { "failed" }, Vec::new()))
+    }
+}
+
+pub(super) fn replay(
+    snapshot: &SessionSnapshot,
+    cwd: &Path,
+    client: ClientFeatures,
+) -> Result<Vec<Value>> {
+    let mut updates = Vec::new();
+    let mut tools = BTreeMap::<String, String>::new();
+    for entry in snapshot.active_branch()? {
+        match entry.kind.as_str() {
+            "message" => {
+                let message_id = entry.id.to_string();
+                let message = vanora_core::session_message_event_value(entry)?;
+                updates.extend(message_chunks(&message, Some(&message_id)));
+                if message["role"] == "assistant" {
+                    for block in message["content"].as_array().into_iter().flatten() {
+                        if matches!(block["type"].as_str(), Some("toolCall" | "tool_call"))
+                            && let (Some(id), Some(name)) =
+                                (block["id"].as_str(), block["name"].as_str())
+                        {
+                            let tool_id = format!("{}:{id}", entry.id);
+                            updates.push(tool_call(
+                                cwd,
+                                &tool_id,
+                                name,
+                                block.get("arguments").unwrap_or(&Value::Null),
+                            ));
+                            tools.insert(id.to_owned(), tool_id);
+                        }
+                    }
+                } else if matches!(
+                    message["role"].as_str(),
+                    Some("toolResult" | "tool_result" | "tool")
+                ) && let Some(id) = message["toolCallId"]
+                    .as_str()
+                    .or_else(|| message["tool_call_id"].as_str())
+                    && let Some(tool_id) = tools.remove(id)
+                {
+                    let texts = message["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block["text"].as_str())
+                        .collect::<Vec<_>>();
+                    let content = message["content"]
+                        .as_str()
+                        .map_or_else(|| texts.join("\n"), str::to_owned);
+                    updates.push(tool_update(
+                        &tool_id,
+                        if message["isError"] == true {
+                            "failed"
+                        } else {
+                            "completed"
+                        },
+                        tool_content(cwd, &content, message.get("details")),
+                    ));
+                }
+            }
+            "compaction" if client.compaction => {
+                if let Some(summary) = entry.data["summary"].as_str() {
+                    updates.push(
+                        json!({"sessionUpdate": "compaction_update", "compactionId": entry.id,
+                       "status": "completed", "summary": [text_block(summary)]}),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    updates.extend(
+        tools
+            .into_values()
+            .map(|id| tool_update(&id, "failed", Vec::new())),
+    );
+    Ok(updates)
+}
+
+fn message_chunks(message: &Value, id: Option<&str>) -> Vec<Value> {
+    let mut updates = Vec::new();
+    let update = match message["role"].as_str() {
+        Some("user") => "user_message_chunk",
+        Some("assistant") => "agent_message_chunk",
+        _ => return updates,
+    };
+    let with_id = |mut chunk: Value| {
+        if let Some(id) = id {
+            chunk["messageId"] = json!(id);
+        }
+        chunk
+    };
+    if let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
+        updates.push(with_id(chunk(update, text)));
+    }
+    for block in message["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("text") => {
+                if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
+                    updates.push(with_id(chunk(update, text)));
+                }
+            }
+            Some("thinking") if update == "agent_message_chunk" => {
+                if let Some(thought) = block["thinking"]
+                    .as_str()
+                    .or_else(|| block["text"].as_str())
+                    .filter(|thought| !thought.is_empty())
+                {
+                    updates.push(with_id(chunk("agent_thought_chunk", thought)));
+                }
+            }
+            Some("image") if block["data"].is_string() && block["mimeType"].is_string() => {
+                updates.push(with_id(json!({"sessionUpdate": update, "content": {"type": "image", "data": block["data"], "mimeType": block["mimeType"]}})));
+            }
+            _ => {}
+        }
+    }
+    updates
+}
+
+fn tool_call(cwd: &Path, id: &str, name: &str, input: &Value) -> Value {
+    let kind = match name {
+        "read" | "ls" => "read",
+        "write" | "edit" => "edit",
+        "bash" | "write_stdin" | "process" => "execute",
+        "find" | "grep" | "web_search" | "lsp" => "search",
+        "todo" | "goal" => "think",
+        "exit_plan_mode" => "switch_mode",
+        _ => "other",
+    };
+    let mut declaration = json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": name, "kind": kind, "status": "pending"});
+    if let Some(path) = input["path"].as_str() {
+        declaration["locations"] = json!([{"path": cwd.join(path)}]);
+    }
+    if name == "bash"
+        && let Some(command) = input["command"].as_str()
+    {
+        let mut command = command.to_owned();
+        trim_output(&mut command);
+        declaration["title"] = json!(command);
+    }
+    declaration
+}
+
+fn tool_update(id: &str, status: &str, content: Vec<Value>) -> Value {
+    json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status, "content": content})
+}
+
+fn tool_content(cwd: &Path, text: &str, details: Option<&Value>) -> Vec<Value> {
+    let mut content = Vec::new();
+    if let Some(details) = details {
+        if let (Some(path), Some(new_text)) = (
+            details.pointer("/editDiff/path").and_then(Value::as_str),
+            details.pointer("/editDiff/newText").and_then(Value::as_str),
+        ) {
+            content.push(json!({"type": "diff", "path": cwd.join(path), "oldText": details.pointer("/editDiff/oldText"), "newText": new_text}));
+        } else if let Some(patch) = details.get("diff").and_then(Value::as_str) {
+            let mut patch = patch.to_owned();
+            trim_output(&mut patch);
+            content.push(tool_text(&patch));
+        }
+    }
+    if !text.is_empty() {
+        let mut text = text.to_owned();
+        trim_output(&mut text);
+        content.push(tool_text(&text));
+    }
+    content
+}
+
+fn trim_output(output: &mut String) {
+    const MAX_BYTES: usize = 64 * 1024;
+    if output.len() > MAX_BYTES {
+        let mut first = output.len() - MAX_BYTES;
+        while !output.is_char_boundary(first) {
+            first += 1;
+        }
+        output.drain(..first);
+    }
+}
+
+fn permission_option(id: &str, name: &str, kind: &str) -> Value {
+    json!({"optionId": id, "name": name, "kind": kind})
+}
+
+fn chunk(update: &str, text: &str) -> Value {
+    json!({"sessionUpdate": update, "content": text_block(text)})
+}
+
+fn tool_text(text: &str) -> Value {
+    json!({"type": "content", "content": text_block(text)})
+}
+
+fn text_block(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}

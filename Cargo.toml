@@ -26,6 +26,7 @@ license = "GPL-3.0-or-later"
 version = "0.1.0"
 
 [workspace.dependencies]
+agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
 base64 = "=0.22.1"
 data-encoding = "=2.11.1"
 mdns-sd = { version = "=0.22.0", default-features = false }

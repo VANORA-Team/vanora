@@ -231,6 +231,7 @@ fn project_mcp_overlay() -> ProjectMcpConfig {
     }));
     ProjectMcpConfig {
         path: PathBuf::from(".vanora/mcp.json"),
+        from_client: false,
         servers: BTreeMap::from([("fixture".to_owned(), entry)]),
         invalid_servers: Vec::new(),
     }

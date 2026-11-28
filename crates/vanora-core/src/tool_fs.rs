@@ -18,7 +18,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream, stream::BoxStream};
-use tokio::{fs, io::AsyncRead};
+use tokio::{
+    fs,
+    io::{AsyncRead, AsyncReadExt},
+};
 
 use crate::{CancellationToken, lsp::WorkspaceLsp, skills::SkillCatalog};
 
@@ -27,6 +30,14 @@ mod linux_task_files;
 
 /// Boxed future used to keep ToolFileSystem object-safe.
 pub type ToolFileSystemFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Read a frontend's current text buffer for a path resolved by the core.
+pub trait EditorBuffers: Send + Sync {
+    /// Return `None` when there is no frontend buffer to consult.
+    fn read_text<'a>(&'a self, path: &'a Path) -> ToolFileSystemFuture<'a, Option<String>>;
+}
+
+const MAX_EDITOR_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Walk entries sent from the local walker to its stream in one handoff.
 const WALK_STREAM_BATCH_ENTRIES: usize = 256;
@@ -120,6 +131,12 @@ pub struct ToolWalkVisitResult {
 /// The root is the configured tool workspace. Implementations must keep all
 /// resolved paths inside that workspace and enforce symlink policy themselves.
 pub trait ToolFileSystem: Send + Sync {
+    /// Install extra workspace roots into a native filesystem backend.
+    fn set_additional_roots(&self, roots: Arc<[PathBuf]>) -> Result<()> {
+        anyhow::ensure!(roots.is_empty(), "this filesystem has one workspace root");
+        Ok(())
+    }
+
     /// Return the native local path represented by `path`, when this backend
     /// can safely provide an isolated Git worktree for subagents.
     ///
@@ -375,6 +392,8 @@ pub struct ToolWorkspace {
     path_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     /// Language servers are only available to local workspaces.
     lsp: Option<Arc<WorkspaceLsp>>,
+    editor_buffers: Option<Arc<dyn EditorBuffers>>,
+    additional_roots: Arc<[PathBuf]>,
 }
 
 impl ToolWorkspace {
@@ -387,6 +406,8 @@ impl ToolWorkspace {
             skills: None,
             path_locks: Arc::new(Mutex::new(HashMap::new())),
             lsp: None,
+            editor_buffers: None,
+            additional_roots: Arc::default(),
         }
     }
 
@@ -472,6 +493,128 @@ impl ToolWorkspace {
         }
     }
 
+    pub(crate) fn set_editor_buffers(&mut self, editor: Arc<dyn EditorBuffers>) {
+        self.editor_buffers = Some(editor);
+    }
+
+    pub(crate) fn set_additional_roots(&mut self, roots: Arc<[PathBuf]>) -> Result<()> {
+        self.file_system.set_additional_roots(Arc::clone(&roots))?;
+        self.additional_roots = roots;
+        Ok(())
+    }
+
+    async fn read_editor_text(
+        &self,
+        path: &ToolPath,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>> {
+        let Some(editor) = &self.editor_buffers else {
+            return Ok(None);
+        };
+        let Some(native) = self.file_system.local_path(path) else {
+            return Ok(None);
+        };
+        if !self
+            .local_root()
+            .is_some_and(|root| starts_with_native(&native, &root))
+            && !self
+                .additional_roots
+                .iter()
+                .any(|root| starts_with_native(&native, root))
+        {
+            return Ok(None);
+        }
+        let text = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            text = editor.read_text(&native) => text?,
+        };
+        anyhow::ensure!(
+            text.as_ref()
+                .is_none_or(|text| text.len() <= MAX_EDITOR_TEXT_BYTES),
+            "editor buffer exceeds the supported size for {}",
+            path.as_str()
+        );
+        Ok(text)
+    }
+
+    pub(crate) async fn editor_file_snapshot(
+        &self,
+        path: &ToolPath,
+        disk_size: Option<u64>,
+        prefix: &[u8],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Arc<[u8]>>> {
+        if disk_size.is_some_and(|bytes| bytes > MAX_EDITOR_TEXT_BYTES as u64)
+            || prefix.contains(&0)
+            || std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some())
+        {
+            return Ok(None);
+        }
+        let text = self.read_editor_text(path, cancellation).await?;
+        Ok(text.map(|text| Arc::from(text.into_bytes())))
+    }
+
+    /// Validate an editor text snapshot against the guarded disk version.
+    /// The result keeps the previous text for a frontend's completed diff.
+    pub(crate) async fn editor_write_base(
+        &self,
+        path: &ToolPath,
+        expected: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Option<String>>> {
+        if self.editor_buffers.is_none() {
+            return Ok(None);
+        }
+        let mut disk = match self.file_system.open_read(path).await {
+            Ok(file) => Some(file.reader.take(MAX_EDITOR_TEXT_BYTES as u64 + 1)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        if let Some(reader) = &mut disk {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = reader.read_to_end(&mut bytes) => { result?; }
+            }
+        }
+        anyhow::ensure!(
+            bytes.len() <= MAX_EDITOR_TEXT_BYTES,
+            "file exceeds the size for checking unsaved editor changes: {}",
+            path.as_str()
+        );
+        let previous = disk
+            .is_some()
+            .then(|| String::from_utf8(bytes))
+            .transpose()
+            .with_context(|| format!("check the text file {}", path.as_str()))?;
+        if expected.is_some_and(|expected| previous.as_deref() != Some(expected)) {
+            bail!(
+                "{} changed on disk before the edit was applied; retry the edit.",
+                path.as_str()
+            );
+        }
+        let editor = self.read_editor_text(path, cancellation).await?;
+        if let Some(editor) = editor
+            && previous
+                .as_deref()
+                .is_none_or(|text| !equivalent_editor_text(text, &editor))
+        {
+            bail!(
+                "{} has editor changes that differ from disk. Save the file or resolve the conflict before retrying.",
+                path.as_str()
+            );
+        }
+        Ok(Some(previous))
+    }
+
     /// Resolve a path supplied to the built-in read tool.
     pub(crate) async fn resolve_for_read(&self, input: &str) -> Result<ToolPath> {
         let workspace_result = self.file_system.resolve_existing(&self.root, input).await;
@@ -516,12 +659,20 @@ impl ToolWorkspace {
     }
 }
 
+fn equivalent_editor_text(disk: &str, editor: &str) -> bool {
+    fn normalized(text: &str) -> String {
+        text.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+    }
+    disk == editor || normalized(disk) == normalized(editor)
+}
+
 /// Local filesystem backend used by the CLI and as the default for headless
 /// sessions.
 #[derive(Debug, Default)]
 pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
+    additional_roots: std::sync::RwLock<Arc<[PathBuf]>>,
     /// The checked-out task root, which can be above its working directory.
     host_task_checkout: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -529,6 +680,16 @@ pub struct LocalToolFileSystem {
 }
 
 impl LocalToolFileSystem {
+    fn additional_root(&self, path: &Path) -> Option<PathBuf> {
+        self.additional_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|root| starts_with_native(path, root))
+            .max_by_key(|root| root.components().count())
+            .cloned()
+    }
+
     fn check_read_target(&self, path: PathBuf) -> Result<PathBuf> {
         match &self.host_task_checkout {
             Some(checkout) => checked_task_read(&path, checkout),
@@ -538,6 +699,18 @@ impl LocalToolFileSystem {
 }
 
 impl ToolFileSystem for LocalToolFileSystem {
+    fn set_additional_roots(&self, roots: Arc<[PathBuf]>) -> Result<()> {
+        anyhow::ensure!(
+            self.host_task_checkout.is_none() || roots.is_empty(),
+            "a Host task uses its own checkout"
+        );
+        *self
+            .additional_roots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = roots;
+        Ok(())
+    }
+
     fn set_file_access(&self, read_outside: bool, write_outside: bool) {
         self.read_outside.store(read_outside, Ordering::Release);
         self.write_outside.store(write_outside, Ordering::Release);
@@ -570,7 +743,10 @@ impl ToolFileSystem for LocalToolFileSystem {
             };
             if let Some(checkout) = &self.host_task_checkout {
                 ensure_inside_task(&canonical, checkout)?;
-            } else if !self.read_outside.load(Ordering::Acquire) && !canonical.starts_with(&root) {
+            } else if !self.read_outside.load(Ordering::Acquire)
+                && !starts_with_native(&canonical, &root)
+                && self.additional_root(&canonical).is_none()
+            {
                 bail!("path escapes the working directory: {input}");
             }
             Ok(ToolPath::new(canonical.to_string_lossy().into_owned()))
@@ -585,7 +761,12 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
-            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let extra = self.additional_root(&candidate);
+            let root = self
+                .host_task_checkout
+                .as_deref()
+                .or(extra.as_deref())
+                .unwrap_or(&root);
             let write_outside =
                 self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
             // A lexically outside request is the only case an approved write may
@@ -654,10 +835,15 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .context("prepare Host task write")?;
             }
             let root = local_path(root);
-            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let path = local_path(path);
+            let extra = self.additional_root(&path);
+            let root = self
+                .host_task_checkout
+                .as_deref()
+                .or(extra.as_deref())
+                .unwrap_or(&root);
             let write_outside =
                 self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
-            let path = local_path(path);
             let parent = path.parent().context("file path has no parent directory")?;
             if !write_outside && !starts_with_native(&path, root) {
                 bail!("path escapes the working directory: {}", path.display());
@@ -779,10 +965,15 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .context("verify Host task edit parent")?;
             }
             let root = local_path(root);
-            let root = self.host_task_checkout.as_deref().unwrap_or(&root);
+            let path = local_path(path);
+            let extra = self.additional_root(&path);
+            let root = self
+                .host_task_checkout
+                .as_deref()
+                .or(extra.as_deref())
+                .unwrap_or(&root);
             let write_outside =
                 self.host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
-            let path = local_path(path);
             if !write_outside && !starts_with_native(&path, root) {
                 bail!("path escapes the working directory: {}", path.display());
             }

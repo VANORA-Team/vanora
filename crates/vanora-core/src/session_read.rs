@@ -1175,6 +1175,36 @@ fn decode_message_entry(entry: &vanora_session::SessionEntry) -> Result<model::M
         .with_context(|| format!("decode persisted conversation entry {}", entry.id))
 }
 
+/// Project a stored conversation message into the same shape as live events.
+pub fn session_message_event_value(entry: &vanora_session::SessionEntry) -> Result<Value> {
+    let message = decode_message_entry(entry)?;
+    match &message {
+        model::Message::Assistant {
+            text,
+            tool_calls,
+            replay: None,
+            ..
+        } => {
+            let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+            content.extend(tool_calls.iter().map(|call| {
+                serde_json::json!({
+                    "type": "toolCall", "id": call.id, "name": call.name, "arguments": call.input
+                })
+            }));
+            Ok(serde_json::json!({"role": "assistant", "content": content}))
+        }
+        model::Message::ToolResult {
+            id,
+            content,
+            is_error,
+            replay: None,
+        } => Ok(serde_json::json!({
+            "role": "toolResult", "toolCallId": id, "content": content, "isError": is_error
+        })),
+        _ => message.pi_event_value(entry.created_at_ms),
+    }
+}
+
 /// The text an assistant message offers as the last assistant text. A
 /// completed message counts even without text, which then reads as no text.
 fn assistant_text_candidate(

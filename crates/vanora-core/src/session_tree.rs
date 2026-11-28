@@ -384,6 +384,30 @@ impl AgentSession {
         Self::resume_inner(config, store, id, true)
     }
 
+    /// Resume a saved session with an exclusive writer held for this frontend.
+    pub fn resume_with_exclusive_writer(
+        config: RunConfig,
+        store: SessionStore,
+        id: SessionId,
+    ) -> Result<Self> {
+        let persistence = Persistence::existing(store, id);
+        let writer = persistence.acquire_writer()?;
+        let snapshot = persistence.store.continue_active(id)?;
+        let mut session = Self::restore_snapshot(config, snapshot, persistence, true, None)?;
+        session.exclusive_writer = Some(writer);
+        Ok(session)
+    }
+
+    /// Hold the current session's writer until the runtime is dropped.
+    pub fn hold_session_writer(&mut self) -> Result<()> {
+        self.exclusive_writer = self
+            .persistence
+            .as_ref()
+            .map(Persistence::acquire_writer)
+            .transpose()?;
+        Ok(())
+    }
+
     pub(crate) fn resume_inner(
         config: RunConfig,
         store: SessionStore,

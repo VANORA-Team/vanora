@@ -27,6 +27,7 @@ pub struct InteractionClient {
     deferred_capacity: Arc<Semaphore>,
     host_coordination: Option<Arc<AtomicBool>>,
     subagent_step: Option<crate::subagent_runtime::StepProgress>,
+    tool_call_id: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for InteractionClient {
@@ -100,7 +101,8 @@ pub enum InteractionEvent {
 /// A pending request delivered to the frontend.
 pub struct InteractionRequest {
     id: u64,
-    kind: InteractionKind,
+    kind: Box<InteractionKind>,
+    tool_call_id: Option<Arc<str>>,
     responder: InteractionResponder,
 }
 
@@ -110,6 +112,7 @@ impl std::fmt::Debug for InteractionRequest {
             .debug_struct("InteractionRequest")
             .field("id", &self.id)
             .field("kind", &self.kind)
+            .field("tool_call_id", &self.tool_call_id)
             .finish_non_exhaustive()
     }
 }
@@ -117,6 +120,7 @@ impl std::fmt::Debug for InteractionRequest {
 struct PendingInteraction {
     id: u64,
     kind: InteractionKind,
+    tool_call_id: Option<Arc<str>>,
     responder: InteractionResponder,
 }
 
@@ -149,6 +153,7 @@ impl InteractionClient {
                 deferred_capacity: Arc::new(Semaphore::new(16)),
                 host_coordination: None,
                 subagent_step: None,
+                tool_call_id: None,
             },
             InteractionReceiver {
                 receiver,
@@ -186,6 +191,15 @@ impl InteractionClient {
     ) -> Self {
         let mut client = self.blocking_only();
         client.subagent_step = step.cloned();
+        client.tool_call_id = None;
+        client
+    }
+
+    pub(crate) fn for_tool_call(&self, id: &str) -> Self {
+        let mut client = self.clone();
+        if client.tool_call_id.as_deref() != Some(id) {
+            client.tool_call_id = Some(Arc::from(id));
+        }
         client
     }
 
@@ -202,6 +216,7 @@ impl InteractionClient {
             .try_send(PendingInteraction {
                 id,
                 kind: InteractionKind::ask(questions),
+                tool_call_id: self.tool_call_id.clone(),
                 responder: InteractionResponder::Deferred {
                     target,
                     _permit: permit,
@@ -227,6 +242,7 @@ impl InteractionClient {
             .send(PendingInteraction {
                 id,
                 kind,
+                tool_call_id: self.tool_call_id.clone(),
                 responder: InteractionResponder::Waiting(responder),
             })
             .await
@@ -282,7 +298,8 @@ impl InteractionReceiver {
                     Some(pending) => {
                         return Some(InteractionEvent::Request(InteractionRequest {
                             id: pending.id,
-                            kind: pending.kind,
+                            kind: Box::new(pending.kind),
+                            tool_call_id: pending.tool_call_id,
                             responder: pending.responder,
                         }));
                     }
@@ -306,6 +323,11 @@ impl InteractionRequest {
     /// Return the interaction to present to the user.
     pub fn kind(&self) -> &InteractionKind {
         &self.kind
+    }
+
+    /// Return the provider tool call that initiated the request, when one exists.
+    pub fn tool_call_id(&self) -> Option<&str> {
+        self.tool_call_id.as_deref()
     }
 
     /// Whether the reply is delivered independently of the turn that asked.

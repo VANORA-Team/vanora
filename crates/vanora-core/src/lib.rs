@@ -201,6 +201,7 @@ pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
     ImageAutoResizeHandle, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
     SessionStatsSnapshot, SessionStatsTokens, SessionTokenSpeed, SessionTreeOrder,
+    session_message_event_value,
 };
 pub use session_search::{
     DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchCache, SessionSearchContext, SessionSearchEntry,
@@ -250,8 +251,8 @@ pub use tool_command::{
     ToolCommandSessionStart, ToolCommandSessionStatus,
 };
 pub use tool_fs::{
-    LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath,
-    ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
+    EditorBuffers, LocalToolFileSystem, ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture,
+    ToolPath, ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_session::{

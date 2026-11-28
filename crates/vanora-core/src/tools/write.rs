@@ -1,16 +1,25 @@
 //! `write` tool: file creation and overwrite.
 
 use super::{ensure_target_not_protected, string_arg};
-use crate::{CancellationToken, tool_fs::ToolWorkspace};
+use crate::{
+    CancellationToken,
+    tool_fs::{ToolPath, ToolWorkspace},
+};
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[derive(Debug)]
+pub(super) struct WriteFileOutput {
+    pub(super) content: String,
+    pub(super) details: Option<Value>,
+}
 
 pub(super) async fn write_file(
     input: &Value,
     workspace: &ToolWorkspace,
     cancellation: &CancellationToken,
-) -> Result<String> {
+) -> Result<WriteFileOutput> {
     let path_arg = string_arg(input, "path")?;
     let content = string_arg(input, "content")?;
     let path = workspace
@@ -29,6 +38,12 @@ pub(super) async fn write_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
+    let previous = workspace
+        .editor_write_base(&path, None, cancellation)
+        .await?;
+    let details = previous.and_then(|previous| {
+        editor_diff(&path, previous.as_deref(), content).map(|diff| json!({"editDiff": diff}))
+    });
     write_file_with_guard(
         workspace,
         &path,
@@ -41,7 +56,16 @@ pub(super) async fn write_file(
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
     }
-    Ok(format!("Successfully wrote to {path_arg}"))
+    Ok(WriteFileOutput {
+        content: format!("Successfully wrote to {path_arg}"),
+        details,
+    })
+}
+
+pub(super) fn editor_diff(path: &ToolPath, previous: Option<&str>, current: &str) -> Option<Value> {
+    const MAX_DIFF_BYTES: usize = 64 * 1024;
+    (previous.map_or(0, str::len) + current.len() <= MAX_DIFF_BYTES)
+        .then(|| json!({"path": path.as_str(), "oldText": previous, "newText": current}))
 }
 
 pub(super) async fn write_file_with_guard(

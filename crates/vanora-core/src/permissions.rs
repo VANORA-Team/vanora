@@ -1181,6 +1181,7 @@ pub struct SessionPermissions {
     pub(crate) sandbox_refusal: Option<String>,
     /// Delegated tasks confine file tools to this checkout and require a shell sandbox.
     pub(crate) host_task_checkout: Option<PathBuf>,
+    pub(crate) additional_workspace_roots: std::sync::Arc<[PathBuf]>,
     /// Permission snapshots captured by background work share this signal.
     pub(crate) approval_lifetime: CancellationToken,
     /// Search routing is shared by this session's permission snapshots only.
@@ -1210,6 +1211,7 @@ impl SessionPermissions {
             sandbox_active,
             sandbox_refusal: None,
             host_task_checkout: None,
+            additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
         }
@@ -1226,6 +1228,7 @@ impl SessionPermissions {
             sandbox_active,
             sandbox_refusal: None,
             host_task_checkout: None,
+            additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
         }

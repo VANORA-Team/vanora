@@ -1,0 +1,645 @@
+use std::{path::Path, process::Stdio, time::Duration};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl Client {
+    fn start(home: &Path, models: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vanora"))
+            .env_clear()
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("VANORA_MODELS_PATH", models)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--mode",
+                "acp",
+                "--provider",
+                "fixture",
+                "--model",
+                "test-model",
+                "--no-context-files",
+                "--no-plugins",
+                "--no-prompt-templates",
+                "--no-skills",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            child,
+            input,
+            output,
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let mut bytes = serde_json::to_vec(&message).unwrap();
+        bytes.push(b'\n');
+        self.input
+            .as_mut()
+            .unwrap()
+            .write_all(&bytes)
+            .await
+            .unwrap();
+    }
+
+    async fn request(&mut self, id: &str, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+    }
+
+    async fn next(&mut self) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(30), self.output.next_line())
+            .await
+            .expect("ACP subprocess response timed out")
+            .unwrap()
+            .expect("ACP stream closed");
+        serde_json::from_str(&frame)
+            .unwrap_or_else(|error| panic!("invalid ACP stdout frame {frame:?}: {error}"))
+    }
+
+    async fn response(&mut self, id: &str) -> (Value, Vec<Value>) {
+        let mut updates = Vec::new();
+        loop {
+            let message = self.next().await;
+            if message["id"] == id {
+                return (message, updates);
+            }
+            assert_eq!(
+                message["method"], "session/update",
+                "unexpected ACP frame {message}"
+            );
+            updates.push(message["params"].clone());
+        }
+    }
+
+    async fn result(&mut self, id: &str) -> Value {
+        let (response, _) = self.response(id).await;
+        assert!(
+            response.get("error").is_none(),
+            "ACP request {id}: {response}"
+        );
+        response["result"].clone()
+    }
+
+    async fn init(&mut self, capabilities: Value) -> Value {
+        self.request(
+            "init",
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": capabilities}),
+        )
+        .await;
+        self.result("init").await
+    }
+
+    async fn close_process(mut self) {
+        drop(self.input.take());
+        let exit = tokio::time::timeout(Duration::from_secs(15), self.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exit.success(), "ACP exited with {exit}");
+    }
+}
+
+async fn request_body(socket: &mut TcpStream) -> Value {
+    let mut reader = BufReader::new(socket);
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_length = value.trim().parse().unwrap();
+        }
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0; content_length];
+    reader.read_exact(&mut body).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn reply(socket: &mut TcpStream, deltas: Vec<Value>, finish: &str) {
+    let mut body = String::new();
+    for delta in deltas {
+        let chunk = json!({"id":"fixture", "object":"chat.completion.chunk", "model":"test-model",
+            "choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let end = json!({"id":"fixture", "model":"test-model", "choices":[{"index":0,"delta":{}, "finish_reason":finish}]});
+    body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+}
+
+fn test_models(root: &Path, listener: &TcpListener) -> std::path::PathBuf {
+    let path = root.join("models.json");
+    std::fs::write(&path, json!({"providers": {"fixture": {
+        "api":"openai-completions", "apiKey":"local-fixture",
+        "baseUrl":format!("http://{}/v1", listener.local_addr().unwrap()), "models":[{"id":"test-model"}]
+    }}}).to_string()).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn editor_can_create_prompt_reload_resume_and_delete_a_session() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let extra = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(
+            request_body(&mut socket)
+                .await
+                .to_string()
+                .contains("Question from editor")
+        );
+        reply(
+            &mut socket,
+            vec![
+                json!({"role":"assistant", "content":"Hello"}),
+                json!({"content":" from Vanora"}),
+            ],
+            "stop",
+        )
+        .await;
+    });
+    let mut client = Client::start(home.path(), &models);
+    let handshake = client.init(json!({"auth":{"terminal":true}})).await;
+    assert_eq!(handshake["protocolVersion"], 1);
+    assert_eq!(handshake["authMethods"][0]["args"][0], "--acp-login");
+    let setup =
+        json!({"cwd": project.path(), "mcpServers": [], "additionalDirectories": [extra.path()]});
+    client.request("new", "session/new", setup.clone()).await;
+    let new = client.result("new").await;
+    let id = &new["sessionId"];
+    assert!(id.is_string(), "{new}");
+    assert!(
+        new["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["category"] == "model")
+    );
+    client
+        .request(
+            "mode",
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"mode","value":"plan"}),
+        )
+        .await;
+    assert!(
+        client.result("mode").await["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["category"] == "mode" && option["currentValue"] == "plan")
+    );
+    client
+        .request(
+            "prompt",
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Question from editor"}]}),
+        )
+        .await;
+    let (done, updates) = client.response("prompt").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let text = updates
+        .iter()
+        .filter(|record| {
+            record["sessionId"] == *id && record["update"]["sessionUpdate"] == "agent_message_chunk"
+        })
+        .filter_map(|record| record["update"]["content"]["text"].as_str())
+        .collect::<String>();
+    assert_eq!(text, "Hello from Vanora");
+    provider.await.unwrap();
+
+    let mut other = Client::start(home.path(), &models);
+    other.init(json!({})).await;
+    let original = json!({"sessionId":id,"cwd":project.path(),"mcpServers":[]});
+    other
+        .request("locked", "session/resume", original.clone())
+        .await;
+    assert_eq!(other.response("locked").await.0["error"]["code"], -32001);
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_vanora"));
+    plain
+        .kill_on_drop(true)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("VANORA_MODELS_PATH", &models)
+        .args([
+            "--provider",
+            "fixture",
+            "--model",
+            "test-model",
+            "--session",
+        ])
+        .arg(id.as_str().unwrap())
+        .args(["--no-plugins", "--print", "A different frontend must wait"]);
+    let plain = tokio::time::timeout(Duration::from_secs(15), plain.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!plain.status.success());
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("open for writing"));
+    client
+        .request("close", "session/close", json!({"sessionId":id}))
+        .await;
+    client.result("close").await;
+    client.close_process().await;
+
+    other
+        .request("list", "session/list", json!({"cwd":project.path()}))
+        .await;
+    let list = other.result("list").await;
+    assert_eq!(list["sessions"][0]["sessionId"], *id);
+    assert_eq!(
+        list["sessions"][0]["additionalDirectories"][0],
+        json!(extra.path())
+    );
+    other
+        .request("load", "session/load", original.clone())
+        .await;
+    let (loaded, history) = other.response("load").await;
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    for role in ["user_message_chunk", "agent_message_chunk"] {
+        assert!(
+            history
+                .iter()
+                .any(|update| update["update"]["sessionUpdate"] == role
+                    && update["update"]["messageId"].is_string()),
+            "{history:?}"
+        );
+    }
+    other
+        .request("close-again", "session/close", json!({"sessionId":id}))
+        .await;
+    other.result("close-again").await;
+    other.request("resume", "session/resume", original).await;
+    let (resumed, prior) = other.response("resume").await;
+    assert!(resumed.get("error").is_none(), "{resumed}");
+    assert!(
+        !prior
+            .iter()
+            .any(|update| update["update"]["sessionUpdate"] == "user_message_chunk")
+    );
+    other
+        .request("close-final", "session/close", json!({"sessionId":id}))
+        .await;
+    other.result("close-final").await;
+    other
+        .request("delete", "session/delete", json!({"sessionId":id}))
+        .await;
+    other.result("delete").await;
+    other
+        .request("list-empty", "session/list", json!({"cwd":project.path()}))
+        .await;
+    assert_eq!(other.result("list-empty").await["sessions"], json!([]));
+    other.close_process().await;
+}
+
+#[tokio::test]
+async fn cancel_awaiting_a_model_does_not_cancel_another_session() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({})).await;
+    let setup = json!({"cwd":project.path(), "mcpServers":[]});
+    client.request("new-a", "session/new", setup.clone()).await;
+    let a = client.result("new-a").await["sessionId"].clone();
+    client.request("new-b", "session/new", setup).await;
+    let b = client.result("new-b").await["sessionId"].clone();
+    assert_ne!(a, b);
+    client
+        .request(
+            "a",
+            "session/prompt",
+            json!({"sessionId":a,"prompt":[{"type":"text","text":"Hold A"}]}),
+        )
+        .await;
+    let (mut held, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(request_body(&mut held).await.to_string().contains("Hold A"));
+    client
+        .request(
+            "b",
+            "session/prompt",
+            json!({"sessionId":b,"prompt":[{"type":"text","text":"Run B"}]}),
+        )
+        .await;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        request_body(&mut socket)
+            .await
+            .to_string()
+            .contains("Run B")
+    );
+    client
+        .send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":a}}))
+        .await;
+    assert_eq!(client.result("a").await["stopReason"], "cancelled");
+    reply(&mut socket, vec![json!({"content":"B finished"})], "stop").await;
+    assert_eq!(client.result("b").await["stopReason"], "end_turn");
+    client.close_process().await;
+}
+
+fn tool_delta(id: &str, tool: &str, input: Value) -> Value {
+    json!({"role":"assistant", "tool_calls":[{
+        "index":0,"id":id,"type":"function",
+        "function":{"name":tool,"arguments":input.to_string()}
+    }]})
+}
+
+#[tokio::test]
+async fn editor_approval_rejection_and_cancellation_leave_files_unchanged() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    std::fs::create_dir(home.path().join(".vanora")).unwrap();
+    std::fs::write(
+        home.path().join(".vanora/permissions.json"),
+        r#"{"ask":["Write"]}"#,
+    )
+    .unwrap();
+    let target = project.path().join("example.txt");
+    std::fs::write(&target, "original\n").unwrap();
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({})).await;
+    client
+        .request(
+            "new",
+            "session/new",
+            json!({"cwd":project.path(),"mcpServers":[]}),
+        )
+        .await;
+    let session = client.result("new").await["sessionId"].clone();
+
+    for (prompt, tool, cancel) in [
+        ("deny", "tool-denied", false),
+        ("cancel", "tool-cancelled", true),
+    ] {
+        client
+            .request(
+                prompt,
+                "session/prompt",
+                json!({"sessionId":session,"prompt":[{"type":"text","text":prompt}]}),
+            )
+            .await;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        request_body(&mut socket).await;
+        reply(
+            &mut socket,
+            vec![tool_delta(
+                tool,
+                "write",
+                json!({"path":"example.txt","content":"forbidden change"}),
+            )],
+            "tool_calls",
+        )
+        .await;
+        let permission = loop {
+            let frame = client.next().await;
+            if frame["method"] == "session/request_permission" {
+                break frame;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+        };
+        assert_eq!(permission["params"]["sessionId"], session);
+        assert!(
+            permission["params"]["toolCall"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .ends_with(tool),
+            "{permission}"
+        );
+        let id = &permission["id"];
+        if cancel {
+            client.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})).await;
+            // A late approval cannot authorize a tool from a cancelled turn.
+            let done = loop {
+                let frame = client.next().await;
+                if frame["id"] == prompt {
+                    break frame;
+                }
+            };
+            assert_eq!(done["result"]["stopReason"], "cancelled", "{done}");
+            client.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":"once"}}})).await;
+        } else {
+            client.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})).await;
+            let (mut follow_up, _) =
+                tokio::time::timeout(Duration::from_secs(15), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                request_body(&mut follow_up)
+                    .await
+                    .to_string()
+                    .contains("user denied permission")
+            );
+            reply(
+                &mut follow_up,
+                vec![json!({"content":"Write denied"})],
+                "stop",
+            )
+            .await;
+            assert_eq!(client.result(prompt).await["stopReason"], "end_turn");
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+    client.close_process().await;
+}
+
+#[tokio::test]
+async fn reads_editor_buffer_and_refuses_to_overwrite_its_unsaved_changes() {
+    let project = TempDir::new().unwrap();
+    let additional = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    let target = additional.path().join("notes.txt");
+    std::fs::write(&target, "disk text\n").unwrap();
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({"fs":{"readTextFile":true}})).await;
+    client
+        .request(
+            "new",
+            "session/new",
+            json!({"cwd":project.path(),"mcpServers":[],"additionalDirectories":[additional.path()]}),
+        )
+        .await;
+    let session = client.result("new").await["sessionId"].clone();
+    client.request("prompt", "session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":"Read and edit the notes"}]})).await;
+    for (tool_id, name, inputs, expected) in [
+        (
+            "read-1",
+            "read",
+            json!({"path":target}),
+            "Read and edit the notes",
+        ),
+        (
+            "edit-1",
+            "edit",
+            json!({"path":target,"oldText":"disk text","newText":"changed"}),
+            "unsaved editor text",
+        ),
+    ] {
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            request_body(&mut socket)
+                .await
+                .to_string()
+                .contains(expected)
+        );
+        reply(
+            &mut socket,
+            vec![tool_delta(tool_id, name, inputs)],
+            "tool_calls",
+        )
+        .await;
+        let file = loop {
+            let frame = client.next().await;
+            if frame["method"] == "fs/read_text_file" {
+                break frame;
+            }
+            assert_eq!(frame["method"], "session/update", "{frame}");
+        };
+        assert_eq!(file["params"]["path"], json!(target));
+        client.send(json!({"jsonrpc":"2.0","id":file["id"],"result":{"content":"unsaved editor text\n"}})).await;
+    }
+    let (mut follow_up, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        request_body(&mut follow_up)
+            .await
+            .to_string()
+            .contains("differ from disk")
+    );
+    reply(
+        &mut follow_up,
+        vec![json!({"content":"Resolve the editor conflict"})],
+        "stop",
+    )
+    .await;
+    assert_eq!(client.result("prompt").await["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk text\n");
+    client.close_process().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_editor_can_forward_a_stdio_mcp_server_without_echoing_its_environment() {
+    use vanora_core::workspace_trust::WorkspaceTrustStore;
+
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    WorkspaceTrustStore::new(home.path().join(".vanora"))
+        .set(project.path(), true)
+        .unwrap();
+    let script = project.path().join("fixture-mcp.sh");
+    std::fs::write(&script, r#"#!/bin/sh
+IFS= read -r initialize || exit 1
+[ "$VANORA_MCP_FIXTURE" = 'mcp-test-not-for-display' ] || exit 2
+printf '%s\n' "$initialize" > fixture-mcp-initialized
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}}'
+while IFS= read -r request; do
+    case "$request" in
+        *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' ;;
+    esac
+done
+"#).unwrap();
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({"session":{"notices":{}}})).await;
+    client.request("new", "session/new", json!({
+        "cwd":project.path(),"mcpServers":[{"name":"fixture","command":"/bin/sh","args":[script],
+        "env":[{"name":"VANORA_MCP_FIXTURE","value":"mcp-test-not-for-display"}]}]
+    })).await;
+    let session = client.result("new").await["sessionId"].clone();
+    client
+        .request(
+            "prompt",
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"Start the MCP fixture"}]}),
+        )
+        .await;
+    let approval = loop {
+        let frame = client.next().await;
+        assert!(!frame.to_string().contains("mcp-test-not-for-display"));
+        if frame["method"] == "session/request_permission" {
+            break frame;
+        }
+        assert_eq!(frame["method"], "session/update", "{frame}");
+    };
+    assert!(
+        approval.to_string().contains("VANORA_MCP_FIXTURE"),
+        "{approval}"
+    );
+    client.send(json!({"jsonrpc":"2.0","id":approval["id"],"result":{"outcome":{"outcome":"selected","optionId":"once"}}})).await;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = request_body(&mut socket).await;
+    assert!(!request.to_string().contains("mcp-test-not-for-display"));
+    reply(
+        &mut socket,
+        vec![json!({"content":"MCP connected"})],
+        "stop",
+    )
+    .await;
+    let (end, updates) = client.response("prompt").await;
+    assert_eq!(end["result"]["stopReason"], "end_turn");
+    assert!(
+        !json!(updates)
+            .to_string()
+            .contains("mcp-test-not-for-display")
+    );
+    let marker = std::fs::read_to_string(project.path().join("fixture-mcp-initialized")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker).unwrap()["method"],
+        "initialize"
+    );
+    client
+        .request("close", "session/close", json!({"sessionId":session}))
+        .await;
+    client.result("close").await;
+    client.close_process().await;
+}

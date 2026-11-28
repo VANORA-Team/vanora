@@ -14,6 +14,7 @@ pub(crate) struct Persistence {
     /// The session file this handle wrote with its last append. `read_snapshot`
     /// is current only while the file still has exactly this state.
     pub(crate) appended: Arc<Mutex<Option<AppendedSnapshotState>>>,
+    writer: Arc<Mutex<std::sync::Weak<vanora_session::SessionWriter>>>,
     #[cfg(test)]
     pub(crate) loads: Arc<AtomicUsize>,
 }
@@ -35,6 +36,7 @@ impl Persistence {
             id,
             persisted: Arc::new(AtomicBool::new(false)),
             appended: Arc::new(Mutex::new(None)),
+            writer: Arc::default(),
             #[cfg(test)]
             loads: Arc::new(AtomicUsize::new(0)),
         }
@@ -46,6 +48,7 @@ impl Persistence {
             id,
             persisted: Arc::new(AtomicBool::new(true)),
             appended: Arc::new(Mutex::new(None)),
+            writer: Arc::default(),
             #[cfg(test)]
             loads: Arc::new(AtomicUsize::new(0)),
         }
@@ -53,6 +56,19 @@ impl Persistence {
 
     pub(crate) fn is_persisted(&self) -> bool {
         self.persisted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn acquire_writer(&self) -> Result<Arc<vanora_session::SessionWriter>> {
+        let mut state = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(writer) = state.upgrade() {
+            return Ok(writer);
+        }
+        let writer = Arc::new(self.store.try_session_writer(self.id)?);
+        *state = Arc::downgrade(&writer);
+        Ok(writer)
     }
 
     pub(crate) fn snapshot(
@@ -134,6 +150,7 @@ impl Persistence {
         data: Value,
         persist_now: bool,
     ) -> Result<vanora_session::SessionEntry> {
+        let _writer = self.acquire_writer()?;
         if !self.is_persisted() {
             let mut snapshot = read_snapshot
                 .lock()
@@ -226,6 +243,19 @@ pub(crate) fn session_metadata(
 }
 
 /// Return the working directory stored in a session header, if present.
+/// Return the extra workspace roots recorded for the active session branch.
+pub fn session_additional_workspace_directories(
+    snapshot: &SessionSnapshot,
+) -> Result<Vec<PathBuf>> {
+    snapshot
+        .active_branch()?
+        .into_iter()
+        .rev()
+        .find(|entry| entry.kind == "workspace_additional_directories")
+        .map(|entry| serde_json::from_value(entry.data.clone()).map_err(Into::into))
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
 pub fn session_working_directory(snapshot: &SessionSnapshot) -> Option<PathBuf> {
     snapshot.cwd().map(Path::to_path_buf)
 }

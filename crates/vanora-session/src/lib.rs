@@ -1462,6 +1462,7 @@ impl SessionStore {
     /// workflow records are removed. The lock file remains so concurrent callers
     /// that opened it before the deletion still synchronize with new callers.
     pub fn delete_session(&self, id: SessionId) -> Result<(), SessionError> {
+        let _writer = self.try_session_writer(id)?;
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let path = self.session_path(id);
         let result = match fs::remove_file(&path) {
@@ -2001,6 +2002,30 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Acquire ownership of a session's conversation writes without waiting.
+    /// Readers may continue to use the separate JSONL I/O lock.
+    pub fn try_session_writer(&self, id: SessionId) -> Result<SessionWriter, SessionError> {
+        fs::create_dir_all(&self.sessions_dir)
+            .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        let path = self.sessions_dir.join(format!("{id}.writer.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(SessionWriter {
+                _lock: SessionLock { file },
+            }),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Err(SessionError::WriterBusy(id))
+            }
+            Err(source) => Err(SessionError::io(path, source)),
+        }
+    }
+
     fn lock(&self, id: SessionId, kind: LockKind) -> Result<SessionLock, SessionError> {
         fs::create_dir_all(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
@@ -2074,6 +2099,12 @@ fn scan_session_metadata(path: &Path, expected_id: SessionId) -> Option<SessionM
         };
     }
     None
+}
+
+/// An exclusive conversation writer, released when dropped.
+#[derive(Debug)]
+pub struct SessionWriter {
+    _lock: SessionLock,
 }
 
 #[derive(Debug)]
@@ -2301,6 +2332,8 @@ pub enum SessionError {
     SessionNotFound(SessionId),
     #[error("session {0} already exists")]
     SessionAlreadyExists(SessionId),
+    #[error("session {0} is open for writing in another runtime")]
+    WriterBusy(SessionId),
     #[error("session {0} metadata is not a JSON object")]
     MetadataNotObject(SessionId),
     #[error("entry {0} does not exist in this session")]

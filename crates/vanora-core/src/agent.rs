@@ -2724,6 +2724,8 @@ async fn run_prompt_inner(
                     use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
 
                     let started_at = Instant::now();
+                    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
+                    let interaction = interaction.as_ref();
                     let generation = if call.input["action"] == "open" {
                         // Opening a grant always starts a new observation lifetime.
                         Some(0)

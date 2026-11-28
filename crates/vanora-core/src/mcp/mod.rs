@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,6 +72,7 @@ pub struct McpConfig {
     pub auto_enable_codemode: bool,
     invalid_servers: Vec<(String, String)>,
     project_config: Option<ProjectMcpConfig>,
+    client_config: Option<ProjectMcpConfig>,
     diagnostics: Vec<String>,
 }
 
@@ -82,6 +83,7 @@ impl Default for McpConfig {
             auto_enable_codemode: true,
             invalid_servers: Vec::new(),
             project_config: None,
+            client_config: None,
             diagnostics: Vec::new(),
         }
     }
@@ -90,6 +92,7 @@ impl Default for McpConfig {
 #[derive(Clone, Debug)]
 struct ProjectMcpConfig {
     path: PathBuf,
+    from_client: bool,
     servers: BTreeMap<String, ProjectMcpServerEntry>,
     invalid_servers: Vec<(String, String)>,
 }
@@ -247,6 +250,53 @@ fn apply_auto_enable_codemode(config: &mut McpConfig, value: Option<&Value>, sou
 impl McpConfig {
     pub(crate) fn clear_project_overlay(&mut self) {
         self.project_config = None;
+        if self.client_config.take().is_some() {
+            self.diagnostics.push(
+                "Editor MCP servers were skipped because this Vanora workspace is not trusted."
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Stage MCP servers supplied by an editor for this session. They use the
+    /// project MCP approval path, and become available after authorization.
+    pub fn stage_client_servers(
+        &mut self,
+        workspace: &Path,
+        servers: BTreeMap<String, McpServerConfig>,
+    ) -> Result<()> {
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let mut namespaces = self
+            .servers
+            .keys()
+            .chain(
+                self.project_config
+                    .iter()
+                    .flat_map(|config| config.servers.keys()),
+            )
+            .map(|name| mcp_server_namespace(name))
+            .collect::<HashSet<_>>();
+        let mut staged = ProjectMcpConfig {
+            path: workspace.to_path_buf(),
+            from_client: true,
+            servers: BTreeMap::new(),
+            invalid_servers: Vec::new(),
+        };
+        for (name, server) in servers {
+            validate_server(&name, &server)
+                .with_context(|| format!("invalid editor MCP server {name:?}"))?;
+            ensure!(
+                namespaces.insert(mcp_server_namespace(&name)),
+                "editor MCP server {name:?} conflicts with another configured server"
+            );
+            staged
+                .servers
+                .insert(name, ProjectMcpServerEntry::Defined(Box::new(server)));
+        }
+        self.client_config = Some(staged);
+        Ok(())
     }
 
     /// Load the user MCP file. A missing file means that MCP is disabled.
@@ -311,6 +361,7 @@ impl McpConfig {
 
         let mut project = ProjectMcpConfig {
             path,
+            from_client: false,
             servers: BTreeMap::new(),
             invalid_servers: Vec::new(),
         };
@@ -533,14 +584,17 @@ impl McpClientManager {
                     .to_owned(),
             );
         }
-        if let Some(project) = self.config.project_config.clone() {
+        let overlays = [
+            self.config.project_config.take(),
+            self.config.client_config.take(),
+        ];
+        for project in overlays.into_iter().flatten() {
             if let Err(error) = self
                 .apply_project_config(project, permissions, interaction)
                 .await
             {
                 self.diagnostics.push(format!("{error:#}"));
             }
-            self.config.project_config = None;
         }
 
         for (server_name, error) in &self.config.invalid_servers {
@@ -955,7 +1009,11 @@ impl McpClientManager {
         let input = json!({
             "path": &project.path,
             "servers": servers,
-            "message": "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?",
+            "message": if project.from_client {
+                "Allow the editor to connect these MCP servers for this session?"
+            } else {
+                "Allow this project MCP configuration to change MCP tools and start its configured servers for this session?"
+            },
         });
         let call = PermissionCall::new("project_mcp_configuration", &input);
         let decision = crate::permissions::decide_with_approval_kind(
@@ -984,17 +1042,27 @@ impl McpClientManager {
         })?;
         match interaction
             .request(InteractionKind::Permission {
-                tool_name: "project MCP configuration".to_owned(),
+                tool_name: if project.from_client {
+                    "editor MCP configuration"
+                } else {
+                    "project MCP configuration"
+                }
+                .to_owned(),
                 reason: Some(format!(
-                    "This project can change the session's MCP tools and start its configured servers. Permission policy: {}",
+                    "{} Permission policy: {}",
+                    input["message"].as_str().unwrap_or_default(),
                     decision.reason
                 )),
                 prefix_rule: None,
                 input,
             })
             .await
-            .with_context(|| format!("could not obtain permission for project MCP overlay {}", project.path.display()))?
-        {
+            .with_context(|| {
+                format!(
+                    "could not obtain permission for project MCP overlay {}",
+                    project.path.display()
+                )
+            })? {
             InteractionResponse::Permission(
                 PermissionDecision::AllowOnce | PermissionDecision::AllowSession,
             ) => Ok(()),

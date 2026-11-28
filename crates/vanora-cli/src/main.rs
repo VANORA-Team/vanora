@@ -27,6 +27,7 @@ use vanora_core::{
     search_session_history,
 };
 
+mod acp;
 mod computer_use;
 mod json_events;
 mod relay;
@@ -38,6 +39,7 @@ enum RunMode {
     Text,
     Json,
     Rpc,
+    Acp,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -247,10 +249,13 @@ struct Args {
     #[arg(short, long)]
     print: bool,
 
-    /// Select text, JSON, or RPC output. JSON and RPC run one-shot/long-lived
-    /// headless processes; text uses the TUI when both streams are terminals.
+    /// Select text, JSON, RPC, or ACP. ACP serves editor clients over stdio.
     #[arg(long, value_enum)]
     mode: Option<RunMode>,
+
+    /// Sign in to a provider from the terminal for an ACP client.
+    #[arg(long, hide = true, requires = "mode")]
+    acp_login: bool,
 
     /// Initial prompt. If omitted, read it from stdin.
     #[arg(value_name = "PROMPT", num_args = 0..)]
@@ -760,6 +765,10 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     let args = Args::parse_from(argv);
+    if args.mode == Some(RunMode::Acp) {
+        return Box::pin(acp::run(args)).await;
+    }
+    ensure!(!args.acp_login, "--acp-login requires --mode acp");
     let tool_dir = args.runtime.tool_dir();
     let user_config_dir = user_config_dir()?;
     let (startup_settings, _) = load_workspace_settings(&tool_dir, &user_config_dir)?;
@@ -1954,6 +1963,7 @@ fn validate_session_name(name: Option<&str>) -> Result<()> {
 enum RunConfigMode {
     Headless { load_mcp: bool },
     CoreHost,
+    Acp,
 }
 
 async fn build_run_config(
@@ -2000,6 +2010,14 @@ async fn build_run_config(
         )
         .await?;
         let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
+        if matches!(mode, RunConfigMode::Acp)
+            && provider.is_builtin()
+            && !auth.configured
+            && args.base_url.is_none()
+            && auth.base_url.is_none()
+        {
+            return Err(acp::ProviderSignInRequired.into());
+        }
         (provider, model.clone(), auth)
     } else {
         let candidates = vanora_core::configured_chat_models_with_config(
@@ -2035,6 +2053,9 @@ async fn build_run_config(
                     model,
                     vanora_core::ResolvedProviderAuth::default(),
                 )
+            }
+            None if matches!(mode, RunConfigMode::Acp) => {
+                return Err(acp::ProviderSignInRequired.into());
             }
             None => {
                 if let Some(requested_provider) = &requested_provider {

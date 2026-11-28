@@ -877,6 +877,8 @@ where
         plugin_actions,
     } = context;
 
+    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
+    let interaction = interaction.as_ref();
     *execution_started_at = None;
     if let Some(message) = call.arguments_error_message() {
         return error_result(message);
@@ -1633,12 +1635,13 @@ pub(crate) async fn execute_parallel_tool(
         return error_result(message);
     }
 
+    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
     match dispatch_stateless(
         &authorized,
         root,
         workspace,
         command_executor,
-        interaction,
+        interaction.as_ref(),
         queue,
         mcp,
         cancellation,
@@ -1854,7 +1857,18 @@ async fn dispatch_stateless(
         }
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
-        "write" => write_file(&call.input, workspace, cancellation).await,
+        "write" => {
+            return Some(
+                match write_file(&call.input, workspace, cancellation).await {
+                    Ok(output) => {
+                        let mut result = ToolResult::text(output.content, false);
+                        result.details = output.details;
+                        finalize_tool_result(result)
+                    }
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
         "edit" => {
             return Some(
                 match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await {
@@ -2133,9 +2147,14 @@ fn check_authorization(
     }
 
     let workspace_path = if matches!(call.name.as_str(), "write" | "edit") {
-        call.input["path"]
-            .as_str()
-            .and_then(|path| workspace_relative_absolute_path(root, path))
+        call.input["path"].as_str().and_then(|path| {
+            workspace_relative_absolute_path(root, path).or_else(|| {
+                permissions
+                    .additional_workspace_roots
+                    .iter()
+                    .find_map(|root| workspace_relative_absolute_path(root, path))
+            })
+        })
     } else {
         None
     };
@@ -2289,6 +2308,7 @@ async fn request_permission(
             call.name
         )
     })?;
+    let interaction = interaction.for_tool_call(&call.id);
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
         input: crate::browser::approval_input(call),

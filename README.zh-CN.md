@@ -36,6 +36,7 @@ cargo build --release --locked --package vanora-cli
 vanora                                      # 交互式 TUI
 git diff | vanora -p "检查边界条件"          # 单次打印模式
 vanora --mode json "总结仓库结构"            # JSONL 事件流（双向 RPC 用 --mode rpc）
+vanora --mode acp                         # 供 Zed 等编辑器通过 stdio 启动
 vanora serve --listen 127.0.0.1:7717 --im   # 多会话服务端 + IM 桥接
 ```
 
@@ -111,6 +112,8 @@ _[服务端与中继](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
 ### 09 · 脚本化 CLI、JSON / RPC 与离线搜索
 
 同一套内核既能跑交互界面，也能直接接进脚本里：管道单次问答用 `-p`，要结构化事件流用 `--mode json`，给别的程序做常驻双向集成就用 `--mode rpc`。每次对话都按树状结构存成本地 JSONL 文件，随时用 `vanora search` 离线翻历史，或者导出成 HTML。
+
+通过 `vanora --mode acp` 可在 Zed 等支持 Agent Client Protocol 的编辑器里使用 Vanora。[编辑器接入文档](docs/acp.md)
 
 ![在终端命令行里直接调用 Vanora：检查沙箱、管道问答（-p）、JSON/RPC 输出和离线历史搜索。](assets/screenshots/cli-json-rpc-sandbox.png)
 

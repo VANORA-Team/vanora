@@ -339,6 +339,11 @@ impl AgentSession {
         if crate::is_signed_out_model(provider, model) {
             anyhow::bail!("No model is selected. Sign in to a provider and select a model first.");
         }
+        let _writer = self
+            .persistence
+            .as_ref()
+            .map(Persistence::acquire_writer)
+            .transpose()?;
         // Retrying can adopt a repaired sandbox or block an obsolete fallback.
         self.adopt_available_sandbox().await;
         // Model goal actions may create state the session cannot persist (an

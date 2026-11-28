@@ -1,10 +1,15 @@
 //! `read` tool: text and image file reads.
 
 use super::{ensure_target_not_protected, format_size, number_arg, string_arg, truncation_details};
-use crate::{CancellationToken, model::PiInputContent, tool_fs::ToolWorkspace};
+use crate::{
+    CancellationToken,
+    model::PiInputContent,
+    tool_fs::{ToolReadFile, ToolWorkspace},
+};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, BufReader};
 
 const MAX_READ_LINES: usize = 2_000;
@@ -55,10 +60,10 @@ pub(super) async fn read_file(
         .open_read(&path)
         .await
         .with_context(|| format!("open {} for reading", path.as_str()))?;
-    let file_size_at_open = file.size_at_open;
+    let mut file_size_at_open = file.size_at_open;
     let mut remaining = file.size_at_open;
     let mut reader = BufReader::with_capacity(64 * 1024, file.reader);
-    let sniffed_bytes =
+    let mut sniffed_bytes =
         read_file_prefix(&mut reader, &mut remaining, path.as_str(), cancellation).await?;
     if let Some(mime_type) = crate::tool_image::detect_supported_image_mime_type(&sniffed_bytes) {
         return read_image_file(
@@ -70,6 +75,17 @@ pub(super) async fn read_file(
             cancellation,
         )
         .await;
+    }
+    let editor_snapshot = workspace
+        .editor_file_snapshot(&path, file_size_at_open, &sniffed_bytes, cancellation)
+        .await?;
+    if let Some(snapshot) = &editor_snapshot {
+        let file = open_snapshot(snapshot);
+        file_size_at_open = file.size_at_open;
+        remaining = file_size_at_open;
+        reader = BufReader::with_capacity(64 * 1024, file.reader);
+        sniffed_bytes =
+            read_file_prefix(&mut reader, &mut remaining, path.as_str(), cancellation).await?;
     }
 
     let (selection, total_file_lines) = if let Some(limit) = limit.filter(|limit| *limit < 0.0) {
@@ -94,12 +110,16 @@ pub(super) async fn read_file(
             (start_line_raw + limit).min(total_file_lines as f64),
             total_file_lines,
         );
-        let reopened = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => bail!("Operation aborted"),
-            file = workspace.file_system.open_read(&path) => file,
-        }
-        .with_context(|| format!("reopen {} for bounded negative-limit read", path.as_str()))?;
+        let reopened = if let Some(snapshot) = &editor_snapshot {
+            open_snapshot(snapshot)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                file = workspace.file_system.open_read(&path) => file,
+            }
+            .with_context(|| format!("reopen {} for bounded negative-limit read", path.as_str()))?
+        };
         if reopened.size_at_open != file_size_at_open {
             bail!("File changed while applying a negative read limit; retry the read.");
         }
@@ -219,6 +239,13 @@ pub(super) async fn read_file(
     }
 
     Ok(ReadFileOutput::text(truncation.content))
+}
+
+fn open_snapshot(snapshot: &Arc<[u8]>) -> ToolReadFile {
+    ToolReadFile {
+        size_at_open: Some(snapshot.len() as u64),
+        reader: Box::new(std::io::Cursor::new(Arc::clone(snapshot))),
+    }
 }
 
 fn pi_read_start_line(offset: Option<f64>) -> f64 {

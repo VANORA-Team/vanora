@@ -1,6 +1,9 @@
 //! `edit` tool: text replacement with diff reporting.
 
-use super::{ensure_target_not_protected, string_arg, write::write_file_with_guard};
+use super::{
+    ensure_target_not_protected, string_arg,
+    write::{editor_diff, write_file_with_guard},
+};
 use crate::{AgentEvent, CancellationToken, tool_fs::ToolWorkspace};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -141,7 +144,7 @@ pub(super) async fn edit_file(
         bail!("No changes made to {path_arg}. The replacements produced identical content.");
     }
     let diff = generate_edit_diff(path_arg, content, &new_content, &base_replacements);
-    let details = json!({
+    let mut details = json!({
         "diff": diff.diff,
         "patch": diff.patch,
         "firstChangedLine": diff.first_changed_line,
@@ -162,6 +165,15 @@ pub(super) async fn edit_file(
     );
     if cancellation.is_cancelled() {
         bail!("Operation aborted");
+    }
+    if let Some(previous) = workspace
+        .editor_write_base(&path, Some(&raw_content), cancellation)
+        .await?
+        && let Some(editor_diff) = editor_diff(&path, previous.as_deref(), &updated_content)
+        && let (Some(detail), Some(editor_diff)) =
+            (details["editDiff"].as_object_mut(), editor_diff.as_object())
+    {
+        detail.extend(editor_diff.clone());
     }
     write_file_with_guard(
         workspace,

@@ -16,6 +16,7 @@ bedrock = ["vanora-core/bedrock"]
 vertex = ["vanora-core/vertex"]
 
 [dependencies]
+agent-client-protocol.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
@@ -29,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+time.workspace = true
 url.workspace = true
 vanora-core = { path = "../vanora-core", default-features = false }
 vanora-computer-use = { path = "../vanora-computer-use" }

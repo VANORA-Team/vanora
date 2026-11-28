@@ -553,7 +553,7 @@ async fn prepare_switched_agent(
     Ok(agent)
 }
 
-async fn settle_outgoing_session(agent: &AgentSession) {
+pub(crate) async fn settle_outgoing_session(agent: &AgentSession) {
     let queue = agent.queue_handle();
     queue.abort();
     queue.clear_queue();
