@@ -21,6 +21,7 @@ pub(crate) mod status;
 pub(crate) mod status_line;
 pub(crate) mod tab_strip;
 pub(crate) mod text;
+pub(crate) mod tips;
 pub(crate) mod tool_card;
 
 #[cfg(test)]

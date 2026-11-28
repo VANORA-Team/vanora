@@ -252,6 +252,7 @@ impl App {
         match event {
             AgentEvent::AgentStart => {
                 self.working_since = Some(Instant::now());
+                self.tip_seed = self.tip_seed.wrapping_add(1);
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;

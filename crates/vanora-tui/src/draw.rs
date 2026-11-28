@@ -1000,7 +1000,12 @@ pub(crate) fn draw(
             interaction_input_width,
         )
     });
+    let now = Instant::now();
     let (band_rows, bottom_border_rows, working_rows) = status_rows_for_height(safe_height);
+    let tip_line = (working_rows > 0 && safe_height >= 14)
+        .then(|| widgets::tips::working_tip_row(app, safe_width, now))
+        .flatten();
+    let tip_rows = usize::from(tip_line.is_some());
     // The queued-message area sits above the working row, so its rows come out of the dock
     // the same way the input and autocomplete rows do.
     let pending_lines = tabs
@@ -1032,7 +1037,9 @@ pub(crate) fn draw(
     // borders, and the queued messages. The transcript keeps at least one row above them, so the
     // input and the autocomplete menu grow out of what is left.
     let max_editor_content = usize::from(safe_height)
-        .saturating_sub(1 + band_rows + bottom_border_rows + working_rows + pending_rows + 1)
+        .saturating_sub(
+            1 + band_rows + bottom_border_rows + working_rows + tip_rows + pending_rows + 1,
+        )
         .max(1);
     let max_input_rows = (usize::from(safe_height) * 3 / 10).max(5);
     let requested_input_rows = prompt_layout
@@ -1078,7 +1085,8 @@ pub(crate) fn draw(
     let attachment_labels_row = editor_content_start.saturating_sub(attachment_label_rows);
     let attachment_preview_start = attachment_labels_row.saturating_sub(attachment_previews.len());
     let band_row = attachment_preview_start.saturating_sub(band_rows);
-    let working_row = band_row.saturating_sub(working_rows);
+    let tip_row = band_row.saturating_sub(tip_rows);
+    let working_row = tip_row.saturating_sub(working_rows);
     // The interaction panel owns rows above the working row, so an ask or a permission prompt
     // never takes the row the answer is typed on. It leaves the tab strip, one transcript row and
     // the queued messages their rows, and folds to its compact form when they would not fit.
@@ -1374,8 +1382,11 @@ pub(crate) fn draw(
         paint_line(
             frame,
             working_row,
-            widgets::status_line::working_row(app, safe_width, Instant::now()),
+            widgets::status_line::working_row(app, safe_width, now),
         );
+    }
+    if let Some(tip_line) = tip_line {
+        paint_line(frame, tip_row, tip_line);
     }
     let mut band_hits = None;
     if band_rows > 0 {

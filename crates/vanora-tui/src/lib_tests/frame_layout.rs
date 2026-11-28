@@ -2556,3 +2556,66 @@ fn pending_session_operations_keep_the_prompt_draft_and_caret_on_screen() {
         "the editor caret stays parked on the draft"
     );
 }
+
+#[test]
+fn a_working_tab_shows_a_tip_between_the_working_row_and_the_status_band() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Running;
+    app.show_tips = true;
+
+    let (rows, with_tip) = draw_rows(&app, &tabs, 80, 24);
+    let band = rows
+        .iter()
+        .rposition(|row| row.contains("test-model"))
+        .expect("the status band is painted");
+    assert!(
+        rows[band - 2].contains("Working…"),
+        "the working row sits above the tip row: {rows:#?}"
+    );
+    assert!(
+        rows[band - 1].starts_with("   ↳ Tip: "),
+        "the tip row sits directly between Working… and the status band: {rows:#?}"
+    );
+    assert!(
+        display_width(rows[band - 1].trim_end()) <= 78,
+        "the tip fits within an 80-column terminal: {:?}",
+        rows[band - 1]
+    );
+
+    // Turning Show tips off gives the row back to the transcript while the turn runs.
+    app.show_tips = false;
+    let (no_tip_rows, no_tip) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        !no_tip_rows.iter().any(|row| row.contains("↳ Tip: ")),
+        "{no_tip_rows:#?}"
+    );
+    assert_eq!(no_tip.painted_rows, with_tip.painted_rows + 1);
+
+    // Idle tabs collapse the tip row even when Show tips is enabled.
+    app.show_tips = true;
+    app.state = RunState::Editing;
+    let (idle_rows, idle) = draw_rows(&app, &tabs, 80, 24);
+    assert!(
+        !idle_rows.iter().any(|row| row.contains("↳ Tip: ")),
+        "{idle_rows:#?}"
+    );
+    assert_eq!(idle.painted_rows, no_tip.painted_rows);
+
+    // Short viewports (< 14 rows) omit the tip row so compact frames keep their transcript room.
+    app.state = RunState::Running;
+    let (compact_rows, _) = draw_rows(&app, &tabs, 80, 12);
+    assert!(
+        compact_rows.iter().any(|row| row.contains("Working…")),
+        "{compact_rows:#?}"
+    );
+    assert!(
+        !compact_rows.iter().any(|row| row.contains("↳ Tip: ")),
+        "{compact_rows:#?}"
+    );
+}

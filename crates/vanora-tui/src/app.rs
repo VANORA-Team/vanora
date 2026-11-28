@@ -154,6 +154,7 @@ pub(crate) struct App {
     pub(crate) show_thinking_blocks: bool,
     pub(crate) show_cache_miss_notices: bool,
     pub(crate) show_tips: bool,
+    pub(crate) tip_seed: usize,
     /// Diagnostics of the previous assistant reply, for Pi's new-loss comparison.
     pub(crate) last_dropped_reasoning: Option<DroppedReasoning>,
     pub(crate) editor_padding_x: usize,
@@ -615,6 +616,7 @@ impl App {
             show_thinking_blocks: !tui_preferences.hide_thinking_block,
             show_cache_miss_notices: tui_preferences.show_cache_miss_notices,
             show_tips: tui_preferences.show_tips,
+            tip_seed: next_tip_seed(),
             last_dropped_reasoning: None,
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,
@@ -1213,4 +1215,27 @@ impl App {
         }
         status
     }
+}
+
+#[cfg(test)]
+fn next_tip_seed() -> usize {
+    0
+}
+
+#[cfg(not(test))]
+fn next_tip_seed() -> usize {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Start each process at a wall-clock offset so fresh sessions do not repeat tip 0.
+    static NEXT_TIP_SEED: OnceLock<AtomicUsize> = OnceLock::new();
+    let counter = NEXT_TIP_SEED.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as usize;
+        AtomicUsize::new(nanos)
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
 }
