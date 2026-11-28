@@ -4308,6 +4308,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::Suspend;
         }
         if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+            if app.prompt_autocomplete_menu.is_some() {
+                return Action::None;
+            }
             // Pi queues the follow-up while a run is streaming and otherwise treats the key
             // like Enter, so an idle press submits instead of waiting for the next run.
             return if app.state == RunState::Running {
@@ -4529,7 +4532,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         // follow-up there and restores the queue on dequeue.
         if !prompt_overlay_open(app) {
             if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
-                return Action::QueueFollowUp;
+                return if app.prompt_autocomplete_menu.is_some() {
+                    Action::None
+                } else {
+                    Action::QueueFollowUp
+                };
             }
             if keymap.matches(&key, keymap::MESSAGE_DEQUEUE) {
                 return Action::Dequeue;

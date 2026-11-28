@@ -266,7 +266,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 38);
+    assert_eq!(available_settings_rows(&app).len(), 41);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
