@@ -23,6 +23,7 @@ mod keymap;
 #[cfg(test)]
 mod legacy_wrap;
 mod login;
+mod mcp_picker;
 mod paint;
 mod pairing_qr;
 mod panels;

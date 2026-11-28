@@ -17,6 +17,26 @@ fn browser_and_computer_use_are_not_slash_commands() {
     }
 }
 
+#[test]
+fn mcp_command_is_discoverable_in_local_sessions() {
+    let mut tab = test_tab(1);
+    assert!(
+        prompt_command_suggestions("mcp", RunState::Editing, &[])
+            .iter()
+            .any(|item| item.value == "mcp")
+    );
+    assert_eq!(
+        test_slash_dispatcher()(std::slice::from_mut(&mut tab), "/mcp"),
+        SubmissionOutcome::Handled
+    );
+    assert!(tab.app.mcp_picker.is_some());
+    tab.app.remote_access = Some(RemoteAccess::Owner);
+    assert_eq!(
+        command_blocked("mcp", &tab.app).as_deref(),
+        Some("/mcp is available in local sessions")
+    );
+}
+
 fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome {
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,

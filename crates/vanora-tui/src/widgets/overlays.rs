@@ -14,6 +14,8 @@ use std::{borrow::Cow, iter, path::Path};
 use ratatui::{style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod mcp;
+
 use crate::{
     App, BranchPicker, BranchPickerKind, BranchPickerRow, LineEditor, MODEL_CATALOG_REFRESH_FAILED,
     ModelScope, ModelThinkingLevelChoice, ModelThinkingStage, PermissionPreset,
@@ -267,6 +269,14 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         PickerMouseTarget::Permissions,
         PickerMouseActivate::Select,
         permissions_picker_block(app, width),
+        width,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Mcp,
+        PickerMouseActivate::Confirm,
+        mcp::picker_block(app, width),
         width,
     );
     push_picker_block(

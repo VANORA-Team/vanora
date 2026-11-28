@@ -4,6 +4,7 @@
 //! standard `mcpServers` shape. Stdio and Streamable HTTP servers are supported.
 
 mod auth;
+mod config_file;
 mod protocol;
 mod tools;
 mod transport;
@@ -22,6 +23,7 @@ use self::{
     },
     transport::{McpCallCancelled, McpClient, configured_timeout, is_retryable_connect_error},
 };
+pub use config_file::McpConfigFile;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -112,6 +114,28 @@ struct ProjectMcpServerOverride {
 }
 
 impl ProjectMcpServerEntry {
+    fn parse(value: &Value) -> Result<Self> {
+        let server = value
+            .as_object()
+            .context("configuration entry must be an object")?;
+        if !server.contains_key("command")
+            && !server.contains_key("url")
+            && !server.contains_key("type")
+        {
+            let overrides = serde_json::from_value(value.clone())
+                .context("project overrides may only set enabled, exposure, or toolExposure")?;
+            return Ok(Self::Override(overrides));
+        }
+        if server.contains_key("auth") {
+            bail!(
+                "project MCP entries cannot configure credentials with `auth`; configure credentials in the user MCP file"
+            );
+        }
+        Ok(Self::Defined(Box::new(serde_json::from_value(
+            value.clone(),
+        )?)))
+    }
+
     fn starts_server(&self) -> bool {
         match self {
             Self::Defined(server) => server.enabled != Some(false),
@@ -301,10 +325,9 @@ impl McpConfig {
 
     /// Load the user MCP file. A missing file means that MCP is disabled.
     pub fn load_default() -> Result<Self> {
-        let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
+        let Some(path) = user_config_path() else {
             return Ok(Self::default());
         };
-        let path = PathBuf::from(home).join(".vanora").join("mcp.json");
         Self::load_from_path(&path)
     }
 
@@ -313,7 +336,7 @@ impl McpConfig {
     /// obtains permission to apply it, since a project file may start commands.
     pub fn load_for_project(project_dir: &Path) -> Result<Self> {
         let mut config = Self::load_default()?;
-        let path = project_dir.join(".vanora").join("mcp.json");
+        let path = project_config_path(project_dir);
         let raw = match std::fs::read(&path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(config),
@@ -366,48 +389,13 @@ impl McpConfig {
             invalid_servers: Vec::new(),
         };
         for (name, value) in servers {
-            let Some(server) = value.as_object() else {
-                project.invalid_servers.push((
-                    name.clone(),
-                    "configuration entry must be an object".to_owned(),
-                ));
-                continue;
-            };
-            let is_override = !server.contains_key("command")
-                && !server.contains_key("url")
-                && !server.contains_key("type");
-            if is_override {
-                match serde_json::from_value::<ProjectMcpServerOverride>(value.clone()) {
-                    Ok(overrides) => {
-                        project.servers.insert(
-                            name.clone(),
-                            ProjectMcpServerEntry::Override(overrides),
-                        );
-                    }
-                    Err(error) => project.invalid_servers.push((
-                        name.clone(),
-                        format!("project overrides may only set enabled, exposure, or toolExposure: {error}"),
-                    )),
-                }
-                continue;
-            }
-            if server.contains_key("auth") {
-                project.invalid_servers.push((
-                    name.clone(),
-                    "project MCP entries cannot configure credentials with `auth`; configure credentials in the user MCP file".to_owned(),
-                ));
-                continue;
-            }
-            match serde_json::from_value::<McpServerConfig>(value.clone()) {
-                Ok(server) => {
-                    project.servers.insert(
-                        name.clone(),
-                        ProjectMcpServerEntry::Defined(Box::new(server)),
-                    );
+            match ProjectMcpServerEntry::parse(value) {
+                Ok(entry) => {
+                    project.servers.insert(name.clone(), entry);
                 }
                 Err(error) => project
                     .invalid_servers
-                    .push((name.clone(), error.to_string())),
+                    .push((name.clone(), format!("{error:#}"))),
             }
         }
         let mut namespace_owners = BTreeMap::new();
@@ -485,8 +473,17 @@ impl McpConfig {
     }
 }
 
+fn user_config_path() -> Option<PathBuf> {
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    Some(project_config_path(Path::new(&home)))
+}
+
+fn project_config_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(".vanora").join("mcp.json")
+}
+
 /// Observable lifecycle state for one configured MCP server. Vanora surfaces
-/// these through startup warnings because the local TUI has no `/mcp` command.
+/// these through startup warnings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum McpServerState {
     Connecting,
@@ -1703,7 +1700,7 @@ fn expand_environment(value: &str) -> Result<String> {
     Ok(output)
 }
 
-fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
+fn validate_server_name(name: &str) -> Result<()> {
     if name.is_empty()
         || !name
             .chars()
@@ -1711,6 +1708,11 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
     {
         bail!("server name must use only ASCII letters, digits, '_' or '-'");
     }
+    Ok(())
+}
+
+fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
+    validate_server_name(name)?;
     configured_timeout(server)?;
     let transport_type = server.transport_type.as_deref();
     let is_http =

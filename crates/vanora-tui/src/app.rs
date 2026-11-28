@@ -432,6 +432,7 @@ pub(crate) struct App {
     pub(crate) login: Option<login::LoginUi>,
     /// The `/im` setup wizard, when the user opened it.
     pub(crate) im_setup: Option<im_setup::ImSetupUi>,
+    pub(crate) mcp_picker: Option<mcp_picker::McpPicker>,
     pub(crate) host_picker: Option<hosts::HostPicker>,
     pub(crate) host_tasks: host_tasks::TaskUi,
     pub(crate) session_picker: Option<SessionPicker>,
@@ -787,6 +788,7 @@ impl App {
             model_thinking_picker: None,
             login: None,
             im_setup: None,
+            mcp_picker: None,
             host_picker: None,
             host_tasks: host_tasks::TaskUi::default(),
             session_picker: None,
@@ -877,6 +879,7 @@ impl App {
     pub(crate) fn transcript_overlay_blocks_selection(&self) -> bool {
         self.login.is_some()
             || self.im_setup.is_some()
+            || self.mcp_picker.is_some()
             || self.host_picker.is_some()
             || self.host_tasks.is_open()
             || self.model_picker.is_some()

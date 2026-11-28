@@ -16,6 +16,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.tool_detail_focus.is_some()
         || app.login.is_some()
         || app.im_setup.is_some()
+        || app.mcp_picker.is_some()
         || app.host_picker.is_some()
         || app.host_tasks.is_open()
         || app.model_picker.is_some()
@@ -2126,6 +2127,9 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
     {
         return None;
     }
+    if let Some(picker) = &app.mcp_picker {
+        return matches!(picker.page, mcp_picker::Page::List).then_some(PickerMouseTarget::Mcp);
+    }
     if app
         .session_picker
         .as_ref()
@@ -2188,6 +2192,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .permission_preset_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Mcp => app.mcp_picker.as_mut().map(|picker| &mut picker.selected),
         PickerMouseTarget::Session => app
             .session_picker
             .as_mut()
@@ -2237,6 +2242,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .map(|picker| picker.items.len()),
         PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
         PickerMouseTarget::Permissions => app.permission_preset_picker.as_ref().map(|_| 4),
+        PickerMouseTarget::Mcp => app.mcp_picker.as_ref().map(mcp_picker::McpPicker::list_len),
         PickerMouseTarget::Session => Some(app.session_picker.as_ref()?.filtered.len()),
         PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
             app.branch_picker.as_ref().map(|picker| picker.items.len())
@@ -2335,6 +2341,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // nothing reaches the prompt editor or a panel until it closes.
     if app.search.is_some() {
         return handle_transcript_search_key(app, &keymap, &key);
+    }
+    if mcp_picker::handle_key(app, &key) {
+        return Action::None;
     }
     // Esc takes the focus from a focused card before it does anything else; the card stays open
     // where it was scrolled.

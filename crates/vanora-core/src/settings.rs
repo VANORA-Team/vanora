@@ -18,7 +18,7 @@ use crate::{
     subagents::{SubagentModelSource, SubagentModels, SubagentRoleModel},
 };
 
-const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const SETTINGS_BOM: &str = "\u{feff}";
 /// Pi's default HTTP header or body idle timeout.
 pub const DEFAULT_HTTP_IDLE_TIMEOUT_MS: u64 = 300_000;
@@ -1430,7 +1430,7 @@ fn settings_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn lock_settings_file(path: &Path) -> Result<File> {
+pub(crate) fn lock_settings_file(path: &Path) -> Result<File> {
     let parent = settings_parent(path);
     create_settings_directory(parent)?;
     let mut name = OsString::from(".");
@@ -1460,7 +1460,7 @@ fn split_settings_bom(text: &str) -> (&str, &str) {
     }
 }
 
-fn read_settings_text(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_settings_text(path: &Path) -> Result<Option<String>> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1820,7 +1820,7 @@ fn create_settings_directory(parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_settings_file(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write_settings_file(path: &Path, content: &str) -> Result<()> {
     let parent = settings_parent(path);
     let mut staged = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temporary settings file in {}", parent.display()))?;

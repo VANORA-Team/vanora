@@ -6,6 +6,32 @@ use tokio::io::AsyncReadExt;
 use vanora_core::ImageContent;
 use vanora_protocol::MAX_SESSION_IMPORT_BYTES;
 
+pub(crate) fn load_local_mcp_config(
+    workspace: &Path,
+    trusted: bool,
+    plugins: &PluginManager,
+) -> Result<vanora_core::McpConfig> {
+    let mut mcp = if trusted {
+        vanora_core::McpConfig::load_for_project(workspace)?
+    } else {
+        vanora_core::McpConfig::load_default()?
+    };
+    for (plugin, path) in plugins.mcp_paths() {
+        match vanora_core::McpConfig::load_from_path(&path) {
+            Ok(plugin_mcp) => {
+                for (name, server) in plugin_mcp.servers {
+                    mcp.servers.insert(format!("{plugin}__{name}"), server);
+                }
+            }
+            Err(error) => eprintln!(
+                "vanora-tui: plugin {plugin} MCP config {}: {error:#}",
+                path.display()
+            ),
+        }
+    }
+    Ok(mcp)
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionSettings {
     pub(crate) workspace_trusted: bool,
@@ -532,6 +558,7 @@ impl LocalSessionMode {
         let mut settings = self.settings.clone();
         let trusted = trust.allows_project_resources();
         if trust.workspace == settings.tool_dir && trusted == settings.workspace_trusted {
+            settings.mcp = load_local_mcp_config(&settings.tool_dir, trusted, &settings.plugins)?;
             return Ok(settings);
         }
         let mut options = WorkspaceResourceOptions::new(config_dir.to_path_buf());

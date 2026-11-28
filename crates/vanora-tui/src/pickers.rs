@@ -428,6 +428,7 @@ pub(crate) enum PickerMouseTarget {
     Thinking,
     Theme,
     Permissions,
+    Mcp,
     Session,
     Tree,
     Fork,

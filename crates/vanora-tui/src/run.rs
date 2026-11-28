@@ -913,24 +913,7 @@ async fn run_with_args(
             }
             resolved.models
         };
-        let mut mcp = if workspace_trusted {
-            vanora_core::McpConfig::load_for_project(&tool_dir)?
-        } else {
-            vanora_core::McpConfig::load_default()?
-        };
-        for (plugin, path) in plugin_manager.mcp_paths() {
-            match vanora_core::McpConfig::load_from_path(&path) {
-                Ok(plugin_mcp) => {
-                    for (name, server) in plugin_mcp.servers {
-                        mcp.servers.insert(format!("{plugin}__{name}"), server);
-                    }
-                }
-                Err(error) => eprintln!(
-                    "vanora-tui: plugin {plugin} MCP config {}: {error:#}",
-                    path.display()
-                ),
-            }
-        }
+        let mcp = load_local_mcp_config(&tool_dir, workspace_trusted, &plugin_manager)?;
         let settings = SessionSettings {
             provider: provider.clone(),
             api: args.api,

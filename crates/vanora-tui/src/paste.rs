@@ -6,6 +6,7 @@ use super::*;
 pub(crate) enum BracketedPasteTarget {
     Login,
     ImSetup,
+    Mcp,
     ModelPicker,
     ScopedModels,
     SessionPicker,
@@ -25,6 +26,9 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     }
     if app.im_setup.is_some() {
         return BracketedPasteTarget::ImSetup;
+    }
+    if app.mcp_picker.is_some() {
+        return BracketedPasteTarget::Mcp;
     }
     if app.model_picker.is_some() {
         return BracketedPasteTarget::ModelPicker;
@@ -78,6 +82,10 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::ImSetup => {
             im_setup::handle_paste(app, text);
+            false
+        }
+        BracketedPasteTarget::Mcp => {
+            mcp_picker::paste(app, &single_line_paste(text));
             false
         }
         BracketedPasteTarget::ModelPicker => {

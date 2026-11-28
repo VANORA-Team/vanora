@@ -1,5 +1,27 @@
 # MCP servers
 
+## Configure servers in the TUI
+
+In a local Vanora session, enter `/mcp` to open the server picker. Use
+`Tab` to switch between User and Project, or open a scope directly with
+`/mcp user` or `/mcp project`. Use `a` to add, `Enter` to edit,
+`Space` to enable or disable, and `Delete` to open the removal confirmation.
+
+Use `Tab` to move between fields and the left and right arrow keys to choose
+a transport. HTTP takes a URL. Stdio takes a command and an optional JSON
+array of argument strings. Use **More (JSON)** for fields such as `headers`,
+`env`, `exposure`, and `toolExposure`. The Project scope also offers an
+Override option for setting `enabled`, `exposure`, and `toolExposure` on
+an inherited server. Press `Ctrl+S` to validate and save or `Esc` to cancel.
+
+The picker shows each entry's configured enablement. An override marked
+**Inherited** gets its enablement from the underlying server. Open a new local
+session with `/new` to load saved changes. Project entries go through
+workspace trust and the session's project MCP permission rules. Use
+`/workspace-trust status` to check the workspace's saved trust decision.
+
+## Configuration files
+
 Vanora loads user-level MCP servers from `~/.vanora/mcp.json`. A missing file
 disables MCP. A project may add or override servers in
 `<working-directory>/.vanora/mcp.json`. The session's effective permissions
@@ -201,7 +223,7 @@ are persisted in the `tool_search`
 result details so resume, fork, and compaction retain the loadout on the active
 branch. A tool loaded during a response cannot be called in that same
 tool-call batch; it is available starting with the next model request.
-Exposure changes are made by editing `mcp.json` and restarting the session.
+Change exposure in `/mcp` or by editing `mcp.json`, then start a new session.
 
 ## Resources
 
@@ -237,9 +259,9 @@ Current boundaries:
   sends `notifications/initialized`, then retries the original POST once. A
   404 without a session header is not retried; a failed recovery or retry is
   returned as an error. Session IDs must be non-empty visible ASCII.
-- There is no server-status command. The HTTP GET stream reconnects
-  automatically as described above; stdio connections are reconnected only
-  when a later tool call finds the connection unusable.
+- Connection diagnostics appear at session startup. The HTTP GET stream
+  reconnects automatically as described above. A later stdio tool call
+  reconnects when it finds the connection unusable.
 - MCP servers are not inherited by subagents. A remote TUI does not load its
   local MCP config; the Vanora server loads config for sessions it hosts.
 - A server with invalid configuration, failed initialization, or malformed

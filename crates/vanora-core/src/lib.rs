@@ -131,7 +131,7 @@ pub use interaction::{
     InteractionKind, InteractionReceiver, InteractionRequest, InteractionResponse,
     PermissionDecision, PlanDecision,
 };
-pub use mcp::{McpAuthConfig, McpConfig, McpServerConfig, McpToolExposure};
+pub use mcp::{McpAuthConfig, McpConfig, McpConfigFile, McpServerConfig, McpToolExposure};
 pub use plan_quota::{
     PlanQuota, PlanQuotaWindow, plan_quota_from_codex_usage, plan_quota_from_headers,
 };

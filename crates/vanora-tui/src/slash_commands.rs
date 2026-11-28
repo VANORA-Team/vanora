@@ -703,6 +703,17 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .requires_host_access(),
     Command::new(
+        "mcp",
+        "Manage user and project MCP servers",
+        "[user|project]",
+        Session(|ctx, prompt, arguments| {
+            mcp_picker::open(&mut ctx.tabs[ctx.active_tab], prompt, arguments)
+        }),
+    )
+    .arguments(Values(&["user", "project"]))
+    .local_only()
+    .requires_settled_session(),
+    Command::new(
         "model",
         "Switch this tab's model",
         "<provider>/<model-id>",
