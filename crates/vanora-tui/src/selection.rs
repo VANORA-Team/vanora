@@ -700,23 +700,67 @@ pub(crate) fn visible_search_highlights(
     highlights
 }
 
-/// The background every search match is painted on: yellow, the colour readers look for.
-pub(crate) const SEARCH_MATCH_BG: Color = Color::Rgb(0xff, 0xe0, 0x5c);
-/// The background of the current match: orange, set apart from the yellow of the others the way
+/// The dark theme's default `searchMatchBg` colour (`okhsl(53 51% 24%)`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SEARCH_MATCH_BG: Color = Color::Rgb(78, 47, 27);
+/// The background of the current match: orange, set apart from the other matches the way
 /// a browser's find bar marks the match it moved to.
 pub(crate) const SEARCH_CURRENT_BG: Color = Color::Rgb(0xff, 0x96, 0x32);
-/// The text on either background, dark enough to read on both.
-pub(crate) const SEARCH_MATCH_TEXT: Color = Color::Rgb(0x1b, 0x1b, 0x1f);
+/// The dark theme's default `searchMatchText` colour (`okhsl(229 6% 67%)`).
+pub(crate) const SEARCH_MATCH_TEXT: Color = Color::Rgb(157, 165, 169);
+/// Dark ink with strong contrast against the bright orange current-match background.
+const SEARCH_CURRENT_TEXT: Color = Color::Rgb(0x1b, 0x1b, 0x1f);
 
-/// The style a search paints on a match: dark text on yellow, and on orange in bold for the
-/// current one. The colours are fixed rather than taken from the theme, so a match reads as
-/// highlighted on every theme and terminal palette.
+/// The style a search paints on a match.
+///
+/// Regular matches follow the active theme's `searchMatchBg` and `searchMatchText` tokens,
+/// falling back gracefully to a contrasting ANSI yellow highlight on 16-color/indexed themes that
+/// leave panel backgrounds unset. The current match stands out in bold orange (or an indexed
+/// orange/yellow equivalent when the theme uses indexed colors).
 pub(crate) fn search_match_style(current: bool) -> Style {
-    let style = Style::new().fg(SEARCH_MATCH_TEXT);
+    search_match_style_for(
+        current,
+        theme::color("searchMatchBg"),
+        theme::color("searchMatchText"),
+        theme::color("text"),
+    )
+}
+
+fn search_match_style_for(
+    current: bool,
+    match_bg: Option<Color>,
+    match_text: Option<Color>,
+    fallback_text: Option<Color>,
+) -> Style {
+    let match_bg = match_bg.filter(|color| *color != Color::Reset);
+    let match_text = match_text.filter(|color| *color != Color::Reset);
+    let fallback_text = fallback_text.filter(|color| *color != Color::Reset);
     if current {
-        style.bg(SEARCH_CURRENT_BG).add_modifier(Modifier::BOLD)
+        match match_bg {
+            Some(Color::Rgb(..)) => Style::new()
+                .fg(SEARCH_CURRENT_TEXT)
+                .bg(SEARCH_CURRENT_BG)
+                .add_modifier(Modifier::BOLD),
+            Some(Color::Indexed(_)) => Style::new()
+                .fg(Color::Indexed(16))
+                .bg(Color::Indexed(208))
+                .add_modifier(Modifier::BOLD),
+            _ => Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+        }
     } else {
-        style.bg(SEARCH_MATCH_BG)
+        match match_bg {
+            Some(bg) => {
+                let fg = match_text.or(fallback_text).unwrap_or(match bg {
+                    Color::Indexed(_) => Color::Black,
+                    _ => SEARCH_MATCH_TEXT,
+                });
+                Style::new().fg(fg).bg(bg)
+            }
+            None => Style::new().fg(Color::Black).bg(Color::Yellow),
+        }
     }
 }
 
@@ -815,4 +859,69 @@ pub(crate) fn selection_columns(
         last_column
     };
     Some((start.min(last_column), end.min(last_column)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_match_style_uses_theme_tokens_and_falls_back_gracefully() {
+        crate::widgets::init_test_theme();
+        let dark_bg = theme::color("searchMatchBg").expect("dark theme sets searchMatchBg");
+        let dark_fg = theme::color("searchMatchText").expect("dark theme sets searchMatchText");
+        assert_eq!(dark_bg, SEARCH_MATCH_BG);
+        assert_eq!(dark_fg, SEARCH_MATCH_TEXT);
+        assert_eq!(
+            search_match_style(false),
+            Style::new().fg(dark_fg).bg(dark_bg)
+        );
+
+        let light_bg = theme::fixed_color("okhsl(56 22% 91%)").expect("light searchMatchBg");
+        let light_fg = theme::fixed_color("okhsl(229 8% 47%)").expect("light searchMatchText");
+        assert_eq!(
+            search_match_style_for(false, Some(light_bg), Some(light_fg), None),
+            Style::new().fg(light_fg).bg(light_bg)
+        );
+        let light_current = search_match_style_for(true, Some(light_bg), Some(light_fg), None);
+        assert_eq!(light_current.bg, Some(SEARCH_CURRENT_BG));
+        assert_eq!(light_current.fg, Some(SEARCH_CURRENT_TEXT));
+        assert!(light_current.add_modifier.contains(Modifier::BOLD));
+
+        // 16-color indexed system theme leaves panel backgrounds unset.
+        assert_eq!(
+            search_match_style_for(false, None, None, None),
+            Style::new().fg(Color::Black).bg(Color::Yellow)
+        );
+        assert_eq!(
+            search_match_style_for(true, None, None, None),
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD)
+        );
+
+        // 256-color custom theme keeps indexed colours without forcing 24-bit RGB.
+        assert_eq!(
+            search_match_style_for(
+                false,
+                Some(Color::Indexed(226)),
+                Some(Color::Indexed(16)),
+                None
+            ),
+            Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(226))
+        );
+        assert_eq!(
+            search_match_style_for(
+                true,
+                Some(Color::Indexed(226)),
+                Some(Color::Indexed(16)),
+                None
+            ),
+            Style::new()
+                .fg(Color::Indexed(16))
+                .bg(Color::Indexed(208))
+                .add_modifier(Modifier::BOLD)
+        );
+    }
 }

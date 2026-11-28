@@ -610,7 +610,8 @@ fn panel_widget(view: PanelView) -> Widget {
                 }
                 children.push(
                     Widget::input(id, sanitize_single_line(&value))
-                        .highlight_style(theme::fg("accent")),
+                        .style(theme::fg("text"))
+                        .highlight_style(theme::fg("accent").add_modifier(Modifier::REVERSED)),
                 );
             }
             Control::List {
@@ -624,6 +625,7 @@ fn panel_widget(view: PanelView) -> Widget {
                     .collect();
                 children.push(
                     Widget::list(id, items, selected.unwrap_or_default())
+                        .style(theme::fg("text"))
                         .highlight_style(theme::fg("accent").add_modifier(Modifier::REVERSED)),
                 );
             }

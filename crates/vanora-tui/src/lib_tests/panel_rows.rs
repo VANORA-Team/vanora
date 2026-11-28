@@ -357,37 +357,66 @@ fn legacy_render_todos_panel(app: &App) -> String {
 }
 
 fn legacy_render_access_panel(panel: &AccessPanel) -> String {
+    let row = |token: &str, text: &str| theme::styled(Some(token), Some("toolPendingBg"), text);
     let mut text = format!(
-        "── Server access and sharing ──\nSession: {}\n\n",
-        sanitize_terminal_text(&panel.session_id)
+        "{}\n{}\n\n",
+        row("accent", "── Server access and sharing ──"),
+        row(
+            "text",
+            &format!("Session: {}", sanitize_terminal_text(&panel.session_id))
+        )
     );
     match &panel.identity {
         RemoteAccess::Paired { device_id } => {
             text.push_str(&format!(
-                "Identity: paired LAN device\nDevice ID: {}\n",
-                sanitize_terminal_text(device_id)
+                "{}\n{}\n",
+                row("text", "Identity: paired LAN device"),
+                row(
+                    "text",
+                    &format!("Device ID: {}", sanitize_terminal_text(device_id))
+                )
             ));
         }
         RemoteAccess::Owner => {
-            text.push_str("Identity: server owner\n\nActive sharing grants:\n");
+            text.push_str(&format!(
+                "{}\n\n{}\n",
+                row("text", "Identity: server owner"),
+                row("accent", "Active sharing grants:")
+            ));
             if panel.grants.is_empty() {
-                text.push_str("  (none)\n");
+                text.push_str(&format!("{}\n", row("muted", "  (none)")));
             } else {
                 for (index, grant) in panel.grants.iter().enumerate() {
                     let marker = if index == panel.selected { "›" } else { " " };
-                    let expires_at = grant.expires_at_ms.map_or_else(
-                        || "never".to_owned(),
-                        |expires| format!("{expires} ms since Unix epoch"),
-                    );
+                    let token = if index == panel.selected {
+                        "text"
+                    } else {
+                        "muted"
+                    };
+                    let expires_at = grant
+                        .expires_at_ms
+                        .map_or_else(|| "never".to_owned(), crate::panels::format_unix_ms);
                     text.push_str(&format!(
-                        "{marker} {} · grant {} · created {} ms · expires {expires_at}\n",
-                        grant.permission,
-                        sanitize_terminal_text(&grant.grant_id),
-                        grant.created_at_ms
+                        "{}\n",
+                        row(
+                            token,
+                            &format!(
+                                "{marker} {} · grant {} · created {} · expires {expires_at}",
+                                grant.permission,
+                                sanitize_terminal_text(&grant.grant_id),
+                                crate::panels::format_unix_ms(grant.created_at_ms)
+                            )
+                        )
                     ));
                 }
             }
-            text.push_str("\nView grants can read this session. Full grants can send prompts and control it.\n");
+            text.push_str(&format!(
+                "\n{}\n",
+                row(
+                    "muted",
+                    "View grants can read this session. Full grants can send prompts and control it."
+                )
+            ));
         }
         RemoteAccess::Grant {
             grant_id,
@@ -395,34 +424,72 @@ fn legacy_render_access_panel(panel: &AccessPanel) -> String {
             permission,
             expires_at_ms,
         } => {
-            text.push_str("Identity: guest bearer grant\n");
-            text.push_str(&format!("Permission: {permission}\n"));
             text.push_str(&format!(
-                "Grant ID: {}\nSession: {}\n",
-                sanitize_terminal_text(grant_id),
-                sanitize_terminal_text(session_id)
+                "{}\n",
+                row("text", "Identity: guest bearer grant")
+            ));
+            text.push_str(&format!(
+                "{}\n",
+                row("text", &format!("Permission: {permission}"))
+            ));
+            text.push_str(&format!(
+                "{}\n{}\n",
+                row(
+                    "text",
+                    &format!("Grant ID: {}", sanitize_terminal_text(grant_id))
+                ),
+                row(
+                    "text",
+                    &format!("Session: {}", sanitize_terminal_text(session_id))
+                )
             ));
             if let Some(expires_at_ms) = expires_at_ms {
                 text.push_str(&format!(
-                    "Expires at: {expires_at_ms} ms since Unix epoch\n"
+                    "{}\n",
+                    row(
+                        "text",
+                        &format!(
+                            "Expires at: {}",
+                            crate::panels::format_unix_ms(*expires_at_ms)
+                        )
+                    )
                 ));
             } else {
-                text.push_str("Expires: never\n");
+                text.push_str(&format!("{}\n", row("text", "Expires: never")));
             }
-            text.push_str("This token applies to this session only.\n");
+            text.push_str(&format!(
+                "{}\n",
+                row("muted", "This token applies to this session only.")
+            ));
         }
     }
     if let Some(created) = &panel.created_token {
         text.push_str(&format!(
-                "\n── New {} bearer token · shown once ──\n{}\n\nCopy or record it now; the server cannot retrieve it later.\n",
-                created.grant.permission,
-                sanitize_terminal_text(&created.bearer_token)
-            ));
+            "\n{}\n{}\n\n{}\n",
+            row(
+                "accent",
+                &format!(
+                    "── New {} bearer token · shown once ──",
+                    created.grant.permission
+                )
+            ),
+            row("text", &sanitize_terminal_text(&created.bearer_token)),
+            row(
+                "muted",
+                "Copy or record it now; the server cannot retrieve it later."
+            )
+        ));
     }
     if let Some(AccessConfirmation::Revoke(grant_id)) = &panel.confirmation {
         text.push_str(&format!(
-            "\nConfirm revocation of grant {}? Press y to revoke or n to cancel.\n",
-            sanitize_terminal_text(grant_id)
+            "\n{}\n",
+            row(
+                "warning",
+                &format!(
+                    "Confirm revocation of grant {}? Press y to revoke or n to cancel.",
+                    sanitize_terminal_text(grant_id)
+                )
+            )
         ));
     }
     text

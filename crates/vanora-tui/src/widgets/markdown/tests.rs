@@ -433,6 +433,30 @@ fn markdown_tables_render_pi_boxes_and_wrap_cells() {
 }
 
 #[test]
+fn markdown_table_vertical_borders_never_inherit_underline_or_strikethrough() {
+    init_test_theme();
+    let doc = "| [very long header link](https://example.com) | ~~struck header~~ |\n| --- | --- |\n| [a wrapped link label across rows](https://example.com) | ~~a wrapped struck cell across rows~~ |\n";
+    let mut layout = MarkdownLayout::default();
+    let rendered = markdown_lines(doc, &mut layout, 34);
+    for row in &rendered.lines {
+        let buffer = crate::widgets::equivalence::buffer_from_line(row, 34);
+        for column in 0..34u16 {
+            let cell = &buffer[(column, 0)];
+            if cell.symbol() == "│" {
+                assert!(
+                    !cell
+                        .modifier
+                        .intersects(Modifier::UNDERLINED | Modifier::CROSSED_OUT),
+                    "vertical border at column {column} inherited modifier {:?} in row {:?}",
+                    cell.modifier,
+                    crate::line_text(row)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn markdown_task_lists_render_checkboxes() {
     let rendered = render_markdown_text("- [x] finished\n- [ ] pending\n", 24);
     let lines = plain_lines(&rendered);

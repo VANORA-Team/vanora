@@ -281,11 +281,13 @@ pub(super) fn render_markdown_table(
     let header_lines = header_cells.iter().map(Vec::len).max().unwrap_or(1);
     let mut carried = Style::default();
     for line_index in 0..header_lines {
-        let mut row = Styled::follow(carried);
+        let mut row =
+            Styled::follow(carried.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT));
         row.plain("│ ");
         let mut end = Style::default();
         for (index, cell_lines) in header_cells.iter().enumerate() {
             if index > 0 {
+                row.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
                 row.plain(" │ ");
             }
             row.add_modifier(Modifier::BOLD);
@@ -303,10 +305,14 @@ pub(super) fn render_markdown_table(
             };
             row.resume(end);
             row.plain(&" ".repeat(column_widths[index].saturating_sub(text_width)));
-            row.remove_modifier(Modifier::BOLD | Modifier::DIM);
+            row.remove_modifier(
+                Modifier::BOLD | Modifier::DIM | Modifier::UNDERLINED | Modifier::CROSSED_OUT,
+            );
         }
         row.plain(" │");
-        carried = end.remove_modifier(Modifier::BOLD | Modifier::DIM);
+        carried = end.remove_modifier(
+            Modifier::BOLD | Modifier::DIM | Modifier::UNDERLINED | Modifier::CROSSED_OUT,
+        );
         lines.push(row.spans);
     }
     let separator = column_widths
@@ -326,11 +332,14 @@ pub(super) fn render_markdown_table(
         let row_lines = cells.iter().map(Vec::len).max().unwrap_or(1);
         let mut carried = Style::default();
         for line_index in 0..row_lines {
-            let mut line = Styled::follow(carried);
+            let mut line = Styled::follow(
+                carried.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT),
+            );
             line.plain("│ ");
             let mut end = Style::default();
             for (index, cell_lines) in cells.iter().enumerate() {
                 if index > 0 {
+                    line.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
                     line.plain(" │ ");
                 }
                 if let Some(cell) = cell_lines.get(line_index) {
@@ -345,9 +354,10 @@ pub(super) fn render_markdown_table(
                 };
                 line.resume(end);
                 line.plain(&" ".repeat(column_widths[index].saturating_sub(text_width)));
+                line.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
             }
             line.plain(" │");
-            carried = end;
+            carried = end.remove_modifier(Modifier::UNDERLINED | Modifier::CROSSED_OUT);
             lines.push(line.spans);
         }
         if row_index + 1 < rendered_rows.len() {
