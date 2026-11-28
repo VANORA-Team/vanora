@@ -184,41 +184,42 @@ pub fn write_session_html(snapshot: &SessionSnapshot, output: &mut impl Write) -
     push_escaped(&mut html, &title);
     html.push_str(
         "</title>\n<style>
-:root{color-scheme:light dark;font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;background:#17191f;color:#e5e7eb}
-*{box-sizing:border-box}body{margin:0}a{color:#7dd3fc;text-decoration:none}a:hover{text-decoration:underline}
+:root{color-scheme:light dark;font:15px/1.55 system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;--bg:#17191f;--surface:#1d2028;--surface-subtle:#191b22;--code-bg:#12141a;--border:#353944;--border-strong:#4b5563;--quote-border:#64748b;--text:#e5e7eb;--text-muted:#aeb5c2;--text-subtle:#9ca3af;--text-secondary:#cbd5e1;--code-text:#d1d5db;--inline-code-text:#e2e8f0;--link:#7dd3fc;--nav-active-bg:#263746;--nav-active-text:#bae6fd;--accent:#38bdf8;--role-user:#86efac;--role-assistant:#93c5fd;--role-tool:#fcd34d;--role-system:#d8b4fe;--thinking-border:#c084fc;--thinking-text:#c4b5fd;--tool-border:#fbbf24;--error-border:#fb7185;--summary:#a5b4fc;--img-bg:#111;--badge-bg:#303541;--badge-text:#cbd5e1;--badge-current-bg:#075985;--badge-current-text:#e0f2fe;--badge-label-bg:#365314;--badge-label-text:#ecfccb;--tool-success:#86efac;--diff-add:#86efac;--diff-remove:#fca5a5;--diff-context:#9ca3af;--ansi-fg-black:#6b7280;--ansi-fg-red:#f87171;--ansi-fg-green:#4ade80;--ansi-fg-yellow:#facc15;--ansi-fg-blue:#60a5fa;--ansi-fg-magenta:#e879f9;--ansi-fg-cyan:#22d3ee;--ansi-fg-white:#f3f4f6;--ansi-fg-bright-black:#9ca3af;--ansi-fg-bright-red:#fca5a5;--ansi-fg-bright-green:#86efac;--ansi-fg-bright-yellow:#fde047;--ansi-fg-bright-blue:#93c5fd;--ansi-fg-bright-magenta:#f0abfc;--ansi-fg-bright-cyan:#67e8f9;--ansi-fg-bright-white:#ffffff;--ansi-bg-black:#111827;--ansi-bg-red:#7f1d1d;--ansi-bg-green:#14532d;--ansi-bg-yellow:#713f12;--ansi-bg-blue:#1e3a8a;--ansi-bg-magenta:#701a75;--ansi-bg-cyan:#164e63;--ansi-bg-white:#e5e7eb;--ansi-bg-white-fg:#111827;--ansi-bg-bright-black:#374151;--ansi-bg-bright-red:#991b1b;--ansi-bg-bright-green:#166534;--ansi-bg-bright-yellow:#854d0e;--ansi-bg-bright-blue:#1d4ed8;--ansi-bg-bright-magenta:#86198f;--ansi-bg-bright-cyan:#0e7490;--ansi-bg-bright-white:#f9fafb;--ansi-bg-bright-white-fg:#111827;background:var(--bg);color:var(--text)}
+@media (prefers-color-scheme: light){:root{--bg:#f8fafc;--surface:#ffffff;--surface-subtle:#f1f5f9;--code-bg:#f1f5f9;--border:#cbd5e1;--border-strong:#94a3b8;--quote-border:#64748b;--text:#0f172a;--text-muted:#475569;--text-subtle:#64748b;--text-secondary:#334155;--code-text:#1e293b;--inline-code-text:#0f172a;--link:#0369a1;--nav-active-bg:#e0f2fe;--nav-active-text:#0c4a6e;--accent:#0284c7;--role-user:#15803d;--role-assistant:#1d4ed8;--role-tool:#b45309;--role-system:#7e22ce;--thinking-border:#9333ea;--thinking-text:#6b21a8;--tool-border:#d97706;--error-border:#e11d48;--summary:#4338ca;--img-bg:#f8fafc;--badge-bg:#e2e8f0;--badge-text:#334155;--badge-current-bg:#0284c7;--badge-current-text:#ffffff;--badge-label-bg:#dcfce7;--badge-label-text:#166534;--tool-success:#15803d;--diff-add:#15803d;--diff-remove:#b91c1c;--diff-context:#64748b;--ansi-fg-black:#1e293b;--ansi-fg-red:#b91c1c;--ansi-fg-green:#15803d;--ansi-fg-yellow:#a16207;--ansi-fg-blue:#1d4ed8;--ansi-fg-magenta:#a21caf;--ansi-fg-cyan:#0e7490;--ansi-fg-white:#475569;--ansi-fg-bright-black:#64748b;--ansi-fg-bright-red:#dc2626;--ansi-fg-bright-green:#16a34a;--ansi-fg-bright-yellow:#ca8a04;--ansi-fg-bright-blue:#2563eb;--ansi-fg-bright-magenta:#c026d3;--ansi-fg-bright-cyan:#0891b2;--ansi-fg-bright-white:#0f172a;--ansi-bg-black:#e2e8f0;--ansi-bg-red:#fee2e2;--ansi-bg-green:#dcfce7;--ansi-bg-yellow:#fef9c3;--ansi-bg-blue:#dbeafe;--ansi-bg-magenta:#fae8ff;--ansi-bg-cyan:#cffafe;--ansi-bg-white:#1e293b;--ansi-bg-white-fg:#f8fafc;--ansi-bg-bright-black:#cbd5e1;--ansi-bg-bright-red:#fecaca;--ansi-bg-bright-green:#bbf7d0;--ansi-bg-bright-yellow:#fef08a;--ansi-bg-bright-blue:#bfdbfe;--ansi-bg-bright-magenta:#f5d0fe;--ansi-bg-bright-cyan:#a5f3fc;--ansi-bg-bright-white:#0f172a;--ansi-bg-bright-white-fg:#f8fafc}}
+*{box-sizing:border-box}body{margin:0}a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
 #layout{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);min-height:100vh}
-aside{position:sticky;top:0;height:100vh;overflow:auto;padding:20px 14px;border-right:1px solid #353944;background:#1d2028}
-aside h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:#aeb5c2;margin:0 0 14px}
-aside ol{list-style:none;padding:0;margin:0}.nav-entry{margin:5px 0}.nav-entry a{display:block;padding:5px 8px;border-radius:6px;overflow-wrap:anywhere;color:#cbd5e1}
-.nav-entry.active a{background:#263746;color:#bae6fd}.nav-entry.leaf a{box-shadow:inset 2px 0 #38bdf8}.nav-kind{font-size:11px;color:#9ca3af;text-transform:uppercase}
+aside{position:sticky;top:0;height:100vh;overflow:auto;padding:20px 14px;border-right:1px solid var(--border);background:var(--surface)}
+aside h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin:0 0 14px}
+aside ol{list-style:none;padding:0;margin:0}.nav-entry{margin:5px 0}.nav-entry a{display:block;padding:5px 8px;border-radius:6px;overflow-wrap:anywhere;color:var(--text-secondary)}
+.nav-entry.active a{background:var(--nav-active-bg);color:var(--nav-active-text)}.nav-entry.leaf a{box-shadow:inset 2px 0 var(--accent)}.nav-kind{font-size:11px;color:var(--text-subtle);text-transform:uppercase}
 main{min-width:0;max-width:1100px;width:100%;margin:0 auto;padding:28px clamp(16px,4vw,56px)}
-header{padding:18px 20px;margin-bottom:28px;border:1px solid #353944;border-radius:12px;background:#1d2028}
-h1{font-size:24px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}header p{margin:4px 0;color:#aeb5c2;font-size:13px}
-.entry{scroll-margin-top:18px;border:1px solid #353944;border-radius:12px;margin:14px 0;padding:16px 18px;background:#1d2028;min-width:0}
-.entry.active{border-color:#38bdf8;box-shadow:0 0 0 1px #38bdf8}.entry-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:12px}
-.entry-heading h2{font-size:14px;margin:0;text-transform:uppercase;letter-spacing:.06em}.entry-heading small,.meta{color:#9ca3af;font-size:12px}
-.role-user h2{color:#86efac}.role-assistant h2{color:#93c5fd}.role-tool_result h2{color:#fcd34d}.role-system h2{color:#d8b4fe}
-.content{overflow-wrap:anywhere}.content p{white-space:pre-wrap;margin:8px 0}.content pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:60vh;margin:8px 0;padding:12px;border-radius:8px;background:#12141a;color:#d1d5db;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
-.block{margin:10px 0;padding:10px 12px;border-left:3px solid #4b5563;background:#191b22;border-radius:0 7px 7px 0}.block.thinking{border-color:#c084fc;color:#c4b5fd}.block.tool{border-color:#fbbf24}.block.error{border-color:#fb7185}
-details{margin:8px 0}summary{cursor:pointer;color:#a5b4fc}.images{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}.images img{max-width:min(100%,480px);max-height:420px;object-fit:contain;border-radius:8px;border:1px solid #4b5563;background:#111}
-.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:#303541;color:#cbd5e1;font-size:11px}.badge.current{background:#075985;color:#e0f2fe}.badge.label{background:#365314;color:#ecfccb}
-.empty{color:#9ca3af;font-style:italic}.metadata{margin-top:14px}
-.content h1,.content h2,.content h3,.content h4,.content h5,.content h6{margin:16px 0 8px;line-height:1.3;color:#e5e7eb}
+header{padding:18px 20px;margin-bottom:28px;border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+h1{font-size:24px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}header p{margin:4px 0;color:var(--text-muted);font-size:13px}
+.entry{scroll-margin-top:18px;border:1px solid var(--border);border-radius:12px;margin:14px 0;padding:16px 18px;background:var(--surface);min-width:0}
+.entry.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.entry-heading{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.entry-heading h2{font-size:14px;margin:0;text-transform:uppercase;letter-spacing:.06em}.entry-heading small,.meta{color:var(--text-subtle);font-size:12px}
+.role-user h2{color:var(--role-user)}.role-assistant h2{color:var(--role-assistant)}.role-tool_result h2{color:var(--role-tool)}.role-system h2{color:var(--role-system)}
+.content{overflow-wrap:anywhere}.content p{white-space:pre-wrap;margin:8px 0}.content pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:60vh;margin:8px 0;padding:12px;border-radius:8px;background:var(--code-bg);color:var(--code-text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+.block{margin:10px 0;padding:10px 12px;border-left:3px solid var(--border-strong);background:var(--surface-subtle);border-radius:0 7px 7px 0}.block.thinking{border-color:var(--thinking-border);color:var(--thinking-text)}.block.tool{border-color:var(--tool-border)}.block.error{border-color:var(--error-border)}
+details{margin:8px 0}summary{cursor:pointer;color:var(--summary)}.images{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}.images img{max-width:min(100%,480px);max-height:420px;object-fit:contain;border-radius:8px;border:1px solid var(--border-strong);background:var(--img-bg)}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:var(--badge-bg);color:var(--badge-text);font-size:11px}.badge.current{background:var(--badge-current-bg);color:var(--badge-current-text)}.badge.label{background:var(--badge-label-bg);color:var(--badge-label-text)}
+.empty{color:var(--text-subtle);font-style:italic}.metadata{margin-top:14px}
+.content h1,.content h2,.content h3,.content h4,.content h5,.content h6{margin:16px 0 8px;line-height:1.3;color:var(--text)}
 .content h1{font-size:22px}.content h2{font-size:19px}.content h3{font-size:17px}.content h4,.content h5,.content h6{font-size:15px}
-.content blockquote{margin:10px 0;padding:8px 14px;border-left:3px solid #64748b;background:#191b22;color:#cbd5e1;border-radius:0 7px 7px 0}
+.content blockquote{margin:10px 0;padding:8px 14px;border-left:3px solid var(--quote-border);background:var(--surface-subtle);color:var(--text-secondary);border-radius:0 7px 7px 0}
 .content blockquote p{margin:4px 0}.content ul,.content ol{margin:8px 0;padding-left:26px}.content li{margin:3px 0}
-.content code{font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:#12141a;padding:1px 4px;border-radius:4px;color:#e2e8f0}
+.content code{font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--code-bg);padding:1px 4px;border-radius:4px;color:var(--inline-code-text)}
 .content pre code{padding:0;background:none;border-radius:0}.content a{text-decoration:underline}
-.content hr{border:0;border-top:1px solid #4b5563;margin:16px 0}
+.content hr{border:0;border-top:1px solid var(--border-strong);margin:16px 0}
 .content pre.tool-output,.content pre.diff{max-height:60vh}
-.tool-success{color:#86efac!important}.tool-summary{color:#cbd5e1}
-.diff-add{color:#86efac}.diff-remove{color:#fca5a5}.diff-context{color:#9ca3af}
+.tool-success{color:var(--tool-success)!important}.tool-summary{color:var(--text-secondary)}
+.diff-add{color:var(--diff-add)}.diff-remove{color:var(--diff-remove)}.diff-context{color:var(--diff-context)}
 .ansi-bold{font-weight:600}.ansi-dim{opacity:.7}.ansi-italic{font-style:italic}.ansi-underline{text-decoration:underline}
-.ansi-fg-black{color:#6b7280}.ansi-fg-red{color:#f87171}.ansi-fg-green{color:#4ade80}.ansi-fg-yellow{color:#facc15}.ansi-fg-blue{color:#60a5fa}.ansi-fg-magenta{color:#e879f9}.ansi-fg-cyan{color:#22d3ee}.ansi-fg-white{color:#f3f4f6}
-.ansi-fg-bright-black{color:#9ca3af}.ansi-fg-bright-red{color:#fca5a5}.ansi-fg-bright-green{color:#86efac}.ansi-fg-bright-yellow{color:#fde047}.ansi-fg-bright-blue{color:#93c5fd}.ansi-fg-bright-magenta{color:#f0abfc}.ansi-fg-bright-cyan{color:#67e8f9}.ansi-fg-bright-white{color:#ffffff}
-.ansi-bg-black{background-color:#111827}.ansi-bg-red{background-color:#7f1d1d}.ansi-bg-green{background-color:#14532d}.ansi-bg-yellow{background-color:#713f12}.ansi-bg-blue{background-color:#1e3a8a}.ansi-bg-magenta{background-color:#701a75}.ansi-bg-cyan{background-color:#164e63}.ansi-bg-white{background-color:#e5e7eb;color:#111827}
-.ansi-bg-bright-black{background-color:#374151}.ansi-bg-bright-red{background-color:#991b1b}.ansi-bg-bright-green{background-color:#166534}.ansi-bg-bright-yellow{background-color:#854d0e}.ansi-bg-bright-blue{background-color:#1d4ed8}.ansi-bg-bright-magenta{background-color:#86198f}.ansi-bg-bright-cyan{background-color:#0e7490}.ansi-bg-bright-white{background-color:#f9fafb;color:#111827}
-@media(max-width:760px){#layout{grid-template-columns:1fr}aside{position:relative;height:auto;max-height:32vh;border-right:0;border-bottom:1px solid #353944}main{padding:18px 12px}}
+.ansi-fg-black{color:var(--ansi-fg-black)}.ansi-fg-red{color:var(--ansi-fg-red)}.ansi-fg-green{color:var(--ansi-fg-green)}.ansi-fg-yellow{color:var(--ansi-fg-yellow)}.ansi-fg-blue{color:var(--ansi-fg-blue)}.ansi-fg-magenta{color:var(--ansi-fg-magenta)}.ansi-fg-cyan{color:var(--ansi-fg-cyan)}.ansi-fg-white{color:var(--ansi-fg-white)}
+.ansi-fg-bright-black{color:var(--ansi-fg-bright-black)}.ansi-fg-bright-red{color:var(--ansi-fg-bright-red)}.ansi-fg-bright-green{color:var(--ansi-fg-bright-green)}.ansi-fg-bright-yellow{color:var(--ansi-fg-bright-yellow)}.ansi-fg-bright-blue{color:var(--ansi-fg-bright-blue)}.ansi-fg-bright-magenta{color:var(--ansi-fg-bright-magenta)}.ansi-fg-bright-cyan{color:var(--ansi-fg-bright-cyan)}.ansi-fg-bright-white{color:var(--ansi-fg-bright-white)}
+.ansi-bg-black{background-color:var(--ansi-bg-black)}.ansi-bg-red{background-color:var(--ansi-bg-red)}.ansi-bg-green{background-color:var(--ansi-bg-green)}.ansi-bg-yellow{background-color:var(--ansi-bg-yellow)}.ansi-bg-blue{background-color:var(--ansi-bg-blue)}.ansi-bg-magenta{background-color:var(--ansi-bg-magenta)}.ansi-bg-cyan{background-color:var(--ansi-bg-cyan)}.ansi-bg-white{background-color:var(--ansi-bg-white);color:var(--ansi-bg-white-fg)}
+.ansi-bg-bright-black{background-color:var(--ansi-bg-bright-black)}.ansi-bg-bright-red{background-color:var(--ansi-bg-bright-red)}.ansi-bg-bright-green{background-color:var(--ansi-bg-bright-green)}.ansi-bg-bright-yellow{background-color:var(--ansi-bg-bright-yellow)}.ansi-bg-bright-blue{background-color:var(--ansi-bg-bright-blue)}.ansi-bg-bright-magenta{background-color:var(--ansi-bg-bright-magenta)}.ansi-bg-bright-cyan{background-color:var(--ansi-bg-bright-cyan)}.ansi-bg-bright-white{background-color:var(--ansi-bg-bright-white);color:var(--ansi-bg-bright-white-fg)}
+@media(max-width:760px){#layout{grid-template-columns:1fr}aside{position:relative;height:auto;max-height:32vh;border-right:0;border-bottom:1px solid var(--border)}main{padding:18px 12px}}
 </style>\n</head>\n<body>\n<div id=\"layout\">\n<aside><h2>Session tree</h2><ol>",
     );
     output.write_all(html.as_bytes())?;
@@ -1313,7 +1314,10 @@ fn push_ansi_text(html: &mut String, text: &str) {
                             index += 1;
                         }
                     }
-                    Some(_) => index += 1,
+                    Some(_) => {
+                        let rest = &text[index..];
+                        index += rest.chars().next().map_or(1, char::len_utf8);
+                    }
                     None => {}
                 }
                 run_start = index;
@@ -1862,5 +1866,28 @@ mod tests {
         ));
         assert!(html.contains("<p class=\"meta\">Tool: read"));
         assert!(!html.contains("\"diff\":"));
+    }
+
+    #[test]
+    fn ansi_escape_before_multibyte_utf8_does_not_panic() {
+        let entry = tool_result_entry(
+            None,
+            "bash",
+            "\u{1b}中 before\u{1b}中after \u{1b}[31mred\u{1b}中\u{1b}[0mok",
+            Value::Null,
+        );
+        let html = render_snapshot(vec![entry]);
+        assert!(!html.contains('\u{1b}'));
+        assert!(html.contains("beforeafter"));
+        assert!(html.contains("red"));
+        assert!(html.contains("ok"));
+    }
+
+    #[test]
+    fn exports_light_color_scheme_css_variables() {
+        let html = render_snapshot(vec![user_entry(None, "hello")]);
+        assert!(html.contains("color-scheme:light dark"));
+        assert!(html.contains("@media (prefers-color-scheme: light)"));
+        assert!(html.contains("background:var(--bg);color:var(--text)"));
     }
 }

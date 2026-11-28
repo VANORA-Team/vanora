@@ -1099,6 +1099,8 @@ mod tests {
                 "user.email=fixture@example.invalid",
                 "-c",
                 "user.name=Fixture",
+                "-c",
+                "commit.gpgsign=false",
             ])
             .args(args)
             .output()?;

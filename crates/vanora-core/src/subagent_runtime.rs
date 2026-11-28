@@ -6,14 +6,14 @@
 //! interrupted; execution is never resumed.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::Display,
     future::{Future, pending},
     io::Write,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
+        Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::Poll,
@@ -60,6 +60,26 @@ const PERSISTED_SUBAGENT_TASK_VERSION: u32 = 1;
 
 static NEXT_BACKGROUND_SUBAGENT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
+/// Persisted background task IDs currently owned by a live manager in this
+/// process, so opening another session against the same shared `tasks.json`
+/// never marks an active sibling session's run as interrupted.
+static LIVE_PERSISTED_TASKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn live_persisted_tasks() -> &'static Mutex<HashSet<String>> {
+    LIVE_PERSISTED_TASKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_live_persisted_task(task_id: &str) {
+    lock(live_persisted_tasks()).insert(task_id.to_owned());
+}
+
+fn unregister_live_persisted_task(task_id: &str) {
+    lock(live_persisted_tasks()).remove(task_id);
+}
+
+fn is_live_persisted_task(task_id: &str) -> bool {
+    lock(live_persisted_tasks()).contains(task_id)
+}
 
 /// Current state of one background subagent invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +383,8 @@ struct PersistedBackgroundSubagentTask {
     tasks: Vec<BackgroundSubagentTaskSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_pid: Option<u32>,
     started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_at_ms: Option<u64>,
@@ -396,11 +418,20 @@ impl PersistedBackgroundSubagentTask {
                 })
                 .collect(),
             parent_session_id: start.parent_session_id,
+            owner_pid: Some(std::process::id()),
             started_at_ms,
             ended_at_ms: None,
             result: None,
             error: None,
         }
+    }
+
+    fn is_owned_by_live_process_or_session(&self) -> bool {
+        if is_live_persisted_task(&self.task_id) {
+            return true;
+        }
+        self.owner_pid
+            .is_some_and(|pid| pid != std::process::id() && crate::daemon::endpoint_is_live(pid))
     }
 
     fn snapshot(&self) -> BackgroundSubagentSnapshot {
@@ -410,7 +441,7 @@ impl PersistedBackgroundSubagentTask {
             BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
             BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
             BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => {
-                SubagentStepStatus::Interrupted
+                SubagentStepStatus::Running
             }
         };
         let mut steps = steps_from_specs(&self.tasks, step_status, self.started_at_ms);
@@ -457,6 +488,66 @@ fn persisted_subagent_task_version() -> u32 {
     PERSISTED_SUBAGENT_TASK_VERSION
 }
 
+/// Advisory lock serializing concurrent reads and writes to a shared `tasks.json`.
+struct StoreFileLock {
+    _file: std::fs::File,
+}
+
+impl StoreFileLock {
+    fn acquire(store_path: &Path) -> Option<Self> {
+        let parent = store_path.parent()?;
+        create_private_dir(parent, "background subagent task store").ok()?;
+        let mut lock_name = store_path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).ok()?;
+        fs2::FileExt::lock_exclusive(&file).ok()?;
+        Some(Self { _file: file })
+    }
+}
+
+fn read_persisted_records(path: &Path) -> BTreeMap<String, PersistedBackgroundSubagentTask> {
+    let mut records = BTreeMap::new();
+    match std::fs::read_to_string(path) {
+        Ok(source) => match serde_json::from_str::<PersistedBackgroundSubagentFile>(&source) {
+            Ok(file) if file.version == PERSISTED_SUBAGENT_TASK_VERSION => {
+                for record in file.tasks {
+                    if record.task_id.trim().is_empty() {
+                        eprintln!(
+                            "vanora: warning: ignoring background subagent task with an empty ID in {}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    records.insert(record.task_id.clone(), record);
+                }
+            }
+            Ok(file) => eprintln!(
+                "vanora: warning: ignoring background subagent task store {} with unsupported version {}",
+                path.display(),
+                file.version
+            ),
+            Err(error) => eprintln!(
+                "vanora: warning: ignoring malformed background subagent task store {}: {error}",
+                path.display()
+            ),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "vanora: warning: could not read background subagent task store {}: {error}",
+            path.display()
+        ),
+    }
+    records
+}
+
 /// In-memory mirror of the on-disk task store. The mutex serializes task
 /// starts, terminal updates, and file writes within one manager.
 struct BackgroundSubagentPersistence {
@@ -466,41 +557,20 @@ struct BackgroundSubagentPersistence {
 
 impl BackgroundSubagentPersistence {
     fn load(path: PathBuf, restored_at_ms: u64) -> Self {
-        let mut records = BTreeMap::new();
-        match std::fs::read_to_string(&path) {
-            Ok(source) => match serde_json::from_str::<PersistedBackgroundSubagentFile>(&source) {
-                Ok(file) if file.version == PERSISTED_SUBAGENT_TASK_VERSION => {
-                    for record in file.tasks {
-                        if record.task_id.trim().is_empty() {
-                            eprintln!(
-                                "vanora: warning: ignoring background subagent task with an empty ID in {}",
-                                path.display()
-                            );
-                            continue;
-                        }
-                        records.insert(record.task_id.clone(), record);
-                    }
-                }
-                Ok(file) => eprintln!(
-                    "vanora: warning: ignoring background subagent task store {} with unsupported version {}",
-                    path.display(),
-                    file.version
-                ),
-                Err(error) => eprintln!(
-                    "vanora: warning: ignoring malformed background subagent task store {}: {error}",
-                    path.display()
-                ),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!(
-                "vanora: warning: could not read background subagent task store {}: {error}",
-                path.display()
-            ),
-        }
+        let has_existing_state = path.exists()
+            || path
+                .parent()
+                .is_some_and(|parent| parent.join("history").is_dir());
+        let _file_lock = has_existing_state.then(|| StoreFileLock::acquire(&path));
+        let mut records = if has_existing_state {
+            read_persisted_records(&path)
+        } else {
+            BTreeMap::new()
+        };
 
         let mut changed = false;
         for record in records.values_mut() {
-            if !record.status.is_terminal() {
+            if !record.status.is_terminal() && !record.is_owned_by_live_process_or_session() {
                 record.mark_interrupted(&path, restored_at_ms);
                 changed = true;
             }
@@ -516,12 +586,18 @@ impl BackgroundSubagentPersistence {
             let records = lock(&persistence.records);
             persistence.persist(&records);
         }
-        persistence.remove_orphan_histories();
+        if has_existing_state {
+            persistence.remove_orphan_histories();
+        }
         persistence
     }
 
     fn upsert(&self, record: PersistedBackgroundSubagentTask) {
+        let _file_lock = StoreFileLock::acquire(&self.path);
         let mut records = lock(&self.records);
+        if self.path.exists() {
+            *records = read_persisted_records(&self.path);
+        }
         records.insert(record.task_id.clone(), record);
         let pruned = prune_persisted_records(&mut records);
         self.persist(&records);
@@ -564,7 +640,7 @@ impl BackgroundSubagentPersistence {
     }
 
     /// Delete the histories of runs the store no longer keeps, such as runs pruned while
-    /// another process held the store.
+    /// another process held the store. Never removes histories for live tasks.
     fn remove_orphan_histories(&self) {
         let Some(directory) = self.history_dir() else {
             return;
@@ -573,12 +649,15 @@ impl BackgroundSubagentPersistence {
             return;
         };
         let records = lock(&self.records);
+        let live_tasks = lock(live_persisted_tasks()).clone();
         for file in files.flatten() {
             let path = file.path();
             let kept = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
-                .is_some_and(|task_id| records.contains_key(task_id));
+                .is_some_and(|task_id| {
+                    records.contains_key(task_id) || live_tasks.contains(task_id)
+                });
             if !kept
                 && path
                     .extension()
@@ -590,7 +669,17 @@ impl BackgroundSubagentPersistence {
     }
 
     fn settle(&self, task_id: &str, snapshot: &BackgroundSubagentSnapshot, ended_at_ms: u64) {
+        let _file_lock = StoreFileLock::acquire(&self.path);
         let mut records = lock(&self.records);
+        let existing = records.get(task_id).cloned();
+        if self.path.exists() {
+            *records = read_persisted_records(&self.path);
+        }
+        if !records.contains_key(task_id)
+            && let Some(record) = existing
+        {
+            records.insert(task_id.to_owned(), record);
+        }
         let Some(record) = records.get_mut(task_id) else {
             return;
         };
@@ -978,14 +1067,42 @@ pub(crate) struct TeamAccess {
     pub(crate) store: Option<vanora_session::SessionStore>,
 }
 
+/// RAII reservation of `reserved_threads` in a session's `active_threads` cap.
+/// Released either explicitly when the run settles or automatically on drop if
+/// a foreground future is cancelled/dropped before settling.
+struct ThreadReservation {
+    active_threads: std::sync::Arc<Mutex<usize>>,
+    reserved_threads: usize,
+    released: AtomicBool,
+    live_task_id: Option<String>,
+}
+
+impl ThreadReservation {
+    fn release(&self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut active = lock(&self.active_threads);
+        *active = active.saturating_sub(self.reserved_threads);
+        drop(active);
+        if let Some(task_id) = self.live_task_id.as_deref() {
+            unregister_live_persisted_task(task_id);
+        }
+    }
+}
+
+impl Drop for ThreadReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Cloneable handle for updating one run's snapshot as it executes.
 #[derive(Clone)]
 pub(crate) struct RunHandle {
     task_id: String,
     state: watch::Sender<BackgroundSubagentSnapshot>,
-    active_threads: std::sync::Arc<Mutex<usize>>,
-    reserved_threads: usize,
-    released: std::sync::Arc<AtomicBool>,
+    thread_reservation: Option<std::sync::Arc<ThreadReservation>>,
     /// The session's run list, republished whenever this run changes so a
     /// frontend watching the list sees progress, not only starts and ends.
     registry: RunRegistry,
@@ -1098,11 +1215,22 @@ impl RunHandle {
 
     /// Release this run's share of the session thread cap exactly once.
     fn release_threads(&self) {
-        if self.released.swap(true, Ordering::AcqRel) {
-            return;
+        if let Some(reservation) = &self.thread_reservation {
+            reservation.release();
         }
-        let mut active = lock(&self.active_threads);
-        *active = active.saturating_sub(self.reserved_threads);
+    }
+
+    /// A non-owning handle for observers (such as `WorkflowSubagents`) that must
+    /// not pin the run's thread-slot reservation alive if the executor drops.
+    fn without_thread_reservation(&self) -> Self {
+        Self {
+            task_id: self.task_id.clone(),
+            state: self.state.clone(),
+            thread_reservation: None,
+            registry: self.registry.clone(),
+            histories: self.histories.clone(),
+            journal: self.journal.clone(),
+        }
     }
 }
 
@@ -1127,9 +1255,10 @@ impl WorkflowSubagents {
             bail!("workflow stopped before the subagent could launch");
         }
         let registration = begin()?;
-        state
-            .children
-            .push((registration.run.clone(), registration.cancellation.clone()));
+        state.children.push((
+            registration.run.without_thread_reservation(),
+            registration.cancellation.clone(),
+        ));
         Ok(registration)
     }
 
@@ -1498,6 +1627,12 @@ impl BackgroundSubagentManager {
         let mut tasks = BTreeMap::new();
         if let Some(persistence) = &persistence {
             for (task_id, record) in lock(&persistence.records).iter() {
+                // Non-terminal records left in `persistence.records` belong to
+                // another live process or session; keep them on disk without
+                // counting them against this manager's active slots.
+                if !record.status.is_terminal() {
+                    continue;
+                }
                 let (state, _) = watch::channel(record.snapshot());
                 tasks.insert(
                     task_id.clone(),
@@ -1692,22 +1827,30 @@ impl BackgroundSubagentManager {
             );
         }
 
-        if background && let Some(persistence) = &self.persistence {
+        let live_task_id = if background && let Some(persistence) = &self.persistence {
+            register_live_persisted_task(&task_id);
             persistence.upsert(PersistedBackgroundSubagentTask::from_start(
                 task_id.clone(),
                 start,
                 started_at_ms,
             ));
-        }
+            Some(task_id.clone())
+        } else {
+            None
+        };
+        let thread_reservation = std::sync::Arc::new(ThreadReservation {
+            active_threads: self.active_threads.clone(),
+            reserved_threads,
+            released: AtomicBool::new(false),
+            live_task_id,
+        });
         self.publish_runs();
 
         Ok(RunRegistration {
             run: RunHandle {
                 task_id,
                 state,
-                active_threads: self.active_threads.clone(),
-                reserved_threads,
-                released: std::sync::Arc::new(AtomicBool::new(false)),
+                thread_reservation: Some(thread_reservation),
                 registry: self.registry(),
                 histories,
                 journal,
@@ -2482,25 +2625,22 @@ mod background_persistence_tests {
     async fn running_task_is_restored_as_interrupted_with_metadata() {
         let directory = tempdir().unwrap();
         let path = store_path(directory.path());
-        let manager = BackgroundSubagentManager::with_persistence(path.clone());
-        let notify = Arc::new(Notify::new());
-        let job_notify = Arc::clone(&notify);
-        let task_id = manager
-            .start(
-                test_start(BackgroundSubagentKind::Chain, Some("parent-session")),
-                move |_| async move {
-                    job_notify.notified().await;
-                    Ok(BackgroundSubagentResult {
-                        output: "finished after the restart check".to_owned(),
-                        is_error: false,
-                    })
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            manager.snapshot(&task_id).unwrap().status,
-            BackgroundSubagentStatus::Running
-        );
+        let task_id = {
+            let manager = BackgroundSubagentManager::with_persistence(path.clone());
+            let registration = manager
+                .begin_run(
+                    test_start(BackgroundSubagentKind::Chain, Some("parent-session")),
+                    true,
+                )
+                .unwrap();
+            let task_id = registration.run.task_id().to_owned();
+            assert_eq!(
+                manager.snapshot(&task_id).unwrap().status,
+                BackgroundSubagentStatus::Running
+            );
+            task_id
+            // Simulate process stop without settling the running task.
+        };
 
         let restored = BackgroundSubagentManager::with_persistence(path.clone());
         let snapshot = restored.snapshot(&task_id).unwrap();
@@ -2532,7 +2672,120 @@ mod background_persistence_tests {
         assert_eq!(records[0]["tasks"][1]["cwd"], "crates/vanora-core");
         assert!(records[0]["startedAtMs"].as_u64().is_some());
         assert!(records[0]["endedAtMs"].as_u64().is_some());
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_tasks_of_another_active_session_or_pid_are_not_interrupted_or_pruned() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let notify = Arc::new(Notify::new());
+        let job_notify = Arc::clone(&notify);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Chain, Some("session-a")),
+                move |context| async move {
+                    let (_cancel, _inbox, run) = context.into_parts();
+                    run.step(0).observe(&crate::AgentEvent::Warning {
+                        message: "still working".to_owned(),
+                    });
+                    job_notify.notified().await;
+                    Ok(BackgroundSubagentResult {
+                        output: "finished cleanly".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+        let history_path = path
+            .parent()
+            .unwrap()
+            .join(format!("history/{task_id}.jsonl"));
+        std::fs::create_dir_all(history_path.parent().unwrap()).unwrap();
+        std::fs::write(&history_path, "{\"step\":0}\n").unwrap();
+
+        // Also seed a running task owned by a live external PID (PID 1 on Unix
+        // or a spawned sleeping process) and another owned by a dead PID.
+        let mut child = {
+            #[cfg(unix)]
+            {
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("ping")
+                    .args(["-n", "30", "127.0.0.1"])
+                    .spawn()
+                    .unwrap()
+            }
+        };
+        let live_other_pid = child.id();
+        let live_pid_history = path.parent().unwrap().join("history/other-live-pid.jsonl");
+        std::fs::write(&live_pid_history, "{\"step\":0}\n").unwrap();
+        {
+            let mut store = read_store(&path);
+            let tasks = store["tasks"].as_array_mut().unwrap();
+            tasks.push(serde_json::json!({
+                "taskId": "other-live-pid",
+                "kind": "single",
+                "status": "running",
+                "tasks": [],
+                "parentSessionId": "session-external",
+                "ownerPid": live_other_pid,
+                "startedAtMs": 100
+            }));
+            tasks.push(serde_json::json!({
+                "taskId": "dead-other-pid",
+                "kind": "single",
+                "status": "running",
+                "tasks": [],
+                "parentSessionId": "session-dead",
+                "ownerPid": u32::MAX,
+                "startedAtMs": 50
+            }));
+            std::fs::write(&path, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        }
+
+        // Opening another manager against the shared tasks.json must preserve
+        // both live runs and their history files, while interrupting the dead PID's task.
+        let sibling = BackgroundSubagentManager::with_persistence(path.clone());
+        assert_eq!(sibling.active_count(), 0);
+        assert_eq!(
+            sibling.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Running
+        );
+        assert_eq!(
+            sibling.snapshot("other-live-pid").unwrap().status,
+            BackgroundSubagentStatus::Running
+        );
+        assert_eq!(
+            sibling.snapshot("dead-other-pid").unwrap().status,
+            BackgroundSubagentStatus::Interrupted
+        );
+        assert!(history_path.exists(), "sibling session history must remain");
+        assert!(
+            live_pid_history.exists(),
+            "live external PID history must remain"
+        );
+
+        let store = read_store(&path);
+        let records = store["tasks"].as_array().unwrap();
+        let status_of = |id: &str| {
+            records
+                .iter()
+                .find(|record| record["taskId"] == id)
+                .and_then(|record| record["status"].as_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(status_of(&task_id).as_deref(), Some("running"));
+        assert_eq!(status_of("other-live-pid").as_deref(), Some("running"));
+        assert_eq!(status_of("dead-other-pid").as_deref(), Some("interrupted"));
+
+        let _ = child.kill();
+        let _ = child.wait();
         notify.notify_one();
         let terminal = manager
             .wait(
@@ -2709,6 +2962,54 @@ mod background_persistence_tests {
         );
     }
 
+    #[test]
+    fn dropping_unsettled_foreground_run_releases_active_threads() {
+        let manager = BackgroundSubagentManager::new();
+        let workflow = WorkflowSubagents::default();
+        let turn = CancellationToken::new();
+
+        {
+            let mut registrations = Vec::new();
+            for _ in 0..4 {
+                registrations.push(
+                    workflow
+                        .register(|| {
+                            manager.begin_foreground_run(
+                                test_start(BackgroundSubagentKind::Parallel, None),
+                                &turn,
+                            )
+                        })
+                        .expect("run within thread cap"),
+                );
+            }
+            assert_eq!(*lock(&manager.active_threads), MAX_ACTIVE_SUBAGENT_THREADS);
+            assert!(
+                manager
+                    .begin_foreground_run(
+                        test_start(BackgroundSubagentKind::Parallel, None),
+                        &turn,
+                    )
+                    .is_err(),
+                "cap must be full before drop"
+            );
+            // Drop all registrations without calling `settle()`, simulating a
+            // cancelled/dropped foreground subagent future while the workflow
+            // observer still holds child snapshots.
+        }
+
+        assert_eq!(
+            *lock(&manager.active_threads),
+            0,
+            "RAII guard must release active_threads on drop"
+        );
+        assert!(
+            manager
+                .begin_foreground_run(test_start(BackgroundSubagentKind::Parallel, None), &turn)
+                .is_ok(),
+            "new foreground runs must succeed after dropped runs release slots"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_drops_the_inbox_and_rejects_messages() {
         let manager = BackgroundSubagentManager::new();
@@ -2795,6 +3096,7 @@ mod background_persistence_tests {
                 status: BackgroundSubagentStatus::Completed,
                 tasks: Vec::new(),
                 parent_session_id: None,
+                owner_pid: None,
                 started_at_ms: index as u64,
                 ended_at_ms: Some(index as u64 + 1),
                 result: Some(format!("result {index}")),

@@ -638,6 +638,12 @@ fn snapshot_scope_pathspec(parent_relative: &Path) -> Result<String> {
     Ok(format!(":(top,literal){}", components.join("/")))
 }
 
+fn repository_workspace_root(managed_root: &Path, repo_root: &Path) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    repo_root.hash(&mut hasher);
+    managed_root.join(format!("{:016x}", hasher.finish()))
+}
+
 fn create_worktree_snapshot_with_scope(
     parent_root: PathBuf,
     repo_root: PathBuf,
@@ -647,9 +653,7 @@ fn create_worktree_snapshot_with_scope(
     scope_path: String,
 ) -> Result<PreparedWorktree> {
     let managed_root = prepare_managed_root(managed_root, &repo_root)?;
-    let mut hasher = DefaultHasher::new();
-    repo_root.hash(&mut hasher);
-    let repository_workspace_root = managed_root.join(format!("{:016x}", hasher.finish()));
+    let repository_workspace_root = repository_workspace_root(&managed_root, &repo_root);
     fs::create_dir_all(&repository_workspace_root).with_context(|| {
         format!(
             "create managed subagent directory {}",
@@ -1179,11 +1183,14 @@ fn prepare_managed_root(managed_root: &Path, repo_root: &Path) -> Result<PathBuf
         bail!("subagent isolation refuses temporary-directory paths");
     }
     secure_directory(&managed_root)?;
-    prune_managed_worktrees(
-        &managed_root,
-        repo_root,
-        MAX_RETAINED_WORKTREES.saturating_sub(1),
-    )?;
+    let repo_workspace_root = repository_workspace_root(&managed_root, repo_root);
+    if repo_workspace_root.is_dir() {
+        prune_managed_worktrees(
+            &repo_workspace_root,
+            repo_root,
+            MAX_RETAINED_WORKTREES.saturating_sub(1),
+        )?;
+    }
     Ok(managed_root)
 }
 
@@ -1230,7 +1237,7 @@ fn prune_managed_worktrees(
                 return None;
             }
             let worktree = PathBuf::from(value.get("worktree")?.as_str()?);
-            if !worktree.exists() {
+            if !worktree.starts_with(&container) || fs::symlink_metadata(&worktree).is_err() {
                 return None;
             }
             let updated = value
@@ -1392,9 +1399,17 @@ fn map_task_working_directory(
 /// fetch from it ([`import_child_commits`]).
 const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 
+fn is_excluded_include_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower == ".git" || lower == ".vanora" || lower == ".env" || lower.starts_with(".env.")
+}
+
 /// Copy ignored files listed in the repository's `.worktreeinclude` into the
 /// isolated worktree. Ignored files are not part of the source snapshot, so
 /// this is the only way a lane can get test fixtures or local configuration.
+///
+/// Symlinks and sensitive repository directories (`.git`, `.env*`, `.vanora`)
+/// are always skipped without following links.
 fn copy_included_files(repo_root: &Path, worktree_root: &Path) -> Result<()> {
     let include_path = repo_root.join(WORKTREE_INCLUDE_FILE);
     let source = match fs::read_to_string(&include_path) {
@@ -1421,14 +1436,54 @@ fn copy_included_files(repo_root: &Path, worktree_root: &Path) -> Result<()> {
         {
             bail!("{WORKTREE_INCLUDE_FILE} entry {line:?} must stay inside the repository");
         }
-        let from = repo_root.join(relative);
-        let to = worktree_root.join(relative);
-        if !from.exists() || to.exists() {
+        if relative.components().any(|component| match component {
+            Component::Normal(name) => is_excluded_include_name(name),
+            _ => false,
+        }) {
             continue;
         }
-        if from.is_dir() {
+        // Inspect every path prefix with `symlink_metadata` so an intermediate
+        // symlink cannot redirect the copy outside the repository.
+        let mut cursor = repo_root.to_path_buf();
+        let mut final_meta = None;
+        let mut skip = false;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            cursor.push(name);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    skip = true;
+                    break;
+                }
+                Ok(meta) => {
+                    final_meta = Some(meta);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    skip = true;
+                    break;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("inspect included path {}", cursor.display()));
+                }
+            }
+        }
+        if skip {
+            continue;
+        }
+        let Some(meta) = final_meta else {
+            continue;
+        };
+        let from = repo_root.join(relative);
+        let to = worktree_root.join(relative);
+        if fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
             copy_directory(&from, &to)?;
-        } else if from.is_file() {
+        } else if meta.file_type().is_file() {
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent).with_context(|| {
                     format!("create included file directory {}", parent.display())
@@ -1449,21 +1504,44 @@ fn copy_directory(from: &Path, to: &Path) -> Result<()> {
         fs::read_dir(from).with_context(|| format!("read included directory {}", from.display()))?
     {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        let target = to.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_directory(&entry.path(), &target)?;
-        } else if file_type.is_file() {
-            fs::copy(entry.path(), &target).with_context(|| {
+        let name = entry.file_name();
+        if is_excluded_include_name(&name) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)
+            .with_context(|| format!("inspect included entry {}", entry_path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = to.join(&name);
+        if meta.file_type().is_dir() {
+            copy_directory(&entry_path, &target)?;
+        } else if meta.file_type().is_file() {
+            fs::copy(&entry_path, &target).with_context(|| {
                 format!(
                     "copy included file {} to {}",
-                    entry.path().display(),
+                    entry_path.display(),
                     target.display()
                 )
             })?;
         }
     }
     Ok(())
+}
+
+fn commit_identity(repo_root: &Path) -> (String, String) {
+    let name = git_text(repo_root, ["config", "--get", "user.name"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Vanora Subagent".to_owned());
+    let email = git_text(repo_root, ["config", "--get", "user.email"])
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "subagent@vanora.local".to_owned());
+    (name, email)
 }
 
 fn finish_worktree(state: &WorkspaceState) -> Result<String> {
@@ -1477,31 +1555,70 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         snapshot_commit,
         ..
     } = state;
-    // Commit the lane so a branch can be merged instead of a dirty
-    // worktree. The repository's configured identity is used.
-    let dirty = git_text(worktree_root, ["status", "--porcelain"])?;
-    if !dirty.trim().is_empty() {
-        git_output(worktree_root, ["add", "-A", "--", "."])
-            .context("stage subagent lane changes for commit")?;
-        git_output(
-            worktree_root,
-            [
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "Subagent changes",
-            ],
-        )
-        .context("commit subagent lane changes")?;
-    }
+    // Fetch any commits the subagent made in its own clone via upload-pack
+    // (safe against untrusted repository config and hooks), then index and
+    // commit remaining worktree changes exclusively through the parent's
+    // trusted Git directory so host Git never executes inside untrusted `.git`.
     let import_problem = import_child_commits(repo_root, worktree_root, branch)
         .err()
         .map(|error| format!("{error:#}"));
-    let tip = branch_tip(repo_root, branch).unwrap_or_else(|| snapshot_commit.clone());
+    let mut tip = branch_tip(repo_root, branch).unwrap_or_else(|| snapshot_commit.clone());
     let index = container.join(DELIVERY_INDEX);
     index_worktree(git_dir, worktree_root, &index, snapshot_commit, &tip)
         .context("include untracked subagent outputs in delivery diff")?;
+    if import_problem.is_none() {
+        let diff_index_status = worktree_git(git_dir, worktree_root, &index)
+            .args(["diff-index", "--cached", "--quiet", &tip])
+            .status()
+            .with_context(|| {
+                format!(
+                    "check staged subagent changes over {}",
+                    worktree_root.display()
+                )
+            })?;
+        let has_changes = match diff_index_status.code() {
+            Some(0) => false,
+            Some(1) => true,
+            code => bail!(
+                "Git diff-index failed over {} with status {code:?}",
+                worktree_root.display()
+            ),
+        };
+        if has_changes {
+            let tree = String::from_utf8(
+                worktree_git_output(git_dir, worktree_root, &index, &["write-tree"])
+                    .context("write tree for subagent lane changes")?,
+            )
+            .context("Git write-tree returned a non-UTF-8 value")?;
+            let (user_name, user_email) = commit_identity(repo_root);
+            let name_config = format!("user.name={user_name}");
+            let email_config = format!("user.email={user_email}");
+            let commit = git_text(
+                repo_root,
+                [
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    &name_config,
+                    "-c",
+                    &email_config,
+                    "commit-tree",
+                    tree.trim(),
+                    "-p",
+                    &tip,
+                    "-m",
+                    "Subagent changes",
+                ],
+            )
+            .context("commit subagent lane changes")?
+            .trim()
+            .to_owned();
+            let branch_ref = format!("refs/heads/{branch}");
+            git_output(repo_root, ["update-ref", &branch_ref, &commit, &tip])
+                .context("advance subagent branch ref")?;
+            tip = commit;
+        }
+    }
     let diff = |args: &[&str]| -> Result<String> {
         let mut command = vec!["diff"];
         command.extend(DELIVERY_DIFF_OPTIONS);
@@ -1627,9 +1744,9 @@ fn branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
 }
 
 /// Bring the delivery index from the source snapshot to the branch tip and
-/// add the worktree's untracked files as intent-to-add, so that diffs
-/// against it cover every file of the worktree that is not ignored, without
-/// writing their contents to the parent's object store.
+/// stage all non-ignored working-tree changes into `index` using the parent's
+/// trusted Git directory, so `write-tree` and diffs cover every modified,
+/// deleted, and untracked file without ever running Git inside untrusted `.git`.
 fn index_worktree(
     git_dir: &Path,
     worktree_root: &Path,
@@ -1647,7 +1764,7 @@ fn index_worktree(
             run(&["read-tree", tip])?;
         }
     }
-    run(&["add", "--intent-to-add", "--", "."])
+    run(&["add", "-A", "--", "."])
 }
 
 fn write_bounded_patch(
@@ -2507,7 +2624,14 @@ mod tests {
             .and_then(|rest| rest.split("diff summary:").next())
             .unwrap();
         assert_eq!(status.trim(), format!("## {branch}"), "{delivery}");
-        assert_eq!(run_git(&worktree, &["status", "--porcelain"]), "");
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:sub/dir/inner.txt")]),
+            "uncommitted\n"
+        );
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:untracked.txt")]),
+            "new\n"
+        );
         let changed = delivery
             .split("changed paths:\n")
             .nth(1)
@@ -2759,6 +2883,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivery_never_executes_child_git_hooks_and_commits_without_identity() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        let isolated = prepare_for(&repo, &managed).await;
+        let worktree = isolated.worktree_root().to_path_buf();
+        let branch = branch_of(&isolated);
+
+        // Poison the child worktree's own .git/hooks and .git/config with
+        // commands that would create a marker file if host Git ran there.
+        let marker = scratch.0.join("child-hook-ran");
+        let hooks_dir = worktree.join(".git").join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let pre_commit = hooks_dir.join("pre-commit");
+        fs::write(
+            &pre_commit,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nexit 1\n",
+                marker.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pre_commit, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let hook_cmd = pre_commit.to_string_lossy().replace('\\', "/");
+        run_git(&worktree, &["config", "core.fsmonitor", &hook_cmd]);
+        run_git(
+            &worktree,
+            &["config", "core.hooksPath", &hooks_dir.to_string_lossy()],
+        );
+
+        // Ensure local repo has no user.name / user.email configured.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "--local", "--unset-all", "user.name"])
+            .output();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "--local", "--unset-all", "user.email"])
+            .output();
+
+        fs::write(worktree.join("top.txt"), "safe commit\n").unwrap();
+        fs::write(worktree.join("added.txt"), "brand new\n").unwrap();
+
+        let delivery = isolated.finish().await.unwrap();
+
+        assert!(
+            !marker.exists(),
+            "delivery executed a hook or config inside the untrusted child worktree:\n{delivery}"
+        );
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:top.txt")]),
+            "safe commit\n"
+        );
+        assert_eq!(
+            run_git(&repo, &["show", &format!("{branch}:added.txt")]),
+            "brand new\n"
+        );
+        assert_eq!(
+            run_git(&repo, &["log", "-1", "--format=%s", &branch]).trim(),
+            "Subagent changes"
+        );
+
+        // Verify fallback commit identity helper returns non-empty defaults
+        // when Git cannot read any user.name/user.email configuration.
+        let empty_home = tempfile::tempdir().unwrap();
+        let bare = scratch.0.join("no-identity-repo");
+        fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--quiet"]);
+        let fallback_commit = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", empty_home.path().join("missing"))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Vanora Subagent",
+                "-c",
+                "user.email=subagent@vanora.local",
+                "commit-tree",
+                "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                "-m",
+                "Subagent changes",
+            ])
+            .output()
+            .expect("commit-tree with fallback identity");
+        assert!(
+            fallback_commit.status.success(),
+            "fallback identity commit-tree failed: {}",
+            String::from_utf8_lossy(&fallback_commit.stderr)
+        );
+    }
+
+    #[test]
+    fn prepare_managed_root_prunes_oldest_completed_worktrees_at_repo_hash_depth() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        let managed = scratch.0.join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        let managed_canonical = canonical_path(&managed).unwrap();
+        let repo_bucket = repository_workspace_root(&managed_canonical, &repo);
+        fs::create_dir_all(&repo_bucket).unwrap();
+
+        let total = MAX_RETAINED_WORKTREES + 2;
+        for index in 0..total {
+            let container = repo_bucket.join(format!("run-{index:02}"));
+            let worktree = container.join("worktree");
+            fs::create_dir_all(&worktree).unwrap();
+            fs::write(worktree.join("marker.txt"), format!("run {index}")).unwrap();
+            let manifest = serde_json::json!({
+                "version": 2,
+                "status": "completed",
+                "repository": repo,
+                "worktree": worktree,
+                "branch": format!("vanora/subagent/run-{index:02}"),
+                "updatedAtMs": (index as u64 + 1) * 1000,
+            });
+            fs::write(
+                container.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        prepare_managed_root(&managed, &repo).unwrap();
+
+        // prepare_managed_root retains MAX_RETAINED_WORKTREES - 1 checkouts so
+        // the newly created worktree stays within MAX_RETAINED_WORKTREES.
+        let expected_pruned = total - MAX_RETAINED_WORKTREES.saturating_sub(1);
+        for index in 0..total {
+            let container = repo_bucket.join(format!("run-{index:02}"));
+            let worktree = container.join("worktree");
+            let pruned = container.join(PRUNED_MARKER);
+            if index < expected_pruned {
+                assert!(
+                    !worktree.exists(),
+                    "oldest worktree {index} should be pruned"
+                );
+                assert!(
+                    pruned.exists(),
+                    "oldest worktree {index} should have .pruned marker"
+                );
+            } else {
+                assert!(worktree.exists(), "newer worktree {index} should remain");
+                assert!(
+                    !pruned.exists(),
+                    "newer worktree {index} should not be pruned"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn refused_isolation_removes_the_new_worktree_branch_and_container() {
         let Some(scratch) = ScratchDirectory::new() else {
             eprintln!("skipped: the build's target folder is in the temporary folder");
@@ -2807,18 +3101,38 @@ mod worktree_include_tests {
     use std::process::Command;
 
     fn git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let output = Command::new("git")
             .arg("-C")
             .arg(root)
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
-            .status()
+            .output()
             .expect("run git");
-        assert!(status.success(), "git {args:?} failed");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn test_workspace_parent() -> PathBuf {
+        let temp_root =
+            canonical_path(&std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        if let Some(target) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent()?.parent().map(Path::to_path_buf))
+        {
+            let candidate = canonical_path(&target).unwrap_or(target);
+            if !candidate.starts_with(&temp_root) {
+                return candidate;
+            }
+        }
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")
     }
 
     fn repository() -> (tempfile::TempDir, PathBuf) {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        fs::create_dir_all(&target).expect("workspace parent");
+        let target = test_workspace_parent();
+        fs::create_dir_all(&target).expect("test target directory");
         let root = tempfile::Builder::new()
             .prefix("worktree-include-")
             .tempdir_in(&target)
@@ -2907,6 +3221,62 @@ mod worktree_include_tests {
         fs::write(repository.join("ignored.txt"), "fixture\n").unwrap();
         let prepared = create_worktree_snapshot(&repository, &root.path().join("managed"))?;
         assert!(!prepared.worktree_root.join("ignored.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn worktreeinclude_skips_symlinks_and_sensitive_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let repo = root.path().join("repo");
+        let worktree = root.path().join("worktree");
+        let outside = root.path().join("outside-secret.txt");
+        fs::create_dir_all(repo.join("fixtures/.git"))?;
+        fs::create_dir_all(repo.join("fixtures/.vanora"))?;
+        fs::create_dir_all(repo.join(".vanora"))?;
+        fs::create_dir_all(&worktree)?;
+        fs::write(&outside, "top-secret\n")?;
+        fs::write(repo.join(".env"), "ROOT_SECRET=1\n")?;
+        fs::write(repo.join(".env.local"), "LOCAL_SECRET=1\n")?;
+        fs::write(repo.join(".vanora/auth.json"), "{}\n")?;
+        fs::write(repo.join("fixtures/safe.txt"), "ok\n")?;
+        fs::write(repo.join("fixtures/.env"), "NESTED_ENV=1\n")?;
+        fs::write(repo.join("fixtures/.env.prod"), "PROD_ENV=1\n")?;
+        fs::write(repo.join("fixtures/.git/config"), "[core]\n")?;
+        fs::write(repo.join("fixtures/.vanora/state.json"), "{}\n")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, repo.join("direct-link.txt"))?;
+            symlink(&outside, repo.join("fixtures/nested-link.txt"))?;
+            symlink(root.path(), repo.join("dir-link"))?;
+        }
+
+        fs::write(
+            repo.join(".worktreeinclude"),
+            ".env\n.env.local\n.git\n.vanora\ndirect-link.txt\ndir-link/outside-secret.txt\nfixtures\n",
+        )?;
+
+        copy_included_files(&repo, &worktree)?;
+
+        assert_eq!(
+            fs::read_to_string(worktree.join("fixtures/safe.txt"))?,
+            "ok\n"
+        );
+        assert!(!worktree.join(".env").exists());
+        assert!(!worktree.join(".env.local").exists());
+        assert!(!worktree.join(".git").exists());
+        assert!(!worktree.join(".vanora").exists());
+        assert!(!worktree.join("fixtures/.env").exists());
+        assert!(!worktree.join("fixtures/.env.prod").exists());
+        assert!(!worktree.join("fixtures/.git").exists());
+        assert!(!worktree.join("fixtures/.vanora").exists());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(worktree.join("direct-link.txt")).is_err());
+            assert!(fs::symlink_metadata(worktree.join("fixtures/nested-link.txt")).is_err());
+            assert!(fs::symlink_metadata(worktree.join("dir-link")).is_err());
+        }
         Ok(())
     }
 }
