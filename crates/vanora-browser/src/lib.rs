@@ -4,17 +4,57 @@ mod chromium;
 mod firefox;
 mod profile;
 
-use std::io::Cursor;
+use std::{
+    future::Future,
+    io::Cursor,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader};
+use url::{Host, Url};
 use vanora_protocol::browser::{
     Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, Screenshot, Tab,
 };
 
+const MAX_URL_BYTES: usize = 16 * 1024;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const ALLOW_PRIVATE_NETWORKS_ENV: &str = "VANORA_BROWSER_ALLOW_PRIVATE_NETWORKS";
+
+/// Controls which network origins a managed browser session is allowed to visit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NavigationPolicy {
+    /// Allow navigating to loopback, RFC 1918 private, link-local, CGNAT, and IMDS origins.
+    pub allow_private_networks: bool,
+}
+
+impl NavigationPolicy {
+    pub const fn allow_private_networks() -> Self {
+        Self {
+            allow_private_networks: true,
+        }
+    }
+
+    /// Reads optional private-network opt-in from `VANORA_BROWSER_ALLOW_PRIVATE_NETWORKS`.
+    pub fn from_env() -> Self {
+        let allow_private_networks =
+            std::env::var(ALLOW_PRIVATE_NETWORKS_ENV)
+                .ok()
+                .is_some_and(|value| {
+                    let value = value.trim();
+                    value == "1" || value.eq_ignore_ascii_case("true")
+                });
+        Self {
+            allow_private_networks,
+        }
+    }
+}
+
 /// One browser process tree and its private profile.
 pub struct Browser {
     backend: Option<Backend>,
+    policy: NavigationPolicy,
 }
 
 enum Backend {
@@ -24,21 +64,32 @@ enum Backend {
 
 impl Browser {
     pub async fn launch(options: LaunchOptions) -> Result<Self, Failure> {
+        Self::launch_with_policy(options, NavigationPolicy::from_env()).await
+    }
+
+    pub async fn launch_with_policy(
+        options: LaunchOptions,
+        policy: NavigationPolicy,
+    ) -> Result<Self, Failure> {
         let backend = match options.engine {
-            Engine::Chromium => {
-                Backend::Chromium(Box::new(chromium::Chromium::launch(&options).await?))
-            }
+            Engine::Chromium => Backend::Chromium(Box::new(
+                chromium::Chromium::launch(&options, policy).await?,
+            )),
             Engine::Firefox => {
-                Backend::Firefox(Box::new(firefox::Firefox::launch(&options).await?))
+                Backend::Firefox(Box::new(firefox::Firefox::launch(&options, policy).await?))
             }
         };
         Ok(Self {
             backend: Some(backend),
+            policy,
         })
     }
 
     pub async fn execute(&mut self, request: Request) -> Result<Reply, Failure> {
         validate(&request)?;
+        if let Request::Open { url } | Request::Navigate { url, .. } = &request {
+            validate_navigation_url(url, self.policy).await?;
+        }
         let result = match self.backend.as_mut() {
             Some(Backend::Chromium(browser)) => browser.execute(request).await,
             Some(Backend::Firefox(browser)) => browser.execute(request).await,
@@ -89,19 +140,7 @@ impl Browser {
 fn validate(request: &Request) -> Result<(), Failure> {
     match request {
         Request::Open { url } | Request::Navigate { url, .. } => {
-            if url.len() > 16 * 1024
-                || !url::Url::parse(url).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https")
-                        && url.host().is_some()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                })
-            {
-                return Err(Failure::new(
-                    ErrorCode::InvalidRequest,
-                    "Navigation requires an HTTP or HTTPS URL without embedded credentials.",
-                ));
-            }
+            parse_web_url(url)?;
         }
         Request::Fill { text, .. } if text.len() > 16 * 1024 => {
             return Err(Failure::new(
@@ -120,6 +159,235 @@ fn validate(request: &Request) -> Result<(), Failure> {
         _ => {}
     }
     Ok(())
+}
+
+fn parse_web_url(raw: &str) -> Result<Url, Failure> {
+    if raw.len() > MAX_URL_BYTES {
+        return Err(Failure::new(
+            ErrorCode::InvalidRequest,
+            "Navigation requires an HTTP or HTTPS URL without embedded credentials.",
+        ));
+    }
+    let parsed = Url::parse(raw).map_err(|_| {
+        Failure::new(
+            ErrorCode::InvalidRequest,
+            "Navigation requires an HTTP or HTTPS URL without embedded credentials.",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Failure::new(
+            ErrorCode::InvalidRequest,
+            "Navigation requires an HTTP or HTTPS URL without embedded credentials.",
+        ));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 0.0.0.0/8 ("this network")
+    octets[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        // 169.254.0.0/16 covers link-local and cloud IMDS endpoints (169.254.169.254).
+        || ip.is_link_local()
+        // 100.64.0.0/10 covers CGNAT / shared address space and Alibaba Cloud IMDS (100.100.100.200).
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        // 192.0.0.0/24 IETF protocol assignments
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 198.18.0.0/15 benchmarking
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        // 240.0.0.0/4 reserved
+        || octets[0] >= 240
+}
+
+pub(crate) fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_blocked_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the final 32 bits.
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0
+    {
+        let embedded = Ipv4Addr::from(((u32::from(segments[6])) << 16) | u32::from(segments[7]));
+        return is_blocked_ipv4(embedded);
+    }
+    // 6to4 prefix 2002::/16 embeds an IPv4 address in segments 1..3.
+    if segments[0] == 0x2002 {
+        let embedded = Ipv4Addr::from(((u32::from(segments[1])) << 16) | u32::from(segments[2]));
+        return is_blocked_ipv4(embedded);
+    }
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        // Unique Local Addresses fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254).
+        || (segments[0] & 0xfe00) == 0xfc00
+        // Link-local fe80::/10
+        || (segments[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local fec0::/10
+        || (segments[0] & 0xffc0) == 0xfec0
+        // Documentation 2001:db8::/32
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        // Local-use NAT64 64:ff9b:1::/48
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+        // Discard-only 100::/64
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+}
+
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+pub(crate) fn is_blocked_domain(domain: &str) -> bool {
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+        || normalized.ends_with(".localdomain")
+        || normalized.ends_with(".home.arpa")
+        || matches!(
+            normalized.as_str(),
+            "metadata" | "metadata.goog" | "metadata.google.internal" | "instance-data"
+        )
+    {
+        return true;
+    }
+    normalized.parse::<IpAddr>().is_ok_and(is_blocked_ip)
+}
+
+fn blocked_origin_failure() -> Failure {
+    Failure::new(
+        ErrorCode::PermissionDenied,
+        "Navigation to loopback, private, CGNAT, or metadata network addresses is blocked by default.",
+    )
+}
+
+pub(crate) fn is_controllable_url(url: &str, policy: NavigationPolicy) -> bool {
+    if url == "about:blank" {
+        return true;
+    }
+    let Ok(parsed) = parse_web_url(url) else {
+        return false;
+    };
+    if policy.allow_private_networks {
+        return true;
+    }
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => !is_blocked_ipv4(ip),
+        Some(Host::Ipv6(ip)) => !is_blocked_ipv6(ip),
+        Some(Host::Domain(domain)) => !is_blocked_domain(domain),
+        None => false,
+    }
+}
+
+pub(crate) async fn validate_navigation_url(
+    url: &str,
+    policy: NavigationPolicy,
+) -> Result<(), Failure> {
+    validate_url_with_resolver(url, policy, false, resolve_host_ips).await
+}
+
+pub(crate) async fn validate_landing_url(
+    url: &str,
+    policy: NavigationPolicy,
+) -> Result<(), Failure> {
+    validate_url_with_resolver(url, policy, true, resolve_host_ips).await
+}
+
+async fn resolve_host_ips(host: String, port: u16) -> Result<Vec<IpAddr>, Failure> {
+    let lookup = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| {
+            Failure::new(
+                ErrorCode::NavigationFailed,
+                "Timed out resolving the destination hostname.",
+            )
+        })?
+        .map_err(|_| {
+            Failure::new(
+                ErrorCode::NavigationFailed,
+                "Could not resolve the destination hostname.",
+            )
+        })?;
+    let ips: Vec<IpAddr> = lookup.map(|addr| addr.ip()).collect();
+    if ips.is_empty() {
+        return Err(Failure::new(
+            ErrorCode::NavigationFailed,
+            "Destination hostname resolved to no IP addresses.",
+        ));
+    }
+    Ok(ips)
+}
+
+async fn validate_url_with_resolver<F, Fut>(
+    url: &str,
+    policy: NavigationPolicy,
+    allow_about_blank: bool,
+    resolver: F,
+) -> Result<(), Failure>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, Failure>>,
+{
+    if allow_about_blank && url == "about:blank" {
+        return Ok(());
+    }
+    let parsed = parse_web_url(url)?;
+    if policy.allow_private_networks {
+        return Ok(());
+    }
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => {
+            if is_blocked_ipv4(ip) {
+                return Err(blocked_origin_failure());
+            }
+            Ok(())
+        }
+        Some(Host::Ipv6(ip)) => {
+            if is_blocked_ipv6(ip) {
+                return Err(blocked_origin_failure());
+            }
+            Ok(())
+        }
+        Some(Host::Domain(domain)) => {
+            if is_blocked_domain(domain) {
+                return Err(blocked_origin_failure());
+            }
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            let ips = resolver(domain.to_owned(), port).await?;
+            if ips.is_empty() {
+                return Err(Failure::new(
+                    ErrorCode::NavigationFailed,
+                    "Destination hostname resolved to no IP addresses.",
+                ));
+            }
+            if ips.into_iter().any(is_blocked_ip) {
+                return Err(blocked_origin_failure());
+            }
+            Ok(())
+        }
+        None => Err(Failure::new(
+            ErrorCode::InvalidRequest,
+            "Navigation requires an HTTP or HTTPS URL without embedded credentials.",
+        )),
+    }
 }
 
 fn screenshot(tab: Tab, encoded_png: &str) -> Result<Reply, Failure> {
@@ -157,4 +425,127 @@ fn screenshot(tab: Tab, encoded_png: &str) -> Result<Reply, Failure> {
             png,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_loopback_private_cgnat_imds_and_mapped_ips_by_default() {
+        let default = NavigationPolicy::default();
+        for blocked in [
+            "http://127.0.0.1/",
+            "http://127.0.0.2:7717/v2/sessions",
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://100.127.255.254/",
+            "http://[::1]:7717/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[2002:7f00:0001::1]/",
+            "http://localhost:8080/",
+            "http://sub.localhost/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.goog/",
+            "http://service.internal/",
+            "http://printer.local/",
+        ] {
+            assert!(
+                !is_controllable_url(blocked, default),
+                "expected {blocked} to be blocked by default"
+            );
+        }
+
+        for allowed in [
+            "about:blank",
+            "https://93.184.216.34/",
+            "https://1.1.1.1/",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+            "https://example.com/",
+        ] {
+            assert!(
+                is_controllable_url(allowed, default),
+                "expected {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_opt_in_permits_localhost_but_still_blocks_non_web_schemes_and_credentials() {
+        let opt_in = NavigationPolicy::allow_private_networks();
+        assert!(is_controllable_url("http://127.0.0.1:8080/first", opt_in));
+        assert!(is_controllable_url("http://localhost:3000/", opt_in));
+        assert!(!is_controllable_url("file:///etc/passwd", opt_in));
+        assert!(!is_controllable_url("javascript:alert(1)", opt_in));
+        assert!(!is_controllable_url(
+            "http://user:pass@127.0.0.1:8080/",
+            opt_in
+        ));
+    }
+
+    #[tokio::test]
+    async fn dns_resolution_blocks_domains_resolving_to_private_cgnat_or_imds_ips() {
+        let policy = NavigationPolicy::default();
+
+        for resolved in [
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            vec![IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2))],
+            vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+            vec![
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            ],
+            vec![IpAddr::V6("fd00:ec2::254".parse().unwrap())],
+        ] {
+            let error = validate_url_with_resolver("https://rebind.example/", policy, false, {
+                let ips = resolved.clone();
+                move |_, _| async move { Ok(ips) }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::PermissionDenied, "{resolved:?}");
+        }
+
+        validate_url_with_resolver("https://public.example/", policy, false, |_, _| async {
+            Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        })
+        .await
+        .unwrap();
+
+        let lookup_failed =
+            validate_url_with_resolver("https://nxdomain.example/", policy, false, |_, _| async {
+                Err(Failure::new(
+                    ErrorCode::NavigationFailed,
+                    "DNS lookup failed",
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(lookup_failed.code, ErrorCode::NavigationFailed);
+
+        // Post-redirect landing validation permits about:blank, while direct navigation does not.
+        validate_url_with_resolver("about:blank", policy, true, |_, _| async {
+            unreachable!("about:blank does not perform DNS lookup")
+        })
+        .await
+        .unwrap();
+        let blank_nav = validate_url_with_resolver("about:blank", policy, false, |_, _| async {
+            unreachable!()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(blank_nav.code, ErrorCode::InvalidRequest);
+    }
 }

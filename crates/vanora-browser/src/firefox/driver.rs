@@ -72,7 +72,7 @@ impl Driver {
         let profile_path = profile.path().to_owned();
         let downloads = profile_path.join("downloads");
         let mut process = Process::spawn(
-            Process::command(binary, &profile_path)
+            Process::command(binary)
                 .args([
                     "--host",
                     "127.0.0.1",
@@ -96,6 +96,17 @@ impl Driver {
                 "start geckodriver (install it or configure its executable): {err}"
             ))
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&downloads)
+                .map_err(|err| {
+                    launch_error(format!("create Firefox downloads directory: {err}"))
+                })?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir(&downloads)
             .map_err(|err| launch_error(format!("create Firefox downloads directory: {err}")))?;
         let stdout = process
@@ -127,24 +138,7 @@ impl Driver {
             session: String::new(),
         };
 
-        let mut settings = json!({
-            "args": if options.headless { vec!["-headless"] } else { vec![] },
-            "prefs": {
-                "browser.download.dir": downloads
-                    .to_str()
-                    .ok_or_else(|| launch_error("Firefox downloads path is not UTF-8"))?,
-                "browser.download.folderList": 2,
-                "browser.download.useDownloadDir": true,
-                "browser.download.alwaysOpenPanel": false,
-                "browser.download.start_downloads_in_tmp_dir": false,
-            },
-        });
-        if let Some(path) = &options.browser_path {
-            let path = path
-                .to_str()
-                .ok_or_else(|| launch_error("Firefox executable path is not UTF-8"))?;
-            settings["binary"] = json!(path);
-        }
+        let settings = firefox_options(options, &downloads)?;
         let reply = driver
             .http_request(
                 Method::POST,
@@ -212,12 +206,7 @@ impl Driver {
         }
         stopped.map_err(|err| Failure::new(ErrorCode::Disconnected, err.to_string()))?;
         if let Some(profile) = self.profile.take() {
-            let result = if profile.path().exists() {
-                profile.close()
-            } else {
-                Ok(())
-            };
-            result.map_err(|err| {
+            profile.close().map_err(|err| {
                 Failure::new(
                     ErrorCode::Disconnected,
                     format!("remove managed Firefox profile: {err}"),
@@ -319,6 +308,35 @@ fn bidi_url(value: &str, session: &str) -> Result<Url, Failure> {
         ));
     }
     Ok(url)
+}
+
+fn firefox_options(options: &LaunchOptions, downloads: &Path) -> Result<Value, Failure> {
+    let mut settings = json!({
+        "args": if options.headless { vec!["-headless"] } else { vec![] },
+        "prefs": {
+            "browser.download.dir": downloads
+                .to_str()
+                .ok_or_else(|| launch_error("Firefox downloads path is not UTF-8"))?,
+            "browser.download.folderList": 2,
+            // Require explicit confirmation rather than silently saving downloads to disk.
+            "browser.download.useDownloadDir": false,
+            "browser.download.always_ask_before_handling_new_types": true,
+            "browser.helperApps.neverAsk.saveToDisk": "",
+            "browser.helperApps.neverAsk.openFile": "",
+            "browser.download.forbid_open_with": true,
+            "browser.download.manager.showWhenStarting": false,
+            "browser.download.alwaysOpenPanel": false,
+            "browser.download.start_downloads_in_tmp_dir": false,
+            "dom.disable_open_during_load": true,
+        },
+    });
+    if let Some(path) = &options.browser_path {
+        let path = path
+            .to_str()
+            .ok_or_else(|| launch_error("Firefox executable path is not UTF-8"))?;
+        settings["binary"] = json!(path);
+    }
+    Ok(settings)
 }
 
 fn launch_error(message: impl Into<String>) -> Failure {
@@ -495,6 +513,7 @@ mod tests {
             bidi: Bidi::connect(&socket).await.unwrap(),
             driver,
             version,
+            policy: crate::NavigationPolicy::default(),
             observations: Default::default(),
             snapshot_id: 0,
         };
@@ -514,5 +533,51 @@ mod tests {
         .await
         .expect("an idle Firefox socket close is reflected in status");
         browser.stop().await.unwrap();
+    }
+
+    #[test]
+    fn firefox_prefs_disable_automatic_file_downloads() {
+        let options = LaunchOptions {
+            engine: vanora_protocol::browser::Engine::Firefox,
+            headless: true,
+            browser_path: None,
+            driver_path: None,
+        };
+        let settings = firefox_options(&options, Path::new("/tmp/downloads")).unwrap();
+        let prefs = &settings["prefs"];
+        assert_eq!(prefs["browser.download.useDownloadDir"], false);
+        assert_eq!(
+            prefs["browser.download.always_ask_before_handling_new_types"],
+            true
+        );
+        assert_eq!(prefs["browser.helperApps.neverAsk.saveToDisk"], "");
+        assert_eq!(prefs["browser.helperApps.neverAsk.openFile"], "");
+        assert_eq!(prefs["browser.download.forbid_open_with"], true);
+        assert_eq!(prefs["browser.download.start_downloads_in_tmp_dir"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_geckodriver_returns_immediately_instead_of_timing_out() {
+        use std::time::Instant;
+
+        let started = Instant::now();
+        let error = match Driver::start(&LaunchOptions {
+            engine: vanora_protocol::browser::Engine::Firefox,
+            headless: true,
+            browser_path: None,
+            driver_path: Some(Path::new("/bin/false").to_owned()),
+        })
+        .await
+        {
+            Ok(_) => panic!("expected /bin/false to fail geckodriver startup"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::LaunchFailed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "early geckodriver exit hung for {:?}",
+            started.elapsed()
+        );
     }
 }

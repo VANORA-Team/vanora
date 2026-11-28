@@ -11,8 +11,6 @@ use tokio::process::ChildStdin;
 
 #[cfg(unix)]
 const WATCHED_LAUNCH: &str = r#"
-profile=$1
-shift
 command -v "$1" >/dev/null || exit 127
 (
     trap '' HUP INT TERM
@@ -20,9 +18,8 @@ command -v "$1" >/dev/null || exit 127
     # This process belongs to the same private group it is about to stop.
     kill -TERM 0 2>/dev/null || :
     /bin/sleep 1
-    /bin/rm -rf -- "$profile"
     kill -KILL 0 2>/dev/null || :
-) 3<&0 </dev/null &
+) 3<&0 </dev/null >/dev/null 2>&1 &
 "$@" </dev/null &
 wait "$!"
 "#;
@@ -38,13 +35,12 @@ pub(super) struct Process {
 }
 
 impl Process {
-    pub(super) fn command(binary: &Path, profile: &Path) -> Command {
+    pub(super) fn command(binary: &Path) -> Command {
         #[cfg(unix)]
         {
             let mut command = Command::new("/bin/sh");
             command
                 .args(["-c", WATCHED_LAUNCH, "vanora-firefox-guardian"])
-                .arg(profile)
                 .arg(binary)
                 .stdin(Stdio::piped());
             command
@@ -52,7 +48,6 @@ impl Process {
 
         #[cfg(not(unix))]
         {
-            let _ = profile;
             let mut command = Command::new(binary);
             command.stdin(std::process::Stdio::null());
             command
@@ -261,5 +256,39 @@ mod windows {
             more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
         }
         Err(io::Error::other("no suspended geckodriver thread found"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{path::Path, process::Stdio, time::Instant};
+
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn early_exit_closes_stdout_and_stderr_immediately_without_hanging() {
+        let mut command = Process::command(Path::new("/bin/false"));
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut process = Process::spawn(&mut command).unwrap();
+        let mut stdout = process.child.stdout.take().unwrap();
+        let mut stderr = process.child.stderr.take().unwrap();
+
+        let started = Instant::now();
+        let mut out_bytes = Vec::new();
+        let mut err_bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (out, err) = tokio::join!(
+                stdout.read_to_end(&mut out_bytes),
+                stderr.read_to_end(&mut err_bytes)
+            );
+            out.unwrap();
+            err.unwrap();
+        })
+        .await
+        .expect("watchdog must not hold stdout or stderr pipes open");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = process.stop().await;
     }
 }

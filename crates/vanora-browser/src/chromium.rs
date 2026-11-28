@@ -12,7 +12,10 @@ use vanora_protocol::browser::{
     Delivery, Element, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 
-use crate::profile::Profile;
+use crate::{
+    NavigationPolicy, is_controllable_url, profile::Profile, validate_landing_url,
+    validate_navigation_url,
+};
 
 use self::{process::Process, transport::Cdp};
 
@@ -24,6 +27,7 @@ pub(crate) struct Chromium {
     process: Process,
     _profile: Option<Profile>,
     version: String,
+    policy: NavigationPolicy,
     tabs: HashMap<String, AttachedTab>,
     next_snapshot: u64,
 }
@@ -48,7 +52,10 @@ struct AttachedTab {
 }
 
 impl Chromium {
-    pub(crate) async fn launch(options: &LaunchOptions) -> Result<Self, Failure> {
+    pub(crate) async fn launch(
+        options: &LaunchOptions,
+        policy: NavigationPolicy,
+    ) -> Result<Self, Failure> {
         let path = process::find_chromium(options.browser_path.as_deref()).ok_or_else(|| {
             Failure::new(
                 ErrorCode::LaunchFailed,
@@ -89,6 +96,7 @@ impl Chromium {
             process: launched.process,
             _profile: Some(profile),
             version: String::new(),
+            policy,
             tabs: HashMap::new(),
             next_snapshot: 0,
         };
@@ -116,7 +124,7 @@ impl Chromium {
             .query(
                 None,
                 "Browser.setDownloadBehavior",
-                json!({"behavior": "deny"}),
+                download_behavior_params(),
                 ErrorCode::LaunchFailed,
             )
             .await?;
@@ -152,7 +160,6 @@ impl Chromium {
                 format!("Could not close the Chromium process tree: {error}"),
             )
         })?;
-        #[cfg(windows)]
         if let Some(profile) = self._profile.take() {
             profile.close().map_err(|error| {
                 Failure::new(
@@ -219,8 +226,12 @@ impl Chromium {
 
     async fn tabs(&mut self) -> Result<Reply, Failure> {
         let targets = self.targets().await?;
+        let policy = self.policy;
         Ok(Reply::Tabs {
-            tabs: targets.iter().filter_map(tab_from_target).collect(),
+            tabs: targets
+                .iter()
+                .filter_map(|target| tab_from_target(target, policy))
+                .collect(),
         })
     }
 
@@ -234,10 +245,11 @@ impl Chromium {
                 ErrorCode::TargetChanged,
             )
             .await?;
-        tab_from_target(&result["targetInfo"]).ok_or_else(target_changed)
+        tab_from_target(&result["targetInfo"], self.policy).ok_or_else(target_changed)
     }
 
     async fn open(&mut self, url: &str) -> Result<Reply, Failure> {
+        validate_navigation_url(url, self.policy).await?;
         let result = self
             .cdp()
             .action(
@@ -248,10 +260,15 @@ impl Chromium {
             )
             .await?;
         let tab_id = required_string(&result, "targetId").map_err(as_unknown)?;
-        self.navigate(tab_id, url).await.map_err(as_unknown)
+        match self.navigate(tab_id, url).await {
+            Ok(reply) => Ok(reply),
+            Err(error) if error.code == ErrorCode::PermissionDenied => Err(error),
+            Err(error) => Err(as_unknown(error)),
+        }
     }
 
     async fn navigate(&mut self, tab_id: &str, url: &str) -> Result<Reply, Failure> {
+        validate_navigation_url(url, self.policy).await?;
         let session = self.attach(tab_id).await?;
         self.document(&session).await?;
         self.invalidate_refs(tab_id);
@@ -270,12 +287,36 @@ impl Chromium {
                 "Chromium could not navigate to a document.",
             ));
         }
-        if let Some(loader) = result["loaderId"].as_str() {
-            self.wait_for_navigation(&session, loader)
-                .await
-                .map_err(as_unknown)?;
+        if let Some(loader) = result["loaderId"].as_str()
+            && let Err(error) = self.wait_for_navigation(&session, loader).await
+        {
+            if error.code == ErrorCode::PermissionDenied {
+                let _ = self
+                    .cdp()
+                    .action(
+                        Some(&session),
+                        "Page.navigate",
+                        json!({"url":"about:blank"}),
+                        ErrorCode::NavigationFailed,
+                    )
+                    .await;
+                return Err(error);
+            }
+            return Err(as_unknown(error));
         }
         let tab = self.tab(tab_id).await.map_err(as_unknown)?;
+        if let Err(error) = validate_landing_url(&tab.url, self.policy).await {
+            let _ = self
+                .cdp()
+                .action(
+                    Some(&session),
+                    "Page.navigate",
+                    json!({"url":"about:blank"}),
+                    ErrorCode::NavigationFailed,
+                )
+                .await;
+            return Err(error);
+        }
         Ok(Reply::Tab {
             tab,
             delivery: Delivery::Delivered,
@@ -401,12 +442,13 @@ impl Chromium {
             .await?;
         let frame = &result["frameTree"]["frame"];
         let url = required_string(frame, "url")?;
-        if !controllable_url(url) {
+        if !is_controllable_url(url, self.policy) {
             return Err(Failure::new(
                 ErrorCode::PermissionDenied,
                 "This Chromium tab is outside the browser tool's web-page scope.",
             ));
         }
+        validate_landing_url(url, self.policy).await?;
         Ok(Document {
             frame: required_string(frame, "id")?.to_owned(),
             loader: required_string(frame, "loaderId")?.to_owned(),
@@ -591,19 +633,13 @@ fn delivered() -> Reply {
     }
 }
 
-fn controllable_url(url: &str) -> bool {
-    url == "about:blank"
-        || url::Url::parse(url).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-        })
+fn download_behavior_params() -> Value {
+    json!({"behavior": "deny"})
 }
 
-fn tab_from_target(target: &Value) -> Option<Tab> {
+fn tab_from_target(target: &Value, policy: NavigationPolicy) -> Option<Tab> {
     let url = target["url"].as_str()?;
-    if target["type"].as_str() != Some("page") || !controllable_url(url) {
+    if target["type"].as_str() != Some("page") || !is_controllable_url(url, policy) {
         return None;
     }
     Some(Tab {
@@ -615,4 +651,26 @@ fn tab_from_target(target: &Value) -> Option<Tab> {
 
 fn truncate(text: &str, limit: usize) -> String {
     text[..text.floor_char_boundary(limit)].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chromium_denies_automatic_downloads() {
+        assert_eq!(download_behavior_params(), json!({"behavior": "deny"}));
+    }
+
+    #[test]
+    fn tab_from_target_filters_blocked_origins_unless_opted_in() {
+        let target = json!({
+            "type": "page",
+            "targetId": "tab-1",
+            "url": "http://169.254.169.254/latest/meta-data/",
+            "title": "IMDS"
+        });
+        assert!(tab_from_target(&target, NavigationPolicy::default()).is_none());
+        assert!(tab_from_target(&target, NavigationPolicy::allow_private_networks()).is_some());
+    }
 }

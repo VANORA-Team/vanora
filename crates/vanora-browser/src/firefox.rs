@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use bidi::Bidi;
 use driver::{Driver, Started};
 use serde_json::{Value, json};
-use url::Url;
 use vanora_protocol::browser::{
     Delivery, Element, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
+
+use crate::{NavigationPolicy, is_controllable_url, validate_landing_url, validate_navigation_url};
 
 const PAGE_SNAPSHOT: &str = include_str!("firefox/snapshot.js");
 const MAX_FILL_BYTES: usize = 16 * 1024;
@@ -21,6 +22,7 @@ pub(crate) struct Firefox {
     bidi: Bidi,
     driver: Driver,
     version: String,
+    policy: NavigationPolicy,
     observations: HashMap<String, Observation>,
     snapshot_id: u64,
 }
@@ -37,7 +39,10 @@ struct Observation {
 }
 
 impl Firefox {
-    pub(crate) async fn launch(options: &LaunchOptions) -> Result<Self, Failure> {
+    pub(crate) async fn launch(
+        options: &LaunchOptions,
+        policy: NavigationPolicy,
+    ) -> Result<Self, Failure> {
         let Started {
             mut driver,
             socket,
@@ -54,6 +59,7 @@ impl Firefox {
             bidi,
             driver,
             version,
+            policy,
             observations: HashMap::new(),
             snapshot_id: 0,
         })
@@ -182,9 +188,10 @@ impl Firefox {
     async fn require_tab(&mut self, tab: &str) -> Result<(), Failure> {
         let contexts = self.contexts(Some(tab)).await?;
         let (_, url) = contexts.first().ok_or_else(target_changed)?;
-        if !controllable_url(url) {
+        if !is_controllable_url(url, self.policy) {
             return Err(outside_scope());
         }
+        validate_landing_url(url, self.policy).await?;
         self.bidi.watch(tab);
         Ok(())
     }
@@ -195,7 +202,7 @@ impl Firefox {
             .retain(|id, _| contexts.iter().any(|(context, _)| context == id));
         let mut tabs = Vec::with_capacity(contexts.len());
         for (context, url) in contexts {
-            if !controllable_url(&url) {
+            if !is_controllable_url(&url, self.policy) {
                 continue;
             }
             match self.tab(&context).await {
@@ -212,7 +219,7 @@ impl Firefox {
     }
 
     async fn open(&mut self, url: &str) -> Result<Reply, Failure> {
-        validate_url(url)?;
+        validate_navigation_url(url, self.policy).await?;
         let response = self
             .bidi
             .command("browsingContext.create", json!({"type": "tab"}))
@@ -226,7 +233,7 @@ impl Firefox {
     }
 
     async fn navigate(&mut self, context: &str, url: &str) -> Result<Reply, Failure> {
-        validate_url(url)?;
+        validate_navigation_url(url, self.policy).await?;
         self.observations.remove(context);
         let result = self
             .bidi
@@ -236,18 +243,37 @@ impl Firefox {
             )
             .await
             .map_err(|error| operation_failed(error, ErrorCode::NavigationFailed))?;
-        let tab = self
-            .tab(context)
-            .await
-            .map_err(|error| operation_failed(error, ErrorCode::NavigationFailed))?;
-        // Navigation may redirect. The live document URL is preferred, but a blank script
-        // result cannot silently turn a confirmed navigation into a different target.
-        if result["url"].as_str().is_none() {
+        // Navigation may redirect. Validate both the BiDi-confirmed URL and the live document URL.
+        let Some(confirmed_url) = result["url"].as_str() else {
             return Err(Failure::unknown(
                 ErrorCode::ProtocolError,
                 "Firefox did not confirm the URL of the navigation",
             ));
+        };
+        if let Err(error) = validate_landing_url(confirmed_url, self.policy).await {
+            let _ = self
+                .bidi
+                .command(
+                    "browsingContext.navigate",
+                    json!({"context": context, "url": "about:blank", "wait": "interactive"}),
+                )
+                .await;
+            return Err(error);
         }
+        let tab = match self.tab(context).await {
+            Ok(tab) => tab,
+            Err(error) if error.code == ErrorCode::PermissionDenied => {
+                let _ = self
+                    .bidi
+                    .command(
+                        "browsingContext.navigate",
+                        json!({"context": context, "url": "about:blank", "wait": "interactive"}),
+                    )
+                    .await;
+                return Err(error);
+            }
+            Err(error) => return Err(operation_failed(error, ErrorCode::NavigationFailed)),
+        };
         Ok(Reply::Tab {
             tab,
             delivery: Delivery::Delivered,
@@ -262,12 +288,14 @@ impl Firefox {
                 vec![],
             )
             .await?;
-        self.tab_from(context, &parse_script_json(&result)?)
+        let tab = self.tab_from(context, &parse_script_json(&result)?)?;
+        validate_landing_url(&tab.url, self.policy).await?;
+        Ok(tab)
     }
 
     fn tab_from(&self, id: &str, data: &Value) -> Result<Tab, Failure> {
         let url = string_field(data, "url")?;
-        if !controllable_url(url) {
+        if !is_controllable_url(url, self.policy) {
             return Err(outside_scope());
         }
         Ok(Tab {
@@ -597,26 +625,6 @@ fn parse_script_json(value: &Value) -> Result<Value, Failure> {
         .map_err(|_| protocol_error("Firefox returned invalid page metadata"))
 }
 
-fn controllable_url(url: &str) -> bool {
-    url == "about:blank"
-        || Url::parse(url).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-        })
-}
-
-fn validate_url(url: &str) -> Result<(), Failure> {
-    if controllable_url(url) {
-        return Ok(());
-    }
-    Err(Failure::new(
-        ErrorCode::InvalidRequest,
-        "Firefox navigation requires an HTTP or HTTPS address",
-    ))
-}
-
 fn key_event(kind: &str, key: &str) -> Value {
     json!({"type": kind, "value": key})
 }
@@ -731,12 +739,15 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires native Firefox and geckodriver"]
     async fn firefox_rejects_live_navigation_outside_web_scope() {
-        let mut browser = Firefox::launch(&LaunchOptions {
-            engine: Engine::Firefox,
-            headless: true,
-            browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
-            driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
-        })
+        let mut browser = Firefox::launch(
+            &LaunchOptions {
+                engine: Engine::Firefox,
+                headless: true,
+                browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
+                driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
+            },
+            NavigationPolicy::default(),
+        )
         .await
         .unwrap();
         let Reply::Tabs { tabs } = browser.execute(Request::Tabs).await.unwrap() else {

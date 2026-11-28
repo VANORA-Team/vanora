@@ -7,7 +7,7 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-use vanora_browser::Browser;
+use vanora_browser::{Browser, NavigationPolicy};
 use vanora_protocol::browser::{
     Delivery, Engine, ErrorCode, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
@@ -136,7 +136,10 @@ async fn workflow(engine: Engine) {
         browser_path: binary_from_env(variable),
         driver_path: binary_from_env("VANORA_GECKODRIVER"),
     };
-    let mut browser = Browser::launch(options.clone()).await.unwrap();
+    let policy = NavigationPolicy::allow_private_networks();
+    let mut browser = Browser::launch_with_policy(options.clone(), policy)
+        .await
+        .unwrap();
     assert!(browser.is_running());
     assert!(!browser.version().is_empty());
 
@@ -144,7 +147,7 @@ async fn workflow(engine: Engine) {
     let second = open(&mut browser, format!("{}/second", site.url)).await;
     assert_ne!(first.id, second.id);
 
-    let mut isolated = Browser::launch(options).await.unwrap();
+    let mut isolated = Browser::launch_with_policy(options, policy).await.unwrap();
     let cross_session = isolated
         .execute(Request::Screenshot {
             tab_id: first.id.clone(),

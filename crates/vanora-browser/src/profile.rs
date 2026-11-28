@@ -32,9 +32,19 @@ impl Profile {
         self.directory.as_ref().expect("managed profile").path()
     }
 
-    #[cfg(windows)]
     pub(super) fn close(mut self) -> io::Result<()> {
-        self.remove()
+        #[cfg(windows)]
+        {
+            self.remove()
+        }
+        #[cfg(not(windows))]
+        {
+            drop(self.owner.take());
+            if let Some(directory) = self.directory.take() {
+                directory.close()?;
+            }
+            Ok(())
+        }
     }
 
     #[cfg(windows)]
@@ -58,6 +68,28 @@ impl Profile {
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
         let directory = builder.tempdir_in(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+            let metadata = fs::symlink_metadata(directory.path())?;
+            if !metadata.is_dir() || !trusted_directory(&metadata) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Browser profile directory is not private",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        let owner = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.path().join(OWNER_FILE))?
+        };
+        #[cfg(not(unix))]
         let owner = File::create_new(directory.path().join(OWNER_FILE))?;
         Ok(Self {
             owner: Some(owner),
@@ -162,6 +194,13 @@ fn create_private_root(path: &Path) -> io::Result<()> {
 }
 
 fn reclaim_abandoned(root: &Path, alive: impl Fn(u32) -> bool) -> io::Result<()> {
+    let root_metadata = fs::symlink_metadata(root)?;
+    if !root_metadata.is_dir() || !trusted_directory(&root_metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Browser profile root is not a private directory",
+        ));
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let Some(controller) = controller_pid(&entry.file_name()) else {
@@ -191,11 +230,18 @@ fn reclaim_abandoned(root: &Path, alive: impl Fn(u32) -> bool) -> io::Result<()>
                 })
             }),
         };
-        if reclaim
-            && let Err(error) = fs::remove_dir_all(&path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
+        if reclaim {
+            let Ok(rechecked) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !rechecked.is_dir() || !trusted_directory(&rechecked) {
+                continue;
+            }
+            if let Err(error) = fs::remove_dir_all(&path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -226,7 +272,7 @@ fn process_pid(path: &Path) -> Option<u32> {
 fn trusted_directory(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7077 == 0
 }
 
 #[cfg(windows)]
@@ -286,24 +332,24 @@ mod tests {
 
     #[test]
     fn reclaim_requires_both_owned_processes_to_be_dead() {
-        let root = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        create_private_root(&root).unwrap();
         for (controller, browser) in [(10_u32, 11_u32), (20, 21), (30, 31)] {
-            let path = root
-                .path()
-                .join(format!("profile-{controller}-aaaaaaaaaaaa"));
+            let path = root.join(format!("profile-{controller}-aaaaaaaaaaaa"));
             create_private_root(&path).unwrap();
             fs::write(path.join(OWNER_FILE), browser.to_le_bytes()).unwrap();
         }
-        let incomplete = root.path().join("profile-40-aaaaaaaaaaaa");
+        let incomplete = root.join("profile-40-aaaaaaaaaaaa");
         create_private_root(&incomplete).unwrap();
         File::create_new(incomplete.join(OWNER_FILE)).unwrap();
-        let unverified = root.path().join("profile-50-aaaaaaaaaaaa");
+        let unverified = root.join("profile-50-aaaaaaaaaaaa");
         create_private_root(&unverified).unwrap();
         fs::create_dir(unverified.join("data")).unwrap();
-        reclaim_abandoned(root.path(), |pid| matches!(pid, 20 | 31)).unwrap();
-        assert!(!root.path().join("profile-10-aaaaaaaaaaaa").exists());
-        assert!(root.path().join("profile-20-aaaaaaaaaaaa").exists());
-        assert!(root.path().join("profile-30-aaaaaaaaaaaa").exists());
+        reclaim_abandoned(&root, |pid| matches!(pid, 20 | 31)).unwrap();
+        assert!(!root.join("profile-10-aaaaaaaaaaaa").exists());
+        assert!(root.join("profile-20-aaaaaaaaaaaa").exists());
+        assert!(root.join("profile-30-aaaaaaaaaaaa").exists());
         assert!(!incomplete.exists());
         assert!(unverified.exists());
     }
@@ -328,6 +374,56 @@ mod tests {
         let abandoned = profile.directory.take().unwrap().keep();
         reclaim_abandoned(&root, |_| false).unwrap();
         assert!(!abandoned.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_profile_root_and_directory_enforce_0700_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        let profile = Profile::create_in(&root).unwrap();
+        let profile_path = profile.path().to_owned();
+
+        assert_eq!(
+            fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&profile_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(profile_path.join(OWNER_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        profile.close().unwrap();
+        assert!(!profile_path.exists());
+
+        let permissive = temp.path().join("permissive");
+        fs::create_dir(&permissive).unwrap();
+        fs::set_permissions(&permissive, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            create_private_root(&permissive).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let linked = temp.path().join("linked");
+        symlink(&root, &linked).unwrap();
+        assert_eq!(
+            create_private_root(&linked).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[cfg(windows)]
