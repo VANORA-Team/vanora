@@ -11,11 +11,12 @@ pub enum MessageBody {
 
 impl MessageBody {
     /// Pick the message type for a bridge document. Formatted content keeps
-    /// its Markdown; plain content is sent as text with any residual Markdown
-    /// syntax removed.
+    /// WeCom-compatible Markdown (without raw `_italic_` emphasis markers that
+    /// WeCom does not render); plain content is sent as text with residual
+    /// Markdown syntax removed.
     pub fn from_markdown(markdown: &str) -> Self {
         if has_markdown(markdown) {
-            Self::Markdown(markdown.to_owned())
+            Self::Markdown(normalize_wecom_markdown(markdown))
         } else {
             Self::Text(strip_markdown(markdown))
         }
@@ -67,15 +68,19 @@ fn has_markdown(text: &str) -> bool {
 
 fn strip_markdown(markdown: &str) -> String {
     let mut lines = Vec::new();
-    let mut fenced = false;
+    let mut fence: Option<(char, usize)> = None;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            fenced = !fenced;
+        if let Some((marker, open_len)) = fence {
+            if is_closing_fence(trimmed, marker, open_len) {
+                fence = None;
+            } else {
+                lines.push(line.to_owned());
+            }
             continue;
         }
-        if fenced {
-            lines.push(line.to_owned());
+        if let Some(opened) = opening_fence(trimmed) {
+            fence = Some(opened);
             continue;
         }
         let content = strip_inline(strip_line(trimmed));
@@ -84,6 +89,53 @@ fn strip_markdown(markdown: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// Remove single-underscore emphasis markers (`_thinking…_`) that WeCom's
+/// markdown dialect renders verbatim, while leaving code blocks, inline code,
+/// links, and intraword underscores (`snake_case`) intact.
+fn normalize_wecom_markdown(markdown: &str) -> String {
+    let mut lines = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some((marker, open_len)) = fence {
+            if is_closing_fence(trimmed, marker, open_len) {
+                fence = None;
+            }
+            lines.push(line.to_owned());
+            continue;
+        }
+        if let Some(opened) = opening_fence(trimmed) {
+            fence = Some(opened);
+            lines.push(line.to_owned());
+            continue;
+        }
+        lines.push(strip_italic_underscores_preserving_code_and_links(line));
+    }
+    lines.join("\n")
+}
+
+fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if !matches!(first, '`' | '~') {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|ch| *ch == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
+    let trimmed = trimmed.trim();
+    let count = trimmed.chars().count();
+    count >= open_len && trimmed.chars().all(|ch| ch == marker)
 }
 
 fn strip_line(line: &str) -> &str {
@@ -128,10 +180,116 @@ fn strip_inline(text: &str) -> String {
     for marker in ["**", "__", "~~", "`"] {
         text = text.replace(marker, "");
     }
+    text = strip_italic_underscores(&text);
     if text.matches('*').count() >= 2 {
         text = text.replace('*', "");
     }
     text.trim().to_owned()
+}
+
+/// Strip single-underscore CommonMark emphasis (`_text_`) without touching
+/// intraword underscores like `snake_case_name`.
+fn strip_italic_underscores(input: &str) -> String {
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (_, ch) = chars[index];
+        if ch == '_'
+            && is_italic_open(&chars, index)
+            && let Some(close) = find_italic_close(&chars, index + 1)
+        {
+            let inner_start = chars[index + 1].0;
+            let inner_end = chars[close].0;
+            out.push_str(&input[inner_start..inner_end]);
+            index = close + 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// Strip single-underscore emphasis outside inline code spans (`` `...` ``)
+/// and markdown link targets (`[label](url)`).
+fn strip_italic_underscores_preserving_code_and_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next_tick = rest.find('`');
+        let next_link = rest.find("](");
+        let handle_tick = match (next_tick, next_link) {
+            (Some(tick), None) => Some(tick),
+            (Some(tick), Some(link)) if tick < link => Some(tick),
+            _ => None,
+        };
+        if let Some(tick) = handle_tick {
+            out.push_str(&strip_italic_underscores(&rest[..tick]));
+            let after = &rest[tick..];
+            let ticks = after.bytes().take_while(|b| *b == b'`').count();
+            let delim = &after[..ticks];
+            let body = &after[ticks..];
+            if let Some(end) = body.find(delim) {
+                let span_end = ticks + end + ticks;
+                out.push_str(&after[..span_end]);
+                rest = &after[span_end..];
+            } else {
+                out.push_str(delim);
+                rest = body;
+            }
+        } else if let Some(mid) = next_link {
+            // Process the text up to `](` and keep `(url)` verbatim.
+            out.push_str(&strip_italic_underscores(&rest[..mid]));
+            let after_mid = &rest[mid + 2..];
+            if let Some(url_end) = after_mid.find(')') {
+                out.push_str("](");
+                out.push_str(&after_mid[..=url_end]);
+                rest = &after_mid[url_end + 1..];
+            } else {
+                out.push_str("](");
+                rest = after_mid;
+            }
+        } else {
+            out.push_str(&strip_italic_underscores(rest));
+            break;
+        }
+    }
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_italic_open(chars: &[(usize, char)], index: usize) -> bool {
+    let prev_ok = index == 0 || !is_word_char(chars[index - 1].1);
+    let next_ok = chars
+        .get(index + 1)
+        .is_some_and(|(_, next)| !next.is_whitespace() && *next != '_');
+    prev_ok && next_ok
+}
+
+fn find_italic_close(chars: &[(usize, char)], start: usize) -> Option<usize> {
+    let mut index = start;
+    while index < chars.len() {
+        let (_, ch) = chars[index];
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '_' {
+            let prev_ok =
+                index > start && !chars[index - 1].1.is_whitespace() && chars[index - 1].1 != '_';
+            let next_ok = chars
+                .get(index + 1)
+                .is_none_or(|(_, next)| !is_word_char(*next));
+            if prev_ok && next_ok {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 fn strip_links(input: &str) -> String {
@@ -204,6 +362,34 @@ mod tests {
         assert_eq!(
             strip_markdown(markdown),
             "Title\nbold and code\nitem\nlink (https://example.com)\nquoted"
+        );
+    }
+
+    #[test]
+    fn italic_underscores_do_not_leak_in_text_or_wecom_markdown() {
+        assert_eq!(
+            MessageBody::from_markdown("_thinking…_"),
+            MessageBody::Text("thinking…".into())
+        );
+        assert_eq!(
+            MessageBody::from_markdown("_run failed: boom_"),
+            MessageBody::Text("run failed: boom".into())
+        );
+        assert_eq!(
+            MessageBody::from_markdown("snake_case_name stays intact"),
+            MessageBody::Text("snake_case_name stays intact".into())
+        );
+        assert_eq!(
+            MessageBody::from_markdown("_thinking…_\n\n- read · done"),
+            MessageBody::Markdown("thinking…\n\n- read · done".into())
+        );
+        assert_eq!(
+            MessageBody::from_markdown(
+                "**status** `_keep_` [doc](https://example.com/_path_) _resolved_"
+            ),
+            MessageBody::Markdown(
+                "**status** `_keep_` [doc](https://example.com/_path_) resolved".into()
+            )
         );
     }
 }
