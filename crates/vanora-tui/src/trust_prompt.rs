@@ -15,6 +15,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType},
 };
 use ratatui::{layout::Rect, style::Modifier, text::Line, widgets::Paragraph};
+use vanora_tui_sdk::terminal_io::KeyboardSupport;
 use vanora_tui_sdk::{ScreenMode, TerminalOptions, TerminalRuntime, TerminalSession};
 
 use super::{sanitize_single_line, theme, widgets::text};
@@ -315,17 +316,22 @@ pub(crate) fn prompt(entries: &[(String, String)]) -> io::Result<TrustPromptChoi
 }
 
 /// Ask before startup applies any settings from a workspace.
-pub(crate) fn prompt_workspace(host: &str, path: &str) -> Result<bool> {
+pub(crate) fn prompt_workspace(
+    host: &str,
+    path: &str,
+    keyboard_support: KeyboardSupport,
+) -> Result<bool> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Ok(false);
     }
-    let session = TerminalSession::enter(
+    let session = TerminalSession::enter_with_keyboard_support(
         TerminalOptions {
             mode: ScreenMode::Fullscreen,
             show_hardware_cursor: false,
             clear_on_shrink: true,
         },
         (),
+        keyboard_support,
     )?;
     let terminal_io = session.terminal_io();
     let mut runtime = TerminalRuntime::new(&terminal_io)?;

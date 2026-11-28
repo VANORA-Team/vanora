@@ -472,13 +472,17 @@ pub fn run_history_search(
     store: SessionStore,
     working_directory: PathBuf,
 ) -> Result<Option<HistoryPick>> {
-    theme::initialize_for_terminal(None)?;
+    let keyboard_support = theme::initialize_for_terminal(None)?;
     let keybindings = user_config_dir()
         .ok()
         .map(|dir| dir.join("keybindings.json"));
     let keymap = keymap::KeymapCell::new(keybindings).current();
     let mut browser = Browser::new(store, working_directory, || {})?;
-    let session = TerminalSession::enter(TerminalOptions::default(), ())?;
+    let session = TerminalSession::enter_with_keyboard_support(
+        TerminalOptions::default(),
+        (),
+        keyboard_support,
+    )?;
     let io = session.terminal_io();
     let mut terminal = TerminalRuntime::new(&io)?;
     let mut size = terminal::size()?;

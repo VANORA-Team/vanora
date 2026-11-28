@@ -45,6 +45,26 @@ pub async fn configured_chat_models_with_config(
     base_url: Option<&str>,
     model_config: Option<&ModelConfig>,
 ) -> Result<Vec<ConfiguredProviderModels>> {
+    configured_chat_models_with_diagnostics(
+        provider_filter,
+        api_filter,
+        explicit_api_key,
+        base_url,
+        model_config,
+        |warning| eprintln!("vanora: {warning}"),
+    )
+    .await
+}
+
+/// Discover chat models and route recoverable lookup warnings through the caller.
+pub async fn configured_chat_models_with_diagnostics(
+    provider_filter: Option<ProviderKind>,
+    api_filter: Option<ProviderApi>,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    model_config: Option<&ModelConfig>,
+    report_warning: impl FnMut(String),
+) -> Result<Vec<ConfiguredProviderModels>> {
     let allow_generic_api_key = provider_filter.is_some();
     configured_chat_models_with_auth_policy(
         provider_filter,
@@ -53,6 +73,7 @@ pub async fn configured_chat_models_with_config(
         base_url,
         model_config,
         allow_generic_api_key,
+        report_warning,
     )
     .await
 }
@@ -64,6 +85,7 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
     base_url: Option<&str>,
     model_config: Option<&ModelConfig>,
     allow_generic_api_key: bool,
+    mut report_warning: impl FnMut(String),
 ) -> Result<Vec<ConfiguredProviderModels>> {
     let mut available = Vec::new();
     let mut providers = Vec::new();
@@ -108,38 +130,12 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
             {
                 Ok(auth) => auth,
                 Err(error) if provider.id() == super::vanora_api::ID && !has_provider_filter => {
-                    eprintln!("vanora: cannot resolve Vanora API credentials: {error:#}");
+                    report_warning(format!("cannot resolve Vanora API credentials: {error:#}"));
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-        if !auth.configured {
-            continue;
-        }
-
-        let mut models = if provider.id() == super::vanora_api::ID {
-            let Some(models) = super::vanora_api::catalog_for_credential(&auth.api_key) else {
-                continue;
-            };
-            models.to_vec()
-        } else {
-            provider
-                .configured_runtime()
-                .map(|runtime| runtime.models.clone())
-                .unwrap_or_else(|| chat_models(provider.id()))
-        };
-        if let Some(api) = api_filter {
-            models.retain(|model| model.api == api.as_str());
-        }
-        // Pi's github-copilot `filterModels` keeps only the models the OAuth plan
-        // reports as available; every other credential sees the full catalog
-        // (providers/github-copilot.ts:34-42).
-        if provider.id() == "github-copilot"
-            && auth.credential_type.as_deref() == Some("oauth")
-            && let Some(available) = auth.available_model_ids.as_ref()
-        {
-            models.retain(|model| available.iter().any(|id| id == &model.id));
-        }
+        let models = configured_chat_models_for_provider(&provider, &auth, api_filter);
         if models.is_empty() {
             continue;
         }
@@ -150,6 +146,42 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
         });
     }
     Ok(available)
+}
+
+/// Read a provider's configured chat models after its credentials have been resolved.
+pub fn configured_chat_models_for_provider(
+    provider: &ProviderKind,
+    auth: &ResolvedProviderAuth,
+    api_filter: Option<ProviderApi>,
+) -> Vec<ModelRecord> {
+    if !auth.configured {
+        return Vec::new();
+    }
+
+    let mut models = if provider.id() == super::vanora_api::ID {
+        let Some(models) = super::vanora_api::catalog_for_credential(&auth.api_key) else {
+            return Vec::new();
+        };
+        models.to_vec()
+    } else {
+        provider
+            .configured_runtime()
+            .map(|runtime| runtime.models.clone())
+            .unwrap_or_else(|| chat_models(provider.id()))
+    };
+    if let Some(api) = api_filter {
+        models.retain(|model| model.api == api.as_str());
+    }
+    // Pi's github-copilot `filterModels` keeps only the models the OAuth plan
+    // reports as available; every other credential sees the full catalog
+    // (providers/github-copilot.ts:34-42).
+    if provider.id() == "github-copilot"
+        && auth.credential_type.as_deref() == Some("oauth")
+        && let Some(available) = auth.available_model_ids.as_ref()
+    {
+        models.retain(|model| available.iter().any(|id| id == &model.id));
+    }
+    models
 }
 
 /// Select Pi coding-agent's initial chat model from authenticated catalogs.

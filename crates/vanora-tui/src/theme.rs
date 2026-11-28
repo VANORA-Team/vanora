@@ -360,15 +360,19 @@ pub fn initialize(theme_override: Option<&str>) -> Result<()> {
     initialize_with_palette(theme_override, None)
 }
 
-pub(crate) fn initialize_for_terminal(theme_override: Option<&str>) -> Result<()> {
+pub(crate) fn initialize_for_terminal(
+    theme_override: Option<&str>,
+) -> Result<vanora_tui_sdk::terminal_io::KeyboardSupport> {
+    // The startup probe temporarily owns stdin, so it precedes terminal input setup.
+    let (palette, keyboard_support) = crate::terminal_colors::query();
     if theme_override.is_none() && THEME_MANAGER.get().is_some() {
-        return Ok(());
+        return Ok(keyboard_support);
     }
-    // The palette probe temporarily owns stdin, so it precedes terminal input setup.
-    match crate::terminal_colors::query() {
-        Some(palette) => initialize_with_palette(theme_override, Some(palette)),
-        None => initialize(theme_override),
+    match palette {
+        Some(palette) => initialize_with_palette(theme_override, Some(palette))?,
+        None => initialize(theme_override)?,
     }
+    Ok(keyboard_support)
 }
 
 /// Initialize themes with the colors the terminal reported at startup.

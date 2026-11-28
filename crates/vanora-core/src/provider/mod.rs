@@ -83,7 +83,8 @@ pub use credentials::{
 pub(crate) use credentials::{resolve_pi_credential_token_with_env, stored_credential_type};
 pub(crate) use default_model::configured_chat_models_with_auth_policy;
 pub use default_model::{
-    ConfiguredProviderModels, configured_chat_models, configured_chat_models_with_config,
+    ConfiguredProviderModels, configured_chat_models, configured_chat_models_for_provider,
+    configured_chat_models_with_config, configured_chat_models_with_diagnostics,
     select_configured_chat_model,
 };
 pub(crate) use pi_messages::pi_tool_definition;

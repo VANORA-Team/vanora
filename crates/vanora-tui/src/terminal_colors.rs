@@ -1,4 +1,4 @@
-//! Startup query for the terminal's own colors.
+//! Startup query for the terminal's colors and keyboard support.
 //!
 //! The `system` theme takes its hues from the terminal's ANSI palette and its
 //! light/dark appearance from the terminal background. Terminals report both
@@ -7,8 +7,8 @@
 //!
 //! - `OSC 11 ; ?` for the default background,
 //! - `OSC 4 ; N ; ?` for ANSI colors 0 through 15,
-//! - `CSI c` (DA1) as a sentinel, because every terminal answers DA1 and the
-//!   replies arrive in request order.
+//! - `CSI ? u` for Kitty keyboard support,
+//! - `CSI c` (DA1) as a sentinel for terminals that reply in request order.
 //!
 //! Reads are byte-level and short-lived. Anything that is not a terminal reply
 //! is cached for the TUI input loop, so a key pressed while the query runs is
@@ -27,6 +27,7 @@ use std::{
 };
 
 use crate::theme::TerminalPalette;
+use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -37,22 +38,22 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 /// drains them before its first crossterm event poll.
 static PENDING_INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Query the terminal palette, or `None` when the terminal does not answer.
+/// Query the palette and keyboard capabilities with a shared deadline.
 ///
 /// Must run before the alternate screen and crossterm's event reader are set
 /// up. The reply bytes are consumed from stdin, so the function restores raw
 /// mode before returning.
-pub(crate) fn query() -> Option<TerminalPalette> {
+pub(crate) fn query() -> (Option<TerminalPalette>, KeyboardSupport) {
     #[cfg(unix)]
     {
-        let (palette, pending) = platform::query();
+        let (palette, keyboard, pending) = platform::query();
         if !pending.is_empty() {
             PENDING_INPUT
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend_from_slice(&pending);
         }
-        match palette {
+        let palette = match palette {
             Some(palette) => {
                 // Keep the last answered palette for the next launch. A terminal that answers
                 // once and then misses the query must not fall back to ANSI indices and repaint
@@ -61,11 +62,12 @@ pub(crate) fn query() -> Option<TerminalPalette> {
                 Some(palette)
             }
             None => load_palette(),
-        }
+        };
+        (palette, keyboard)
     }
     #[cfg(not(unix))]
     {
-        load_palette()
+        (load_palette(), KeyboardSupport::Unknown)
     }
 }
 
@@ -220,6 +222,7 @@ struct PaletteReplies {
     background: Option<(u8, u8, u8)>,
     colors: [Option<(u8, u8, u8)>; PALETTE_SIZE],
     received_da1: bool,
+    received_keyboard: bool,
     scratch: Vec<u8>,
 }
 
@@ -263,6 +266,14 @@ impl PaletteReplies {
                     let sequence = &self.scratch[index..index + length];
                     if is_device_attributes_reply(sequence) {
                         self.received_da1 = true;
+                    } else if sequence
+                        .strip_prefix(b"\x1b[?")
+                        .and_then(|body| body.strip_suffix(b"u"))
+                        .is_some_and(|flags| {
+                            !flags.is_empty() && flags.iter().all(u8::is_ascii_digit)
+                        })
+                    {
+                        self.received_keyboard = true;
                     } else {
                         // Arrow keys and other user input must reach the TUI.
                         pending.extend_from_slice(sequence);
@@ -337,7 +348,7 @@ fn read_replies<W, R>(
     timeout: Duration,
     mut wait: W,
     mut read: R,
-) -> (Option<TerminalPalette>, Vec<u8>)
+) -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>)
 where
     W: FnMut(Duration) -> bool,
     R: FnMut(&mut [u8]) -> io::Result<usize>,
@@ -365,7 +376,14 @@ where
         }
     }
     let palette = replies.finish(&mut pending);
-    (palette, pending)
+    let keyboard = if replies.received_keyboard {
+        KeyboardSupport::Kitty
+    } else if replies.received_da1 {
+        KeyboardSupport::Legacy
+    } else {
+        KeyboardSupport::Unknown
+    };
+    (palette, keyboard, pending)
 }
 
 #[cfg(unix)]
@@ -381,7 +399,7 @@ mod platform {
 
     use crossterm::terminal;
 
-    use super::{PALETTE_SIZE, QUERY_TIMEOUT, TerminalPalette, read_replies};
+    use super::{KeyboardSupport, PALETTE_SIZE, QUERY_TIMEOUT, TerminalPalette, read_replies};
 
     const POLLIN: c_short = 0x0001;
 
@@ -416,25 +434,26 @@ mod platform {
         fn poll(fds: *mut PollFd, nfds: PollCount, timeout: c_int) -> c_int;
     }
 
-    pub(super) fn query() -> (Option<TerminalPalette>, Vec<u8>) {
+    pub(super) fn query() -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>) {
+        let unavailable = (None, KeyboardSupport::Unknown, Vec::new());
         let stdin = io::stdin();
         if !stdin.is_terminal() || !io::stdout().is_terminal() {
-            return (None, Vec::new());
+            return unavailable;
         }
         // Stdin's shared buffer can read ahead of the poll on the terminal descriptor.
         let Ok(mut input) = stdin.as_fd().try_clone_to_owned().map(File::from) else {
-            return (None, Vec::new());
+            return unavailable;
         };
         let already_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
         if !already_raw && terminal::enable_raw_mode().is_err() {
-            return (None, Vec::new());
+            return unavailable;
         }
         let _raw_mode = RawModeGuard {
             restore: !already_raw,
         };
         let mut stdout = io::stdout();
         if write_query(&mut stdout).is_err() {
-            return (None, Vec::new());
+            return unavailable;
         }
         let fd = input.as_raw_fd();
         read_replies(
@@ -461,7 +480,7 @@ mod platform {
         for index in 0..PALETTE_SIZE {
             write!(stdout, "\x1b]4;{index};?\x07")?;
         }
-        stdout.write_all(b"\x1b[c")?;
+        stdout.write_all(b"\x1b[?u\x1b[c")?;
         stdout.flush()
     }
 
@@ -495,7 +514,7 @@ mod tests {
         bytes
     }
 
-    fn read_chunks(chunks: &[&[u8]]) -> (Option<TerminalPalette>, Vec<u8>) {
+    fn read_chunks(chunks: &[&[u8]]) -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>) {
         let mut chunks = chunks.iter();
         read_replies(
             Duration::from_secs(1),
@@ -605,7 +624,7 @@ mod tests {
     fn assembles_a_palette_from_chunked_replies() {
         let bytes = complete_replies();
         let chunks = bytes.chunks(7).collect::<Vec<_>>();
-        let (palette, pending) = read_chunks(&chunks);
+        let (palette, _, pending) = read_chunks(&chunks);
         let palette = palette.expect("complete replies assemble a palette");
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
         assert_eq!(palette.colors, Some([(0x0a, 0x0b, 0x0c); 16]));
@@ -618,7 +637,7 @@ mod tests {
         let colors = bytes.strip_suffix(b"\x1b[?1;2c").unwrap();
         let mut chunks = colors.chunks(128).collect::<Vec<_>>();
         chunks.push(b"\x1b[?1;2cz");
-        let (palette, pending) = read_chunks(&chunks);
+        let (palette, _, pending) = read_chunks(&chunks);
         assert!(palette.unwrap().colors.is_some());
         assert_eq!(pending, b"z");
     }
@@ -628,7 +647,7 @@ mod tests {
         let bytes = complete_replies();
         // Drop ANSI color 15.
         let without_last = &bytes[..bytes.len() - "\x1b]4;15;#0a0b0c\x07\x1b[?1;2c".len()];
-        let (palette, _) = read_chunks(&[without_last, b"\x1b[?1;2c"]);
+        let (palette, _, _) = read_chunks(&[without_last, b"\x1b[?1;2c"]);
         let palette = palette.expect("the background alone is enough");
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
         assert_eq!(palette.colors, None);
@@ -642,14 +661,22 @@ mod tests {
         bytes.extend_from_slice(b"\x1b]4;0;rgb:0000/0000/0000\x07");
         bytes.extend_from_slice(b"\x1b[?1;2c");
         bytes.push(b'z');
-        let (_, pending) = read_chunks(&[&bytes]);
+        let (_, keyboard, pending) = read_chunks(&[&bytes]);
+        assert_eq!(keyboard, KeyboardSupport::Legacy);
         assert_eq!(pending, b"a\x1b[Az");
+    }
+
+    #[test]
+    fn kitty_reply_is_consumed_without_eating_input() {
+        let (_, keyboard, pending) = read_chunks(&[b"a\x1b[?", b"0u\x1b[97u\x1b[?1;2c"]);
+        assert_eq!(keyboard, KeyboardSupport::Kitty);
+        assert_eq!(pending, b"a\x1b[97u");
     }
 
     #[test]
     fn timeout_without_replies_returns_none() {
         let mut waited = 0;
-        let (palette, pending) = read_replies(
+        let (palette, keyboard, pending) = read_replies(
             Duration::from_millis(1),
             |_| {
                 waited += 1;
@@ -659,13 +686,14 @@ mod tests {
         );
         assert_eq!(waited, 1);
         assert_eq!(palette, None);
+        assert_eq!(keyboard, KeyboardSupport::Unknown);
         assert!(pending.is_empty());
     }
 
     #[test]
     fn truncated_reply_at_timeout_is_cached_as_input() {
         let partial = b"\x1b]11;rgb:1e1e/1e1e/2e2e";
-        let (palette, pending) = read_chunks(&[partial]);
+        let (palette, _, pending) = read_chunks(&[partial]);
         assert_eq!(palette, None);
         assert_eq!(pending, partial);
     }

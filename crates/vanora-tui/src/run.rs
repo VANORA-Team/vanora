@@ -1,5 +1,186 @@
 use super::*;
 use crate::slash_commands::{CommandAccess, CommandContext, PromptSubmission, SubmissionOutcome};
+use vanora_tui_sdk::terminal_io::{KeyboardSupport, TerminalIo};
+
+struct SignalListener(JoinHandle<()>);
+
+impl Drop for SignalListener {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct StartupTerminal {
+    terminal_events: TerminalEvents,
+    terminal: TerminalRuntime,
+    termination_listener: SignalListener,
+    session: TerminalSession<ProgramStatusReporter>,
+}
+
+impl StartupTerminal {
+    fn enter(options: TerminalOptions, keyboard: KeyboardSupport) -> Result<Self> {
+        let signal = TerminationSignal::new()?;
+        let session = TerminalSession::enter_with_keyboard_support(
+            options,
+            ProgramStatusReporter::default(),
+            keyboard,
+        )?;
+        let io = session.terminal_io();
+        let terminal = TerminalRuntime::new(&io)?;
+        let terminal_events = TerminalEvents::new(terminal_colors::take_pending_input());
+        let termination_listener = SignalListener(tokio::spawn(async move {
+            let exit_code = signal.wait().await.unwrap_or(1);
+            io.restore();
+            // The event loop can be waiting on a non-cancellable operation.
+            std::process::exit(exit_code);
+        }));
+        Ok(Self {
+            terminal_events,
+            terminal,
+            termination_listener,
+            session,
+        })
+    }
+}
+
+struct StartupDraft {
+    options: TerminalOptions,
+    keyboard: KeyboardSupport,
+    preview: Option<(StartupTerminal, App)>,
+}
+
+impl StartupDraft {
+    fn new(options: TerminalOptions, keyboard: KeyboardSupport) -> Self {
+        Self {
+            options,
+            keyboard,
+            preview: None,
+        }
+    }
+
+    async fn wait_for_models<T>(
+        &mut self,
+        lookup: impl Future<Output = Result<T>>,
+        interactive: bool,
+        prompt: &str,
+        keymap: &keymap::KeymapCell,
+    ) -> Result<Option<T>> {
+        if !interactive {
+            return lookup.await.map(Some);
+        }
+        tokio::pin!(lookup);
+        // Avoid flashing a loading frame when model discovery finishes immediately.
+        tokio::select! {
+            biased;
+            result = &mut lookup => return result.map(Some),
+            () = time::sleep(Duration::from_millis(50)) => {}
+        }
+        let mut terminal = StartupTerminal::enter(self.options, self.keyboard)?;
+        let io = terminal.session.terminal_io();
+        let mut app = App::new("", None, "", prompt.to_owned(), None);
+        app.keymap = keymap.clone();
+        app.status = "Loading models…".to_owned();
+        let images = ImageProtocol::detect();
+        let mut size = terminal::size().context("read terminal size")?;
+        let result = loop {
+            terminal.terminal.draw(
+                &io,
+                size,
+                |_| Vec::new(),
+                |frame| draw(&app, &[], 0, frame, images),
+                |rows| park_cursor(rows.caret),
+            )?;
+            tokio::select! {
+                biased;
+                result = &mut lookup => break result,
+                wake = terminal.terminal_events.notified() => {
+                    if wake.is_none() {
+                        break lookup.await;
+                    }
+                    if terminal.terminal_events.drain()?.into_iter().any(|event| {
+                        Self::handle_event(&mut app, &io, &mut size, event)
+                    }) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }?;
+        self.preview = Some((terminal, app));
+        Ok(Some(result))
+    }
+
+    fn handle_event(
+        app: &mut App,
+        io: &TerminalIo<ProgramStatusReporter>,
+        size: &mut (u16, u16),
+        event: Event,
+    ) -> bool {
+        match event {
+            Event::FocusGained => io.set_terminal_focused(true),
+            Event::FocusLost => io.set_terminal_focused(false),
+            Event::Resize(width, height) => *size = (width, height),
+            Event::Paste(text) => app.insert_prompt_paste(&text),
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                let keymap = app.keymap.current();
+                if keymap.matches(&key, keymap::INPUT_SUBMIT)
+                    || keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP)
+                {
+                    app.status = "Loading models… Submit when the session is ready.".to_owned();
+                    return false;
+                }
+                let width = prompt_input_width(app, editor_width(app, size.0));
+                return matches!(
+                    input::handle_key(app, key, width),
+                    Action::Quit | Action::CloseTab
+                );
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn apply_draft(&mut self, target: &mut App, prompt: String) -> Result<bool> {
+        let Some((terminal, draft)) = &mut self.preview else {
+            target.set_prompt(prompt);
+            return Ok(true);
+        };
+        let io = terminal.session.terminal_io();
+        let mut size = terminal::size().context("read terminal size")?;
+        // Route input already buffered during startup to the draft at the handoff.
+        loop {
+            let events = terminal.terminal_events.drain()?;
+            if events.is_empty() {
+                break;
+            }
+            if events
+                .into_iter()
+                .any(|event| Self::handle_event(draft, &io, &mut size, event))
+            {
+                return Ok(false);
+            }
+        }
+        target.set_prompt(std::mem::take(&mut draft.prompt));
+        target.cursor = draft.cursor;
+        target.prompt_pastes = std::mem::take(&mut draft.prompt_pastes);
+        target.prompt_paste_counter = draft.prompt_paste_counter;
+        target.prompt_vertical_column = draft.prompt_vertical_column;
+        target.prompt_undo = std::mem::take(&mut draft.prompt_undo);
+        target.prompt_redo = std::mem::take(&mut draft.prompt_redo);
+        target.prompt_kill_ring = std::mem::take(&mut draft.prompt_kill_ring);
+        target.last_prompt_edit_was_word = draft.last_prompt_edit_was_word;
+        target.last_prompt_action = draft.last_prompt_action;
+        target.prompt_yank_byte_range = draft.prompt_yank_byte_range.take();
+        target.last_ctrl_c = draft.last_ctrl_c;
+        Ok(true)
+    }
+
+    fn into_terminal(self) -> Result<StartupTerminal> {
+        match self.preview {
+            Some((terminal, _)) => Ok(terminal),
+            None => StartupTerminal::enter(self.options, self.keyboard),
+        }
+    }
+}
 
 fn prompt_path_source(tab: &Tab, hosts: &hosts::Hosts) -> Option<PathAutocompleteSource> {
     match hosts.mode(tab) {
@@ -401,7 +582,7 @@ async fn run_with_args(
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }
-    theme::initialize_for_terminal(args.use_theme.as_deref())?;
+    let keyboard_support = theme::initialize_for_terminal(args.use_theme.as_deref())?;
     preferences::initialize(theme::settings_path());
     // The first markdown render asks whether links can be hyperlinks, which inside tmux waits up
     // to a second for `tmux display-message`, and the first mermaid fence needs the diagram
@@ -438,7 +619,14 @@ async fn run_with_args(
     };
     let explicit_project_trust = args.trust_project;
     let interactive = io::stdout().is_terminal() && io::stdin().is_terminal();
-    let (mode, initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
+    let terminal_options = TerminalOptions {
+        mode: tui_mode.into(),
+        show_hardware_cursor: preferences::current().show_hardware_cursor,
+        clear_on_shrink: preferences::current().clear_on_shrink,
+    };
+    let mut startup = StartupDraft::new(terminal_options, keyboard_support);
+    let mut startup_warnings = Vec::new();
+    let (mode, mut initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
         || args.host.is_some()
     {
         if args.provider.is_some()
@@ -494,6 +682,7 @@ async fn run_with_args(
                             path: workspace.path.clone(),
                             trusted: workspace.trusted,
                         },
+                        keyboard_support,
                     )
                     .await?;
                     Some(workspace.path)
@@ -526,6 +715,7 @@ async fn run_with_args(
                 &remote.client,
                 args.host.as_deref(),
                 workspace,
+                keyboard_support,
             )
             .await?;
         }
@@ -567,7 +757,11 @@ async fn run_with_args(
                 // A previously configured project store is only visible after workspace review.
                 trust = workspace_trust.set(
                     &trust.workspace,
-                    trust_prompt::prompt_workspace("Local", &trust.workspace.to_string_lossy())?,
+                    trust_prompt::prompt_workspace(
+                        "Local",
+                        &trust.workspace.to_string_lossy(),
+                        keyboard_support,
+                    )?,
                 )?;
                 if trust.allows_project_resources() {
                     store = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
@@ -590,7 +784,11 @@ async fn run_with_args(
         if interactive && trust.trusted.is_none() {
             trust = workspace_trust.set(
                 &trust.workspace,
-                trust_prompt::prompt_workspace("Local", &trust.workspace.to_string_lossy())?,
+                trust_prompt::prompt_workspace(
+                    "Local",
+                    &trust.workspace.to_string_lossy(),
+                    keyboard_support,
+                )?,
             )?;
         }
         let workspace_trusted = trust.allows_project_resources();
@@ -673,7 +871,6 @@ async fn run_with_args(
                 })
             })
             .transpose()?;
-        let requested_provider_for_scope = requested_provider.clone();
         if requested_provider.is_none()
             && (args.model.is_some()
                 || args.api_key.is_some()
@@ -685,84 +882,118 @@ async fn run_with_args(
                 "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
             );
         }
-        let mut signed_out = false;
-        let (provider, model, auth, autocomplete_models) = if let Some(model) = args.model.as_ref()
-        {
-            let provider = requested_provider
-                .context("select a provider with --provider or VANORA_PROVIDER")?;
-            validate_provider_api(&provider, args.api)?;
-            let auth = vanora_core::resolve_provider_auth(
-                provider.clone(),
-                args.api_key.clone(),
-                args.base_url.as_deref(),
-                true,
-            )
-            .await?;
-            let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
-            let mut autocomplete_models = model_config.chat_models(provider.id())?;
-            if let Some(api) = args.api {
-                autocomplete_models.retain(|candidate| candidate.api == api.as_str());
-            }
-            (provider, model.clone(), auth, autocomplete_models)
-        } else {
-            let candidates = vanora_core::configured_chat_models_with_config(
-                requested_provider.clone(),
-                args.api,
-                args.api_key.clone(),
-                args.base_url.as_deref(),
-                Some(model_config.as_ref()),
-            )
-            .await?;
-            let autocomplete_models = candidates
-                .iter()
-                .flat_map(|provider| provider.models.iter().cloned())
-                .collect::<Vec<_>>();
-            let selected =
-                select_configured_default_model(&candidates, configured_default_model.as_deref())
-                    .or_else(|| vanora_core::select_configured_chat_model(&candidates));
-            match selected {
-                Some((selected_provider, selected_model)) => {
-                    let auth = vanora_core::apply_configured_model_auth(
-                        &selected_provider.provider,
-                        &selected_model.id,
-                        selected_provider.auth.clone(),
-                    )
-                    .await?;
-                    if args.api.is_some() {
-                        validate_provider_api(&selected_provider.provider, args.api)?;
+        let scope_patterns = args
+            .models
+            .last()
+            .map(|patterns| split_model_patterns(patterns))
+            .or_else(|| vanora_settings.enabled_models.clone())
+            .unwrap_or_default();
+        let init = async {
+            let mut explicit_scope_records = None;
+            let mut signed_out = false;
+            let (provider, model, auth, autocomplete_models) = if let Some(model) =
+                args.model.as_ref()
+            {
+                let provider = requested_provider
+                    .context("select a provider with --provider or VANORA_PROVIDER")?;
+                validate_provider_api(&provider, args.api)?;
+                let auth = vanora_core::resolve_provider_auth(
+                    provider.clone(),
+                    args.api_key.clone(),
+                    args.base_url.as_deref(),
+                    true,
+                )
+                .await?;
+                if !scope_patterns.is_empty() {
+                    explicit_scope_records =
+                        Some(vanora_core::configured_chat_models_for_provider(
+                            &provider, &auth, args.api,
+                        ));
+                }
+                let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
+                let mut autocomplete_models = model_config.chat_models(provider.id())?;
+                if let Some(api) = args.api {
+                    autocomplete_models.retain(|candidate| candidate.api == api.as_str());
+                }
+                (provider, model.clone(), auth, autocomplete_models)
+            } else {
+                let candidates = vanora_core::configured_chat_models_with_diagnostics(
+                    requested_provider.clone(),
+                    args.api,
+                    args.api_key.clone(),
+                    args.base_url.as_deref(),
+                    Some(model_config.as_ref()),
+                    |warning| startup_warnings.push(warning),
+                )
+                .await?;
+                let autocomplete_models = candidates
+                    .iter()
+                    .flat_map(|provider| provider.models.iter().cloned())
+                    .collect::<Vec<_>>();
+                let selected = select_configured_default_model(
+                    &candidates,
+                    configured_default_model.as_deref(),
+                )
+                .or_else(|| vanora_core::select_configured_chat_model(&candidates));
+                match selected {
+                    Some((selected_provider, selected_model)) => {
+                        let auth = vanora_core::apply_configured_model_auth(
+                            &selected_provider.provider,
+                            &selected_model.id,
+                            selected_provider.auth.clone(),
+                        )
+                        .await?;
+                        if args.api.is_some() {
+                            validate_provider_api(&selected_provider.provider, args.api)?;
+                        }
+                        (
+                            selected_provider.provider.clone(),
+                            selected_model.id.clone(),
+                            auth,
+                            autocomplete_models,
+                        )
                     }
-                    (
-                        selected_provider.provider.clone(),
-                        selected_model.id.clone(),
-                        auth,
-                        autocomplete_models,
-                    )
-                }
-                // An explicit provider or API is a selection the user made, so finding nothing for
-                // it stays an error instead of a session on some other provider.
-                None if requested_provider.is_some() || args.api.is_some() => {
-                    match &requested_provider {
-                        Some(requested_provider) => bail!(
-                            "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                            requested_provider.id()
-                        ),
-                        None => bail!(
-                            "no authenticated provider chat model uses the requested API; configure provider auth or pass --provider and --model"
-                        ),
+                    // An explicit provider or API is a selection the user made, so finding nothing for
+                    // it stays an error instead of a session on some other provider.
+                    None if requested_provider.is_some() || args.api.is_some() => {
+                        match &requested_provider {
+                            Some(requested_provider) => bail!(
+                                "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
+                                requested_provider.id()
+                            ),
+                            None => bail!(
+                                "no authenticated provider chat model uses the requested API; configure provider auth or pass --provider and --model"
+                            ),
+                        }
+                    }
+                    // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
+                    None => {
+                        signed_out = true;
+                        let (provider, model) = vanora_core::signed_out_placeholder_model()?;
+                        (
+                            provider,
+                            model,
+                            vanora_core::ResolvedProviderAuth::default(),
+                            autocomplete_models,
+                        )
                     }
                 }
-                // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
-                None => {
-                    signed_out = true;
-                    let (provider, model) = vanora_core::signed_out_placeholder_model()?;
-                    (
-                        provider,
-                        model,
-                        vanora_core::ResolvedProviderAuth::default(),
-                        autocomplete_models,
-                    )
-                }
-            }
+            };
+            Ok((
+                provider,
+                model,
+                auth,
+                autocomplete_models,
+                explicit_scope_records,
+                signed_out,
+            ))
+        };
+        let Some((provider, model, auth, autocomplete_models, explicit_scope_records, signed_out)) =
+            startup
+                .wait_for_models(init, interactive, &prompt, &keymap)
+                .await?
+        else {
+            return Ok(());
         };
         let model_record = autocomplete_models
             .iter()
@@ -820,10 +1051,9 @@ async fn run_with_args(
         let api_key = auth.api_key;
         let mut request_options = auth.request_options;
         vanora_settings.apply_provider_retry_options(&mut request_options);
-        if provider.is_builtin() {
-            // The catalog this session resolved came from the cache above, so the refresh only
-            // changes later lookups. Refreshing before the first frame would hold the UI for up to
-            // the refresh timeout on a cold or slow network.
+        if provider.is_builtin() && provider.id() != "vanora" {
+            // The Vanora gateway fetched its catalog during auth resolution. Other built-in
+            // providers can update their locally available catalogs for later lookups.
             let catalog_provider = provider.id().to_owned();
             let catalog_key = (!api_key.is_empty()).then(|| api_key.clone());
             let catalog_base = base_url.clone();
@@ -859,7 +1089,7 @@ async fn run_with_args(
                 trust_project: args.trust_project,
             };
             for error in load_plugins(&mut plugin_manager, &plugin_config).await {
-                eprintln!("vanora-tui: plugin: {error}");
+                startup_warnings.push(format!("plugin: {error}"));
             }
         }
         let plugin_manager = Arc::new(plugin_manager);
@@ -886,30 +1116,15 @@ async fn run_with_args(
                 &settings_prompt_paths,
                 &settings_skill_paths,
             );
-        let scope_patterns = args
-            .models
-            .last()
-            .map(|patterns| split_model_patterns(patterns))
-            .or_else(|| vanora_settings.enabled_models.clone())
-            .unwrap_or_default();
         let scoped_models = if scope_patterns.is_empty() {
             Vec::new()
         } else {
-            let scope_providers = vanora_core::configured_chat_models_with_config(
-                requested_provider_for_scope.clone(),
-                args.api,
-                args.api_key.clone(),
-                args.base_url.as_deref(),
-                Some(model_config.as_ref()),
-            )
-            .await?;
-            let scope_records = scope_providers
-                .into_iter()
-                .flat_map(|provider| provider.models)
-                .collect::<Vec<vanora_core::ModelRecord>>();
-            let resolved = vanora_core::resolve_model_scope(&scope_patterns, &scope_records);
+            let scope_records = explicit_scope_records
+                .as_deref()
+                .unwrap_or(&autocomplete_models);
+            let resolved = vanora_core::resolve_model_scope(&scope_patterns, scope_records);
             for diagnostic in &resolved.diagnostics {
-                eprintln!("vanora-tui: warning: {}", diagnostic.message);
+                startup_warnings.push(diagnostic.message.clone());
             }
             resolved.models
         };
@@ -1096,28 +1311,24 @@ async fn run_with_args(
         )
     };
     let (mut tui_plugin_catalog, plugin_diagnostics) = load_tui_plugins();
-    for warning in &plugin_diagnostics {
-        eprintln!("vanora-tui: {warning}");
+    startup_warnings.extend(plugin_diagnostics.iter().cloned());
+    let showed_startup_draft = startup.preview.is_some();
+    if !showed_startup_draft {
+        for warning in &startup_warnings {
+            eprintln!("vanora-tui: {warning}");
+        }
     }
     let mut hosts = hosts::Hosts::new(host_profiles, &initial_tab, mode);
-    let termination_signal = TerminationSignal::new()?;
-    let session = TerminalSession::enter(
-        TerminalOptions {
-            mode: tui_mode.into(),
-            show_hardware_cursor: preferences::current().show_hardware_cursor,
-            clear_on_shrink: preferences::current().clear_on_shrink,
-        },
-        ProgramStatusReporter::default(),
-    )?;
+    if !startup.apply_draft(&mut initial_tab.app, prompt)? {
+        return Ok(());
+    }
+    let StartupTerminal {
+        mut terminal_events,
+        mut terminal,
+        session,
+        termination_listener,
+    } = startup.into_terminal()?;
     let terminal_io = session.terminal_io();
-    let terminal_io_for_listener = terminal_io.clone();
-    let termination_listener = tokio::spawn(async move {
-        let exit_code = termination_signal.wait().await.unwrap_or(1);
-        terminal_io_for_listener.restore();
-        // The main loop may be awaiting a non-cancellable async action. Exit
-        // here so a consumed OS signal cannot leave the restored TUI running.
-        std::process::exit(exit_code);
-    });
     let mut tabs = vec![initial_tab];
     tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
     if let Some((transcript, anchor_at)) = resumed_transcript {
@@ -1137,7 +1348,15 @@ async fn run_with_args(
     for prompt in resumed_prompts {
         tabs[0].app.add_prompt_history(&prompt);
     }
-    tabs[0].app.set_prompt(prompt);
+    if showed_startup_draft {
+        // Writing to stderr would move the cursor underneath the frame renderer.
+        for warning in startup_warnings {
+            tabs[0].app.transcript.push_str(&format!(
+                "\n[startup warning] {}\n",
+                sanitize_single_line(&warning),
+            ));
+        }
+    }
     if let Some(warning) = plugin_diagnostics.first() {
         tabs[0]
             .app
@@ -1147,8 +1366,6 @@ async fn run_with_args(
     let mut next_tab_id = 2usize;
     let mut next_agent_setting_sync_id = 1_u64;
     let mut deferred_events = VecDeque::new();
-    let mut terminal_events = TerminalEvents::new(terminal_colors::take_pending_input());
-    let mut terminal = TerminalRuntime::new(&terminal_io)?;
     let mut clock = FrameClock::new();
     let mut dirty = true;
     let mut last_rows = DrawnRows::default();
@@ -3790,7 +4007,7 @@ async fn run_with_args(
 
     // Restore the user's terminal before waiting for background workers to
     // settle; graceful shutdown may take longer than a single event-loop tick.
-    termination_listener.abort();
+    drop(termination_listener);
     // The cached size is the width the last frame was painted at, so the output that follows the
     // closed TUI does not probe the terminal again.
     let exit_width = width;

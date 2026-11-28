@@ -2,6 +2,7 @@
 
 use super::*;
 use vanora_client::{RemoteServerHttpError, RemoteServerHttpErrorCode};
+use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 pub(crate) async fn choose_remote_session(
     client: &RemoteServerClient,
@@ -106,10 +107,12 @@ pub(crate) async fn review_startup_workspace(
     client: &RemoteServerClient,
     host: Option<&str>,
     workspace: vanora_protocol::workspace::WorkspaceTrustStatus,
+    keyboard_support: KeyboardSupport,
 ) -> Result<()> {
     if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
         let path = workspace.path;
-        let trusted = trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path)?;
+        let trusted =
+            trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path, keyboard_support)?;
         client.set_host_workspace_trust(&path, trusted).await?;
     }
     Ok(())

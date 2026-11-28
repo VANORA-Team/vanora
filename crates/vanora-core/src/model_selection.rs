@@ -403,6 +403,7 @@ pub(crate) async fn configured_model_for_selection(
         base_url,
         Some(model_config),
         allow_generic_api_key,
+        |_| {},
     )
     .await?;
     let available = configured
