@@ -2830,14 +2830,15 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
                 filtered.len()
             )));
         }
-        rows.push(muted_row(format!(
-            "  Model Name: {}",
-            model_picker_display_name(
-                picker
-                    .filtered_item(picker.selected)
-                    .expect("the selected model row is in the filtered list")
-            )
-        )));
+        if let Some(selected_item) = picker
+            .filtered_item(picker.selected)
+            .or_else(|| filtered.first().and_then(|index| picker.items.get(*index)))
+        {
+            rows.push(muted_row(format!(
+                "  Model Name: {}",
+                model_picker_display_name(selected_item)
+            )));
+        }
     }
     match model_picker_refresh_status(app) {
         Some(ModelPickerRefreshStatus::Refreshing) => {
@@ -6329,5 +6330,20 @@ mod tests {
         assert!(rendered.contains("[focus tests▏]"), "{rendered}");
         assert!(rendered.contains("summarize"), "{rendered}");
         assert!(rendered.contains("back"), "{rendered}");
+    }
+
+    #[test]
+    fn model_picker_block_falls_back_when_selected_index_is_out_of_bounds() {
+        init_test_theme();
+        let mut app = test_app();
+        let mut picker = app.model_picker_with(model_items(2), LineEditor::default(), 0);
+        picker.selected = 99;
+        app.model_picker = Some(picker);
+        let rendered = block(model_picker_block(&app, 60).rows)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Model Name:"), "{rendered}");
     }
 }
