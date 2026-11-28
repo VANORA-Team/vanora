@@ -1,3 +1,9 @@
 /target/
+/crates/*/target/
 
 /.vanora/
+/.cargo-home/
+
+.env
+.env.*
+!.env.example

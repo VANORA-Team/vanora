@@ -80,6 +80,7 @@ tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 # Each user adds the TLS root features it needs.
 tokio-tungstenite = "=0.29.0"
+toml = "=0.8.23"
 
 [profile.release]
 # Whole-program optimisation for the shipped binaries; costs release build time, not dev builds.
