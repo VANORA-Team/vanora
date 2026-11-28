@@ -36,9 +36,9 @@ use vanora_protocol::{
 };
 
 use crate::{
-    RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode, RemoteSessionConnection,
-    RemoteSessionFrame, RemoteSessionReader, RemoteSessionWriter,
-    history::validate_history_page_limit, serialized_record_size,
+    ProtocolVersionMismatchError, RemoteServerClient, RemoteServerHttpError,
+    RemoteServerHttpErrorCode, RemoteSessionConnection, RemoteSessionFrame, RemoteSessionReader,
+    RemoteSessionWriter, history::validate_history_page_limit, serialized_record_size,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -640,6 +640,19 @@ async fn run_actor(
                         &updates,
                         RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Rejected {
                             error: http_error,
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+                if error
+                    .downcast_ref::<ProtocolVersionMismatchError>()
+                    .is_some()
+                {
+                    emit(
+                        &updates,
+                        RemoteSessionUpdate::Connection(RemoteSessionConnectionStatus::Rejected {
+                            error: RemoteServerHttpError::protocol_version_mismatch(),
                         }),
                     )
                     .await;
@@ -1349,12 +1362,13 @@ fn next_retry_delay(current: Duration) -> Duration {
 }
 
 fn is_terminal_rejection(error: &RemoteServerHttpError) -> bool {
-    matches!(error.status(), 401 | 403)
+    matches!(error.status(), 401 | 403 | 426)
         || matches!(
             error.code(),
             Some(
                 RemoteServerHttpErrorCode::SessionNotFound
                     | RemoteServerHttpErrorCode::SessionArchived
+                    | RemoteServerHttpErrorCode::ProtocolVersionMismatch
             )
         )
 }

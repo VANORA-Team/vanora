@@ -84,6 +84,14 @@ impl RemoteServerHttpError {
         self.retry_after
     }
 
+    pub(crate) fn protocol_version_mismatch() -> Self {
+        Self {
+            status: StatusCode::UPGRADE_REQUIRED.as_u16(),
+            code: Some(RemoteServerHttpErrorCode::ProtocolVersionMismatch),
+            retry_after: None,
+        }
+    }
+
     fn from_response(status: StatusCode, headers: &HeaderMap, body: Option<&[u8]>) -> Self {
         let code = headers
             .get("x-vanora-error-code")
@@ -130,6 +138,7 @@ pub enum RemoteServerHttpErrorCode {
     SessionRestoreFailed,
     RequestIdConflict,
     PersonalDesktopHistoryConfirmationRequired,
+    ProtocolVersionMismatch,
 }
 
 impl RemoteServerHttpErrorCode {
@@ -152,6 +161,10 @@ impl RemoteServerHttpErrorCode {
             (StatusCode::SERVICE_UNAVAILABLE, "session_restore_failed") => {
                 Some(Self::SessionRestoreFailed)
             }
+            (
+                StatusCode::UPGRADE_REQUIRED | StatusCode::BAD_REQUEST | StatusCode::NOT_ACCEPTABLE,
+                "protocol_version_mismatch",
+            ) => Some(Self::ProtocolVersionMismatch),
             _ => None,
         }
     }
@@ -172,9 +185,33 @@ impl RemoteServerHttpErrorCode {
             Self::PersonalDesktopHistoryConfirmationRequired => {
                 "personal_desktop_history_confirmation_required"
             }
+            Self::ProtocolVersionMismatch => "protocol_version_mismatch",
         }
     }
 }
+
+/// Non-recoverable protocol mismatch reported by the server's HTTP metadata or WebSocket handshake.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProtocolVersionMismatchError {
+    HttpVersion { server_version: u32 },
+    WebSocketSubprotocol { expected: &'static str },
+}
+
+impl fmt::Display for ProtocolVersionMismatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HttpVersion { server_version } => write!(
+                f,
+                "Vanora protocol version mismatch: server is {server_version}, client is {PROTOCOL_VERSION}"
+            ),
+            Self::WebSocketSubprotocol { expected } => {
+                write!(f, "Vanora server did not negotiate the {expected} protocol")
+            }
+        }
+    }
+}
+
+impl Error for ProtocolVersionMismatchError {}
 
 fn error_body_code(status: StatusCode, body: &[u8]) -> Option<RemoteServerHttpErrorCode> {
     const MAX_ERROR_BODY_BYTES: usize = 4096;
@@ -207,6 +244,9 @@ fn websocket_connect_error(error: WebSocketError) -> anyhow::Error {
             response.headers(),
             response.body().as_deref(),
         )),
+        WebSocketError::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(_),
+        ) => Some(RemoteServerHttpError::protocol_version_mismatch()),
         _ => None,
     };
     let error = anyhow::Error::new(error);
@@ -221,6 +261,7 @@ const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
@@ -230,6 +271,8 @@ fn http_client_builder() -> reqwest::ClientBuilder {
     HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
+        // Never follow 3xx redirects so bearer credentials cannot be leaked or downgraded.
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// Authenticated access to a Vanora server.
@@ -929,7 +972,10 @@ impl RemoteServerClient {
             .get(header::SEC_WEBSOCKET_PROTOCOL)
             .and_then(|value| value.to_str().ok());
         if selected_protocol != Some(subprotocol) {
-            bail!("Vanora server did not negotiate the {subprotocol} protocol");
+            return Err(ProtocolVersionMismatchError::WebSocketSubprotocol {
+                expected: subprotocol,
+            }
+            .into());
         }
 
         Ok(socket)
@@ -968,11 +1014,8 @@ impl RemoteServerClient {
     where
         T: for<'de> Deserialize<'de>,
     {
-        self.send_request(request)
-            .await?
-            .json()
-            .await
-            .context("decode Vanora server response")
+        let response = self.send_request(request).await?;
+        read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
     }
 
     async fn post_session_request<T>(
@@ -1247,7 +1290,7 @@ struct AccessResponse {
     principal: RemoteAccess,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
     status: String,
@@ -1387,6 +1430,30 @@ struct RevokeSessionGrantResponse {
     revoked: bool,
 }
 
+async fn read_json_with_limit<T>(mut response: reqwest::Response, max_bytes: usize) -> Result<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        bail!("Vanora server JSON response exceeds the {max_bytes}-byte limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("read Vanora server response")?
+    {
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            bail!("Vanora server JSON response exceeds the {max_bytes}-byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).context("decode Vanora server response")
+}
+
 fn validate_request_id(request_id: &str) -> Result<()> {
     if request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES {
         bail!("Vanora request ID must contain 1 to {MAX_RPC_REQUEST_ID_BYTES} UTF-8 bytes");
@@ -1396,9 +1463,10 @@ fn validate_request_id(request_id: &str) -> Result<()> {
 
 fn check_protocol_version(version: u32) -> Result<()> {
     if version != PROTOCOL_VERSION {
-        bail!(
-            "Vanora protocol version mismatch: server is {version}, client is {PROTOCOL_VERSION}"
-        );
+        return Err(ProtocolVersionMismatchError::HttpVersion {
+            server_version: version,
+        }
+        .into());
     }
     Ok(())
 }
@@ -1603,5 +1671,109 @@ mod tests {
         let mut oversized = body.to_vec();
         oversized.resize(4097, b' ');
         assert_eq!(parse(StatusCode::NOT_FOUND, &oversized).code(), None);
+    }
+
+    #[tokio::test]
+    async fn http_client_rejects_redirects_without_forwarding_bearer_token() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::oneshot,
+        };
+
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (target_hit_tx, target_hit_rx) = oneshot::channel::<()>();
+        let target_task = tokio::spawn(async move {
+            if target.accept().await.is_ok() {
+                let _ = target_hit_tx.send(());
+            }
+        });
+
+        let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirector_url = format!("http://{}", redirector.local_addr().unwrap());
+        let redirect_task = tokio::spawn(async move {
+            let (mut stream, _) = redirector.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v2/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let client = RemoteServerClient::new(&redirector_url, "secret-token").unwrap();
+        let error = client.health().await.unwrap_err();
+        let http = error.downcast_ref::<RemoteServerHttpError>().unwrap();
+        assert_eq!(http.status(), 302);
+        redirect_task.await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), target_hit_rx)
+                .await
+                .is_err(),
+            "redirect target must not receive any request or bearer token"
+        );
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn get_json_enforces_response_size_cap_for_declared_and_chunked_bodies() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // 1. Oversized Content-Length rejected before reading body.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let declared = MAX_JSON_RESPONSE_BYTES + 1;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+
+            // 2. Chunked stream exceeding small test limit in read_json_with_limit.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let payload = format!(r#"{{"status":"{}","protocolVersion":4}}"#, "a".repeat(256));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
+        let error = client.health().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds the"),
+            "unexpected error: {error:#}"
+        );
+
+        let url = client.endpoint(&["v2", "health"]).unwrap();
+        let response = client.send_request(client.http.get(url)).await.unwrap();
+        let chunked_error = read_json_with_limit::<HealthResponse>(response, 64)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{chunked_error:#}").contains("exceeds the 64-byte limit"),
+            "unexpected chunked error: {chunked_error:#}"
+        );
+        server.await.unwrap();
     }
 }

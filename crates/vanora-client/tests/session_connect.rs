@@ -1797,3 +1797,121 @@ async fn snapshot_access_rejection_stops_before_websocket_upgrade() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn protocol_version_mismatch_stops_coordinator_without_reconnecting() {
+    // 1. /v2/health returns a different protocol version.
+    {
+        let (listener, client) = listener_and_client().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"\r\n\r\n") {
+                raw.push(stream.read_u8().await.unwrap());
+            }
+            let text = String::from_utf8(raw).unwrap();
+            assert!(text.starts_with("GET /v2/health "), "{text}");
+            let body = json!({"status": "ok", "protocolVersion": PROTOCOL_VERSION + 1});
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &body.to_string(),
+            )
+            .await;
+            let _ = request;
+        });
+        let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(1)).unwrap();
+        assert!(matches!(
+            next_status(&mut coordinator).await,
+            Some(RemoteSessionConnectionStatus::Connecting { attempt: 1 })
+        ));
+        let Some(RemoteSessionConnectionStatus::Rejected { error }) =
+            next_status(&mut coordinator).await
+        else {
+            panic!("expected terminal rejection on health protocol version mismatch");
+        };
+        assert_eq!(error.status(), 426);
+        assert_eq!(
+            error.code(),
+            Some(RemoteServerHttpErrorCode::ProtocolVersionMismatch)
+        );
+        assert!(next_status(&mut coordinator).await.is_none());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. WebSocket handshake omits the expected vanora.v4 subprotocol.
+    {
+        let (listener, client) = listener_and_client().await;
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/ws?after=1 "));
+            let key = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_owned())
+                })
+                .unwrap();
+            let accept = derive_accept_key(key.as_bytes());
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, Some(1)).unwrap();
+        assert!(matches!(
+            next_status(&mut coordinator).await,
+            Some(RemoteSessionConnectionStatus::Connecting { attempt: 1 })
+        ));
+        let status = next_status(&mut coordinator).await;
+        let Some(RemoteSessionConnectionStatus::Rejected { error }) = status else {
+            panic!("expected terminal rejection on WebSocket subprotocol mismatch, got {status:?}");
+        };
+        assert_eq!(error.status(), 426);
+        assert_eq!(
+            error.code(),
+            Some(RemoteServerHttpErrorCode::ProtocolVersionMismatch)
+        );
+        assert!(next_status(&mut coordinator).await.is_none());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 3. Server rejects WebSocket handshake with HTTP 426 Upgrade Required.
+    {
+        let (client, server) = serve_rejections(vec![http_reply(
+            "426 Upgrade Required",
+            "x-vanora-error-code: protocol_version_mismatch\r\n",
+            "",
+        )])
+        .await;
+        let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+        assert!(matches!(
+            next_status(&mut coordinator).await,
+            Some(RemoteSessionConnectionStatus::Connecting { attempt: 1 })
+        ));
+        let Some(RemoteSessionConnectionStatus::Rejected { error }) =
+            next_status(&mut coordinator).await
+        else {
+            panic!("expected terminal rejection on HTTP 426");
+        };
+        assert_eq!(error.status(), 426);
+        assert_eq!(
+            error.code(),
+            Some(RemoteServerHttpErrorCode::ProtocolVersionMismatch)
+        );
+        assert!(next_status(&mut coordinator).await.is_none());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
