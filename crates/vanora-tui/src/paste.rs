@@ -6,6 +6,7 @@ use super::*;
 pub(crate) enum BracketedPasteTarget {
     Login,
     ImSetup,
+    TreeLabelEdit,
     Mcp,
     ModelPicker,
     ScopedModels,
@@ -18,14 +19,19 @@ pub(crate) enum BracketedPasteTarget {
 }
 
 pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
-    if app.search.is_some() {
-        return BracketedPasteTarget::Search;
-    }
+    // Active top-most modals take paste before an underlying transcript search so secrets pasted
+    // into `/login` or `/im` never leak into a visible search bar.
     if app.login.is_some() {
         return BracketedPasteTarget::Login;
     }
     if app.im_setup.is_some() {
         return BracketedPasteTarget::ImSetup;
+    }
+    if app.tree_label_edit.is_some() {
+        return BracketedPasteTarget::TreeLabelEdit;
+    }
+    if app.search.is_some() {
+        return BracketedPasteTarget::Search;
     }
     if app.mcp_picker.is_some() {
         return BracketedPasteTarget::Mcp;
@@ -44,19 +50,34 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         .as_ref()
         .is_some_and(|picker| matches!(picker.kind, BranchPickerKind::Tree))
         && app.tree_label_edit.is_none()
+        && app.branch_summary_picker.is_none()
+        && app.branch_summary_editor.is_none()
     {
         return BracketedPasteTarget::TreeSearch;
     }
     if app.access_panel.is_some()
+        || app.role_model_picker.is_some()
         || app.theme_picker.is_some()
         || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
+        || app.model_thinking_picker.is_some()
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
+        || app.local_workspace_trust.is_some()
+        || app.side_question_picker.is_some()
+        || app.compact_confirm.is_some()
+        || app.bug_report_prompt.is_some()
+        || app.undo_dialog.is_some()
         || app.branch_picker.is_some()
+        || app.branch_summary_picker.is_some()
+        || app.branch_summary_editor.is_some()
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
+        || app.host_picker.is_some()
+        || app.host_tasks.is_open()
+        || tui_plugins::is_open(app)
+        || app.show_team
         || app.show_todos
         || app.show_info_page
         || app.show_goal
@@ -82,6 +103,13 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::ImSetup => {
             im_setup::handle_paste(app, text);
+            false
+        }
+        BracketedPasteTarget::TreeLabelEdit => {
+            let pasted = single_line_paste(text);
+            if let Some(editor) = app.tree_label_edit.as_mut() {
+                insert_grapheme_str(&mut editor.text, &mut editor.cursor, &pasted);
+            }
             false
         }
         BracketedPasteTarget::Mcp => {
@@ -217,4 +245,81 @@ fn decode_tmux_csi_u_control_keys(text: &str) -> String {
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        App::new("test-provider", None, "test-model", String::new(), None)
+    }
+
+    #[test]
+    fn top_modals_take_bracketed_paste_before_open_search() {
+        let mut app = test_app();
+        app.search = Some(TranscriptSearch::new());
+        login::open_test_auth_type_panel(&mut app);
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Login);
+        assert!(!route_bracketed_paste(&mut app, "sk-secret-key"));
+        assert!(
+            app.search.as_ref().expect("search").query.is_empty(),
+            "pasting into /login must never leak into an open search bar"
+        );
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut app = test_app();
+        app.search = Some(TranscriptSearch::new());
+        im_setup::open_for_test(&mut app, directory.path().join("im.json"));
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::ImSetup);
+        assert!(!route_bracketed_paste(&mut app, "bot-token"));
+        assert!(app.search.as_ref().expect("search").query.is_empty());
+
+        let mut app = test_app();
+        app.search = Some(TranscriptSearch::new());
+        app.tree_label_edit = Some(TreeLabelEditor {
+            target: EntryId::new(),
+            text: "pre".to_owned(),
+            cursor: 3,
+        });
+        assert_eq!(
+            bracketed_paste_target(&app),
+            BracketedPasteTarget::TreeLabelEdit
+        );
+        assert!(!route_bracketed_paste(&mut app, "e\u{0301}\r\nsuf"));
+        assert!(app.search.as_ref().expect("search").query.is_empty());
+        let editor = app.tree_label_edit.as_ref().expect("tree label edit");
+        assert_eq!(editor.text, "pree\u{0301} suf");
+        assert_eq!(editor.cursor, editor.text.graphemes(true).count());
+    }
+
+    #[test]
+    fn modal_overlays_block_background_prompt_paste_bleedthrough() {
+        let mut app = test_app();
+        app.branch_summary_editor = Some(BranchSummaryEditor {
+            target: EntryId::new(),
+            text: String::new(),
+            cursor: 0,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert!(!route_bracketed_paste(&mut app, "leaked"));
+        assert!(app.prompt.is_empty());
+
+        let mut app = test_app();
+        app.show_team = true;
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert!(!route_bracketed_paste(&mut app, "leaked"));
+        assert!(app.prompt.is_empty());
+
+        let mut app = test_app();
+        app.branch_summary_picker = Some(BranchSummaryPicker {
+            target: EntryId::new(),
+            selected: 0,
+        });
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+
+        let mut app = test_app();
+        app.compact_confirm = Some(0);
+        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+    }
 }

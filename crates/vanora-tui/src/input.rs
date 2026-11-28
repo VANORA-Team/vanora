@@ -2312,6 +2312,62 @@ fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
     Some(already_selected)
 }
 
+/// Inserts `inserted` at grapheme index `*cursor` in `text`, recomputing `*cursor` from the
+/// resulting grapheme clusters so combining marks that merge with the previous cluster never push
+/// `*cursor` past the grapheme count.
+pub(crate) fn insert_grapheme_str(text: &mut String, cursor: &mut usize, inserted: &str) {
+    let count = text.graphemes(true).count();
+    let clamped = (*cursor).min(count);
+    let byte = text
+        .grapheme_indices(true)
+        .nth(clamped)
+        .map_or(text.len(), |(byte, _)| byte);
+    text.insert_str(byte, inserted);
+    let end = byte + inserted.len();
+    *cursor = text[..end]
+        .graphemes(true)
+        .count()
+        .min(text.graphemes(true).count());
+}
+
+fn backspace_grapheme(text: &mut String, cursor: &mut usize) {
+    let count = text.graphemes(true).count();
+    let clamped = (*cursor).min(count);
+    if clamped == 0 {
+        *cursor = 0;
+        return;
+    }
+    let Some((byte_start, _)) = text.grapheme_indices(true).nth(clamped - 1) else {
+        *cursor = 0;
+        return;
+    };
+    let byte_end = text
+        .grapheme_indices(true)
+        .nth(clamped)
+        .map_or(text.len(), |(byte, _)| byte);
+    text.replace_range(byte_start..byte_end, "");
+    *cursor = clamped - 1;
+}
+
+fn delete_grapheme(text: &mut String, cursor: &mut usize) {
+    let count = text.graphemes(true).count();
+    let clamped = (*cursor).min(count);
+    if clamped >= count {
+        *cursor = clamped;
+        return;
+    }
+    let Some((byte_start, _)) = text.grapheme_indices(true).nth(clamped) else {
+        *cursor = clamped;
+        return;
+    };
+    let byte_end = text
+        .grapheme_indices(true)
+        .nth(clamped + 1)
+        .map_or(text.len(), |(byte, _)| byte);
+    text.replace_range(byte_start..byte_end, "");
+    *cursor = clamped;
+}
+
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
     // A prompt screen selection lives only until the next key: any edit, cursor move, submit,
@@ -2341,6 +2397,48 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::Quit;
         }
         app.last_ctrl_c = Some(now);
+    }
+    let is_ctrl_c = keymap.matches(&key, keymap::APP_CLEAR)
+        || (key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT));
+    // Modals that hide the prompt box own Ctrl+C (closing themselves instead of silently wiping
+    // the hidden prompt draft and pending images) and Ctrl+V clipboard paste.
+    if app.login.is_some() {
+        if is_ctrl_c {
+            login::cancel(app);
+            return Action::None;
+        }
+        if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+            return if login::accepts_paste(app) {
+                Action::PasteClipboard
+            } else {
+                Action::None
+            };
+        }
+    }
+    if app.im_setup.is_some() {
+        if is_ctrl_c {
+            im_setup::cancel(app);
+            return Action::None;
+        }
+        if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+            return if im_setup::accepts_paste(app) {
+                Action::PasteClipboard
+            } else {
+                Action::None
+            };
+        }
+    }
+    if is_ctrl_c && app.host_tasks.is_open() {
+        return Action::HostTask(host_tasks::TaskAction::Dismiss);
+    }
+    if is_ctrl_c && tui_plugins::is_open(app) {
+        tui_plugins::dispatch(
+            app,
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        );
+        return Action::None;
     }
     // An open transcript search owns every key: it edits its query and walks its matches, so
     // nothing reaches the prompt editor or a panel until it closes.
@@ -2530,15 +2628,27 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 
     if let Some(mut picker) = app.branch_summary_picker.take() {
         let key = remap_selection_key(&keymap, &key);
-        if keymap.matches(&key, keymap::SELECT_UP) || key.code == KeyCode::Char('k') {
-            picker.selected = picker.selected.saturating_sub(1);
-        } else if keymap.matches(&key, keymap::SELECT_DOWN) || key.code == KeyCode::Char('j') {
-            picker.selected = (picker.selected + 1).min(BRANCH_SUMMARY_OPTIONS.len() - 1);
-        } else if keymap.matches(&key, keymap::SELECT_CANCEL) {
-            app.status = "Session tree".to_owned();
-            return Action::None;
-        } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
-            match picker.selected {
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Char('k') if unmodified => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                picker.selected = (picker.selected + 1).min(BRANCH_SUMMARY_OPTIONS.len() - 1);
+            }
+            KeyCode::Char('j') if unmodified => {
+                picker.selected = (picker.selected + 1).min(BRANCH_SUMMARY_OPTIONS.len() - 1);
+            }
+            KeyCode::Esc => {
+                app.status = "Session tree".to_owned();
+                return Action::None;
+            }
+            KeyCode::Enter => match picker.selected {
                 0 => {
                     app.branch_picker = None;
                     return Action::NavigateTree {
@@ -2564,7 +2674,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     app.status = "Custom summarization instructions".to_owned();
                     return Action::None;
                 }
-            }
+            },
+            _ => {}
         }
         app.branch_summary_picker = Some(picker);
         return Action::None;
@@ -2590,36 +2701,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     custom_instructions: Some(instructions),
                 };
             }
-            KeyCode::Backspace => {
-                if editor.cursor > 0 {
-                    let byte_start = editor
-                        .text
-                        .grapheme_indices(true)
-                        .nth(editor.cursor - 1)
-                        .map_or(0, |(byte, _)| byte);
-                    let byte_end = editor
-                        .text
-                        .grapheme_indices(true)
-                        .nth(editor.cursor)
-                        .map_or(editor.text.len(), |(byte, _)| byte);
-                    editor.text.replace_range(byte_start..byte_end, "");
-                    editor.cursor -= 1;
-                }
+            KeyCode::Backspace => backspace_grapheme(&mut editor.text, &mut editor.cursor),
+            KeyCode::Delete => delete_grapheme(&mut editor.text, &mut editor.cursor),
+            KeyCode::Left => {
+                editor.cursor = editor
+                    .cursor
+                    .min(editor.text.graphemes(true).count())
+                    .saturating_sub(1);
             }
-            KeyCode::Delete => {
-                let byte_start = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                let byte_end = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor + 1)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                editor.text.replace_range(byte_start..byte_end, "");
-            }
-            KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
             KeyCode::Right => {
                 editor.cursor = (editor.cursor + 1).min(editor.text.graphemes(true).count());
             }
@@ -2634,13 +2723,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                let byte = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                editor.text.insert(byte, character);
-                editor.cursor += 1;
+                let mut utf8 = [0u8; 4];
+                insert_grapheme_str(
+                    &mut editor.text,
+                    &mut editor.cursor,
+                    character.encode_utf8(&mut utf8),
+                );
             }
             _ => {}
         }
@@ -2667,36 +2755,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     label: (!label.is_empty()).then_some(label),
                 };
             }
-            KeyCode::Backspace => {
-                if editor.cursor > 0 {
-                    let byte_start = editor
-                        .text
-                        .grapheme_indices(true)
-                        .nth(editor.cursor - 1)
-                        .map_or(0, |(byte, _)| byte);
-                    let byte_end = editor
-                        .text
-                        .grapheme_indices(true)
-                        .nth(editor.cursor)
-                        .map_or(editor.text.len(), |(byte, _)| byte);
-                    editor.text.replace_range(byte_start..byte_end, "");
-                    editor.cursor -= 1;
-                }
+            KeyCode::Backspace => backspace_grapheme(&mut editor.text, &mut editor.cursor),
+            KeyCode::Delete => delete_grapheme(&mut editor.text, &mut editor.cursor),
+            KeyCode::Left => {
+                editor.cursor = editor
+                    .cursor
+                    .min(editor.text.graphemes(true).count())
+                    .saturating_sub(1);
             }
-            KeyCode::Delete => {
-                let byte_start = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                let byte_end = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor + 1)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                editor.text.replace_range(byte_start..byte_end, "");
-            }
-            KeyCode::Left => editor.cursor = editor.cursor.saturating_sub(1),
             KeyCode::Right => {
                 editor.cursor = (editor.cursor + 1).min(editor.text.graphemes(true).count());
             }
@@ -2711,13 +2777,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                let byte = editor
-                    .text
-                    .grapheme_indices(true)
-                    .nth(editor.cursor)
-                    .map_or(editor.text.len(), |(byte, _)| byte);
-                editor.text.insert(byte, character);
-                editor.cursor += 1;
+                let mut utf8 = [0u8; 4];
+                insert_grapheme_str(
+                    &mut editor.text,
+                    &mut editor.cursor,
+                    character.encode_utf8(&mut utf8),
+                );
             }
             _ => {}
         }
@@ -5242,5 +5307,174 @@ mod authorization_key_tests {
             ),
             Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
         ));
+    }
+}
+
+#[cfg(test)]
+mod modal_ctrl_c_and_paste_tests {
+    use super::*;
+
+    fn test_image() -> RawImageContent {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .expect("encode 1x1 png");
+        RawImageContent::from_image_bytes(&png).expect("valid png image")
+    }
+
+    fn app_with_draft_and_image() -> App {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.set_prompt("keep this draft".to_owned());
+        app.pending_images.push(test_image());
+        app
+    }
+
+    #[test]
+    fn ctrl_c_in_modal_overlays_closes_modal_and_preserves_prompt_and_images() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // /login modal
+        let mut app = app_with_draft_and_image();
+        login::open_test_auth_type_panel(&mut app);
+        assert!(
+            !login::handle_key(&mut app, ctrl_c),
+            "login delegates Ctrl+C to input::handle_key"
+        );
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+        assert!(app.login.is_none(), "Ctrl+C closes the /login modal");
+        assert_eq!(app.prompt, "keep this draft");
+        assert_eq!(app.pending_images.len(), 1);
+        assert!(
+            matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit),
+            "second Ctrl+C inside the window still quits"
+        );
+
+        // /im modal
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app_with_draft_and_image();
+        im_setup::open_for_test(&mut app, dir.path().join("im.json"));
+        assert!(!im_setup::handle_key(&mut app, ctrl_c));
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
+        assert!(app.im_setup.is_none(), "Ctrl+C closes the /im modal");
+        assert_eq!(app.prompt, "keep this draft");
+        assert_eq!(app.pending_images.len(), 1);
+        assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
+
+        // host_tasks modal
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
+        let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
+        let (dequeue_tx, _dequeue_rx) = mpsc::unbounded_channel();
+        let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
+        let tab = Tab {
+            id: 1,
+            title: "Session 1".to_owned(),
+            app: app_with_draft_and_image(),
+            host: None,
+            remote_workspace: None,
+            session_id: None,
+            remote_session_id: None,
+            session_reader: None,
+            session_name_control: None,
+            session_store: None,
+            autocomplete_root: None,
+            git_branch: None,
+            local_resources: None,
+            prompt_tx: Some(prompt_tx),
+            queue_tx,
+            dequeue_tx,
+            setting_tx,
+            cancel_tx,
+            bash_control: BashControlHandle::default(),
+            queue_control: None,
+            remote_interaction_tx: None,
+            worker: None,
+            interaction_worker: None,
+        };
+        let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+            host: None,
+            client: RemoteServerClient::new("http://127.0.0.1:1", "test-owner").unwrap(),
+            access: RemoteAccess::Owner,
+            model_catalog: Default::default(),
+            keymap: keymap::KeymapCell::default(),
+        }));
+        let mut hosts = hosts::Hosts::new(BTreeMap::new(), &tab, mode);
+        let mut tabs = vec![tab];
+        let mut active_tab = 0;
+        let mut next_tab_id = 2;
+        host_tasks::perform(
+            host_tasks::TaskAction::Details,
+            &mut tabs,
+            &mut active_tab,
+            &mut next_tab_id,
+            &mut hosts,
+            &event_tx,
+        );
+        let app = &mut tabs[0].app;
+        assert!(app.host_tasks.is_open());
+        assert!(host_tasks::handle_key(app, ctrl_c).is_none());
+        assert!(matches!(
+            handle_key(app, ctrl_c, 80),
+            Action::HostTask(host_tasks::TaskAction::Dismiss)
+        ));
+        assert_eq!(app.prompt, "keep this draft");
+        assert_eq!(app.pending_images.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_v_routes_clipboard_paste_into_login_and_im_setup() {
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+
+        // /login: AuthType does not accept paste; Providers query does.
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        login::open_test_auth_type_panel(&mut app);
+        assert!(!login::handle_key(&mut app, ctrl_v));
+        assert!(matches!(handle_key(&mut app, ctrl_v, 80), Action::None));
+        assert_eq!(clipboard_paste_target(&app), None);
+
+        // Move into provider search by handling /logout (opens Phase::Providers).
+        app.login = None;
+        assert!(login::handle_login_command(&mut app, "/logout"));
+        assert!(!login::handle_key(&mut app, ctrl_v));
+        assert!(matches!(
+            handle_key(&mut app, ctrl_v, 80),
+            Action::PasteClipboard
+        ));
+        assert_eq!(
+            clipboard_paste_target(&app),
+            Some(ClipboardPasteTarget::Login)
+        );
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::Login,
+            ClipboardPayload::Text("openai".to_owned()),
+        ));
+        assert_eq!(app.status, "Pasted clipboard text");
+        assert!(app.prompt.is_empty());
+
+        // /im: Step::Credentials accepts Ctrl+V clipboard paste.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        im_setup::open_for_test(&mut app, dir.path().join("im.json"));
+        // Choose Telegram -> Guide -> Credentials
+        im_setup::handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        im_setup::handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!im_setup::handle_key(&mut app, ctrl_v));
+        assert!(matches!(
+            handle_key(&mut app, ctrl_v, 80),
+            Action::PasteClipboard
+        ));
+        assert_eq!(
+            clipboard_paste_target(&app),
+            Some(ClipboardPasteTarget::ImSetup)
+        );
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            ClipboardPasteTarget::ImSetup,
+            ClipboardPayload::Text("123456:secret".to_owned()),
+        ));
+        assert_eq!(app.status, "Pasted clipboard text");
+        assert!(app.prompt.is_empty());
     }
 }

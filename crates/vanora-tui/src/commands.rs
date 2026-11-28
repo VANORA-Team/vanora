@@ -645,7 +645,7 @@ pub(crate) fn handle_tui_goal_command(
             Some(goal) => {
                 let objective = format!("/goal edit {}", goal.title);
                 app.set_prompt(objective);
-                let end = app.prompt.len();
+                let end = app.prompt.graphemes(true).count();
                 app.cursor = end;
                 app.status =
                     "Edit the goal objective and press Enter · Esc clears the input".to_owned();
@@ -1339,6 +1339,28 @@ pub(crate) fn session_tree_text_is_bookkeeping(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+/// Whether a formatted session tree row represents a tool result entry (`[read: ...]`,
+/// `[bash: ...]`, `[tool]`, or legacy `"tool_result "` fixtures).
+pub(crate) fn session_tree_text_is_tool(text: &str) -> bool {
+    if text.starts_with("tool_result ") {
+        return true;
+    }
+    if session_tree_text_is_bookkeeping(text)
+        || text.starts_with("[runtime]: ")
+        || text == "[compaction]"
+        || text.starts_with("[compaction:")
+        || text == "[branch_summary]"
+        || text.starts_with("[branch_summary:")
+        || text == "[custom]"
+        || text == "[custom_message]"
+        || text == "[session_info]"
+        || text == "[label]"
+    {
+        return false;
+    }
+    text.starts_with('[') && (text.contains(": ") || text.ends_with(']'))
+}
+
 /// The entry text in the runs pi colours: the role prefix takes the colour of the role and the
 /// rest stays in the default foreground, while a tool entry is muted and a bookkeeping entry is
 /// dimmed as a whole.
@@ -1361,7 +1383,7 @@ fn session_tree_text_runs(node: &SessionTreeNode) -> Vec<TreeTextRun> {
             run(None, rest),
         ];
     }
-    if text.starts_with("tool_result ") {
+    if session_tree_text_is_tool(text) {
         return vec![run(Some("muted"), text)];
     }
     if session_tree_text_is_bookkeeping(text) {
@@ -1374,7 +1396,7 @@ fn session_tree_node_matches_filter(node: &SessionTreeNode, filter: SessionTreeF
     match filter {
         SessionTreeFilter::Default => !session_tree_text_is_bookkeeping(&node.text),
         SessionTreeFilter::NoTools => {
-            !session_tree_text_is_bookkeeping(&node.text) && !node.text.starts_with("tool_result ")
+            !session_tree_text_is_bookkeeping(&node.text) && !session_tree_text_is_tool(&node.text)
         }
         SessionTreeFilter::UserOnly => node.text.starts_with("user: "),
         SessionTreeFilter::LabeledOnly => node.label.is_some(),
@@ -2296,6 +2318,8 @@ pub(crate) enum ClipboardPasteTarget {
     Interaction,
     LanInvitation,
     SessionRename(SessionId),
+    Login,
+    ImSetup,
 }
 
 #[derive(Clone, Debug)]
@@ -2593,7 +2617,7 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
         && prompt_editor_active(app)
 }
 
-fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
+pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     if let Some(picker) = &app.host_picker {
         return matches!(
             picker,
@@ -2603,6 +2627,12 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     }
     if app.is_view_only() {
         return None;
+    }
+    if app.login.is_some() {
+        return login::accepts_paste(app).then_some(ClipboardPasteTarget::Login);
+    }
+    if app.im_setup.is_some() {
+        return im_setup::accepts_paste(app).then_some(ClipboardPasteTarget::ImSetup);
     }
     if let Some(rename) = app
         .session_picker
@@ -2614,22 +2644,33 @@ fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     if is_question_interaction(app) {
         return Some(ClipboardPasteTarget::Interaction);
     }
-    if app.login.is_some()
-        || app.im_setup.is_some()
-        || app.access_panel.is_some()
+    if app.access_panel.is_some()
+        || app.mcp_picker.is_some()
         || app.model_picker.is_some()
         || app.role_model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
+        || app.model_thinking_picker.is_some()
         || app.side_question_picker.is_some()
         || app.compact_confirm.is_some()
+        || app.bug_report_prompt.is_some()
+        || app.undo_dialog.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
         || app.warnings_picker.is_some()
+        || app.trust_picker.is_some()
+        || app.local_workspace_trust.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
         || app.branch_picker.is_some()
+        || app.branch_summary_picker.is_some()
+        || app.branch_summary_editor.is_some()
+        || app.tree_label_edit.is_some()
         || app.tool_detail_focus.is_some()
+        || app.host_tasks.is_open()
+        || tui_plugins::is_open(app)
+        || app.show_team
         || app.show_todos
         || app.show_info_page
         || app.show_goal
@@ -2717,6 +2758,26 @@ pub(crate) fn apply_clipboard_paste(
             match target {
                 ClipboardPasteTarget::LanInvitation => {
                     hosts::handle_picker_paste(app, &text);
+                    false
+                }
+                ClipboardPasteTarget::Login => {
+                    if login::handle_paste(app, &text) {
+                        app.status = "Pasted clipboard text".to_owned();
+                    } else {
+                        app.status =
+                            "The login prompt changed before the clipboard paste completed"
+                                .to_owned();
+                    }
+                    false
+                }
+                ClipboardPasteTarget::ImSetup => {
+                    if im_setup::handle_paste(app, &text) {
+                        app.status = "Pasted clipboard text".to_owned();
+                    } else {
+                        app.status =
+                            "The IM setup field changed before the clipboard paste completed"
+                                .to_owned();
+                    }
                     false
                 }
                 ClipboardPasteTarget::SessionRename(session_id) => {
@@ -2860,6 +2921,12 @@ pub(crate) fn clipboard_copy_outcome(
             ),
         },
     }
+}
+
+pub(crate) fn copy_text_to_clipboard(subject: &str, text: &str) -> (String, bool) {
+    let (text, truncated) = clipboard_copy_request(text.to_owned(), false);
+    let system_error = write_clipboard_system(&text).err();
+    clipboard_copy_outcome(subject, &text, truncated, system_error)
 }
 
 pub(crate) fn spawn_clipboard_copy(
@@ -5576,6 +5643,7 @@ fn request_tui_model(
     }
     if model_switch_waits_for_run(app) {
         keep_model_for_next_run(app, &provider, &model_id, speed);
+        clear_submitted_command(app, &command);
         return;
     }
     send_model_switch(app, setting_tx, command, provider, model_id, speed);
@@ -5773,6 +5841,7 @@ pub(crate) fn request_thinking_selection(
             app.status =
                 format!("The next run uses thinking level {label} · this one keeps its level");
         }
+        clear_submitted_command(app, command);
         return true;
     }
     send_thinking_selection(app, setting_tx, selection, command)

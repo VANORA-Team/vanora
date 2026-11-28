@@ -2283,3 +2283,72 @@ async fn search_opens_the_history_page_with_its_query() {
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Blocked);
     assert!(tabs[0].app.history_search.is_none());
 }
+
+#[test]
+fn goal_edit_prefill_sets_cursor_to_grapheme_count_for_non_ascii_objective() {
+    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    let objective = "修復日本語 e\u{0301}";
+    app.goal_state
+        .execute(&serde_json::json!({
+            "action": "set",
+            "title": objective,
+            "description": "Verify grapheme cursor",
+        }))
+        .expect("set goal");
+    app.set_prompt("/goal edit".to_owned());
+
+    assert!(handle_tui_goal_command(
+        &mut app,
+        Some(&setting_tx),
+        "/goal edit"
+    ));
+    let expected = format!("/goal edit {objective}");
+    assert_eq!(app.prompt, expected);
+    assert_eq!(app.cursor, expected.graphemes(true).count());
+    assert_ne!(
+        app.cursor,
+        expected.len(),
+        "cursor must be grapheme count, not UTF-8 byte length"
+    );
+}
+
+#[test]
+fn queued_model_and_thinking_commands_clear_submitted_prompt_while_running() {
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.current_model_value = Some("openai/gpt-5".to_owned());
+    app.set_prompt("/model anthropic/claude-sonnet-4-5".to_owned());
+
+    assert!(handle_tui_model_command(
+        &mut app,
+        &setting_tx,
+        "/model anthropic/claude-sonnet-4-5"
+    ));
+    assert!(setting_rx.try_recv().is_err());
+    assert!(app.next_run_model.is_some());
+    assert!(
+        app.prompt.is_empty(),
+        "queued /model command must clear submitted prompt text"
+    );
+    assert_eq!(app.cursor, 0);
+
+    app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
+    app.set_prompt("/thinking high".to_owned());
+    assert!(handle_tui_thinking_command(
+        &mut app,
+        &setting_tx,
+        "/thinking high"
+    ));
+    assert!(setting_rx.try_recv().is_err());
+    assert_eq!(
+        app.next_run_thinking,
+        Some(ThinkingSelection::Level(ThinkingLevel::High))
+    );
+    assert!(
+        app.prompt.is_empty(),
+        "queued /thinking command must clear submitted prompt text"
+    );
+    assert_eq!(app.cursor, 0);
+}

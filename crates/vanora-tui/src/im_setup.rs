@@ -635,6 +635,31 @@ fn push_log(ui: &mut ImSetupUi, line: String) {
     }
 }
 
+/// Whether the open `/im` panel currently focuses a text field that accepts pasted text.
+pub(super) fn accepts_paste(app: &App) -> bool {
+    let Some(ui) = app.im_setup.as_ref() else {
+        return false;
+    };
+    match &ui.step {
+        Step::Credentials => !ui.form.is_empty(),
+        Step::Pair => ui
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.manual.is_some()),
+        _ => false,
+    }
+}
+
+/// Close `/im` cleanly, stopping any running pairing probe without clearing the prompt draft.
+pub(super) fn cancel(app: &mut App) -> bool {
+    let Some(mut ui) = app.im_setup.take() else {
+        return false;
+    };
+    ui.stop_pairing();
+    app.status = "IM setup closed".to_owned();
+    true
+}
+
 /// Route a bracketed paste into the focused text field.
 pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
     let Some(ui) = app.im_setup.as_mut() else {
@@ -649,7 +674,9 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
                 input.input.insert_str(pasted);
                 input.source = None;
                 ui.form_error = None;
+                return true;
             }
+            false
         }
         Step::Pair => {
             if let Some(manual) = ui
@@ -658,16 +685,25 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
                 .and_then(|pairing| pairing.manual.as_mut())
             {
                 manual.insert_str(pasted);
+                return true;
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
-    true
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     // Ctrl+C belongs to the app: the panel must not make the exit gesture unreachable.
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    if app.im_setup.is_some()
+        && app
+            .keymap
+            .current()
+            .matches(&key, crate::keymap::CLIPBOARD_PASTE_IMAGE)
+    {
         return false;
     }
     let Some(mut ui) = app.im_setup.take() else {
@@ -759,10 +795,10 @@ fn handle_step_key(ui: &mut ImSetupUi, key: &KeyEvent, status: &mut String) -> b
                 ));
             }
             KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {
-                *status = format!(
+                *status = sanitize_terminal_text(&format!(
                     "IM setup saved · start the bridge with `{}`",
                     setup::serve_command(&ui.config_path)
-                );
+                ));
                 return false;
             }
             _ => {}
@@ -791,7 +827,7 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
                 return;
             };
             if let Err(message) = setup::check_field(input.field, &input.input.value()) {
-                ui.form_error = Some(message);
+                ui.form_error = Some(sanitize_terminal_text(&message));
                 return;
             }
             if ui.focus < last {
@@ -808,7 +844,7 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
                     if let Some(index) = ui.form.iter().position(|input| input.field.env == env) {
                         ui.focus = index;
                     }
-                    ui.form_error = Some(message);
+                    ui.form_error = Some(sanitize_terminal_text(&message));
                 }
             }
         }
@@ -930,7 +966,7 @@ pub(super) fn render_panel(app: &App, width: u16) -> Option<Vec<Line<'static>>> 
             ));
         }
         Step::CheckFailed { message } => {
-            rows.wrapped(theme::fg("error"), "✗ ", message);
+            rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(message));
             rows.blank();
             rows.hint("Enter check again · e edit credentials · Esc back");
         }
@@ -979,7 +1015,10 @@ fn render_platforms(ui: &ImSetupUi, selected: usize, rows: &mut Rows) {
         (Some(problem), _) => rows.wrapped(
             theme::fg("warning"),
             "⚠ ",
-            &format!("{path}: {problem}. Fix or move the file before saving."),
+            &format!(
+                "{path}: {}. Fix or move the file before saving.",
+                sanitize_terminal_text(problem)
+            ),
         ),
         (None, true) => rows.muted(&format!(
             "Config {path} · {} channel(s), {} owner(s)",
@@ -1087,7 +1126,7 @@ fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
         rows.wrapped(theme::fg("dim"), "  ", input.field.help);
     }
     if let Some(error) = &ui.form_error {
-        rows.wrapped(theme::fg("error"), "✗ ", error);
+        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
     }
     rows.blank();
     rows.hint("Type or paste · ↑/↓ field · Enter next, then check · Esc back");
@@ -1135,7 +1174,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
     rows.styled(theme::fg("success"), &format!("✓ Connected to {bot}"));
     if let Some(verified) = &ui.verified {
         for note in &verified.notes {
-            rows.wrapped(theme::fg("warning"), "  ⚠ ", note);
+            rows.wrapped(theme::fg("warning"), "  ⚠ ", &sanitize_terminal_text(note));
         }
     }
     rows.blank();
@@ -1148,7 +1187,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         text::span(theme::fg("text"), "    "),
         text::span(
             theme::fg("accent").add_modifier(Modifier::BOLD),
-            pairing.code.clone(),
+            sanitize_terminal_text(&pairing.code),
         ),
     ]));
     if let Some(username) = ui
@@ -1161,7 +1200,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             "  ",
             &format!(
                 "or open {} and tap Start.",
-                setup::telegram_start_url(username, &pairing.code)
+                sanitize_terminal_text(&setup::telegram_start_url(username, &pairing.code))
             ),
         );
     }
@@ -1175,22 +1214,24 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             "  ",
             &format!(
                 "DM the bot, or mention it in a server channel. It must share a server with you; \
-                 invite it with {invite}"
+                 invite it with {}",
+                sanitize_terminal_text(invite)
             ),
         );
     }
     if let Some(callback) = &platform.callback {
-        let listen = ui
-            .values()
-            .get(callback.listen_env)
-            .cloned()
-            .or_else(|| {
-                platform
-                    .field(callback.listen_env)
-                    .and_then(|field| field.default)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
+        let listen = sanitize_terminal_text(
+            &ui.values()
+                .get(callback.listen_env)
+                .cloned()
+                .or_else(|| {
+                    platform
+                        .field(callback.listen_env)
+                        .and_then(|field| field.default)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default(),
+        );
         rows.wrapped(
             theme::fg("muted"),
             "  ",
@@ -1215,7 +1256,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             rows.wrapped(
                 theme::fg("error"),
                 "✗ ",
-                &format!("The adapter stopped: {message}"),
+                &format!("The adapter stopped: {}", sanitize_terminal_text(message)),
             );
         }
     }
@@ -1223,7 +1264,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         let name = owner
             .name
             .as_deref()
-            .map(|name| format!("{name} · "))
+            .map(|name| format!("{} · ", sanitize_single_line(name)))
             .unwrap_or_default();
         rows.styled(
             theme::fg("success"),
@@ -1238,13 +1279,13 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         ));
     }
     for ignored in &pairing.ignored {
-        rows.muted(&format!("  · {ignored}"));
+        rows.muted(&format!("  · {}", sanitize_terminal_text(ignored)));
     }
     if !pairing.log.is_empty() {
         for line in &pairing.log {
             rows.line(text::line(vec![text::span(
                 theme::fg("dim"),
-                text::clip_text(&format!("  │ {line}"), rows.width),
+                text::clip_text(&format!("  │ {}", sanitize_terminal_text(line)), rows.width),
             )]));
         }
     }
@@ -1264,7 +1305,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         rows.wrapped(theme::fg("dim"), "  ", platform.sender_id_help);
     }
     if let Some(error) = &pairing.manual_error {
-        rows.wrapped(theme::fg("error"), "✗ ", error);
+        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
     }
     rows.blank();
     if pairing.manual.is_some() {
@@ -1366,7 +1407,7 @@ fn render_review(ui: &ImSetupUi, error: Option<&str>, rows: &mut Rows) {
     }
     if let Some(error) = error {
         rows.blank();
-        rows.wrapped(theme::fg("error"), "✗ ", error);
+        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
     }
     rows.blank();
     rows.hint("↑/↓ choose · Enter save · Esc back");
@@ -1405,7 +1446,7 @@ fn render_done(ui: &ImSetupUi, rows: &mut Rows) {
         text::span(theme::fg("text"), "    "),
         text::span(
             theme::fg("accent").add_modifier(Modifier::BOLD),
-            setup::serve_command(&ui.config_path),
+            sanitize_terminal_text(&setup::serve_command(&ui.config_path)),
         ),
     ]));
     rows.blank();
@@ -1465,8 +1506,9 @@ impl Rows {
     /// `content` word-wrapped, the first row behind `prefix` and the rest
     /// indented under it. Leading spaces of `content` indent every row.
     fn wrapped(&mut self, style: ratatui::style::Style, prefix: &str, content: &str) {
-        let body = content.trim_start_matches(' ');
-        let prefix = format!("{prefix}{}", &content[..content.len() - body.len()]);
+        let sanitized = sanitize_terminal_text(content);
+        let body = sanitized.trim_start_matches(' ');
+        let prefix = format!("{prefix}{}", &sanitized[..sanitized.len() - body.len()]);
         let content = body;
         let indent = display_width(&prefix);
         let available = self.width.saturating_sub(indent).max(10);
@@ -1893,5 +1935,76 @@ mod tests {
         assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
         assert_eq!(wrap_words("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap_words("", 4), [""]);
+    }
+
+    #[test]
+    fn untrusted_validation_and_status_text_is_sanitized_before_rendering() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut app = test_app(&directory);
+        let payload = "bad \x1b[31mred\x1b]52;c;YQ==\x07 text";
+
+        {
+            let setup_ui = app.im_setup.as_mut().expect("panel");
+            setup_ui.existing.problem = Some(payload.to_owned());
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
+
+        {
+            let setup_ui = app.im_setup.as_mut().expect("panel");
+            setup_ui.choose(setup::platform("telegram").expect("telegram"));
+            setup_ui.step = Step::Credentials;
+            setup_ui.form_error = Some(payload.to_owned());
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
+
+        {
+            let setup_ui = app.im_setup.as_mut().expect("panel");
+            setup_ui.step = Step::CheckFailed {
+                message: payload.to_owned(),
+            };
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
+
+        {
+            let setup_ui = app.im_setup.as_mut().expect("panel");
+            setup_ui.verified = Some(Verified {
+                identity: "@bot\x1b[32m".to_owned(),
+                telegram_username: Some("bot\x1b[31m".to_owned()),
+                discord_invite: Some("https://discord.gg/a\x1b]52;c;YQ==\x07".to_owned()),
+                notes: vec![payload.to_owned()],
+                ..Verified::default()
+            });
+            setup_ui.pairing = Some(Pairing {
+                probe: None,
+                code: "123456".to_owned(),
+                instance: None,
+                state: PairState::Stopped(payload.to_owned()),
+                log: vec![payload.to_owned()],
+                hint: None,
+                ignored: vec![payload.to_owned()],
+                manual: None,
+                manual_error: Some(payload.to_owned()),
+            });
+            setup_ui.step = Step::Pair;
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
+
+        {
+            let setup_ui = app.im_setup.as_mut().expect("panel");
+            setup_ui.step = Step::Review {
+                error: Some(payload.to_owned()),
+            };
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!text.contains('\x07'), "{text:?}");
     }
 }

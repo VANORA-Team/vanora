@@ -3769,3 +3769,261 @@ fn a_local_prompt_takes_the_settings_channel_and_a_remote_prompt_does_not() {
         "a remote prompt does not use the settings channel"
     );
 }
+
+#[test]
+fn combining_marks_in_branch_summary_and_tree_label_editors_do_not_wipe_line_on_backspace() {
+    let target = EntryId::new();
+    let type_and_backspace = |app: &mut App| {
+        for ch in ['a', 'b', 'e', '\u{0301}'] {
+            handle_key(
+                app,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                80,
+            );
+        }
+    };
+
+    // branch_summary_editor
+    let mut app = test_app();
+    app.branch_summary_editor = Some(BranchSummaryEditor {
+        target,
+        text: String::new(),
+        cursor: 0,
+    });
+    type_and_backspace(&mut app);
+    {
+        let editor = app.branch_summary_editor.as_ref().expect("summary editor");
+        assert_eq!(editor.text, "abe\u{0301}");
+        assert_eq!(editor.cursor, 3, "combining mark merges into 'e'");
+    }
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        80,
+    );
+    {
+        let editor = app.branch_summary_editor.as_ref().expect("summary editor");
+        assert_eq!(
+            editor.text, "ab",
+            "backspace removes only the combining cluster, never the whole line"
+        );
+        assert_eq!(editor.cursor, 2);
+    }
+
+    // tree_label_edit
+    let mut app = test_app();
+    app.tree_label_edit = Some(TreeLabelEditor {
+        target,
+        text: String::new(),
+        cursor: 0,
+    });
+    type_and_backspace(&mut app);
+    {
+        let editor = app.tree_label_edit.as_ref().expect("tree label editor");
+        assert_eq!(editor.text, "abe\u{0301}");
+        assert_eq!(editor.cursor, 3);
+    }
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        80,
+    );
+    {
+        let editor = app.tree_label_edit.as_ref().expect("tree label editor");
+        assert_eq!(editor.text, "ab");
+        assert_eq!(editor.cursor, 2);
+    }
+
+    // Single combining cluster deleted cleanly with Backspace.
+    let mut app = test_app();
+    app.tree_label_edit = Some(TreeLabelEditor {
+        target,
+        text: String::new(),
+        cursor: 0,
+    });
+    for ch in ['e', '\u{0301}'] {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            80,
+        );
+    }
+    assert_eq!(app.tree_label_edit.as_ref().unwrap().cursor, 1);
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        80,
+    );
+    let editor = app.tree_label_edit.as_ref().unwrap();
+    assert!(editor.text.is_empty());
+    assert_eq!(editor.cursor, 0);
+}
+
+#[test]
+fn branch_summary_picker_honors_custom_selection_keymap_without_locking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keybindings.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "tui.select.up": "f2",
+            "tui.select.down": "f3",
+            "tui.select.confirm": "f4",
+            "tui.select.cancel": "f5"
+        }"#,
+    )
+    .expect("write keymap");
+
+    let target = EntryId::new();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    app.branch_summary_picker = Some(BranchSummaryPicker {
+        target,
+        selected: 0,
+    });
+
+    // Remapped-away default keys must not confirm or cancel.
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(app.branch_summary_picker.is_some());
+
+    // Custom down (F3) moves selection to "Summarize" (1), custom confirm (F4) dispatches.
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.branch_summary_picker.as_ref().unwrap().selected, 1);
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), 80),
+        Action::NavigateTree {
+            target: chosen,
+            summarize: true,
+            custom_instructions: None,
+        } if chosen == target
+    ));
+    assert!(app.branch_summary_picker.is_none());
+
+    // Custom cancel (F5) closes the picker cleanly.
+    app.branch_summary_picker = Some(BranchSummaryPicker {
+        target,
+        selected: 1,
+    });
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.branch_summary_picker.as_ref().unwrap().selected, 0);
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(app.branch_summary_picker.is_none());
+    assert_eq!(app.status, "Session tree");
+}
+
+#[test]
+fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
+    let user_id = EntryId::new();
+    let model_id = EntryId::new();
+    let call_id = EntryId::new();
+    let read_result_id = EntryId::new();
+    let bash_result_id = EntryId::new();
+    let unknown_tool_id = EntryId::new();
+    let assistant_id = EntryId::new();
+
+    let entries = vec![
+        json!({
+            "id": user_id.to_string(),
+            "parent_id": null,
+            "kind": "message",
+            "data": { "type": "user", "payload": "inspect lib.rs" }
+        }),
+        json!({
+            "id": model_id.to_string(),
+            "parent_id": user_id.to_string(),
+            "kind": "model_change",
+            "data": { "model_id": "claude-sonnet-4-5" }
+        }),
+        json!({
+            "id": call_id.to_string(),
+            "parent_id": model_id.to_string(),
+            "kind": "message",
+            "data": {
+                "type": "assistant",
+                "payload": {
+                    "text": "checking files",
+                    "tool_calls": [
+                        { "id": "tc-read", "name": "read", "input": { "path": "src/lib.rs" } },
+                        { "id": "tc-bash", "name": "bash", "input": { "command": "cargo test" } }
+                    ]
+                }
+            }
+        }),
+        json!({
+            "id": read_result_id.to_string(),
+            "parent_id": call_id.to_string(),
+            "kind": "message",
+            "data": { "type": "tool_result", "payload": { "id": "tc-read", "content": "fn main() {}" } }
+        }),
+        json!({
+            "id": bash_result_id.to_string(),
+            "parent_id": read_result_id.to_string(),
+            "kind": "message",
+            "data": { "type": "tool_result", "payload": { "id": "tc-bash", "content": "ok" } }
+        }),
+        json!({
+            "id": unknown_tool_id.to_string(),
+            "parent_id": bash_result_id.to_string(),
+            "kind": "message",
+            "data": { "type": "tool_result", "payload": { "id": "tc-missing", "content": "ok" } }
+        }),
+        json!({
+            "id": assistant_id.to_string(),
+            "parent_id": unknown_tool_id.to_string(),
+            "kind": "message",
+            "data": { "type": "assistant", "payload": "all checks passed" }
+        }),
+    ];
+
+    let mut state =
+        session_tree_state_from_entries(&entries, &HashMap::new(), Some(&assistant_id.to_string()))
+            .expect("build tree state");
+
+    assert_eq!(state.nodes[&read_result_id].text, "[read: src/lib.rs]");
+    assert_eq!(state.nodes[&bash_result_id].text, "[bash: cargo test]");
+    assert_eq!(state.nodes[&unknown_tool_id].text, "[tool]");
+
+    let ids = |items: &[BranchPickerItem]| {
+        items
+            .iter()
+            .filter_map(|item| item.entry_id)
+            .collect::<Vec<_>>()
+    };
+
+    // Default filter shows user, assistant, and tool results, but hides bookkeeping.
+    let default_ids = ids(&flatten_session_tree(&state));
+    assert!(default_ids.contains(&user_id));
+    assert!(default_ids.contains(&call_id));
+    assert!(default_ids.contains(&read_result_id));
+    assert!(default_ids.contains(&bash_result_id));
+    assert!(default_ids.contains(&unknown_tool_id));
+    assert!(default_ids.contains(&assistant_id));
+    assert!(!default_ids.contains(&model_id));
+
+    // NoTools filter hides all formatted tool entries while keeping user and assistant entries.
+    state.filter = SessionTreeFilter::NoTools;
+    let no_tools_ids = ids(&flatten_session_tree(&state));
+    assert_eq!(no_tools_ids, vec![user_id, call_id, assistant_id]);
+}

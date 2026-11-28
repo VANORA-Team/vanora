@@ -53,6 +53,7 @@ pub(super) struct LoginUi {
     phase: Phase,
     provider: String,
     worker: Option<LoginWorker>,
+    auth_url: Option<String>,
 }
 
 /// Host credential operations and the model catalog shared by that host's tabs.
@@ -384,6 +385,7 @@ fn show_auth_type(
         },
         provider: String::new(),
         worker: None,
+        auth_url: None,
     });
     app.scroll_from_bottom = 0;
     app.status =
@@ -417,6 +419,7 @@ fn show_provider_picker(
         },
         provider: String::new(),
         worker: None,
+        auth_url: None,
     });
     app.scroll_from_bottom = 0;
     app.status = format!(
@@ -445,6 +448,7 @@ fn show_logout_picker(app: &mut App, providers: Vec<LoginProviderInfo>) {
         },
         provider: String::new(),
         worker: None,
+        auth_url: None,
     });
     app.scroll_from_bottom = 0;
     app.status =
@@ -572,6 +576,7 @@ fn spawn_worker<F, Fut>(
             events,
             inputs,
         }),
+        auth_url: None,
     });
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
@@ -707,6 +712,9 @@ pub(super) fn poll(app: &mut App) {
                     }
                 }
                 Ok(LoginEvent::Notice(notice)) => {
+                    if let LoginNotice::AuthUrl { ref url, .. } = notice {
+                        login.auth_url = Some(url.clone());
+                    }
                     if let Phase::Running { notices, .. } = &mut login.phase {
                         let copy_keys = app.keymap.current().display_keys(keymap::MESSAGE_COPY);
                         push_notice(notices, notice, &copy_keys);
@@ -1000,6 +1008,46 @@ fn empty_input_cancels(prompt: &LoginPrompt) -> bool {
     }
 }
 
+/// Whether the open `/login` panel currently focuses a text field that accepts pasted text.
+pub(super) fn accepts_paste(app: &App) -> bool {
+    let Some(login) = app.login.as_ref() else {
+        return false;
+    };
+    match &login.phase {
+        Phase::Providers { .. } => true,
+        Phase::Running {
+            prompt: Some(active),
+            ..
+        } => !matches!(active.prompt, LoginPrompt::Select { .. }),
+        _ => false,
+    }
+}
+
+/// Cancel and close `/login` cleanly without clearing the background prompt draft.
+pub(super) fn cancel(app: &mut App) -> bool {
+    let Some(login) = app.login.take() else {
+        return false;
+    };
+    app.status = match &login.phase {
+        Phase::AuthType { .. } => "Login cancelled",
+        Phase::Providers {
+            mode: LoginMode::Login,
+            ..
+        } => "Login cancelled",
+        Phase::Providers {
+            mode: LoginMode::Logout,
+            ..
+        } => "Logout cancelled",
+        Phase::Running { .. } => match login.worker.as_ref().map(|worker| worker.operation) {
+            Some(AuthOperation::Logout) => "Closed the credential removal panel",
+            Some(AuthOperation::Catalog) => "Closed the provider credential list",
+            _ => "Login cancelled",
+        },
+    }
+    .to_owned();
+    true
+}
+
 /// Route a bracketed paste into the active login text prompt or the provider picker's query.
 /// Select prompts and the auth-type picker have no text field, so the paste is ignored there.
 pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
@@ -1047,14 +1095,34 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    handle_key_with_copier(app, key, |url| {
+        crate::commands::copy_text_to_clipboard("sign-in URL", url).0
+    })
+}
+
+fn handle_key_with_copier(
+    app: &mut App,
+    key: KeyEvent,
+    copy_url: impl FnOnce(&str) -> String,
+) -> bool {
     // Ctrl+C belongs to the app: the login panel must not make the exit gesture unreachable.
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+    if app.login.is_some()
+        && app
+            .keymap
+            .current()
+            .matches(&key, keymap::CLIPBOARD_PASTE_IMAGE)
+    {
         return false;
     }
     let Some(mut login) = app.login.take() else {
         return false;
     };
     let worker_inputs = login.worker.as_ref().map(|worker| worker.inputs.clone());
+    let copy_auth_url = login.active_auth_url().map(str::to_owned);
+    let matches_copy_key = app.keymap.current().matches(&key, keymap::MESSAGE_COPY);
     let mut keep = true;
     match &mut login.phase {
         Phase::AuthType {
@@ -1161,6 +1229,17 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 .to_owned();
                 return true;
             }
+            if matches_copy_key
+                && let Some(url) = copy_auth_url.as_deref()
+                && (prompt.is_none()
+                    || key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+            {
+                app.status = copy_url(url);
+                app.login = Some(login);
+                return true;
+            }
             if let Some(active) = prompt.as_mut() {
                 match &active.prompt {
                     LoginPrompt::Select { options, .. } => match key.code {
@@ -1238,7 +1317,23 @@ fn send_answer(
     true
 }
 
-impl LoginUi {}
+impl LoginUi {
+    /// The sign-in authorization URL displayed in the running login panel, if any.
+    fn active_auth_url(&self) -> Option<&str> {
+        if let Some(url) = self.auth_url.as_deref() {
+            return Some(url);
+        }
+        let Phase::Running { notices, .. } = &self.phase else {
+            return None;
+        };
+        notices.iter().rev().find_map(|notice| {
+            let trimmed = notice.text.trim();
+            (notice.token == "accent"
+                && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
+            .then_some(trimmed)
+        })
+    }
+}
 
 /// The login panel rows: every phase opens on the blank row its leading newline painted, and the
 /// trailing newline of its last row leaves one empty row at the end.
@@ -1681,6 +1776,7 @@ pub(super) fn open_test_auth_type_panel(app: &mut App) {
         },
         provider: String::new(),
         worker: None,
+        auth_url: None,
     });
 }
 
@@ -1754,6 +1850,7 @@ mod tests {
             },
             provider: "OpenAI".to_owned(),
             worker: None,
+            auth_url: None,
         });
         let panel = text::to_ansi(&render_panel(&app).expect("running login has a panel"));
         assert!(!panel.contains("sk-super-secret"));
@@ -1876,6 +1973,7 @@ mod tests {
             },
             provider: "OpenAI".to_owned(),
             worker: None,
+            auth_url: None,
         });
         assert!(handle_paste(&mut app, "company\r\nghe.com"));
         let Some(LoginUi {
@@ -2176,6 +2274,7 @@ mod tests {
             phase,
             provider: "OpenAI".to_owned(),
             worker: None,
+            auth_url: None,
         }
     }
 
@@ -2882,5 +2981,65 @@ mod tests {
             "past the end the cursor is a reversed space"
         );
         assert!(!row_text(&row).contains("sk-"));
+    }
+
+    #[test]
+    fn ctrl_x_copies_the_displayed_oauth_authorization_url() {
+        init_theme();
+        let url = "https://example.com/oauth/authorize?state=abc";
+        let mut app = login_app(Phase::Running {
+            prompt: None,
+            notices: notice_rows(
+                LoginNotice::AuthUrl {
+                    url: url.to_owned(),
+                    instructions: Some("Sign in in your browser.".to_owned()),
+                },
+                "Ctrl+X",
+            ),
+            status: "Waiting for authorization".to_owned(),
+        });
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let mut copied = None;
+        assert!(handle_key_with_copier(&mut app, ctrl_x, |text| {
+            copied = Some(text.to_owned());
+            "Copied sign-in URL to the system clipboard".to_owned()
+        }));
+        assert_eq!(copied.as_deref(), Some(url));
+        assert_eq!(app.status, "Copied sign-in URL to the system clipboard");
+        assert!(app.login.is_some(), "copying the URL keeps login open");
+
+        // Also works while a manual-code prompt is visible below the OAuth URL.
+        if let Some(LoginUi {
+            phase: Phase::Running { prompt, .. },
+            ..
+        }) = app.login.as_mut()
+        {
+            *prompt = Some(ActivePrompt::new(
+                1,
+                LoginPrompt::ManualCode {
+                    message: "Paste code".to_owned(),
+                    placeholder: None,
+                },
+            ));
+        }
+        let mut copied_with_prompt = None;
+        assert!(handle_key_with_copier(&mut app, ctrl_x, |text| {
+            copied_with_prompt = Some(text.to_owned());
+            "Copied sign-in URL".to_owned()
+        }));
+        assert_eq!(copied_with_prompt.as_deref(), Some(url));
+
+        // Without an OAuth URL notice, Ctrl+X does not invoke copy.
+        let mut without_url = login_app(Phase::Running {
+            prompt: None,
+            notices: vec![notice("Waiting for authentication…")],
+            status: "Waiting".to_owned(),
+        });
+        let mut invoked = false;
+        assert!(handle_key_with_copier(&mut without_url, ctrl_x, |_| {
+            invoked = true;
+            String::new()
+        }));
+        assert!(!invoked);
     }
 }
