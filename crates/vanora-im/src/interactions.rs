@@ -10,7 +10,7 @@ use vanora_protocol::{
     ask,
 };
 
-use crate::render::chunk_document;
+use crate::render::{backtick_fence, chunk_document};
 
 /// Largest permission payload shown in a chat message. Long input is split
 /// across messages, so this only bounds pathological payloads.
@@ -445,20 +445,23 @@ pub fn describe(kind: &InteractionKind) -> String {
                 format!("**Permission required: {tool_name}**")
             };
             if let Some(prefix) = prefix_rule {
+                let joined = prefix.join(" ");
                 heading.push_str(&format!(
-                    "\n\nCommand prefix for this session: `{}`",
-                    prefix.join(" ")
+                    "\n\nCommand prefix for this session: {}",
+                    inline_code_span(&joined)
                 ));
             }
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
             let length = measure_text(&full, crate::channel::LengthUnit::Chars);
             if length <= INPUT_PREVIEW_CHARS {
-                return format!("{heading}\n\n```json\n{full}\n```");
+                let fence = backtick_fence(&full);
+                return format!("{heading}\n\n{fence}json\n{full}\n{fence}");
             }
             let preview: String = full.chars().take(INPUT_PREVIEW_CHARS).collect();
             let hidden = length - INPUT_PREVIEW_CHARS;
+            let fence = backtick_fence(&preview);
             format!(
-                "{heading}\n\n```json\n{preview}…\n```\n\n\
+                "{heading}\n\n{fence}json\n{preview}…\n{fence}\n\n\
                  **The input is cut off: {hidden} more characters are not shown.** \
                  Approve only if you expect what the rest may contain."
             )
@@ -569,6 +572,27 @@ pub fn resolved_body(body: &str, note: &str) -> String {
     format!("{body}\n\n_{note}_")
 }
 
+/// Format an inline code span using a backtick delimiter strictly longer than
+/// any run of backticks inside `text`.
+fn inline_code_span(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{delim} {text} {delim}")
+    } else {
+        format!("{delim}{text}{delim}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +650,29 @@ mod tests {
         let body = describe(&long);
         assert!(body.contains("The input is cut off"), "{body}");
         assert!(body.contains("more characters are not shown"), "{body}");
+    }
+
+    #[test]
+    fn permission_inputs_with_backticks_use_a_longer_dynamic_fence() {
+        let triple = InteractionKind::Permission {
+            reason: None,
+            prefix_rule: None,
+            tool_name: "write".to_owned(),
+            input: serde_json::json!({"content": "```rust\nfn main() {}\n```"}),
+        };
+        let body = describe(&triple);
+        assert!(body.contains("\n````json\n"), "{body}");
+        assert!(body.ends_with("\n````"), "{body}");
+
+        let quad = InteractionKind::Permission {
+            reason: None,
+            prefix_rule: None,
+            tool_name: "write".to_owned(),
+            input: serde_json::json!({"content": "````md\n```sh\necho hi\n```\n````"}),
+        };
+        let body = describe(&quad);
+        assert!(body.contains("\n`````json\n"), "{body}");
+        assert!(body.ends_with("\n`````"), "{body}");
     }
 
     #[test]

@@ -186,18 +186,39 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     blocks
 }
 
+/// Return a backtick code fence strictly longer than any run of consecutive
+/// backticks in `content`, with a minimum length of 3.
+pub fn backtick_fence(content: &str) -> String {
+    "`".repeat(max_consecutive_char(content, '`').max(2) + 1)
+}
+
+/// Return the longest contiguous run of `needle` in `text`.
+fn max_consecutive_char(text: &str, needle: char) -> usize {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == needle {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
 fn render_block(block: &Block) -> String {
     match block.fence.as_deref() {
         // An unterminated block is closed here so every chunk stands alone.
         Some(open) => {
-            let close = closing_fence(open);
-            let mut text = String::from(open);
+            let (open_line, close) = block_fences(open, &block.lines);
+            let mut text = open_line;
             for line in &block.lines {
                 text.push('\n');
                 text.push_str(line);
             }
             text.push('\n');
-            text.push_str(close);
+            text.push_str(&close);
             text
         }
         None => block.lines.join("\n"),
@@ -207,7 +228,10 @@ fn render_block(block: &Block) -> String {
 /// Split one oversized block into chunks, repeating fence markers on each.
 fn split_block(block: &Block, unit: LengthUnit, max_len: usize) -> Vec<String> {
     let (open, close) = match block.fence.as_deref() {
-        Some(open) => (Some(open.to_owned()), Some(closing_fence(open).to_owned())),
+        Some(open) => {
+            let (open_line, close_line) = block_fences(open, &block.lines);
+            (Some(open_line), Some(close_line))
+        }
         None => (None, None),
     };
     let overhead = open.as_ref().map_or(0, |line| measure_text(line, unit) + 1)
@@ -275,42 +299,52 @@ fn measure_char(character: char, unit: LengthUnit) -> usize {
     }
 }
 
-fn fence_marker(line: &str) -> Option<String> {
+/// Parse an opening fence into `(marker, fence_len, info_string)`.
+fn parse_fence_open(line: &str) -> Option<(char, usize, &str)> {
     let trimmed = line.trim_start();
-    let marker: String = trimmed
-        .chars()
-        .take_while(|character| *character == '`')
-        .collect();
-    let marker = if marker.len() < 3 {
-        trimmed
-            .chars()
-            .take_while(|character| *character == '~')
-            .collect::<String>()
-    } else {
-        marker
-    };
-    (marker.len() >= 3).then_some(trimmed.to_owned())
+    let marker = trimmed.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|ch| *ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    // Per CommonMark, a backtick code fence info string cannot contain backticks.
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, len, info))
+}
+
+fn fence_marker(line: &str) -> Option<String> {
+    parse_fence_open(line).map(|_| line.trim_start().to_owned())
 }
 
 fn is_closing_fence(line: &str, open: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.len() < 3 {
+    let Some((marker, open_len, _)) = parse_fence_open(open) else {
         return false;
-    }
-    let marker = if open.trim_start().starts_with("~~~") {
-        '~'
-    } else {
-        '`'
     };
-    trimmed.chars().all(|character| character == marker) && trimmed.chars().count() >= 3
+    let trimmed = line.trim();
+    let count = trimmed.chars().count();
+    count >= open_len && trimmed.chars().all(|character| character == marker)
 }
 
-fn closing_fence(open: &str) -> &'static str {
-    if open.trim_start().starts_with("~~~") {
-        "~~~"
-    } else {
-        "```"
-    }
+/// Compute matching opening and closing fence lines that are at least as long
+/// as the original fence and strictly longer than any run of fence characters
+/// inside `lines` (minimum 3).
+fn block_fences(open: &str, lines: &[String]) -> (String, String) {
+    let (marker, open_len, info) = parse_fence_open(open).unwrap_or(('`', 3, ""));
+    let max_inner = lines
+        .iter()
+        .map(|line| max_consecutive_char(line, marker))
+        .max()
+        .unwrap_or(0);
+    let fence_len = open_len.max(max_inner + 1).max(3);
+    let close = std::iter::repeat_n(marker, fence_len).collect::<String>();
+    let open_line = format!("{close}{info}");
+    (open_line, close)
 }
 
 /// One tool invocation shown under the assistant text.
@@ -767,6 +801,35 @@ mod tests {
         for chunk in &chunks {
             assert!(chunk.starts_with("```\n"), "{chunk}");
             assert!(chunk.ends_with("\n```"), "{chunk}");
+        }
+    }
+
+    #[test]
+    fn dynamic_backtick_fences_preserve_nested_triple_and_quadruple_backticks() {
+        assert_eq!(backtick_fence("plain"), "```");
+        assert_eq!(backtick_fence("`one` ``two``"), "```");
+        assert_eq!(backtick_fence("```rust\ncode\n```"), "````");
+        assert_eq!(backtick_fence("````md\n```rust\n```\n````"), "`````");
+
+        // A 4-backtick block containing inner ``` lines must not close early
+        // and must repeat 4-backtick fences on every split chunk.
+        let markdown = "````md\n```rust\nlet a = 1;\n```\n```rust\nlet b = 2;\n```\n````";
+        let chunks = chunk_markdown(markdown, LengthUnit::Chars, 34);
+        assert!(chunks.len() > 1, "{chunks:?}");
+        for chunk in &chunks {
+            assert!(chunk.starts_with("````md\n"), "{chunk}");
+            assert!(chunk.ends_with("\n````"), "{chunk}");
+            assert!(measure_text(chunk, LengthUnit::Chars) <= 34, "{chunk}");
+        }
+
+        // A 5-backtick block containing inner ```` lines preserves 5-backtick fences.
+        let nested5 = "`````json\n{\"doc\": \"````code````\"}\nline two\nline three\n`````";
+        let chunks = chunk_markdown(nested5, LengthUnit::Chars, 48);
+        assert!(chunks.len() > 1, "{chunks:?}");
+        for chunk in &chunks {
+            assert!(chunk.starts_with("`````json\n"), "{chunk}");
+            assert!(chunk.ends_with("\n`````"), "{chunk}");
+            assert!(measure_text(chunk, LengthUnit::Chars) <= 48, "{chunk}");
         }
     }
 
