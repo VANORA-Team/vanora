@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-label="Vanora shared Rust runtime architecture connecting Interactive TUI, Headless CLI, Server, IM Bridge, and Relay through vanora-core to OS Sandbox, CodeMode, Browser, Computer Use, LSP, and MCP">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: 'Cascadia Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+    <marker id="arrowLight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowLightRev" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.5" y="0.5" width="1119" height="499" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="37" class="sans" font-size="14" font-weight="600" fill="#0f172a">Vanora · Shared Rust Runtime Architecture</text>
+
+  <!-- Right-aligned metadata pills -->
+  <g transform="translate(744, 19)">
+    <rect width="124" height="24" rx="12" fill="#f1f5f9" stroke="#e2e8f0"/>
+    <text x="62" y="16" text-anchor="middle" class="mono" font-size="10.5" fill="#475569">Edition 2024</text>
+  </g>
+  <g transform="translate(876, 19)">
+    <rect width="120" height="24" rx="12" fill="#f1f5f9" stroke="#e2e8f0"/>
+    <text x="60" y="16" text-anchor="middle" class="mono" font-size="10.5" fill="#475569">ring-only TLS</text>
+  </g>
+  <g transform="translate(1004, 19)">
+    <rect width="88" height="24" rx="12" fill="#f1f5f9" stroke="#e2e8f0"/>
+    <text x="44" y="16" text-anchor="middle" class="mono" font-size="10.5" fill="#475569">13 Crates</text>
+  </g>
+  <line x1="28" y1="56" x2="1092" y2="56" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- COLUMN 1: FRONTENDS & TRANSPORTS -->
+  <g transform="translate(28, 76)">
+    <rect width="312" height="396" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="18" y="29" class="sans" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.8">FRONTENDS &amp; TRANSPORTS</text>
+
+    <g transform="translate(14, 44)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#2563eb"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Interactive TUI</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora-tui · /btw · ask · sidebar</text>
+    </g>
+
+    <g transform="translate(14, 114)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#2563eb"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Headless CLI · JSON · RPC</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora -p · --mode json | rpc</text>
+    </g>
+
+    <g transform="translate(14, 184)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#2563eb"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Multi-Host Server</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora-server · WS · /remote</text>
+    </g>
+
+    <g transform="translate(14, 254)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#2563eb"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Chat IM Bridge</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora-im · TG · Discord · Feishu</text>
+    </g>
+
+    <g transform="translate(14, 324)">
+      <rect width="284" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="38" rx="1.75" fill="#2563eb"/>
+      <text x="16" y="24" class="sans" font-size="13" font-weight="600" fill="#0f172a">Remote Relay (WebRTC)</text>
+      <text x="16" y="43" class="mono" font-size="11" fill="#64748b">vanora relay · LAN / self / official</text>
+    </g>
+  </g>
+
+  <!-- CONNECTORS: LEFT <-> CENTER -->
+  <line x1="344" y1="186" x2="378" y2="186" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+  <line x1="344" y1="274" x2="378" y2="274" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+  <line x1="344" y1="362" x2="378" y2="362" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+
+  <!-- COLUMN 2: SHARED CORE -->
+  <g transform="translate(384, 76)">
+    <rect width="352" height="396" rx="10" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2"/>
+    <text x="18" y="29" class="sans" font-size="11" font-weight="700" fill="#5b21b6" letter-spacing="0.8">SHARED CORE · VANORA-CORE</text>
+
+    <g transform="translate(14, 44)">
+      <rect width="324" height="76" rx="8" fill="#ffffff" stroke="#ddd6fe"/>
+      <rect x="0" y="12" width="3.5" height="52" rx="1.75" fill="#7c3aed"/>
+      <text x="16" y="27" class="sans" font-size="13" font-weight="600" fill="#0f172a">AgentSession &amp; Durable Engine</text>
+      <text x="16" y="47" class="mono" font-size="11" fill="#475569">Steer / follow-up · Goals &amp; TODOs</text>
+      <text x="16" y="64" class="mono" font-size="10.5" fill="#64748b">vanora-session (JSONL) · vanora-durable</text>
+    </g>
+
+    <g transform="translate(14, 130)">
+      <rect width="324" height="76" rx="8" fill="#ffffff" stroke="#ddd6fe"/>
+      <rect x="0" y="12" width="3.5" height="52" rx="1.75" fill="#7c3aed"/>
+      <text x="16" y="27" class="sans" font-size="13" font-weight="600" fill="#0f172a">40+ Providers · 10 Native APIs</text>
+      <text x="16" y="47" class="mono" font-size="11" fill="#475569">Anthropic · OpenAI · Gemini · Bedrock</text>
+      <text x="16" y="64" class="mono" font-size="10.5" fill="#64748b">10 OAuth flows · models.json · cache</text>
+    </g>
+
+    <g transform="translate(14, 216)">
+      <rect width="324" height="76" rx="8" fill="#ffffff" stroke="#ddd6fe"/>
+      <rect x="0" y="12" width="3.5" height="52" rx="1.75" fill="#7c3aed"/>
+      <text x="16" y="27" class="sans" font-size="13" font-weight="600" fill="#0f172a">Subagents, Workflows &amp; Teams</text>
+      <text x="16" y="47" class="mono" font-size="11" fill="#475569">Isolated Git worktrees · JS pipelines</text>
+      <text x="16" y="64" class="mono" font-size="10.5" fill="#64748b">TOML roles · /team board &amp; mailboxes</text>
+    </g>
+
+    <g transform="translate(14, 302)">
+      <rect width="324" height="80" rx="8" fill="#ffffff" stroke="#ddd6fe"/>
+      <rect x="0" y="12" width="3.5" height="56" rx="1.75" fill="#7c3aed"/>
+      <text x="16" y="27" class="sans" font-size="13" font-weight="600" fill="#0f172a">Permissions, Trust &amp; Plugins</text>
+      <text x="16" y="47" class="mono" font-size="11" fill="#475569">sandbox_mode × approval_policy</text>
+      <text x="16" y="64" class="mono" font-size="10.5" fill="#64748b">Workspace trust · QuickJS &amp; TUI SDK</text>
+    </g>
+  </g>
+
+  <!-- CONNECTORS: CENTER <-> RIGHT -->
+  <line x1="740" y1="186" x2="774" y2="186" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+  <line x1="740" y1="274" x2="774" y2="274" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+  <line x1="740" y1="362" x2="774" y2="362" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#arrowLightRev)" marker-end="url(#arrowLight)"/>
+
+  <!-- COLUMN 3: EXECUTION & TOOL SURFACES -->
+  <g transform="translate(780, 76)">
+    <rect width="312" height="396" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+    <text x="18" y="29" class="sans" font-size="11" font-weight="700" fill="#475569" letter-spacing="0.8">EXECUTION &amp; CONTEXT SURFACES</text>
+
+    <g transform="translate(14, 44)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#0d9488"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">OS Shell Sandbox</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora-sandbox · Linux NS · Win</text>
+    </g>
+
+    <g transform="translate(14, 114)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#0d9488"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Embedded CodeMode</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">rquickjs · parallel tools.* · KV</text>
+    </g>
+
+    <g transform="translate(14, 184)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#0d9488"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Managed Browser</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">vanora-browser · CDP · BiDi</text>
+    </g>
+
+    <g transform="translate(14, 254)">
+      <rect width="284" height="60" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="40" rx="1.75" fill="#0d9488"/>
+      <text x="16" y="25" class="sans" font-size="13" font-weight="600" fill="#0f172a">Native Computer Use</text>
+      <text x="16" y="45" class="mono" font-size="11" fill="#64748b">macOS · Windows · Linux · MCP</text>
+    </g>
+
+    <g transform="translate(14, 324)">
+      <rect width="284" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+      <rect x="0" y="10" width="3.5" height="38" rx="1.75" fill="#0d9488"/>
+      <text x="16" y="24" class="sans" font-size="13" font-weight="600" fill="#0f172a">LSP &amp; MCP Clients</text>
+      <text x="16" y="43" class="mono" font-size="11" fill="#64748b">6 LSP presets · stdio &amp; HTTP MCP</text>
+    </g>
+  </g>
+</svg>

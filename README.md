@@ -18,9 +18,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
 
-One shared Rust runtime driving an interactive TUI, headless CLI/JSON/RPC, a multi-session server, a self-hosted WebRTC relay, and a chat IM bridge.
+One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a multi-session server, WebRTC remote relay, and a chat IM bridge.
 
-**40+** providers · **10** streaming APIs · **13** Rust crates · **OS sandbox** · **Embedded `rquickjs`** · **Browser &amp; Computer Use** · **IM bridge**.
+**40+** providers · **10** streaming APIs · **13** Rust crates · **OS sandbox** · **Embedded JS CodeMode** · **Browser &amp; Computer Use** · **IM bridge**.
 
 ## Build & Run
 
@@ -46,91 +46,101 @@ vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 
 ### 01 · Keep working while the agent works
 
-You never have to freeze and wait for a turn to finish. Keep drafting your next message, send **Steer** or **Follow-up** turns, `/fork` into a new tab, or queue `/model` and `/thinking` changes for the next pass. Need a quick answer without polluting the transcript? `/btw` opens a side card that reuses the session's prompt cache.
+You never have to freeze and wait for a turn to finish. Keep drafting your next message, send **Steer** or **Follow-up** turns, `/fork` into a new tab, or queue `/model` and `/thinking` changes for the next pass. Need a quick answer without cluttering the conversation? `/btw` opens a side card that reuses the session's prompt cache without writing to history.
 
-![Live Vanora TUI inspecting Cargo.toml and crates/ while answering a /btw prompt-cache side question.](assets/screenshots/tui-workspace-btw.png)
+![Answering a quick side question with /btw while the agent keeps working in the background, without interrupting the main task.](assets/screenshots/tui-workspace-btw.gif)
 
 _[Side questions](docs/side-questions.md)_
 
 ### 02 · Persistent goals, TODOs & non-blocking `ask` forms
 
-Attach a `/goal` with optional `--tokens` and `--turns` budgets and Vanora keeps driving across passes, detecting stalls and surviving restarts with inline plan tracking. When the model needs a decision, it docks a multi-tab `ask` form above the editor — non-blocking by default, so you answer on your own cadence while it keeps making progress.
+Set a persistent `/goal` with optional `--tokens` and `--turns` budgets, and Vanora keeps driving toward it across turns, detects stalls, and restores progress after restarts. When the agent needs a decision, it opens a multi-tab `ask` form above the editor — non-blocking by default, so you can answer at your own pace while work continues in the background.
 
-![Live Vanora TUI showing a tracked Goal, Plan 1/3 TODO progress, and a docked 2-tab non-blocking ask form.](assets/screenshots/tui-goal-ask.png)
+![Tracked /goal with inline TODO progress and a non-blocking multi-tab ask form while background work continues.](assets/screenshots/tui-goal-ask.gif)
 
 _[Goals & TODOs](docs/agent-state.md) · [Asking the user](docs/ask.md)_
 
-### 03 · First-class subagents in isolated Git worktrees
+### 03 · Parallel subagents in isolated Git worktrees
 
-Split independent work across parallel `worker`, `explorer`, and `reviewer` subagents without colliding in the same working tree, orchestrate multi-stage JS pipelines via `workflow`, or coordinate across tabs with opt-in `/team` sessions. Press `/sidebar` anytime to watch live runs, read full transcripts, steer, or stop a worker without interrupting the parent turn.
+Split independent work across parallel `worker`, `explorer`, and `reviewer` subagents running in isolated Git worktrees so edits never collide. You can also orchestrate multi-stage pipelines with `workflow` or coordinate across tabs with `/team`. Open `/sidebar` anytime to watch live progress, inspect full transcripts, steer, or stop any subagent without waiting for the main turn.
 
-![Live Vanora TUI dispatching parallel explorer and reviewer subagents with the /sidebar open.](assets/screenshots/tui-subagents-sidebar.png)
+![Parallel background subagents running simultaneously with /sidebar tracking live progress and combining results.](assets/screenshots/tui-subagents-sidebar.gif)
 
 _[Subagents, workflows & teams](docs/subagents.md)_
 
-### 04 · Embedded QuickJS CodeMode with parallel tool-calling
+### 04 · Embedded CodeMode for parallel tool scripts
 
-Instead of spending ten turns bouncing raw files through the model, Vanora executes model-written async JavaScript in-process via `rquickjs` — with zero ambient filesystem, network, or Node access. Scripts invoke built-in and MCP tools concurrently through `tools.*`, discover tools with BM25, persist branch-scoped state, and return only the distilled JSON answer.
+Reading ten files shouldn't take ten back-and-forth turns. With Vanora's built-in JavaScript sandbox (CodeMode), the model writes a single script to call built-in and MCP tools in parallel, search available tools, and keep intermediate state — returning only the distilled result to the conversation, with host filesystem and network access isolated by default.
 
-![Live Vanora TUI executing an embedded rquickjs CodeMode script calling tools.read and tools.ls in parallel.](assets/screenshots/tui-codemode.png)
+![Running a single JavaScript script in CodeMode to read and inspect multiple project files in parallel, then expanding the script and summary with Ctrl+O.](assets/screenshots/tui-codemode.gif)
 
 _[Embedded CodeMode](docs/codemode.md)_
 
-### 05 · Defense-in-depth OS shell sandbox & two-axis permissions
+### 05 · OS-level shell sandbox & flexible permissions
 
-Both agent `bash` sessions and manual `!` commands run inside a host-level OS sandbox powered by the Sandbox submodule: fresh unprivileged namespaces per command on Linux (zero setup) or a locked-down local account and sandbox broker on Windows. Combine `--sandbox-mode` and `--approval-policy` independently, switch presets in `/permissions`, and gate repository configs with Workspace Trust.
+Both agent `bash` calls and manual `!` commands run inside a host-level OS sandbox: fresh isolated namespaces per command on Linux (zero setup), or a restricted local account and sandbox broker on Windows. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
 
-![Live Vanora TUI /permissions panel showing Ask for approval, Approve for me, Full access, and Read only presets.](assets/screenshots/tui-permissions.png)
+![Inline shell permission prompt asking for confirmation before running a command inside the OS sandbox.](assets/screenshots/tui-permissions.gif)
 
 _[OS sandbox & permissions](docs/sandbox.md)_
 
-### 06 · Managed browser & native Computer Use
+### 06 · Managed browser & desktop Computer Use
 
-Let vision models inspect and drive real UIs directly from the session. `/browser start` launches an isolated Chromium (CDP) or Firefox (WebDriver BiDi) instance with DOM snapshots and viewport screenshots, while native Computer Use drives macOS, Windows, and Linux desktops with live `/computer preview`, instant human takeover, and stdio MCP export.
+Let vision models see and drive interfaces directly from your session. `/browser start` opens an isolated Chromium or Firefox instance to inspect pages, click around, and take screenshots; native Computer Use works across macOS, Windows, and Linux with live `/computer preview` right in your terminal, instant human takeover, and MCP export.
 
-![Managed Chromium/Firefox browser control and native macOS, Windows, and Linux Computer Use architecture.](assets/diagrams/browser-computer-use.svg)
+![Using /browser to open pages and grab screenshots for debugging, alongside live /computer preview inside the terminal with instant human takeover.](assets/screenshots/tui-browser-computer-use.png)
 
 _[Managed browser](docs/browser.md) · [Computer Use](docs/computer-use.md) · [Design](docs/computer-use-design.md)_
 
 ### 07 · 40+ providers, native LSP & MCP out of the box
 
-Swap across 40+ built-in providers, 10 native streaming APIs, and 10 interactive OAuth sign-in flows via `/login` and `/model` — or define custom endpoints in `models.json`. Six built-in LSP presets (`rust-analyzer`, `clangd`, `tsserver`, `pyright`, `gopls`, `lua-language-server`) wire semantic navigation and diagnostics straight into the session alongside stdio and Streamable HTTP MCP servers.
+Switch across 40+ built-in providers, 10 native streaming APIs, and 10 interactive OAuth sign-in flows with `/login` and `/model` — or add custom endpoints in `models.json`. Six built-in LSP presets (`rust-analyzer`, `clangd`, `tsserver`, `pyright`, `gopls`, `lua-language-server`) bring code navigation and diagnostics into the session alongside local and remote MCP servers.
 
-![Live Vanora TUI /login account selector listing built-in OAuth and model providers.](assets/screenshots/tui-login-providers.png)
+![Opening the /login provider selector to manage configured API keys and built-in OAuth accounts.](assets/screenshots/tui-login-providers.png)
 
 _[LSP](docs/lsp.md) · [MCP](docs/mcp.md)_
 
-### 08 · Multi-host server, self-hosted relay & chat IM bridge
+### 08 · Multi-host server, Relay remote access & chat IM bridge
 
-Run `vanora serve` where your code and GPUs live, pair LAN hosts with `/remote`, delegate verified workspace tasks via `/host-task`, or pair mobile clients over WebRTC with `vanora relay` so keys never leave your machine. Run `/im` in the TUI for a guided 6-step setup bridging **Telegram**, **Discord**, **Feishu / Lark**, and **WeCom**.
+Run `vanora serve` where your code and GPUs live: pair LAN machines with `/remote` and delegate work across hosts with `/host-task`. With `vanora relay`, connect back over WebRTC via LAN, a self-hosted relay, or the official relay while keeping keys and session history on your own machine. Or run `/im` for a 6-step wizard bridging **Telegram**, **Discord**, **Feishu / Lark**, and **WeCom**.
 
-![Live Vanora TUI /im 6-step guided chat bridge setup wizard for Telegram, Discord, Feishu, Lark, and WeCom.](assets/screenshots/tui-im-wizard.png)
+![Guided /im setup wizard verifying a chat bot and pairing with a one-time code.](assets/screenshots/tui-im-wizard.png)
 
 _[Server & relay](docs/server.md) · [Chat IM bridge](docs/im.md)_
 
-### 09 · Headless CLI, JSON/RPC & lossless session trees
+### 09 · Scriptable CLI, JSON/RPC & offline search
 
-The same `AgentSession` runtime drives one-shot `-p` print mode, structured `--mode json` event streams, and long-lived bidirectional `--mode rpc` subprocesses. Every conversation writes to a versioned append-only JSONL tree you can branch in-place (`/tree`), fork into tabs (`/fork`), search offline (`vanora search`), and export to HTML.
+The same core runtime powers one-shot piped commands (`-p`), structured event streams (`--mode json`), and long-lived bidirectional RPC integration (`--mode rpc`). Every conversation is stored locally as a lossless JSONL tree you can search offline (`vanora search`) or export to HTML anytime.
 
-Use `/undo` to take back a request and its recorded workspace changes, and `/redo` to restore the staged range. [Undo and redo](docs/json-mode.md#undo-and-redo)
-
-![Live terminal capture running vanora --version, vanora sandbox status, -p print mode, --mode json, --mode rpc, and vanora search.](assets/screenshots/cli-json-rpc-sandbox.png)
+![Using Vanora from the command line for sandbox checks, piped one-shot prompts (-p), JSON/RPC output modes, and offline session search.](assets/screenshots/cli-json-rpc-sandbox.png)
 
 _[JSON mode, RPC & sessions](docs/json-mode.md)_
 
-### 10 · Extensible without outgrowing the harness
+### 10 · Instant `/undo` & `/redo` with workspace snapshots
 
-Shape Vanora with `AGENTS.md`, prompt templates, skills, TOML subagents, and TUI themes — or build hash-trusted QuickJS/process plugins, interactive `vanora-tui-sdk` frontend popups, and custom Rust IM channel adapters using the same primitives as the built-ins.
+Took a wrong turn? No need to revert files by hand. Vanora quietly snapshots your worktree around each step: `/undo` rolls back the last turn together with its file changes and puts your prompt right back in the editor to tweak, and `/redo` restores the whole staged range in one shot. Pair it with `/tree` to switch branches in place or `/fork` into a new tab anytime.
 
-![Live Vanora TUI running the vanora-tui-sdk /plugin-demo JavaScript frontend plugin popup.](assets/screenshots/tui-plugin-demo.png)
+![Using /undo to rewind a turn and its workspace file changes while returning the prompt to the editor, then restoring both with /redo.](assets/screenshots/tui-undo-redo.gif)
+
+_[Undo & redo](docs/json-mode.md#undo-and-redo) · [Sessions](docs/json-mode.md)_
+
+### 11 · Extensible to fit your workflow
+
+Customize behavior with `AGENTS.md`, prompt templates, skills, TOML subagents, and TUI themes — or go further with hash-verified JavaScript/process plugins, interactive `vanora-tui-sdk` terminal popups, and custom Rust IM channel adapters.
+
+![Interactive terminal popup built with vanora-tui-sdk showing live session data and filterable item details.](assets/screenshots/tui-plugin-demo.png)
 
 _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](examples/)_
 
 ## One shared Rust runtime, _every surface_.
 
-All 13 crates (`11` workspace members + `2` submodules) compile against exact `=` dependency pins, a `ring`-only TLS stack, and `--locked` CI builds — keeping the TUI, CLI, server, relay, and IM bridge thin front ends over `vanora-core`.
+All 13 crates (`11` workspace members + `2` submodules) use exact dependency pins, a unified `ring` TLS stack, and `--locked` builds for reproducibility — keeping the TUI, CLI, server, relay, and IM bridge thin front ends over `vanora-core`.
 
-![Vanora shared Rust runtime architecture connecting all frontends through vanora-core.](assets/diagrams/architecture-overview.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/architecture-overview-light.svg" />
+  <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora shared Rust runtime architecture connecting all frontends through vanora-core." />
+</picture>
 
 | Layer | Crates |
 | :--- | :--- |

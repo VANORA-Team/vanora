@@ -18,9 +18,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
 
-一套共享 Rust 运行时，统一驱动交互式 TUI、无头 CLI / JSON / RPC、多会话服务端、自托管 WebRTC 中继和聊天 IM 桥接。
+一套共享 Rust 运行时，统一驱动交互式 TUI、脚本化 CLI / JSON / RPC、多会话服务端、WebRTC 远程中继和聊天 IM 桥接。
 
-**40+** 模型供应商 · **10** 种流式协议 · **13** 个 Rust crate · **系统级沙箱** · **嵌入式 `rquickjs`** · **浏览器与桌面控制** · **IM 桥接**。
+**40+** 模型供应商 · **10** 种流式协议 · **13** 个 Rust crate · **系统级沙箱** · **嵌入式 JS CodeMode** · **浏览器与桌面控制** · **IM 桥接**。
 
 ## 构建与运行
 
@@ -46,91 +46,101 @@ vanora serve --listen 127.0.0.1:7717 --im   # 多会话服务端 + IM 桥接
 
 ### 01 · Agent 干活时，你不需要停下来干等
 
-不用盯着进度条发呆。Agent 运行期间照常写下一条草稿、发 **Steer（立即转向）** 或 **Follow-up（排队续接）**、用 `/fork` 开新标签页，或把 `/model` 和 `/thinking` 切换排到下一轮生效。临时想顺手问一句、又不想打乱主对话？用 `/btw` 即可复用当前上下文缓存，在输入框上方浮窗作答，且不写入对话历史。
+不用盯着进度条发呆。Agent 运行期间照常写下一条草稿、发 **Steer（立即转向）** 或 **Follow-up（排队续接）**、用 `/fork` 开新标签页，或把 `/model` 和 `/thinking` 切换排到下一轮生效。临时想顺手问一句、又不想打乱主对话？敲 `/btw` 就能在浮窗里直接问，复用当前上下文缓存，也不写入对话历史。
 
-![Vanora 实机运行截图：TUI 渲染 Markdown 表格，并在输入框上方通过 /btw 浮窗复用上下文缓存回答问题。](assets/screenshots/tui-workspace-btw.png)
+![Agent 干活时用 /btw 浮窗顺手提问，不打断当前任务也不写入主对话。](assets/screenshots/tui-workspace-btw.gif)
 
 _[临时快问（/btw）](docs/side-questions.md)_
 
 ### 02 · 持久化目标、待办与非阻塞 `ask` 表单
 
-用 `/goal` 设定长期目标（可选 `--tokens` 预算和 `--turns` 轮次上限），Vanora 会跨轮自动续跑、检测卡死并在重启后完整恢复待办进度。需要你做决策时，模型会在输入框上方弹出多标签 `ask` 表单——默认非阻塞，你按自己的节奏填完，Agent 不会白白卡住。
+用 `/goal` 定好目标（还能限制 `--tokens` 预算和 `--turns` 轮数），Vanora 会自己一步步往下推，卡住了能察觉，重启也能接着干。遇到拿不准的地方，输入框上方会弹出多标签 `ask` 表单——不会卡住后台，你按自己的节奏填完就行。
 
-![Vanora 实机运行截图：展示持久化 Goal、Plan 1/3 待办进度，以及输入框上方的双标签非阻塞 ask 提问表单。](assets/screenshots/tui-goal-ask.png)
+![用 /goal 跟踪目标和待办进度，遇到需要确认的地方弹出不阻塞后台的 ask 表单。](assets/screenshots/tui-goal-ask.gif)
 
 _[目标与 TODO](docs/agent-state.md) · [用户提问](docs/ask.md)_
 
 ### 03 · 独立 Git Worktree 中的并行子 Agent
 
-把互不干扰的任务拆给 `worker`、`explorer`、`reviewer` 并行跑在各自独立的 Git worktree 里，避免互相踩文件；也可以用嵌入式 JS `workflow` 编排多阶段流水线，或显式 `/team` 跨标签协作。随时打开 `/sidebar` 查看完整调用记录，不用等主回合结束就能转向或叫停任意子任务。
+互不冲突的活可以拆给 `worker`、`explorer`、`reviewer` 几个子 Agent，各自在独立的 Git worktree 里并行跑，不会互相改乱文件；也能用 `workflow` 串起多步流程，或者用 `/team` 跨标签协作。随时打开 `/sidebar` 看进度和完整记录，不用等主任务跑完，想调方向或叫停随时动手。
 
-![Vanora 实机运行截图：并行派发 explorer 与 reviewer 子 Agent，并展开右侧 /sidebar 实时查看状态。](assets/screenshots/tui-subagents-sidebar.png)
+![多个子 Agent 在后台并行干活，打开 /sidebar 实时看进度并汇总结果。](assets/screenshots/tui-subagents-sidebar.gif)
 
 _[子 Agent、工作流与团队](docs/subagents.md)_
 
-### 04 · 嵌入式 QuickJS CodeMode，并发编排工具调用
+### 04 · 嵌入式 CodeMode，用一段脚本并发调用工具
 
-不用为了读十个文件反复来回十轮上下文。Vanora 在进程内通过 `rquickjs` 运行模型编写的异步 JavaScript，默认屏蔽宿主机文件系统、网络与 Node API；脚本直接用 `tools.*` 并发调用内置工具和 MCP、按 BM25 检索工具、持久化分支状态，只把提炼后的精简 JSON 交回给模型。
+读十个文件不用跟模型来回聊十轮。借助内置的 JS 沙箱（CodeMode），模型直接写一段 JavaScript，一口气并发调用内置工具和 MCP、自动找工具、存中间状态，最后只把提炼后的结果交回主对话——默认隔离本机文件和网络，既省 token 又安心。
 
-![Vanora 实机运行截图：嵌入式 rquickjs CodeMode 并发调用 tools.read 与 tools.ls 并返回精简摘要。](assets/screenshots/tui-codemode.png)
+![模型在 CodeMode 里跑一段 JS 脚本并发读文件并汇总结果，按 Ctrl+O 可展开看脚本和输出。](assets/screenshots/tui-codemode.gif)
 
 _[嵌入式 CodeMode](docs/codemode.md)_
 
-### 05 · 纵深系统级 Shell 沙箱与双轴权限
+### 05 · 系统级 Shell 沙箱与细粒度权限控制
 
-Agent 的 `bash` 会话与你手敲的 `!` 命令都在由 Sandbox 子模块驱动的宿主机 OS 沙箱内执行：Linux 为每条命令自动拉起全新非特权命名空间（零配置），Windows 通过受限本地账户与沙箱代理服务隔离。`--sandbox-mode` 与 `--approval-policy` 双轴独立组合，支持 `/permissions` 快捷预设与 Workspace Trust 目录信任。
+不管是 Agent 跑的 `bash` 命令，还是你自己敲的 `!` 命令，默认都关在系统沙箱里跑：Linux 每条命令自带独立命名空间（零配置），Windows 用受限本地账户和沙箱代理隔离开。沙箱隔离级别（`--sandbox-mode`）和确认策略（`--approval-policy`）可以分开调，随时用 `/permissions` 切预设，陌生仓库的配置也会先经目录信任（Workspace Trust）把关。
 
-![Vanora 实机运行截图：/permissions 权限预设面板，展示 Ask for approval、Approve for me、Full access 与 Read only。](assets/screenshots/tui-permissions.png)
+![跑 Shell 命令前先弹出权限确认，放行后在系统沙箱里安全执行。](assets/screenshots/tui-permissions.gif)
 
 _[系统沙箱与权限](docs/sandbox.md)_
 
-### 06 · 托管浏览器控制与原生 Computer Use
+### 06 · 浏览器自动化与桌面控制（Computer Use）
 
-让视觉模型直接看懂并操作真实界面。`/browser start` 为当前会话启动独立 Profile 的 Chromium（CDP）或 Firefox（WebDriver BiDi），支持 DOM 快照与视口截图；原生 Computer Use 覆盖 macOS、Windows 与 Linux 桌面，提供 `/computer preview` 实时预览、随时人工接管以及 stdio MCP 导出。
+让视觉模型直接看懂界面、亲自动手操作。用 `/browser start` 就能给当前会话拉起一个隔离的 Chromium 或 Firefox，看页面、点按钮、截屏一条龙；原生桌面控制（Computer Use）支持 macOS、Windows 和 Linux，终端里开 `/computer preview` 就能实时盯着画面，随时接管，也能作为 MCP 工具接给别的客户端。
 
-![托管 Chromium/Firefox 浏览器控制与 macOS、Windows、Linux 原生 Computer Use 架构图。](assets/diagrams/browser-computer-use.svg)
+![用 /browser 自动操作网页并截屏排错，也能在终端里通过 /computer preview 实时看桌面画面、随时接管。](assets/screenshots/tui-browser-computer-use.png)
 
 _[托管浏览器](docs/browser.md) · [Computer Use](docs/computer-use.md) · [设计文档](docs/computer-use-design.md)_
 
 ### 07 · 40+ 模型供应商、原生 LSP 与 MCP 开箱即用
 
-用 `/login` 和 `/model` 在 40+ 内置供应商、10 种原生流式协议和 10 种内置 OAuth 登录间自由切换，也能通过 `models.json` 接入任意自定义端点。内置 6 套 LSP 预设（`rust-analyzer`、`clangd`、`tsserver`、`pyright`、`gopls`、`lua-language-server`）将语义跳转与诊断接入会话，同时支持 stdio 与 Streamable HTTP MCP 服务器。
+用 `/login` 和 `/model` 随时切换 40+ 家内置供应商和 10 种一键 OAuth 登录（兼容 10 种主流流式接口），也可以在 `models.json` 里接自己的自定义接口。内置 6 种常见语言的 LSP 预设（`rust-analyzer`、`clangd`、`tsserver`、`pyright`、`gopls`、`lua-language-server`），开箱就能做代码跳转和报错检查，同时支持本地和远程 MCP 服务。
 
-![Vanora 实机运行截图：/login 内置账号与 OAuth 模型供应商选择列表。](assets/screenshots/tui-login-providers.png)
+![用 /login 打开供应商列表，配 API Key 或一键 OAuth 登录，已连上的账号一目了然。](assets/screenshots/tui-login-providers.png)
 
 _[LSP](docs/lsp.md) · [MCP](docs/mcp.md)_
 
-### 08 · 多机服务端、自托管中继与聊天 IM 桥接
+### 08 · 多机服务端、Relay 远程中继与聊天 IM 桥接
 
-把 `vanora serve` 跑在代码和算力所在的机器上，通过 `/remote` 局域网配对、`/host-task` 跨机委派校验任务，或用 `vanora relay` 经 WebRTC 连接移动端，密钥和会话记录始终留在本机。在 TUI 里输入 `/im`，按 6 步向导即可接入 **Telegram**、**Discord**、**飞书 / Lark** 与 **企业微信**。
+把 `vanora serve` 跑在有代码或显卡的机器上，用 `/remote` 局域网配对、`/host-task` 跨机派活；配合 `vanora relay` 还能通过局域网直连、自建中转或官方中转走 WebRTC 远程连回本机，密钥和会话记录始终留在自己电脑上。终端里敲 `/im`，按 6 步向导就能接上 **Telegram**、**Discord**、**飞书 / Lark** 和 **企业微信**。
 
-![Vanora 实机运行截图：/im 6 步聊天桥接配置向导，支持 Telegram、Discord、飞书、Lark 与企业微信。](assets/screenshots/tui-im-wizard.png)
+![跟着 /im 向导测通聊天机器人，用一次性配对码就能连上手机聊天端。](assets/screenshots/tui-im-wizard.png)
 
 _[服务端与中继](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
 
-### 09 · 无头 CLI、JSON / RPC 与无损会话树
+### 09 · 脚本化 CLI、JSON / RPC 与离线搜索
 
-同一套 `AgentSession` 运行时同时支撑单次 `-p` 打印模式、结构化 `--mode json` 事件流以及常驻双向 `--mode rpc` 子进程。所有对话以版本化追加式 JSONL 树落盘，随时原地切分支（`/tree`）、新标签克隆（`/fork`）、离线搜索（`vanora search`）或导出 HTML 归档。
+同一套内核既能跑交互界面，也能直接接进脚本里：管道单次问答用 `-p`，要结构化事件流用 `--mode json`，给别的程序做常驻双向集成就用 `--mode rpc`。每次对话都按树状结构存成本地 JSONL 文件，随时用 `vanora search` 离线翻历史，或者导出成 HTML。
 
-用 `/undo` 撤销一轮对话及其快照中的工作区改动，用 `/redo` 一次恢复已撤销的整段历史。[撤销与重做](docs/json-mode.md#undo-and-redo)
-
-![Vanora 实机命令行输出截图：依次执行 vanora --version、vanora sandbox status、-p 打印、--mode json、--mode rpc 与 vanora search。](assets/screenshots/cli-json-rpc-sandbox.png)
+![在终端命令行里直接调用 Vanora：检查沙箱、管道问答（-p）、JSON/RPC 输出和离线历史搜索。](assets/screenshots/cli-json-rpc-sandbox.png)
 
 _[JSON 模式、RPC 与会话](docs/json-mode.md)_
 
-### 10 · 自由扩展，不碰天花板
+### 10 · 随时撤回与重做，连同代码一起回滚
 
-通过 `AGENTS.md`、Prompt 模板、Skills、TOML 子 Agent 和 TUI 主题定制工作流，也可以基于同一套底层原语开发带哈希校验的 QuickJS/进程插件、交互式 `vanora-tui-sdk` 前端弹窗插件以及自定义 Rust IM 通道适配器。
+改偏了也不用手动还原。Vanora 会用 Git 快照默默记下每轮改动：敲 `/undo` 就能把上一轮对话和工作区里的文件修改一起撤回，原提示词也会退回输入框方便你改完再发；想恢复时敲一次 `/redo` 就能整段还原。搭配 `/tree` 原地切分支、`/fork` 分叉到新标签，随便试错都不怕弄乱。
 
-![Vanora 实机运行截图：通过 vanora-tui-sdk 加载运行的 /plugin-demo JavaScript 前端插件弹窗。](assets/screenshots/tui-plugin-demo.png)
+![使用 /undo 将上一轮对话与工作区文件修改一起回滚并退回提示词，再用 /redo 一键恢复。](assets/screenshots/tui-undo-redo.gif)
+
+_[撤销与重做](docs/json-mode.md#undo-and-redo) · [会话历史](docs/json-mode.md)_
+
+### 11 · 自由扩展，适配你的工作流
+
+日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 JS 或独立进程写带校验的插件、用 `vanora-tui-sdk` 给终端加交互弹窗，甚至用 Rust 自己接一套聊天软件通道。
+
+![用 vanora-tui-sdk 做的交互式终端弹窗插件，能直接读取当前会话并筛选查看详情。](assets/screenshots/tui-plugin-demo.png)
 
 _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](examples/)_
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-全部 13 个 crate（`11` 个工作区成员 + `2` 个子模块）采用精确 `=` 版本锁定、纯 `ring` TLS 栈与 `--locked` CI 构建，让 TUI、CLI、服务端、中继与 IM 桥接都作为 `vanora-core` 之上的轻薄前端运行。
+全部 13 个 crate（`11` 个工作区包 + `2` 个子模块）都做了精确版本锁定，并统一使用 `ring` 的 TLS 实现，构建可复现；TUI、CLI、服务端、中继和 IM 桥接都是轻薄前端，底层共用同一套 `vanora-core` 运行时。
 
-![Vanora Rust 共享运行时架构图：所有前端经由 vanora-core 统一调度底层能力。](assets/diagrams/architecture-overview.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/architecture-overview-light.svg" />
+  <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora 共享 Rust 运行时架构图：所有前端入口通过 vanora-core 统一调度底层能力。" />
+</picture>
 
 | 分层 | Crate |
 | :--- | :--- |
