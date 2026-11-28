@@ -3653,7 +3653,7 @@ pub(crate) fn handle_tui_export_command(
             }
         }
         .map_err(|error| format!("{error:#}"));
-        let _ = event_tx.send((tab_id, UiEvent::ExportFinished { result }));
+        let _ = event_tx.send((tab_id, UiEvent::ExportFinished { format, result }));
     });
     true
 }

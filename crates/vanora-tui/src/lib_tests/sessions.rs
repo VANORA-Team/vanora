@@ -3132,7 +3132,7 @@ fn fork_targets_install_from_core_choices() {
 fn export_writes_the_session_off_the_event_loop() {
     let directory = tempfile::tempdir().unwrap();
     let (reader, _session_id, _store) = stored_session_reader(directory.path());
-    let target = directory.path().join("export.html");
+    let target = directory.path().join("export #1.html");
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
     app.prompt = format!("/export {}", target.display());
@@ -3158,14 +3158,38 @@ fn export_writes_the_session_off_the_event_loop() {
     app.handle_worker_event(event);
 
     assert!(target.exists());
+    let target = widgets::status_line::strip_verbatim_prefix(&target.canonicalize().unwrap());
     assert_eq!(
         app.status,
         format!("Exported session to {}", target.display())
     );
+    let (_, rows) = draw_rows(&app, &[], 26, 24);
+    assert!(rows.hyperlinks.len() > 1, "the path wraps across rows");
+    for hit in rows.hyperlinks {
+        assert!(hit.url.ends_with("/export%20%231.html"));
+        assert!(app.transcript.export_links.contains(&hit.url));
+        assert_eq!(
+            url::Url::parse(&hit.url).unwrap().to_file_path().unwrap(),
+            target
+        );
+    }
+}
+
+#[test]
+fn jsonl_export_shows_the_path_as_text() {
+    let mut app = test_app();
+    let path = std::env::current_dir().unwrap().join("export.jsonl");
+    app.handle_worker_event(UiEvent::ExportFinished {
+        format: vanora_core::SessionExportFormat::Jsonl,
+        result: Ok(path.clone()),
+    });
+
+    let (_, rows) = draw_rows(&app, &[], 80, 24);
+    assert!(rows.hyperlinks.is_empty());
     assert!(
         app.transcript
             .text
-            .contains(&format!("[session exported: {}]", target.display()))
+            .contains(&format!("[session exported: {}]", path.display()))
     );
 }
 
@@ -3270,6 +3294,7 @@ fn a_failed_last_message_read_reports_the_reason() {
 fn a_failed_export_reports_the_reason() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::ExportFinished {
+        format: vanora_core::SessionExportFormat::Html,
         result: Err("disk full".to_owned()),
     });
     assert_eq!(app.status, "Could not export session: disk full");

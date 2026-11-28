@@ -980,7 +980,8 @@ Use `GET /v2/sessions/{session_id}/export.jsonl` with owner or paired-device
 credentials to download the exact saved records. In a remote TUI tab,
 `/export [path]` saves the download on the client. Relative paths use the
 TUI process's working directory. A `.jsonl` suffix selects JSONL. The TUI
-replaces an existing destination only after the download completes.
+replaces an existing destination only after the download completes. Click the
+HTML export path in the transcript to open the file on the client.
 
 An archived session returns `409 session_archived` until restored. Using a
 grant for another session returns `403`. A revoked or expired grant returns

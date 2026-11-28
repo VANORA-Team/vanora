@@ -303,15 +303,29 @@ impl App {
             }
             UiEvent::SideQuestionText { id, text } => self.push_side_question_text(id, &text),
             UiEvent::SideQuestionFinished { id, result } => self.finish_side_question(id, result),
-            UiEvent::ExportFinished { result } => {
+            UiEvent::ExportFinished { format, result } => {
                 match result {
                     Ok(path) => {
+                        let url = if matches!(format, vanora_core::SessionExportFormat::Html) {
+                            url::Url::from_file_path(&path).ok()
+                        } else {
+                            None
+                        };
                         // The export resolves its destination, which on Windows carries the
                         // verbatim `\\?\` prefix; the reader gets the path as they would type it.
                         let path = widgets::status_line::strip_verbatim_prefix(&path);
-                        self.status = format!("Exported session to {}", path.display());
-                        self.transcript
-                            .push_str(&format!("\n[session exported: {}]\n", path.display()));
+                        let label = sanitize_single_line(&path.to_string_lossy());
+                        self.status = format!("Exported session to {label}");
+                        self.transcript.push_str("\n[session exported: ");
+                        if let Some(url) = url
+                            && let Some(link) = crate::hyperlinks::osc8_label(url.as_str(), &label)
+                        {
+                            self.transcript.export_links.insert(url.into());
+                            self.transcript.push_theme_style("mdLink", None, &link);
+                        } else {
+                            self.transcript.push_str(&label);
+                        }
+                        self.transcript.push_str("]\n");
                     }
                     Err(error) => {
                         self.status = format!(
@@ -327,10 +341,15 @@ impl App {
                 match result {
                     Ok(link) => {
                         self.status = "Session shared".to_owned();
-                        self.transcript.push_str(&format!(
-                            "\n[session shared] {}\n",
-                            sanitize_terminal_text(&link)
-                        ));
+                        self.transcript.push_str("\n[session shared] ");
+                        if let Some(link) = terminal_hyperlink_target(&link)
+                            .and_then(|target| crate::hyperlinks::osc8_label(target, target))
+                        {
+                            self.transcript.push_theme_style("mdLink", None, &link);
+                        } else {
+                            self.transcript.push_str(&sanitize_single_line(&link));
+                        }
+                        self.transcript.push('\n');
                     }
                     Err(error) => self.status = sanitize_terminal_text(&error),
                 }

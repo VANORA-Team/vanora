@@ -168,6 +168,7 @@ pub(crate) enum UiEvent {
     },
     /// The `/export` writer finished off the event loop.
     ExportFinished {
+        format: vanora_core::SessionExportFormat,
         result: std::result::Result<PathBuf, String>,
     },
     SessionShareFinished {

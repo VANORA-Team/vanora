@@ -113,6 +113,14 @@ fn openable_url(url: &str) -> Option<&str> {
     terminal_hyperlink_target(url)
 }
 
+/// Encodes a link whose target and single-line label have no terminal escapes.
+pub(crate) fn osc8_label(url: &str, label: &str) -> Option<String> {
+    if url.is_empty() || url.len() > MAX_HYPERLINK_URL_LEN || url.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\"))
+}
+
 /// The system opener a URL is handed to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OpenPlatform {
@@ -138,11 +146,9 @@ fn open_command(platform: OpenPlatform, url: &str) -> OpenCommand<'_> {
             program: "open",
             args: vec![url],
         },
-        // `start` reads the first quoted argument as the window title, so the empty string keeps
-        // the URL in its own argument instead of splitting it at `&`.
         OpenPlatform::Windows => OpenCommand {
-            program: "cmd",
-            args: vec!["/C", "start", "", url],
+            program: "rundll32",
+            args: vec!["url.dll,FileProtocolHandler", url],
         },
     }
 }
@@ -165,6 +171,15 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     let Some(url) = openable_url(url) else {
         return Ok(());
     };
+    launch_url(url)
+}
+
+/// Hands a target from a successfully written export to the system's file handler.
+pub(crate) fn open_export_url(url: &str) -> Result<(), String> {
+    launch_url(url)
+}
+
+fn launch_url(url: &str) -> Result<(), String> {
     let command = open_command(current_platform(), url);
     Command::new(command.program)
         .args(&command.args)
@@ -376,10 +391,12 @@ mod tests {
         assert_eq!(
             open_command(OpenPlatform::Windows, "https://example.com/?a=1&b=2"),
             OpenCommand {
-                program: "cmd",
-                args: vec!["/C", "start", "", "https://example.com/?a=1&b=2"],
-            },
-            "the empty title keeps the URL in one argument"
+                program: "rundll32",
+                args: vec![
+                    "url.dll,FileProtocolHandler",
+                    "https://example.com/?a=1&b=2"
+                ],
+            }
         );
     }
 }

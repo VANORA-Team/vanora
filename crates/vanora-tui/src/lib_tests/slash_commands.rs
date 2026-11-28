@@ -186,6 +186,22 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
 }
 
 #[test]
+fn a_shared_session_shows_a_clickable_url_in_the_transcript() {
+    let mut app = test_app();
+    let link = "https://vanora.dev/share/fixture";
+    app.session_share_pending = true;
+    app.handle_worker_event(UiEvent::SessionShareFinished {
+        result: Ok(link.to_owned()),
+    });
+
+    let (_, rows) = draw_rows(&app, &[], 80, 24);
+    assert!(!app.session_share_pending);
+    assert_eq!(rows.hyperlinks.len(), 1);
+    assert_eq!(rows.hyperlinks[0].url, link);
+    assert!(rows.transcript.rows.iter().any(|row| row.contains(link)));
+}
+
+#[test]
 fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     let mut tabs = [test_tab(1)];
     tabs[0].app.state = RunState::Editing;

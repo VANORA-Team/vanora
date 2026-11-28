@@ -189,9 +189,12 @@ pub(crate) fn press(
         if let Some(id) = hit.url.strip_prefix(crate::html_preview::LINK_PREFIX) {
             return PressOutcome::OpenPreview(id.to_owned());
         }
-        // A link opens instead of starting a drag; a non-openable scheme is ignored, and a failed
-        // opener reports why in the status row.
-        if let Err(error) = open_url(&hit.url) {
+        let result = if app.transcript.export_links.contains(&hit.url) {
+            crate::hyperlinks::open_export_url(&hit.url)
+        } else {
+            open_url(&hit.url)
+        };
+        if let Err(error) = result {
             app.status = error;
         }
         return PressOutcome::Redraw;

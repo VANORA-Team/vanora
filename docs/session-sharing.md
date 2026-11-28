@@ -1,8 +1,12 @@
 # Share the current conversation
 
-Enter `/share` in the current Vanora session and confirm. Vanora displays the
-link and copies it to the clipboard when available. Anyone with the link can
-read the active conversation's messages and text tool output.
+Enter `/share` in the current Vanora session and confirm. Click the link in
+the transcript to open the shared conversation. Vanora also copies the link
+to the clipboard when available. Anyone with the link can read the active
+conversation's messages and text tool output.
+
+Use `/export [path]` to save an HTML copy of the session. Click the exported
+path in the transcript to open the file on the computer running the TUI.
 
 The terminal client uploads a snapshot to `https://vanora.dev` using the local
 Vanora sign-in or `VANORA_API_KEY`. The snapshot leaves out other branches,

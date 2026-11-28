@@ -20,6 +20,8 @@ pub(crate) use tool_render::*;
 
 pub(crate) struct Transcript {
     pub(crate) text: String,
+    /// File links added by successful HTML exports on the TUI machine.
+    pub(crate) export_links: HashSet<String>,
     pub(crate) tool_details: BTreeMap<u64, ToolCallDetails>,
     /// The finished `!` command blocks placed by their marker in `text`.
     pub(crate) bash_blocks: BTreeMap<u64, BashBlock>,
@@ -63,6 +65,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             text: String::new(),
+            export_links: HashSet::new(),
             tool_details: BTreeMap::new(),
             bash_blocks: BTreeMap::new(),
             next_bash_id: 0,
