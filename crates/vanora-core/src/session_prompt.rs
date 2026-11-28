@@ -688,11 +688,17 @@ impl AgentSession {
             let mut start_with_follow_up = false;
             // Only runtime-started turns count toward the automatic turn cap.
             let mut automatic_pass = false;
+            // Preserve pass-level counters when continuing the same pass after a
+            // mid-run model or thinking switch.
+            let mut continue_same_pass = false;
             loop {
-                pass_turns.store(0, Ordering::Relaxed);
-                pass_trailing_empty.store(0, Ordering::Relaxed);
-                pass_ended_in_error.store(false, Ordering::Relaxed);
-                pass_ended_at_usage_limit.store(false, Ordering::Relaxed);
+                if !continue_same_pass {
+                    pass_turns.store(0, Ordering::Relaxed);
+                    pass_trailing_empty.store(0, Ordering::Relaxed);
+                    pass_ended_in_error.store(false, Ordering::Relaxed);
+                    pass_ended_at_usage_limit.store(false, Ordering::Relaxed);
+                }
+                continue_same_pass = false;
                 if pending_switch.has_pending() {
                     apply_pending_switches(
                         provider,
@@ -801,6 +807,7 @@ impl AgentSession {
                     } => {
                         start_turn = next_turn;
                         start_with_follow_up = allow_follow_up;
+                        continue_same_pass = true;
                         continue;
                     }
                 };
@@ -824,28 +831,40 @@ impl AgentSession {
                     if pass_open.load(Ordering::Relaxed) {
                         tracked_sink(AgentEvent::AgentEnd)?;
                     }
-                    persist_completed_rpc_bash_results(
+                    if persist_completed_rpc_bash_results(
                         bash_control,
                         messages,
                         retry_excluded_messages,
                         persistence,
                         read_snapshot,
                         &mut tracked_sink,
-                    )?;
+                    )? > 0
+                    {
+                        let synced = active_message_entry_ids(persistence, read_snapshot)?;
+                        *session_message_entry_ids
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
+                    }
                     return Ok(true);
                 }
 
                 if pass_open.load(Ordering::Relaxed) {
                     tracked_sink(AgentEvent::AgentEnd)?;
                 }
-                persist_completed_rpc_bash_results(
+                if persist_completed_rpc_bash_results(
                     bash_control,
                     messages,
                     retry_excluded_messages,
                     persistence,
                     read_snapshot,
                     &mut tracked_sink,
-                )?;
+                )? > 0
+                {
+                    let synced = active_message_entry_ids(persistence, read_snapshot)?;
+                    *session_message_entry_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
+                }
                 if goal.active().is_some()
                     && !sink_failed.load(Ordering::Relaxed)
                     && !permission.plan.is_active()
@@ -1095,6 +1114,7 @@ impl AgentSession {
             reason: CompactionReason::Manual,
         })?;
 
+        let compaction_started = std::time::Instant::now();
         let result = async {
             tokio::select! {
             biased;
@@ -1145,13 +1165,21 @@ impl AgentSession {
         .await;
 
         match &result {
-            Ok(compaction) => sink(AgentEvent::CompactionEnd {
-                reason: CompactionReason::Manual,
-                result: Some(compaction.clone()),
-                aborted: false,
-                will_retry: false,
-                error_message: None,
-            })?,
+            Ok(compaction) => {
+                let compaction_tokens = compaction
+                    .usage
+                    .as_ref()
+                    .map_or(0, |usage| usage.total_tokens);
+                self.goal
+                    .record_usage_duration(compaction_tokens, compaction_started.elapsed());
+                sink(AgentEvent::CompactionEnd {
+                    reason: CompactionReason::Manual,
+                    result: Some(compaction.clone()),
+                    aborted: false,
+                    will_retry: false,
+                    error_message: None,
+                })?;
+            }
             Err(error) => {
                 let aborted = cancellation.is_cancelled();
                 sink(AgentEvent::CompactionEnd {

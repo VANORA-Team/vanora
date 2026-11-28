@@ -726,6 +726,17 @@ enum OverflowRecoveryOutcome {
     NotCompacted,
 }
 
+fn record_compaction_usage(
+    goal: &mut GoalState,
+    outcome: &compaction::CompactionOutcome,
+    elapsed: Duration,
+) {
+    if let compaction::CompactionOutcome::Compacted(details) = outcome {
+        let tokens = details.usage.as_ref().map_or(0, |usage| usage.total_tokens);
+        goal.record_usage_duration(tokens, elapsed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compact_and_retry_overflow<P, R, F>(
     provider: &ProviderClient,
@@ -740,6 +751,7 @@ async fn compact_and_retry_overflow<P, R, F>(
     compaction_active: &AtomicBool,
     retry_excluded_messages: &mut HashSet<usize>,
     failed_message_indices: &[usize],
+    goal: &mut GoalState,
     persist: &mut P,
     persist_retry_exclusion: &mut R,
     recovery_attempted: &mut bool,
@@ -765,6 +777,7 @@ where
             message_entry_ids,
         ))
     };
+    let compaction_started = Instant::now();
     let outcome = compaction::compact_after_overflow(
         provider,
         messages,
@@ -783,6 +796,7 @@ where
     )
     .await?;
     drop(compaction_events);
+    record_compaction_usage(goal, &outcome, compaction_started.elapsed());
     match outcome {
         compaction::CompactionOutcome::Compacted(_) => {
             sink(AgentEvent::AgentStart)?;
@@ -1550,6 +1564,7 @@ async fn run_prompt_inner(
             ))
         };
         let mut request_view = None;
+        let compaction_started = Instant::now();
         let compaction = compaction::compact_if_needed(
             auto_compaction_enabled,
             provider,
@@ -1569,6 +1584,7 @@ async fn run_prompt_inner(
         )
         .await?;
         drop(compaction_events);
+        record_compaction_usage(goal, &compaction, compaction_started.elapsed());
         if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
             return finish_cancelled(
                 messages,
@@ -2080,9 +2096,8 @@ async fn run_prompt_inner(
         {
             sink(AgentEvent::PlanQuota { quota })?;
         }
-        if let Some(usage) = usage.as_ref() {
-            goal.record_usage(usage.total_tokens, 0);
-        }
+        let response_tokens = usage.as_ref().map_or(0, |usage| usage.total_tokens);
+        goal.record_usage_duration(response_tokens, duration);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             let context_overflow = stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()
@@ -2117,6 +2132,7 @@ async fn run_prompt_inner(
                     compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
+                    goal,
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
@@ -2245,6 +2261,7 @@ async fn run_prompt_inner(
                     compaction_active,
                     retry_excluded_messages,
                     &[assistant_message_index],
+                    goal,
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
@@ -2285,6 +2302,7 @@ async fn run_prompt_inner(
                         message_entry_ids,
                     ))
                 };
+                let compaction_started = Instant::now();
                 let outcome = compaction::compact_after_overflow(
                     provider,
                     messages,
@@ -2303,6 +2321,7 @@ async fn run_prompt_inner(
                 )
                 .await?;
                 drop(compaction_events);
+                record_compaction_usage(goal, &outcome, compaction_started.elapsed());
                 match outcome {
                     compaction::CompactionOutcome::Compacted(_) => {
                         compacted_after_reported_overflow = true;
@@ -2327,6 +2346,7 @@ async fn run_prompt_inner(
                         message_entry_ids,
                     ))
                 };
+                let compaction_started = Instant::now();
                 let compaction = compaction::compact_if_needed(
                     auto_compaction_enabled,
                     provider,
@@ -2346,6 +2366,7 @@ async fn run_prompt_inner(
                 )
                 .await?;
                 drop(compaction_events);
+                record_compaction_usage(goal, &compaction, compaction_started.elapsed());
                 match compaction {
                     compaction::CompactionOutcome::Unchanged
                     | compaction::CompactionOutcome::Compacted(_) => {}
@@ -2505,7 +2526,7 @@ async fn run_prompt_inner(
                 budget_wrap_up_pending = true;
             }
             let batch_started_at = Instant::now();
-            let cancelled = execute_parallel_tool_batch(
+            let batch_outcome = execute_parallel_tool_batch(
                 &tool_calls,
                 &request_tool_names,
                 tool_dir,
@@ -2519,6 +2540,9 @@ async fn run_prompt_inner(
                 session_allowed_tools,
                 cancellation,
                 image_resize_options(provider, auto_resize_images),
+                plugins,
+                session_id,
+                plugin_actions,
                 messages,
                 &mut tool_result_values,
                 persist,
@@ -2526,8 +2550,8 @@ async fn run_prompt_inner(
             )
             .await;
             record_review_usage(reviewer, provider, goal, persist_review_usage)?;
-            let cancelled = cancelled?;
-            goal.record_usage(0, batch_started_at.elapsed().as_secs());
+            let (cancelled, batch_tool_tokens) = batch_outcome?;
+            goal.record_usage_duration(batch_tool_tokens, batch_started_at.elapsed());
             if cancelled {
                 finish_cancelled_after_tool_turn(
                     messages,
@@ -2696,7 +2720,7 @@ async fn run_prompt_inner(
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                    goal.record_usage(0, started_at.elapsed().as_secs());
+                    goal.record_usage_duration(0, started_at.elapsed());
                     let content = details.to_string();
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -2818,7 +2842,7 @@ async fn run_prompt_inner(
                     }
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                    goal.record_usage(0, started_at.elapsed().as_secs());
+                    goal.record_usage_duration(0, started_at.elapsed());
                     let content = details.to_string();
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -2867,6 +2891,7 @@ async fn run_prompt_inner(
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                    goal.record_usage_duration(0, started_at.elapsed());
                     let details = serde_json::json!({"loaded": loaded});
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -2945,8 +2970,9 @@ async fn run_prompt_inner(
                     }
                 };
                 record_review_usage(reviewer, provider, goal, persist_review_usage)?;
-                goal.record_usage(0, tool_started_at.elapsed().as_secs());
+                let tool_elapsed = tool_started_at.elapsed();
                 let Some(mut result) = result else {
+                    goal.record_usage_duration(0, tool_elapsed);
                     let duration_ms = tool_execution_started_at.map(|started_at| {
                         started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                     });
@@ -2970,6 +2996,10 @@ async fn run_prompt_inner(
                     )?;
                     return Ok(RunPromptOutcome::Completed(true));
                 };
+                let tool_tokens = result.usage.as_ref().map_or(0, |usage| usage.total_tokens);
+                if call.name != "goal" {
+                    goal.record_usage_duration(tool_tokens, tool_elapsed);
+                }
 
                 if let Some(plugins) = plugins {
                     let mut payload = serde_json::json!({
@@ -3022,6 +3052,9 @@ async fn run_prompt_inner(
                             result.is_error = true;
                         }
                     }
+                }
+                if call.name == "goal" {
+                    goal.record_usage_duration(tool_tokens, tool_elapsed);
                 }
                 if call.name == "todo" && *todos != previous_todos {
                     match persist_todos(todos) {
@@ -3120,6 +3153,7 @@ async fn run_prompt_inner(
                 compaction_active,
                 retry_excluded_messages,
                 &overflow_recovery_indices,
+                goal,
                 persist,
                 persist_retry_exclusion,
                 &mut overflow_recovery_attempted,
@@ -4020,6 +4054,15 @@ fn image_resize_options<'a>(
     }
 }
 
+enum PreparedParallelCall {
+    Error {
+        message: String,
+        run_tool_result_hook: bool,
+    },
+    Ready(Box<tools::AuthorizedCall>),
+    NeedsApproval,
+}
+
 /// Execute independent tools as they clear authorization and forward streaming
 /// output as it arrives. Append results in provider call order. MCP transport
 /// calls serialize on their server's client lock.
@@ -4038,11 +4081,14 @@ async fn execute_parallel_tool_batch<P, F>(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
     model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    plugins: Option<&PluginManager>,
+    session_id: &str,
+    plugin_actions: Option<&Arc<PluginActions>>,
     messages: &mut Vec<Message>,
     tool_result_values: &mut Vec<Value>,
     persist: &mut P,
     sink: &mut F,
-) -> Result<bool>
+) -> Result<(bool, u64)>
 where
     P: FnMut(&Message) -> Result<()> + ?Sized,
     F: FnMut(AgentEvent) -> Result<()> + ?Sized,
@@ -4055,6 +4101,7 @@ where
             call
         })
         .collect::<Vec<_>>();
+    let mut effective_calls = Vec::with_capacity(calls.len());
     let mut prepared = Vec::with_capacity(calls.len());
     for call in &calls {
         sink(AgentEvent::ToolCallStart {
@@ -4068,13 +4115,69 @@ where
         } else {
             call.arguments_error_message()
         };
-        prepared.push(match error {
-            Some(error) => Err(error),
-            None => {
-                tools::authorize_without_wait(call, tool_dir, permissions, session_allowed_tools)
-                    .map_err(|error| format!("tool permission error: {error:#}"))
+        if let Some(error) = error {
+            effective_calls.push(call.clone());
+            prepared.push(PreparedParallelCall::Error {
+                message: error,
+                run_tool_result_hook: false,
+            });
+            continue;
+        }
+        let mut effective_call = call.clone();
+        if let Some(plugins) = plugins {
+            let mut payload = serde_json::json!({
+                "toolCallId": effective_call.id,
+                "toolName": effective_call.name,
+                "input": effective_call.input,
+            });
+            match plugins
+                .bus_with_actions(plugin_actions.cloned())
+                .tool_call(&mut payload, tool_dir, session_id)
+                .await
+            {
+                Ok(decision) => {
+                    if decision.block {
+                        effective_calls.push(effective_call);
+                        prepared.push(PreparedParallelCall::Error {
+                            message: format!(
+                                "tool call blocked: {}",
+                                decision
+                                    .reason
+                                    .unwrap_or_else(|| "blocked by plugin".to_owned())
+                            ),
+                            run_tool_result_hook: true,
+                        });
+                        continue;
+                    }
+                    if let Some(input) = decision.input {
+                        effective_call.input = input;
+                    }
+                }
+                Err(error) => {
+                    effective_calls.push(effective_call);
+                    prepared.push(PreparedParallelCall::Error {
+                        message: format!("tool call blocked: {error:#}"),
+                        run_tool_result_hook: true,
+                    });
+                    continue;
+                }
             }
-        });
+        }
+        let state = match tools::authorize_without_wait(
+            &effective_call,
+            tool_dir,
+            permissions,
+            session_allowed_tools,
+        ) {
+            Ok(Some(authorized)) => PreparedParallelCall::Ready(Box::new(authorized)),
+            Ok(None) => PreparedParallelCall::NeedsApproval,
+            Err(error) => PreparedParallelCall::Error {
+                message: format!("tool permission error: {error:#}"),
+                run_tool_result_hook: true,
+            },
+        };
+        effective_calls.push(effective_call);
+        prepared.push(state);
     }
 
     // Calls still waiting for authorization take turns so each sees any session
@@ -4082,41 +4185,53 @@ where
     let pending_approvals = tokio::sync::Mutex::new((permissions, session_allowed_tools));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut running = FuturesUnordered::new();
-    for (index, (call, prepared)) in calls.iter().zip(prepared).enumerate() {
+    for (index, (call, prepared)) in effective_calls.iter().zip(prepared).enumerate() {
         let event_tx = event_tx.clone();
         let pending_approvals = &pending_approvals;
         running.push(async move {
-            let authorization = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => {
-                    Err("Operation aborted".to_owned())
+            let authorization = match prepared {
+                PreparedParallelCall::Error {
+                    message,
+                    run_tool_result_hook,
+                } => {
+                    let result =
+                        tools::finalize_tool_result(tools::ToolResult::text(message, true));
+                    return (index, result, None, run_tool_result_hook);
                 }
-                result = async {
-                    match prepared? {
-                        Some(authorized) => Ok(authorized),
-                        None => {
-                            let mut state = pending_approvals.lock().await;
-                            let (permissions, grants) = &mut *state;
-                            tools::authorize(
-                                call,
-                                tool_dir,
-                                permissions,
-                                interaction,
-                                grants,
-                                cancellation,
-                                reviewer,
-                            )
-                            .await
-                            .map_err(|error| format!("tool permission error: {error:#}"))
-                        }
+                PreparedParallelCall::Ready(authorized) => {
+                    if cancellation.is_cancelled() {
+                        Err(("Operation aborted".to_owned(), false))
+                    } else {
+                        Ok(*authorized)
                     }
-                } => result,
+                }
+                PreparedParallelCall::NeedsApproval => tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {
+                        Err(("Operation aborted".to_owned(), false))
+                    }
+                    result = async {
+                        let mut state = pending_approvals.lock().await;
+                        let (permissions, grants) = &mut *state;
+                        tools::authorize(
+                            call,
+                            tool_dir,
+                            permissions,
+                            interaction,
+                            grants,
+                            cancellation,
+                            reviewer,
+                        )
+                        .await
+                        .map_err(|error| (format!("tool permission error: {error:#}"), true))
+                    } => result,
+                },
             };
             let authorized = match authorization {
                 Ok(authorized) => authorized,
-                Err(error) => {
+                Err((error, run_tool_result_hook)) => {
                     let result = tools::finalize_tool_result(tools::ToolResult::text(error, true));
-                    return (index, result, None);
+                    return (index, result, None, run_tool_result_hook);
                 }
             };
 
@@ -4126,14 +4241,15 @@ where
                     .send(event)
                     .map_err(|_| anyhow::anyhow!("agent event receiver closed"))
             };
-            let result = tokio::select! {
+            let (result, run_tool_result_hook) = tokio::select! {
                 biased;
-                _ = cancellation.cancelled(), if !settles_before_cancel(call) => {
+                _ = cancellation.cancelled(), if !settles_before_cancel(call) => (
                     tools::finalize_tool_result(tools::ToolResult::text(
                         "tool execution interrupted by cancellation; side effects may have completed".to_owned(),
                         true,
-                    ))
-                }
+                    )),
+                    false,
+                ),
                 result = tools::execute_parallel_tool(
                     authorized,
                     tool_dir,
@@ -4145,10 +4261,10 @@ where
                     cancellation,
                     model_image_resize,
                     &mut emit_event,
-                ) => result,
+                ) => (result, true),
             };
             let duration_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            (index, result, Some(duration_ms))
+            (index, result, Some(duration_ms), run_tool_result_hook)
         });
     }
     drop(event_tx);
@@ -4162,11 +4278,41 @@ where
                 None => event_channel_open = false,
             },
             completed = running.next() => {
-                if let Some((index, result, duration_ms)) = completed {
+                if let Some((index, mut result, duration_ms, run_tool_result_hook)) = completed {
                     while let Ok(event) = event_rx.try_recv() {
                         sink(event)?;
                     }
                     let call = &calls[index];
+                    let effective_call = &effective_calls[index];
+                    if run_tool_result_hook && let Some(plugins) = plugins {
+                        let mut payload = serde_json::json!({
+                            "toolCallId": effective_call.id,
+                            "toolName": effective_call.name,
+                            "input": effective_call.input,
+                            "content": result.content,
+                            "details": result.details,
+                            "isError": result.is_error,
+                        });
+                        if let Err(error) = plugins
+                            .bus_with_actions(plugin_actions.cloned())
+                            .tool_result(&mut payload, tool_dir, session_id)
+                            .await
+                        {
+                            eprintln!("vanora: plugin tool_result failed: {error:#}");
+                        } else {
+                            if let Some(content) = payload.get("content").and_then(Value::as_str) {
+                                result.content = content.to_owned();
+                            }
+                            result.details = payload
+                                .get("details")
+                                .cloned()
+                                .filter(|details| !details.is_null());
+                            result.is_error = payload
+                                .get("isError")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(result.is_error);
+                        }
+                    }
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -4185,8 +4331,12 @@ where
     }
 
     let cancelled = cancellation.is_cancelled();
+    let mut total_tool_tokens = 0_u64;
     for (call, outcome) in calls.iter().zip(outcomes) {
         let (result, duration_ms) = outcome.context("parallel tool call has no outcome")?;
+        if let Some(usage) = result.usage.as_ref() {
+            total_tool_tokens = total_tool_tokens.saturating_add(usage.total_tokens);
+        }
         let value = append_tool_result_message(
             messages,
             tool_result_message_with_blocks_and_details(
@@ -4205,7 +4355,7 @@ where
         tool_result_values.push(value);
     }
 
-    Ok(cancelled)
+    Ok((cancelled, total_tool_tokens))
 }
 
 #[cfg(test)]
@@ -4271,6 +4421,9 @@ mod parallel_tool_tests {
                 &mut grants,
                 &cancellation,
                 None,
+                None,
+                "",
+                None,
                 &mut messages,
                 &mut tool_results,
                 &mut persist,
@@ -4291,8 +4444,8 @@ mod parallel_tool_tests {
                 }
                 request.respond(InteractionResponse::Permission(PermissionDecision::AllowSession)).unwrap();
             };
-            let (cancelled, ()) = tokio::join!(batch, frontend);
-            assert!(!cancelled.unwrap());
+            let (batch_result, ()) = tokio::join!(batch, frontend);
+            assert!(!batch_result.unwrap().0);
         })
         .await
         .expect("the independent read or the session grant was blocked");
@@ -4352,7 +4505,7 @@ mod parallel_tool_tests {
         let mut persist = |_: &Message| Ok(());
         let mut sink = |event| Ok(events.send(event)?);
 
-        let cancelled = {
+        let (cancelled, _) = {
             let batch = execute_parallel_tool_batch(
                 &calls,
                 &tool_names,
@@ -4366,6 +4519,9 @@ mod parallel_tool_tests {
                 None,
                 &mut session_allowed,
                 &cancellation,
+                None,
+                None,
+                "",
                 None,
                 &mut messages,
                 &mut tool_result_values,
@@ -4416,6 +4572,154 @@ mod parallel_tool_tests {
             }
             other => panic!("expected aborted bash result, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("original.txt"), "original file").unwrap();
+        std::fs::write(root.join("rewritten.txt"), "rewritten file").unwrap();
+        std::fs::write(
+            root.join("plugin.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.on("tool_call", function (event) {
+    if (event.toolCallId === "blocked") {
+      return { block: true, reason: "denied by hook" };
+    }
+    if (event.toolCallId === "rewritten") {
+      return { input: { path: "rewritten.txt" } };
+    }
+  });
+  vanora.on("tool_result", function (event) {
+    if (event.toolCallId === "rewritten") {
+      return { content: "hooked:" + event.content.trim() };
+    }
+  });
+};
+"#,
+        )
+        .unwrap();
+        let manifest: crate::plugins::PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "parallel-hook-test",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "plugin.js" }
+        }))
+        .unwrap();
+        let mut manager = PluginManager::empty();
+        manager
+            .load_plugin(manifest, root.to_path_buf())
+            .await
+            .unwrap();
+
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let mcp = McpClientManager::empty(root.to_owned());
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            false,
+        );
+        let tool_names = HashSet::from(["read".to_owned()]);
+        let calls = [
+            ToolCall {
+                id: "blocked".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "original.txt"}),
+                arguments_error: None,
+            },
+            ToolCall {
+                id: "rewritten".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "original.txt"}),
+                arguments_error: None,
+            },
+        ];
+        let mut grants = HashSet::new();
+        let mut messages = Vec::new();
+        let mut tool_results = Vec::new();
+        let mut ended_events = Vec::new();
+        let cancellation = CancellationToken::new();
+        let mut persist = |_: &Message| Ok(());
+        let mut sink = |event| {
+            if let AgentEvent::ToolCallEnd {
+                id,
+                content,
+                is_error,
+                ..
+            } = event
+            {
+                ended_events.push((id, content, is_error));
+            }
+            Ok(())
+        };
+
+        let (cancelled, _) = execute_parallel_tool_batch(
+            &calls,
+            &tool_names,
+            root,
+            &workspace,
+            &executor,
+            &mcp,
+            &mut permissions,
+            None,
+            None,
+            None,
+            &mut grants,
+            &cancellation,
+            None,
+            Some(&manager),
+            "s-parallel",
+            None,
+            &mut messages,
+            &mut tool_results,
+            &mut persist,
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(!cancelled);
+        assert_eq!(messages.len(), 2);
+
+        match &messages[0] {
+            Message::ToolResult {
+                id,
+                content,
+                is_error,
+                ..
+            } => {
+                assert_eq!(id, "blocked");
+                assert!(*is_error);
+                assert!(content.contains("denied by hook"), "{content}");
+            }
+            other => panic!("expected blocked tool result, got {other:?}"),
+        }
+        match &messages[1] {
+            Message::ToolResult {
+                id,
+                content,
+                is_error,
+                ..
+            } => {
+                assert_eq!(id, "rewritten");
+                assert!(!*is_error, "{content}");
+                assert!(content.starts_with("hooked:"), "{content}");
+                assert!(content.contains("rewritten file"), "{content}");
+                assert!(!content.contains("original file"), "{content}");
+            }
+            other => panic!("expected rewritten tool result, got {other:?}"),
+        }
+        assert!(
+            ended_events
+                .iter()
+                .any(|(id, content, is_error)| id == "rewritten"
+                    && !is_error
+                    && content.starts_with("hooked:")
+                    && content.contains("rewritten file")),
+            "{ended_events:?}"
+        );
     }
 }
 

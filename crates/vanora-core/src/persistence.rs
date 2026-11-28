@@ -526,6 +526,7 @@ pub(crate) fn decode_persisted_session(
                         text: agent::branch_summary::branch_summary_context_text(&summary.summary),
                         timestamp: entry.created_at_ms,
                     });
+                    message_entry_ids.push(entry.id);
                 }
             }
             "thinking_level_change" | "model_change" | "agent_settings_change" | "label" => {}
@@ -594,4 +595,60 @@ pub fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
     Some(format!(
         "{year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}Z"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_persisted_session_aligns_message_entry_ids_across_branch_summary() -> Result<()> {
+        let mut snapshot = vanora_session::SessionSnapshot {
+            id: vanora_session::SessionId::new(),
+            created_at_ms: 1,
+            metadata: vanora_session::SessionMetadata::empty(),
+            entries: Vec::new(),
+            active_leaf: None,
+        };
+        let first = push_session_entry(
+            &mut snapshot,
+            "message",
+            serde_json::to_value(model::Message::User("first".to_owned()))?,
+        );
+        let summary = push_session_entry(
+            &mut snapshot,
+            BRANCH_SUMMARY_ENTRY_KIND,
+            serde_json::json!({
+                "fromId": first.id.to_string(),
+                "summary": "abandoned work summary",
+            }),
+        );
+        let failed = push_session_entry(
+            &mut snapshot,
+            "message",
+            serde_json::to_value(model::Message::Assistant {
+                text: "failed".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+                stop_reason: Some("error".to_owned()),
+                response_id: None,
+                replay: None,
+            })?,
+        );
+        push_session_entry(
+            &mut snapshot,
+            "context_edit",
+            serde_json::json!({
+                "excludeEntryIds": [failed.id.to_string()],
+                "reason": "auto_retry",
+            }),
+        );
+
+        let (messages, excluded, ..) = decode_persisted_session(&snapshot)?;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(excluded, std::collections::HashSet::from([2]));
+        let entry_ids = active_message_entry_ids(None, &Arc::new(Mutex::new(snapshot)))?;
+        assert_eq!(entry_ids, vec![first.id, summary.id, failed.id]);
+        Ok(())
+    }
 }

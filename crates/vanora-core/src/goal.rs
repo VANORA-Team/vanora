@@ -173,6 +173,11 @@ pub struct GoalState {
     /// throttle persistence without losing in-memory usage.
     #[serde(skip)]
     persisted: Option<Goal>,
+    /// Sub-second runtime milliseconds accumulated toward the next whole second
+    /// of `time_used_seconds` so short turns and tool calls are not lost to
+    /// integer truncation.
+    #[serde(skip)]
+    subsecond_millis: u64,
 }
 
 impl GoalState {
@@ -201,6 +206,7 @@ impl GoalState {
         let mut comparable = self.clone();
         comparable.empty_turns = original.empty_turns;
         comparable.persisted.clone_from(&original.persisted);
+        comparable.subsecond_millis = original.subsecond_millis;
         if let (Some(current), Some(original)) = (&mut comparable.goal, &original.goal) {
             current.copy_usage_from(original);
         }
@@ -211,6 +217,7 @@ impl GoalState {
             && current.id == next.id
         {
             next.copy_usage_from(current);
+            updated.subsecond_millis = self.subsecond_millis;
         }
         if updated.empty_turns == original.empty_turns {
             updated.empty_turns = self.empty_turns;
@@ -232,6 +239,28 @@ impl GoalState {
         goal.tokens_used = goal.tokens_used.saturating_add(tokens);
         goal.time_used_seconds = goal.time_used_seconds.saturating_add(seconds);
         true
+    }
+
+    /// Record provider or tool usage with sub-second precision for the active goal.
+    ///
+    /// Fractional milliseconds carry across calls so many sub-second model
+    /// requests or tool executions still accumulate into `time_used_seconds`.
+    pub fn record_usage_duration(&mut self, tokens: u64, duration: std::time::Duration) -> bool {
+        if self.active().is_none() {
+            return false;
+        }
+        let millis = duration.as_millis().min(u128::from(u64::MAX)) as u64;
+        if tokens == 0 && millis == 0 {
+            return false;
+        }
+        let total_millis = self.subsecond_millis.saturating_add(millis);
+        let whole_seconds = total_millis / 1_000;
+        self.subsecond_millis = total_millis % 1_000;
+        if let Some(goal) = self.active_mut() {
+            goal.tokens_used = goal.tokens_used.saturating_add(tokens);
+            goal.time_used_seconds = goal.time_used_seconds.saturating_add(whole_seconds);
+        }
+        tokens > 0 || whole_seconds > 0
     }
 
     /// Whether the active goal has spent its token budget.
@@ -338,11 +367,19 @@ impl GoalState {
         let Some(last) = self.persisted.as_ref() else {
             return true;
         };
-        last.status != current.status
+        last.id != current.id
+            || last.status != current.status
             || last.title != current.title
+            || last.description != current.description
+            || last.success_criteria != current.success_criteria
+            || last.verification != current.verification
+            || last.constraints != current.constraints
             || last.token_budget != current.token_budget
             || last.automatic_turn_limit != current.automatic_turn_limit
             || last.progress != current.progress
+            || last.blocker != current.blocker
+            || last.summary != current.summary
+            || last.completion_evidence != current.completion_evidence
             || current.tokens_used.saturating_sub(last.tokens_used) >= GOAL_PERSIST_TOKEN_STEP
             || current
                 .time_used_seconds
@@ -428,6 +465,7 @@ impl GoalState {
                     automatic_turns: 0,
                 });
                 self.empty_turns = 0;
+                self.subsecond_millis = 0;
                 Ok(format!("Goal #{id} set: {title}"))
             }
             "update" => {
@@ -1253,5 +1291,18 @@ mod tests {
         assert!(state.persistence_due(), "progress changes must persist");
         state.mark_persisted();
         assert!(!state.persistence_due());
+    }
+
+    #[test]
+    fn subsecond_durations_accumulate_without_truncation() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        for _ in 0..3 {
+            state.record_usage_duration(0, std::time::Duration::from_millis(400));
+        }
+        assert_eq!(state.current().unwrap().time_used_seconds, 1);
+        state.record_usage_duration(25, std::time::Duration::from_millis(800));
+        assert_eq!(state.current().unwrap().time_used_seconds, 2);
+        assert_eq!(state.current().unwrap().tokens_used, 25);
     }
 }
