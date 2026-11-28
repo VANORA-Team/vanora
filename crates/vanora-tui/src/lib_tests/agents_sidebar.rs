@@ -354,6 +354,58 @@ fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
 }
 
 #[test]
+fn the_sidebar_leaves_the_transcript_scrollbar_its_own_column() {
+    init_test_theme();
+    let mut app = agents_app();
+    app.scrollbar_mode = preferences::ScrollbarMode::Always;
+    for line in 0..60 {
+        app.transcript.push_str(&format!("history line {line}\n"));
+    }
+    let (_, drawn) = draw_rows(&app, &[], 140, 30);
+    let buffer = draw_frame_buffer(&app, &[], 140, 30);
+    let sidebar = drawn.sidebar.area.expect("the sidebar painted");
+    assert_eq!(
+        sidebar.x,
+        crate::draw::main_column_width(&app, 140),
+        "the sidebar opens where the transcript column ends"
+    );
+    let scrollbar = drawn
+        .transcript
+        .scrollbar
+        .expect("the overflow draws a track");
+    assert_eq!(
+        scrollbar.column,
+        sidebar.x - 1,
+        "the track keeps the transcript's right edge instead of the frame's"
+    );
+    assert!(
+        !scrollbar.hovered(sidebar.x, scrollbar.first_row),
+        "a press on the sidebar is not a press on the track"
+    );
+    // The track really is painted in that column, thumb and all, on every row of the window.
+    let track: String = (0..scrollbar.rows)
+        .map(|offset| buffer[(scrollbar.column, scrollbar.first_row + offset)].symbol())
+        .collect();
+    assert!(
+        track.chars().all(|glyph| glyph == '│' || glyph == '┃'),
+        "the track and its thumb own the column: {track}"
+    );
+    assert!(
+        track.contains('┃'),
+        "the overflow puts a thumb on the track: {track}"
+    );
+    // The frame's last column belongs to the sidebar's border, which must never carry the thumb;
+    // its top row is the block's corner rather than a side.
+    let border: String = (0..scrollbar.rows)
+        .map(|offset| buffer[(139, scrollbar.first_row + offset)].symbol())
+        .collect();
+    assert!(
+        !border.contains('┃') && !border.contains('█'),
+        "the sidebar's right border carries no thumb: {border}"
+    );
+}
+
+#[test]
 fn keys_walk_the_entries_and_open_the_agent_page() {
     let mut app = agents_app();
     let focus = handle_key(

@@ -62,14 +62,17 @@ pub(crate) fn paint_flash(frame: &mut Frame, app: &App) {
 /// from the end, and reports the cells a press lands on.
 ///
 /// The label is centered in the transcript's text width and cut short of the scrollbar column, so
-/// it never hides the track the pointer may be dragging. An open search or a picker owns the
-/// keyboard and the rows around the label, so neither leaves it on screen.
+/// it never hides the track the pointer may be dragging. `column_width` is the transcript's own
+/// column, which the agents sidebar narrows, so the label never runs under the sidebar either. An
+/// open search or a picker owns the keyboard and the rows around the label, so neither leaves it on
+/// screen.
 pub(crate) fn paint_jump_to_latest(
     frame: &mut Frame,
     app: &App,
     row: usize,
     left_pad: usize,
     text_width: usize,
+    column_width: usize,
 ) -> Option<JumpToLatestHit> {
     if app.search.is_some() {
         return None;
@@ -78,8 +81,12 @@ pub(crate) fn paint_jump_to_latest(
     let label = format!(" ↓ Jump to latest message · {key} ");
     let label_width = display_width(&label);
     let column = left_pad.saturating_add(text_width.saturating_sub(label_width) / 2);
-    let right_edge = widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode)
-        .map_or(left_pad.saturating_add(text_width), usize::from);
+    let text_edge = left_pad.saturating_add(text_width);
+    let right_edge = widgets::scrollbar::transcript_column(
+        u16::try_from(column_width).unwrap_or(u16::MAX),
+        app.scrollbar_mode,
+    )
+    .map_or(text_edge, usize::from);
     let (text, width) = truncate_fragment_to_width(&label, right_edge.saturating_sub(column));
     if width == 0 {
         return None;
@@ -388,7 +395,11 @@ pub(crate) fn draw_transcript_lines(
     let left_pad = window.left_pad;
     let transcript_start = window.start_row;
     let selectable = window.selectable;
+    // The transcript owns the main column, not the whole frame: while the agents sidebar shows it
+    // takes the right of the screen, so every right-edge geometry here (the track, the text width a
+    // selection maps back through, the link and image edges) is measured against the column.
     let column_width = usize::from(main_column_width(app, frame.area().width));
+    let column_width_u16 = u16::try_from(column_width).unwrap_or(u16::MAX);
     let band_width = column_width.saturating_sub(usize::from(
         app.scrollbar_mode == preferences::ScrollbarMode::Always && column_width > 1,
     ));
@@ -492,7 +503,7 @@ pub(crate) fn draw_transcript_lines(
         hits.transcript.first_line = start;
         hits.transcript.prefix_rows = lines.prefix.len();
         hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
-        hits.transcript.width = usize::from(frame.area().width)
+        hits.transcript.width = column_width
             .saturating_sub(left_pad.saturating_mul(2))
             .min(usize::from(u16::MAX)) as u16;
     }
@@ -548,7 +559,7 @@ pub(crate) fn draw_transcript_lines(
                 let start_col = u16::try_from(left_pad).unwrap_or(u16::MAX);
                 let end_col = u16::try_from(left_pad + card_width.saturating_sub(1))
                     .unwrap_or(u16::MAX)
-                    .min(frame.area().width.saturating_sub(1));
+                    .min(column_width_u16.saturating_sub(1));
                 hits.hyperlinks
                     .extend((visible_first..=visible_last).map(|line| HyperlinkHit {
                         row: screen(line),
@@ -605,7 +616,7 @@ pub(crate) fn draw_transcript_lines(
             .flatten()
             .and_then(|run| {
                 let area = preview_area(&run, transcript_start + row, left_pad);
-                let fits = area.x.saturating_add(area.width) <= frame.area().width;
+                let fits = area.x.saturating_add(area.width) <= column_width_u16;
                 fits.then_some((run, area))
             });
         if let Some((run, area)) = preview {
@@ -701,7 +712,7 @@ pub(crate) fn draw_transcript_lines(
             line_hyperlink_hits(
                 &line,
                 screen_row.min(usize::from(u16::MAX)) as u16,
-                frame.area().width,
+                column_width_u16,
                 &mut hits.hyperlinks,
             );
             hits.transcript.rows.push(copy_row.unwrap_or_default());
@@ -735,7 +746,7 @@ pub(crate) fn draw_transcript_lines(
         row += 1;
     }
     let scrollbar_column =
-        widgets::scrollbar::transcript_column(frame.area().width, app.scrollbar_mode);
+        widgets::scrollbar::transcript_column(column_width_u16, app.scrollbar_mode);
     let thumb = widgets::scrollbar::thumb_rows(output_rows, total, start).unwrap_or(0..output_rows);
     let scrollbar = scrollbar_column.map(|column| TranscriptScrollbar {
         column,

@@ -15,24 +15,25 @@ pub(crate) type PaintedScroll = (usize, usize, usize, usize);
 /// search's box, and gathers everything the frame reports back about the conversation.
 ///
 /// `hits` is what painting the window reported, `output_padding` and `output_width` the window's
-/// margin and text width, `screen_width` the frame's, and `painted_rows` the rows the window had.
+/// margin and text width, `column_width` the transcript column's (the frame's, less the agents
+/// sidebar while it shows), and `painted_rows` the rows the window had.
 pub(crate) fn finish_frame(
     frame: &mut Frame,
     app: &App,
     hits: TranscriptHitRows,
     output_padding: usize,
     output_width: usize,
-    screen_width: usize,
+    column_width: usize,
     painted_rows: usize,
 ) -> DrawnRows {
-    let jump_to_latest = hits
-        .jump_to_latest_row
-        .and_then(|row| paint_jump_to_latest(frame, app, row, output_padding, output_width));
+    let jump_to_latest = hits.jump_to_latest_row.and_then(|row| {
+        paint_jump_to_latest(frame, app, row, output_padding, output_width, column_width)
+    });
     let search_buttons = app
         .search
         .as_ref()
         .map_or_else(SearchButtonHits::default, |search| {
-            paint_search_box(frame, app, search, screen_width)
+            paint_search_box(frame, app, search, column_width)
         });
     DrawnRows {
         tool_details: hits.tool_details,
