@@ -47,6 +47,9 @@ impl CommandJob {
 }
 
 const MAX_SESSION_OUTPUT_BYTES: usize = 512 * 1024;
+/// Upper bound on in-memory stdout/stderr/combined capture for one-shot commands
+/// so a runaway subprocess cannot exhaust host memory while we drain its pipes.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Reads a pty reader thread may queue before it waits for its session task.
 /// The bound turns a stalled session into backpressure on the child instead of
 /// unbounded buffering; at 8 KiB per read it still covers the retained output.
@@ -1058,7 +1061,9 @@ struct DesktopGroupGuard(Arc<LocalCommandSession>);
 #[cfg(unix)]
 impl Drop for DesktopGroupGuard {
     fn drop(&mut self) {
-        self.0.desktop.as_ref().unwrap().end_group();
+        if let Some(desktop) = self.0.desktop.as_ref() {
+            desktop.end_group();
+        }
     }
 }
 
@@ -1225,11 +1230,10 @@ impl LocalCommandSession {
         if self.job.as_ref().is_some_and(CommandJob::terminate) {
             return;
         }
-        // Without a job, Windows reaches the command only through the shell's
-        // process ID. Once the shell has exited that ID may name an unrelated
-        // process, and `taskkill /T` could not find the command's remaining
-        // processes under it anyway.
-        if cfg!(windows) && self.exited.load(Ordering::Acquire) {
+        // Once the child process has been reaped, its PID/PGID may already be
+        // reused by an unrelated process on both Unix and Windows. Skip
+        // signaling the old identifier to avoid terminating an unrelated group.
+        if self.exited.load(Ordering::Acquire) {
             return;
         }
         if let Some(process_id) = self.process_id
@@ -1663,11 +1667,16 @@ async fn collect_child_output<'a>(
                             on_output(bytes)?;
                         }
                         match capture {
-                            OutputCapture::Separate => stdout.extend_from_slice(bytes),
-                            OutputCapture::Combined => combined
-                                .as_mut()
-                                .expect("combined mode allocates a merged output buffer")
-                                .extend_from_slice(bytes),
+                            OutputCapture::Separate => {
+                                append_capped(&mut stdout, bytes, MAX_CAPTURED_OUTPUT_BYTES);
+                            }
+                            OutputCapture::Combined => append_capped(
+                                combined
+                                    .as_mut()
+                                    .expect("combined mode allocates a merged output buffer"),
+                                bytes,
+                                MAX_CAPTURED_OUTPUT_BYTES,
+                            ),
                             OutputCapture::StreamOnly => {}
                         }
                         if status.is_some() {
@@ -1686,11 +1695,16 @@ async fn collect_child_output<'a>(
                             on_output(bytes)?;
                         }
                         match capture {
-                            OutputCapture::Separate => stderr.extend_from_slice(bytes),
-                            OutputCapture::Combined => combined
-                                .as_mut()
-                                .expect("combined mode allocates a merged output buffer")
-                                .extend_from_slice(bytes),
+                            OutputCapture::Separate => {
+                                append_capped(&mut stderr, bytes, MAX_CAPTURED_OUTPUT_BYTES);
+                            }
+                            OutputCapture::Combined => append_capped(
+                                combined
+                                    .as_mut()
+                                    .expect("combined mode allocates a merged output buffer"),
+                                bytes,
+                                MAX_CAPTURED_OUTPUT_BYTES,
+                            ),
                             OutputCapture::StreamOnly => {}
                         }
                         if status.is_some() {
@@ -1710,6 +1724,14 @@ async fn collect_child_output<'a>(
         combined,
         status: status.context("shell command exited without a status")?,
     })
+}
+
+fn append_capped(buffer: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    let remaining = cap.saturating_sub(buffer.len());
+    if remaining == 0 {
+        return;
+    }
+    buffer.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
 }
 
 async fn wait_for_output_idle(deadline: Option<Instant>) {
@@ -2656,5 +2678,14 @@ mod tests {
             snapshot.status
         );
         Ok(())
+    }
+
+    #[test]
+    fn append_capped_bounds_memory_without_dropping_prefix() {
+        let mut buffer = Vec::new();
+        append_capped(&mut buffer, b"hello ", 10);
+        append_capped(&mut buffer, b"world!!!", 10);
+        append_capped(&mut buffer, b"ignored", 10);
+        assert_eq!(buffer, b"hello worl");
     }
 }

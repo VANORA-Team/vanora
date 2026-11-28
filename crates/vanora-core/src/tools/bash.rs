@@ -15,8 +15,10 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
@@ -24,6 +26,30 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 const MAX_BASH_OUTPUT_LINES: usize = 2_000;
 
 const MAX_BASH_OUTPUT_BYTES: usize = 50 * 1024;
+
+/// Maximum number of retained bash overflow log files kept in temp storage per
+/// process. Older overflow files are unlinked as newer ones are created so
+/// long-lived sessions do not leak unbounded `/tmp` files.
+const MAX_RETAINED_OVERFLOW_FILES: usize = 32;
+
+static RETAINED_OVERFLOW_FILES: LazyLock<Mutex<VecDeque<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn register_retained_overflow_file(path: PathBuf) {
+    let mut retained = RETAINED_OVERFLOW_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_overflow_path(&mut retained, path, MAX_RETAINED_OVERFLOW_FILES);
+}
+
+fn retain_overflow_path(retained: &mut VecDeque<PathBuf>, path: PathBuf, max_retained: usize) {
+    retained.push_back(path);
+    while retained.len() > max_retained {
+        if let Some(evicted) = retained.pop_front() {
+            let _ = std::fs::remove_file(evicted);
+        }
+    }
+}
 
 const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(1);
 
@@ -907,7 +933,9 @@ impl BashOutputAccumulator {
         match file.keep() {
             Ok((file, path)) => {
                 drop(file);
-                Some(path.to_string_lossy().into_owned())
+                let rendered = path.to_string_lossy().into_owned();
+                register_retained_overflow_file(path);
+                Some(rendered)
             }
             Err(error) => {
                 self.full_output_error = Some(error.error.to_string());
@@ -1357,6 +1385,27 @@ mod desktop_tests {
         assert!(result.is_err_and(|error| error.to_string().contains("user takeover")));
         assert_eq!(*executor.terminated.lock().unwrap(), ["new-process"]);
         assert!(!lease.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_file_retention_evicts_oldest_temp_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut retained = VecDeque::new();
+        let mut paths = Vec::new();
+        for index in 0..4 {
+            let path = dir.path().join(format!("vanora-bash-{index}.log"));
+            std::fs::write(&path, format!("log {index}"))?;
+            retain_overflow_path(&mut retained, path.clone(), 2);
+            paths.push(path);
+        }
+        assert!(!paths[0].exists(), "oldest overflow file must be removed");
+        assert!(
+            !paths[1].exists(),
+            "second oldest overflow file must be removed"
+        );
+        assert!(paths[2].exists(), "recent overflow file must remain");
+        assert!(paths[3].exists(), "newest overflow file must remain");
         Ok(())
     }
 }

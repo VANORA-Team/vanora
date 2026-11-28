@@ -34,7 +34,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -59,6 +59,12 @@ use crate::{
 pub const AGENT_MESSAGE_ENTRY_KIND: &str = "message";
 /// Entry kind holding one tool result produced by a Durable tool task.
 pub const AGENT_TOOL_RESULT_ENTRY_KIND: &str = "tool_result";
+
+/// Maximum number of idle Durable conversation states kept in memory.
+const MAX_CACHED_CONVERSATIONS: usize = 32;
+/// Duration after which an idle Durable conversation state is evicted so MCP
+/// subprocesses and CodeMode runtimes do not leak indefinitely.
+const CONVERSATION_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Build the user transcript entry for one Durable agent submission.
 ///
@@ -87,6 +93,11 @@ pub struct DurableAgentBackend {
     runtime: Arc<Runtime>,
 }
 
+struct CachedConversation {
+    state: Arc<Mutex<ConversationState>>,
+    last_used: Instant,
+}
+
 struct Runtime {
     tool_dir: PathBuf,
     system_prompt: String,
@@ -98,7 +109,7 @@ struct Runtime {
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
     image_resize: Option<crate::ModelImageResizeOptions>,
-    conversations: Mutex<HashMap<ConversationId, Arc<Mutex<ConversationState>>>>,
+    conversations: Mutex<HashMap<ConversationId, CachedConversation>>,
 }
 
 /// Mutable session state shared by every phase of one Durable conversation.
@@ -199,10 +210,80 @@ impl DurableAgentBackend {
 }
 
 impl Runtime {
-    async fn conversation(&self, id: ConversationId) -> Result<Arc<Mutex<ConversationState>>> {
-        if let Some(state) = self.conversations.lock().await.get(&id) {
-            return Ok(Arc::clone(state));
+    async fn cleanup_conversations(evicted: Vec<Arc<Mutex<ConversationState>>>) {
+        for state in evicted {
+            let mut guard = state.lock().await;
+            guard.codemode_cells.clear();
+            guard.mcp.close_all().await;
         }
+    }
+
+    async fn evict_conversation(&self, id: ConversationId) {
+        let evicted = {
+            let mut conversations = self.conversations.lock().await;
+            if conversations
+                .get(&id)
+                .is_some_and(|entry| Arc::strong_count(&entry.state) == 1)
+            {
+                conversations.remove(&id).map(|entry| entry.state)
+            } else {
+                None
+            }
+        };
+        if let Some(state) = evicted {
+            Self::cleanup_conversations(vec![state]).await;
+        }
+    }
+
+    async fn prune_conversations(&self, max_entries: usize, ttl: Duration) {
+        let now = Instant::now();
+        let evicted = {
+            let mut conversations = self.conversations.lock().await;
+            let mut expired_ids = Vec::new();
+            for (&id, entry) in conversations.iter() {
+                if Arc::strong_count(&entry.state) == 1
+                    && now.saturating_duration_since(entry.last_used) >= ttl
+                {
+                    expired_ids.push(id);
+                }
+            }
+            let mut removed = Vec::new();
+            for id in expired_ids {
+                if let Some(entry) = conversations.remove(&id) {
+                    removed.push(entry.state);
+                }
+            }
+            while conversations.len() > max_entries {
+                let oldest = conversations
+                    .iter()
+                    .filter(|(_, entry)| Arc::strong_count(&entry.state) == 1)
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(&id, _)| id);
+                let Some(oldest) = oldest else {
+                    break;
+                };
+                if let Some(entry) = conversations.remove(&oldest) {
+                    removed.push(entry.state);
+                }
+            }
+            removed
+        };
+        Self::cleanup_conversations(evicted).await;
+    }
+
+    async fn conversation(&self, id: ConversationId) -> Result<Arc<Mutex<ConversationState>>> {
+        {
+            let mut conversations = self.conversations.lock().await;
+            if let Some(entry) = conversations.get_mut(&id) {
+                entry.last_used = Instant::now();
+                return Ok(Arc::clone(&entry.state));
+            }
+        }
+        self.prune_conversations(
+            MAX_CACHED_CONVERSATIONS.saturating_sub(1),
+            CONVERSATION_IDLE_TTL,
+        )
+        .await;
         let tool_runtime = SessionToolRuntime::new(
             &self.tool_dir,
             None,
@@ -223,11 +304,35 @@ impl Runtime {
             session_allowed_tools: HashSet::new(),
             tool_runtime,
         }));
-        let mut conversations = self.conversations.lock().await;
-        Ok(Arc::clone(conversations.entry(id).or_insert(state)))
+        let result = {
+            let mut conversations = self.conversations.lock().await;
+            let entry = conversations
+                .entry(id)
+                .or_insert_with(|| CachedConversation {
+                    state,
+                    last_used: Instant::now(),
+                });
+            entry.last_used = Instant::now();
+            Arc::clone(&entry.state)
+        };
+        self.prune_conversations(MAX_CACHED_CONVERSATIONS, CONVERSATION_IDLE_TTL)
+            .await;
+        Ok(result)
     }
 
     async fn generate(&self, request: GenerationRequest) -> Result<GenerationStep> {
+        let conversation_id = request.submission.conversation_id;
+        let step = self.generate_inner(request).await;
+        match &step {
+            Ok(GenerationStep::Answer { .. } | GenerationStep::Aborted { .. }) | Err(_) => {
+                self.evict_conversation(conversation_id).await;
+            }
+            Ok(GenerationStep::ToolCalls { .. }) => {}
+        }
+        step
+    }
+
+    async fn generate_inner(&self, request: GenerationRequest) -> Result<GenerationStep> {
         let conversation = self
             .conversation(request.submission.conversation_id)
             .await?;
@@ -635,5 +740,70 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.kind, AGENT_MESSAGE_ENTRY_KIND);
         assert!(user_entry("  ").is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_and_terminal_conversations_are_evicted_from_backend_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = RunConfig {
+            provider: "openai".parse()?,
+            api: None,
+            model: "gpt-4o-mini".to_owned(),
+            api_key: "test-key".to_owned(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: dir.path().to_path_buf(),
+            workspace_trusted: false,
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: dir.path().join("agents-user"),
+            agent_project_dir: dir.path().join("agents-project"),
+            request_options: ProviderRequestOptions::default(),
+            thinking_selection: crate::ThinkingSelection::Unspecified,
+            permission_mode: PermissionMode::Allow,
+            permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            mcp: mcp::McpConfig::default(),
+            scoped_models: Vec::new(),
+            auto_resize_images: false,
+        };
+        let backend = DurableAgentBackend::new(&config, &VanoraSettings::default())?;
+
+        let c1: ConversationId = serde_json::from_value(json!(1))?;
+        let c2: ConversationId = serde_json::from_value(json!(2))?;
+        let c3: ConversationId = serde_json::from_value(json!(3))?;
+
+        let s1 = backend.runtime.conversation(c1).await?;
+        drop(s1);
+        let s2 = backend.runtime.conversation(c2).await?;
+        drop(s2);
+        let s3 = backend.runtime.conversation(c3).await?;
+        drop(s3);
+        assert_eq!(backend.runtime.conversations.lock().await.len(), 3);
+
+        // Pruning to cap 2 evicts the least-recently-used conversation (c1).
+        backend
+            .runtime
+            .prune_conversations(2, CONVERSATION_IDLE_TTL)
+            .await;
+        {
+            let map = backend.runtime.conversations.lock().await;
+            assert_eq!(map.len(), 2);
+            assert!(!map.contains_key(&c1));
+            assert!(map.contains_key(&c2));
+            assert!(map.contains_key(&c3));
+        }
+
+        // Terminal eviction removes a finished conversation immediately.
+        backend.runtime.evict_conversation(c2).await;
+        assert!(!backend.runtime.conversations.lock().await.contains_key(&c2));
+        Ok(())
     }
 }

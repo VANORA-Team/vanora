@@ -424,6 +424,21 @@ impl WorkspaceSnapshots {
     }
 
     fn limit_snapshots(&self, current: &str) -> Result<bool> {
+        self.limit_snapshots_with_budget(
+            current,
+            MAX_STORE_KIB,
+            MAX_RETAINED_SNAPSHOTS,
+            MAX_SNAPSHOT_AGE,
+        )
+    }
+
+    fn limit_snapshots_with_budget(
+        &self,
+        current: &str,
+        max_store_kib: u64,
+        max_retained: usize,
+        max_age: Duration,
+    ) -> Result<bool> {
         let references = self.repo().join("refs/vanora/snapshots");
         let now = SystemTime::now();
         let mut older = Vec::new();
@@ -440,31 +455,44 @@ impl WorkspaceSnapshots {
             older.push((modified, name.to_owned()));
         }
         older.sort_unstable_by(|a, b| b.cmp(a));
-        let over_budget = self.object_store_kib()? > MAX_STORE_KIB;
-        let remove = older
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (time, oid))| {
-                ((over_budget && index > 0)
-                    || index + 1 >= MAX_RETAINED_SNAPSHOTS
-                    || now
-                        .duration_since(*time)
-                        .is_ok_and(|age| age > MAX_SNAPSHOT_AGE))
-                .then_some(oid)
-            })
-            .collect::<Vec<_>>();
-        if !remove.is_empty() || over_budget {
-            for oid in remove {
+        let mut retained = Vec::new();
+        let mut removed_any = false;
+        for (index, (time, oid)) in older.into_iter().enumerate() {
+            let over_count = index + 1 >= max_retained;
+            let expired = now.duration_since(time).is_ok_and(|age| age > max_age);
+            if over_count || expired {
                 self.update_ref(&format!("refs/vanora/snapshots/{oid}"), None)?;
+                removed_any = true;
+            } else {
+                retained.push(oid);
             }
-            checked(
-                self.snapshot_git()
-                    .args(["prune", "--expire=now"])
-                    .output()?,
-                "prune workspace snapshots",
-            )?;
         }
-        Ok(!over_budget || self.object_store_kib()? <= MAX_STORE_KIB)
+        if removed_any {
+            self.prune_snapshots()?;
+        }
+        // Evict the oldest surviving snapshots incrementally until storage
+        // returns within budget, preserving newer snapshots instead of wiping
+        // the entire history on a small budget overrun.
+        let mut store_kib = self.object_store_kib()?;
+        while store_kib > max_store_kib && retained.len() > 1 {
+            let Some(oldest) = retained.pop() else {
+                break;
+            };
+            self.update_ref(&format!("refs/vanora/snapshots/{oldest}"), None)?;
+            self.prune_snapshots()?;
+            store_kib = self.object_store_kib()?;
+        }
+        Ok(store_kib <= max_store_kib)
+    }
+
+    fn prune_snapshots(&self) -> Result<()> {
+        checked(
+            self.snapshot_git()
+                .args(["prune", "--expire=now"])
+                .output()?,
+            "prune workspace snapshots",
+        )?;
+        Ok(())
     }
 
     pub(crate) fn pin_revert<'a>(
@@ -625,6 +653,12 @@ impl WorkspaceSnapshots {
                 metadata.len(),
                 metadata.modified()?
             )));
+        }
+        if !metadata.is_file() && !metadata.is_dir() {
+            // Special files such as Unix domain sockets or FIFOs cannot be
+            // stored as Git blobs; track them as omitted instead of marking the
+            // whole snapshot incomplete and blocking /undo.
+            return Ok(Some(special_file_fingerprint(&metadata)));
         }
         Ok(None)
     }
@@ -933,8 +967,170 @@ fn nul_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|part| !part.is_empty())
 }
 
+fn special_file_fingerprint(metadata: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_socket() {
+            "socket"
+        } else if file_type.is_fifo() {
+            "fifo"
+        } else if file_type.is_block_device() {
+            "block"
+        } else if file_type.is_char_device() {
+            "char"
+        } else {
+            "special"
+        };
+        format!("special {kind} {:o} {}", metadata.mode(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("special {:?}", metadata.modified().ok())
+    }
+}
+
 fn tree_record(entry: &[u8]) -> Result<(&str, &str)> {
     std::str::from_utf8(entry)?
         .split_once('\t')
         .context("invalid Git path record")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_workspace() -> Result<(tempfile::TempDir, tempfile::TempDir, WorkspaceSnapshots)> {
+        let repo = tempfile::tempdir()?;
+        let storage = tempfile::tempdir()?;
+        checked(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(repo.path())
+                .output()?,
+            "init test repo",
+        )?;
+        fs::write(repo.path().join("tracked.txt"), "initial\n")?;
+        checked(
+            Command::new("git")
+                .args(["add", "tracked.txt"])
+                .current_dir(repo.path())
+                .output()?,
+            "add tracked file",
+        )?;
+        let workspace = WorkspaceSnapshots::discover(repo.path().to_path_buf(), storage.path())?
+            .context("workspace snapshots")?;
+        Ok((repo, storage, workspace))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_unix_socket_is_omitted_without_marking_snapshot_incomplete() -> Result<()> {
+        let (repo, _storage, workspace) = init_git_workspace()?;
+        let _untracked_listener =
+            std::os::unix::net::UnixListener::bind(repo.path().join("dev.sock"))?;
+        assert!(
+            workspace
+                .omission("dev.sock")?
+                .is_some_and(|fingerprint| fingerprint.starts_with("special socket ")),
+            "untracked socket must be classified as omitted"
+        );
+
+        // Also verify capture() end-to-end when Git enumerates a socket path
+        // (older Git versions include untracked sockets in ls-files --others,
+        // and every Git version includes cached paths replaced by sockets).
+        let tracked_sock = repo.path().join("tracked.sock");
+        fs::write(&tracked_sock, "placeholder\n")?;
+        checked(
+            Command::new("git")
+                .args(["add", "tracked.sock"])
+                .current_dir(repo.path())
+                .output()?,
+            "stage tracked socket path",
+        )?;
+        fs::remove_file(&tracked_sock)?;
+        let _tracked_listener = std::os::unix::net::UnixListener::bind(&tracked_sock)?;
+
+        let capture = workspace.capture()?;
+        assert!(
+            capture.incomplete.is_none(),
+            "socket should not make snapshot incomplete: {:?}",
+            capture.incomplete
+        );
+        assert!(
+            capture
+                .omitted
+                .get("tracked.sock")
+                .is_some_and(|fingerprint| fingerprint.starts_with("special socket ")),
+            "expected omitted socket entry, got {:?}",
+            capture.omitted
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn limit_snapshots_evicts_oldest_incrementally_until_within_budget() -> Result<()> {
+        let (repo, _storage, workspace) = init_git_workspace()?;
+        let mut captures = Vec::new();
+        let mut pseudo = 0x1234_5678_9abc_def0_u64;
+        for index in 0..4 {
+            // Write distinct incompressible data so each snapshot adds loose-object KiB.
+            let mut blob = Vec::with_capacity(64 * 1024);
+            for _ in 0..(64 * 1024 / 8) {
+                pseudo = pseudo
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1 + index);
+                blob.extend_from_slice(&pseudo.to_le_bytes());
+            }
+            fs::write(repo.path().join("payload.bin"), &blob)?;
+            let capture = workspace.capture()?;
+            // Space out reference modification times so ordering is deterministic.
+            let ref_path = workspace
+                .repo()
+                .join(format!("refs/vanora/snapshots/{}", capture.tree));
+            let mtime = SystemTime::now() - Duration::from_secs((10 - index) * 60);
+            OpenOptions::new()
+                .write(true)
+                .open(&ref_path)?
+                .set_modified(mtime)?;
+            captures.push(capture);
+        }
+
+        let total_kib = workspace.object_store_kib()?;
+        let current = &captures[3].tree;
+        // Pick a budget strictly smaller than all 4 snapshots, but large enough
+        // for 3 snapshots after evicting only the oldest one.
+        let budget = total_kib.saturating_sub(32);
+        assert!(workspace.limit_snapshots_with_budget(
+            current,
+            budget,
+            MAX_RETAINED_SNAPSHOTS,
+            MAX_SNAPSHOT_AGE
+        )?);
+
+        let ref_exists = |tree: &str| {
+            workspace
+                .repo()
+                .join(format!("refs/vanora/snapshots/{tree}"))
+                .exists()
+        };
+        assert!(
+            !ref_exists(&captures[0].tree),
+            "oldest snapshot should be evicted"
+        );
+        assert!(
+            ref_exists(&captures[1].tree) || ref_exists(&captures[2].tree),
+            "incremental eviction must retain newer older snapshots once within budget"
+        );
+        assert!(
+            ref_exists(&captures[2].tree),
+            "second newest snapshot should remain"
+        );
+        assert!(
+            ref_exists(&captures[3].tree),
+            "current snapshot must remain"
+        );
+        Ok(())
+    }
 }
