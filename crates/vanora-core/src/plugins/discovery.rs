@@ -452,6 +452,16 @@ fn add_plugin(
             return;
         }
     };
+    if let Err(reason) = validate_plugin_name(&manifest.name) {
+        report(PluginError::new(
+            PluginErrorCode::InvalidManifest,
+            format!(
+                "invalid plugin manifest {}: {reason}",
+                manifest_path.display()
+            ),
+        ));
+        return;
+    }
     if !names.insert(manifest.name.clone()) {
         report(PluginError::new(
             PluginErrorCode::InvalidManifest,
@@ -469,6 +479,26 @@ fn add_plugin(
         root: root.to_path_buf(),
         source,
     });
+}
+
+fn validate_plugin_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("plugin name must not be empty".to_owned());
+    }
+    if name
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return Err(format!(
+            "plugin name {name:?} must not contain control characters or path separators"
+        ));
+    }
+    if matches!(name, "." | "..") {
+        return Err(format!(
+            "plugin name {name:?} must not be a relative path segment"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -800,5 +830,58 @@ mod tests {
         assert_eq!(compute_plugin_hash(&project).unwrap(), approved);
         let discovered = discover(&config);
         assert!(!is_trusted(&discovered[0], &config).unwrap());
+    }
+
+    #[test]
+    fn manifest_names_with_control_chars_or_path_separators_are_rejected() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let plugins = workspace.path().join(".vanora/plugins");
+        for (index, bad_name) in [
+            "evil\x00name",
+            "evil\nname",
+            "evil\x1b[31mname",
+            "evil\x7fname",
+            "evil\u{0085}name",
+            "../escape",
+            "a/b",
+            "a\\b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = plugins.join(format!("bad-{index}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("plugin.json"),
+                serde_json::json!({
+                    "apiVersion": 1,
+                    "name": bad_name,
+                    "version": "0.1.0",
+                    "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join("index.js"), "module.exports = function () {};").unwrap();
+        }
+        let settings = VanoraSettings::default();
+        let config = DiscoveryConfig {
+            workspace: workspace.path(),
+            user_config_dir: user.path(),
+            settings: &settings,
+            cli_plugins: &[],
+            workspace_trusted: true,
+            trust_project: false,
+        };
+        let mut errors = Vec::new();
+        let discovered = discover_with_diagnostics(&config, &mut |error| errors.push(error));
+        assert!(discovered.is_empty(), "{discovered:?}");
+        assert_eq!(errors.len(), 8);
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.code == PluginErrorCode::InvalidManifest)
+        );
     }
 }

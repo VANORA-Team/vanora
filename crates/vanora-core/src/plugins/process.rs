@@ -35,6 +35,36 @@ struct ProcessIo {
     stdin: ChildStdin,
     stdout: ChildStdout,
     next_id: u64,
+    tainted: bool,
+}
+
+/// Marks the length-prefixed stdin/stdout stream tainted and terminates the
+/// child if an in-flight request is cancelled, times out, or fails mid-frame.
+struct RequestTaintGuard<'a> {
+    io: &'a mut ProcessIo,
+    completed: bool,
+}
+
+impl<'a> RequestTaintGuard<'a> {
+    fn new(io: &'a mut ProcessIo) -> Self {
+        Self {
+            io,
+            completed: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RequestTaintGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.io.tainted = true;
+            let _ = self.io._child.start_kill();
+        }
+    }
 }
 
 pub(crate) struct ProcessHost {
@@ -110,6 +140,7 @@ impl ProcessHost {
             stdin,
             stdout,
             next_id: 1,
+            tainted: false,
         };
         let host = Self {
             plugin,
@@ -294,15 +325,33 @@ impl ProcessHost {
         actions: Option<std::sync::Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<Value> {
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
+        self.request_with_timeout(kind, body, actions, permissions, REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        kind: &str,
+        body: &Value,
+        actions: Option<std::sync::Arc<PluginActions>>,
+        permissions: PluginPermissions,
+        request_timeout: std::time::Duration,
+    ) -> PluginResult<Value> {
+        tokio::time::timeout(request_timeout, async {
             let mut io = self.io.lock().await;
-            let id = next_id(&mut io);
+            if io.tainted {
+                return Err(self.protocol_error(
+                    "plugin process transport is closed after a previous incomplete request",
+                ));
+            }
+            let mut guard = RequestTaintGuard::new(&mut io);
+            let id = next_id(guard.io);
             let mut message = body.clone();
             message["type"] = Value::String(kind.to_owned());
             message["id"] = Value::from(id);
-            write_message(&mut io, &message).await?;
+            write_message(guard.io, &message).await?;
             loop {
-                let message = read_message(&mut io).await?;
+                let message = read_message(guard.io).await?;
                 match message.get("type").and_then(Value::as_str) {
                     Some("result") => {
                         if message.get("id").and_then(Value::as_u64) != Some(id) {
@@ -310,13 +359,14 @@ impl ProcessHost {
                                 self.protocol_error("plugin result id does not match request")
                             );
                         }
+                        guard.complete();
                         if let Some(error) = message.get("error") {
                             return Err(self.protocol_error(&format!("plugin error: {error}")));
                         }
                         return Ok(message.get("value").cloned().unwrap_or(Value::Null));
                     }
                     Some("action") => {
-                        self.handle_action(&mut io, &message, actions.as_ref(), &permissions)
+                        self.handle_action(guard.io, &message, actions.as_ref(), &permissions)
                             .await?;
                     }
                     Some("log") => log_message(&message),
@@ -809,5 +859,88 @@ while True:
             .unwrap();
         assert_eq!(result.content, "hello manager");
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_request_taints_transport_so_subsequent_calls_cannot_desync() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("slow_plugin.py");
+        std::fs::write(
+            &script,
+            r#"import json, struct, sys, time
+
+def read():
+    header = sys.stdin.buffer.read(4)
+    if len(header) < 4:
+        return None
+    size = struct.unpack("<I", header)[0]
+    return json.loads(sys.stdin.buffer.read(size).decode("utf-8"))
+
+def write(value):
+    data = json.dumps(value).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack("<I", len(data)))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+while True:
+    message = read()
+    if message is None:
+        break
+    kind = message.get("type")
+    if kind == "initialize":
+        write({"type": "initialized", "id": message["id"], "tools": [], "commands": [], "events": []})
+    elif kind == "executeTool":
+        time.sleep(0.5)
+        write({"type": "result", "id": message["id"], "value": {"content": "late"}})
+"#,
+        )
+        .unwrap();
+        let manifest = PluginManifest {
+            api_version: 1,
+            name: "slow-plugin".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: None,
+            runtime: Some(PluginRuntime::Process {
+                command: vec!["python3".to_owned(), "slow_plugin.py".to_owned()],
+            }),
+            tui: None,
+            resources: Default::default(),
+            permissions: Default::default(),
+        };
+
+        let mut host = ProcessHost::spawn(&manifest, directory.path())
+            .await
+            .unwrap();
+        let error = host
+            .request_with_timeout(
+                "executeTool",
+                &json!({"name": "slow", "args": {}, "cwd": ".", "sessionId": "s1"}),
+                None,
+                PluginPermissions::default(),
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, PluginErrorCode::Timeout);
+
+        let second = host
+            .request(
+                "executeTool",
+                &json!({"name": "slow", "args": {}, "cwd": ".", "sessionId": "s1"}),
+                None,
+                PluginPermissions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(second.code, PluginErrorCode::Runtime);
+        assert!(second.message.contains("closed"), "{}", second.message);
+        host.shutdown().await;
     }
 }
