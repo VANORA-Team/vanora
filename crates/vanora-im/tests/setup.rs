@@ -310,6 +310,117 @@ async fn a_probe_pairs_through_the_echo_adapter_and_confirms_in_the_chat() {
     .await
     .expect("the confirmation reaches the adapter");
     assert!(delivered.contains("\"type\":\"post\""), "{delivered}");
+    // Polling stops immediately once the confirmation message is delivered.
+    let stopped = timeout(WAIT, async {
+        loop {
+            match probe.next().await {
+                Some(ProbeEvent::Stopped(error)) => return error,
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("probe stops immediately after pairing confirmation");
+    assert_eq!(stopped, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_probe_rejects_group_messages_and_substring_stuffing_and_stops_on_match() {
+    use vanora_im::channel::{
+        AdapterRecord, Capabilities, ChatKind, ChatRef, Hello, MessageEvent, PROTOCOL_VERSION,
+        Sender,
+    };
+
+    let code = setup::pairing_code();
+    let hello = serde_json::to_string(&AdapterRecord::Hello(Hello {
+        protocol: PROTOCOL_VERSION,
+        channel: "fake".into(),
+        instance: "fake".into(),
+        account: None,
+        capabilities: Capabilities::minimal(1024),
+    }))
+    .expect("hello");
+    let make_msg = |event_id: &str, kind: ChatKind, sender: &str, text: String| {
+        serde_json::to_string(&AdapterRecord::Message(Box::new(MessageEvent {
+            event_id: event_id.into(),
+            chat: ChatRef {
+                id: "chat-1".into(),
+                thread_id: None,
+                kind,
+                title: None,
+            },
+            sender: Sender {
+                id: sender.into(),
+                name: None,
+                is_bot: false,
+                dm_chat: None,
+            },
+            message_id: None,
+            text,
+            attachments: Vec::new(),
+            reply_to: None,
+            mention: false,
+            timestamp_ms: 0,
+            chat_capabilities: None,
+        })))
+        .expect("message")
+    };
+    let group_msg = make_msg("e1", ChatKind::Group, "attacker", code.clone());
+    let stuffed_dm = make_msg(
+        "e2",
+        ChatKind::Dm,
+        "attacker",
+        format!("prefix {code} suffix"),
+    );
+    let valid_dm = make_msg("e3", ChatKind::Dm, "owner", code.clone());
+    let script = format!(
+        "printf '%s\\n' '{hello}'; read line; \
+         printf '%s\\n' '{group_msg}'; \
+         printf '%s\\n' '{stuffed_dm}'; \
+         sleep 2.2; \
+         printf '%s\\n' '{valid_dm}'; \
+         sleep 10"
+    );
+    let mut probe = Probe::spawn_for_pairing(
+        "sh".into(),
+        vec!["-c".into(), script.into()],
+        BTreeMap::new(),
+        code.clone(),
+    );
+    let mut matched = None;
+    let mut saw_group_log = false;
+    let mut stopped = false;
+    timeout(WAIT, async {
+        while let Some(event) = probe.next().await {
+            match event {
+                ProbeEvent::Message(msg) => {
+                    assert!(
+                        matched.is_none(),
+                        "probe must forward only the matched owner"
+                    );
+                    matched = Some(msg);
+                }
+                ProbeEvent::Log(line) if line.contains("non-direct") => {
+                    saw_group_log = true;
+                }
+                ProbeEvent::Stopped(error) => {
+                    assert_eq!(error, None);
+                    stopped = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("probe finishes after match");
+    assert!(saw_group_log, "group chat message must be rejected");
+    assert!(stopped, "probe must stop polling immediately after match");
+    let msg = matched.expect("owner message matched");
+    assert_eq!(msg.sender.id, "owner");
+    assert_eq!(msg.event_id, "e3");
 }
 
 #[tokio::test]

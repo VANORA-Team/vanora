@@ -10,6 +10,7 @@ bridge = [
     "dep:base64",
     "dep:reqwest",
     "dep:sha2",
+    "dep:tempfile",
     "dep:url",
     "dep:uuid",
     "dep:vanora-client",
@@ -28,6 +29,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
