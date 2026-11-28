@@ -27,6 +27,7 @@ use vanora_core::{SessionId, SessionStore, session_rpc::SessionHistoryFormat};
 const TOKEN_ENV: &str = "VANORA_RELAY_SELF_TOKEN";
 const SIGNAL_ENV: &str = "VANORA_RELAY_SELF_SIGNAL_URL";
 const WORKER_STATE_ENV: &str = "VANORA_RELAY_WORKER_STATE_DIR";
+const WORKER_SANDBOX_MODE_ENV: &str = "VANORA_RELAY_WORKER_SANDBOX_MODE";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_TOOLS: [&str; 7] = ["read", "grep", "find", "ls", "edit", "write", "bash"];
 
@@ -73,6 +74,10 @@ pub(super) struct RelayArgs {
     /// Built-in tools exposed to the model. Omit for text-only conversations.
     #[arg(long, value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(RELAY_TOOLS))]
     tools: Vec<String>,
+    /// Sandbox mode for relay worker sessions. Defaults to workspace-write when
+    /// mutating tools are enabled, or read-only otherwise.
+    #[arg(long, value_name = "MODE", value_parser = ["read-only", "workspace-write"])]
+    sandbox_mode: Option<String>,
     /// Put the relay token in the pairing link for one-step setup.
     #[arg(long)]
     include_token: bool,
@@ -220,6 +225,9 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
         }
     }
     command.env(WORKER_STATE_ENV, &state_dir);
+    if let Some(sandbox_mode) = args.sandbox_mode.as_deref() {
+        command.env(WORKER_SANDBOX_MODE_ENV, sandbox_mode);
+    }
     let mut child = command.spawn().with_context(|| {
         format!(
             "start the upstream vanora-desktop adapter at {}",
@@ -406,6 +414,39 @@ pub(super) fn worker_state_dir(argv: &[OsString]) -> Option<PathBuf> {
     None
 }
 
+fn rpc_cli_args(args: &RelayRpcArgs, configured_sandbox_mode: Option<&str>) -> Result<super::Args> {
+    let allows_writes = !args.no_tools
+        && args
+            .tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "edit" | "write" | "bash"));
+    let default_sandbox_mode = if allows_writes {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let sandbox_mode = match configured_sandbox_mode {
+        None => default_sandbox_mode,
+        Some("read-only") => "read-only",
+        Some("workspace-write") => default_sandbox_mode,
+        Some(other) => bail!("unsupported relay sandbox mode: {other}"),
+    };
+    // Always supply --sandbox-mode explicitly so headless relay workers never
+    // silently inherit a global full-access preset from ~/.vanora/settings.json.
+    Ok(super::Args::try_parse_from([
+        "vanora",
+        "--mode",
+        "rpc",
+        "--no-plugins",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--sandbox-mode",
+        sandbox_mode,
+        "--approval-policy",
+        "never",
+    ])?)
+}
+
 pub(super) async fn run_rpc(
     argv: Vec<OsString>,
     state_dir: PathBuf,
@@ -427,17 +468,9 @@ pub(super) async fn run_rpc(
     let workspace = env::current_dir()
         .context("read relay workspace")?
         .canonicalize()?;
-    let projection = RelaySession::open(&state_dir, &workspace, args.session)?;
-    let mut cli = super::Args::try_parse_from([
-        "vanora",
-        "--mode",
-        "rpc",
-        "--no-plugins",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--approval-policy",
-        "never",
-    ])?;
+    let projection = RelaySession::open(&state_dir, &workspace, args.session.clone())?;
+    let configured_sandbox_mode = env::var(WORKER_SANDBOX_MODE_ENV).ok();
+    let mut cli = rpc_cli_args(&args, configured_sandbox_mode.as_deref())?;
     if projection.store.session_path(projection.id).try_exists()? {
         cli.runtime.session = Some(projection.id.to_string());
     }
@@ -638,6 +671,65 @@ mod tests {
         assert!(records[1]["parentId"].is_null());
         assert_eq!(records[2]["message"]["content"], "second");
         assert_eq!(records[2]["parentId"], records[1]["id"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_worker_explicitly_sets_safe_sandbox_mode() -> Result<()> {
+        let base = [
+            "vanora",
+            "--session",
+            "conversation.jsonl",
+            "--mode",
+            "rpc",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-approve",
+        ];
+
+        let no_tools = RelayRpcArgs::try_parse_from(base.into_iter().chain(["--no-tools"]))?;
+        let cli = rpc_cli_args(&no_tools, None)?;
+        assert_eq!(cli.runtime.sandbox_mode.as_deref(), Some("read-only"));
+        assert_eq!(
+            cli.runtime.approval_policy,
+            Some(vanora_core::permissions::ApprovalPolicy::Never)
+        );
+
+        let read_only_tools =
+            RelayRpcArgs::try_parse_from(base.into_iter().chain(["--tools", "read,grep,find,ls"]))?;
+        let cli = rpc_cli_args(&read_only_tools, None)?;
+        assert_eq!(cli.runtime.sandbox_mode.as_deref(), Some("read-only"));
+        let cli = rpc_cli_args(&read_only_tools, Some("workspace-write"))?;
+        assert_eq!(cli.runtime.sandbox_mode.as_deref(), Some("read-only"));
+
+        let write_tools =
+            RelayRpcArgs::try_parse_from(base.into_iter().chain(["--tools", "read,edit,bash"]))?;
+        let cli = rpc_cli_args(&write_tools, None)?;
+        assert_eq!(cli.runtime.sandbox_mode.as_deref(), Some("workspace-write"));
+        let cli = rpc_cli_args(&write_tools, Some("read-only"))?;
+        assert_eq!(cli.runtime.sandbox_mode.as_deref(), Some("read-only"));
+        assert!(rpc_cli_args(&write_tools, Some("danger-full-access")).is_err());
+
+        let parsed = RelayArgs::try_parse_from([
+            "relay",
+            "--workspace",
+            ".",
+            "--sandbox-mode",
+            "read-only",
+        ])?;
+        assert_eq!(parsed.sandbox_mode.as_deref(), Some("read-only"));
+        assert!(
+            RelayArgs::try_parse_from([
+                "relay",
+                "--workspace",
+                ".",
+                "--sandbox-mode",
+                "danger-full-access",
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

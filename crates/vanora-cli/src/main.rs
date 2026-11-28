@@ -929,6 +929,9 @@ async fn run_agent(
         },
     )
     .await?;
+    if session_id.is_some() && args.runtime.thinking.is_none() {
+        config.thinking_selection = ThinkingSelection::Unspecified;
+    }
     refresh_model_catalog_for_run_config(&config).await;
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
 
@@ -1087,6 +1090,12 @@ async fn run_agent(
         if result.is_err() {
             break;
         }
+        if !json_mode {
+            result = text_output.finish_prompt(&mut stdout, &mut stderr);
+            if result.is_err() {
+                break;
+            }
+        }
     }
     agent.shutdown_plugins().await;
     drop(agent);
@@ -1205,6 +1214,7 @@ struct TextPromptOutput {
     final_assistant: Option<serde_json::Value>,
     stop_reason: Option<String>,
     pending_error: Option<String>,
+    had_failure: bool,
 }
 
 impl TextPromptOutput {
@@ -1245,6 +1255,7 @@ impl TextPromptOutput {
                 if self.final_only {
                     self.final_assistant = message;
                 } else if let Some(error) = self.pending_error.take() {
+                    self.had_failure = true;
                     self.finish_streamed_line(stdout)?;
                     self.report_error(stderr, &error)?;
                 }
@@ -1263,16 +1274,20 @@ impl TextPromptOutput {
         Ok(())
     }
 
-    fn finish(self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<ExitCode> {
-        let stop_reason = self.stop_reason.as_deref();
-        if matches!(stop_reason, Some("error" | "aborted")) {
-            if let Some(error) = self.pending_error.as_deref() {
-                self.report_error(stderr, error)?;
+    fn finish_prompt(&mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<()> {
+        let stop_reason = self.stop_reason.take();
+        let pending_error = self.pending_error.take();
+        let final_assistant = self.final_assistant.take();
+        self.finish_streamed_line(stdout)?;
+
+        if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+            self.had_failure = true;
+            if let Some(error) = pending_error.as_deref() {
+                self.report_error_for_reason(stderr, stop_reason.as_deref(), error)?;
             }
-            return Ok(ExitCode::FAILURE);
+            return Ok(());
         }
-        if let Some(content) = self
-            .final_assistant
+        if let Some(content) = final_assistant
             .as_ref()
             .and_then(|message| message["content"].as_array())
         {
@@ -1285,15 +1300,24 @@ impl TextPromptOutput {
             }
             stdout.flush().context("flush final assistant output")?;
         }
-        if stop_reason == Some("length") {
+        if stop_reason.as_deref() == Some("length") {
+            self.had_failure = true;
             writeln!(
                 stderr,
                 "Response was truncated: the model reached its output token limit."
             )
             .context("write truncation diagnostic")?;
-            return Ok(ExitCode::FAILURE);
         }
-        Ok(ExitCode::SUCCESS)
+        Ok(())
+    }
+
+    fn finish(mut self, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<ExitCode> {
+        self.finish_prompt(stdout, stderr)?;
+        Ok(if self.had_failure {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        })
     }
 
     fn finish_streamed_line(&mut self, stdout: &mut impl Write) -> Result<()> {
@@ -1306,10 +1330,19 @@ impl TextPromptOutput {
     }
 
     fn report_error(&self, stderr: &mut impl Write, error: &str) -> Result<()> {
+        self.report_error_for_reason(stderr, self.stop_reason.as_deref(), error)
+    }
+
+    fn report_error_for_reason(
+        &self,
+        stderr: &mut impl Write,
+        stop_reason: Option<&str>,
+        error: &str,
+    ) -> Result<()> {
         if self.final_only {
             writeln!(stderr, "{error}")
         } else {
-            let label = if self.stop_reason.as_deref() == Some("aborted") {
+            let label = if stop_reason == Some("aborted") {
                 "request aborted"
             } else {
                 "provider error"
@@ -1698,20 +1731,6 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         RunConfigMode::CoreHost,
     )
     .await?;
-    // The Vertex client resolves non-explicit project and location from each
-    // worker's provider environment, including credentials added after startup.
-    if config.provider.id() == "google-vertex" {
-        config.google_cloud_project = args
-            .runtime
-            .google_cloud_project
-            .clone()
-            .filter(|value| !value.is_empty());
-        config.google_cloud_location = args
-            .runtime
-            .google_cloud_location
-            .clone()
-            .filter(|value| !value.is_empty());
-    }
     for (plugin, path) in plugin_manager.mcp_paths() {
         match McpConfig::load_from_path(&path) {
             Ok(plugin_mcp) => {
@@ -2205,6 +2224,7 @@ async fn build_run_config(
         .flatten()
         .unwrap_or(true),
     };
+    normalize_vertex_run_config(&mut config, args, matches!(mode, RunConfigMode::CoreHost));
     if let Some(patterns) = configured_model_patterns(args, settings)
         && !patterns.is_empty()
     {
@@ -2215,6 +2235,38 @@ async fn build_run_config(
         config.scoped_models = resolved.models;
     }
     Ok(config)
+}
+
+fn uses_vertex_config(config: &RunConfig) -> bool {
+    config.provider.id() == "google-vertex"
+        || config.api == Some(ProviderApi::GoogleVertex)
+        || config
+            .provider
+            .chat_apis()
+            .contains(&ProviderApi::GoogleVertex)
+}
+
+/// Clear Vertex project/location fields on non-Vertex configs across all resume
+/// and startup paths, and on CoreHost defer non-explicit Vertex env lookup to
+/// each worker so credentials added after startup are picked up.
+fn normalize_vertex_run_config(
+    config: &mut RunConfig,
+    args: &RuntimeArgs,
+    defer_env_to_workers: bool,
+) {
+    if !uses_vertex_config(config) {
+        config.google_cloud_project = None;
+        config.google_cloud_location = None;
+    } else if defer_env_to_workers {
+        config.google_cloud_project = args
+            .google_cloud_project
+            .clone()
+            .filter(|value| !value.is_empty());
+        config.google_cloud_location = args
+            .google_cloud_location
+            .clone()
+            .filter(|value| !value.is_empty());
+    }
 }
 
 fn split_model_patterns(value: &str) -> Vec<String> {
@@ -2561,6 +2613,19 @@ struct PromptInput {
     remaining: Vec<String>,
 }
 
+const MAX_AT_FILE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_AT_FILE_TOTAL_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_AT_FILE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PROMPT_IMAGES: usize = 16;
+
+fn has_supported_image_signature(prefix: &[u8]) -> bool {
+    prefix.starts_with(b"\x89PNG\r\n\x1a\n")
+        || prefix.starts_with(&[0xff, 0xd8, 0xff])
+        || prefix.starts_with(b"GIF87a")
+        || prefix.starts_with(b"GIF89a")
+        || (prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP")
+}
+
 /// Build Pi's one-shot prompt sequence: stdin, `@file` contents, then the
 /// first positional message as the initial prompt, followed by the rest.
 fn prepare_prompt_input(
@@ -2568,6 +2633,8 @@ fn prepare_prompt_input(
     images: &mut Vec<RawImageContent>,
     stdin_is_terminal: bool,
 ) -> Result<PromptInput> {
+    use std::fmt::Write as _;
+
     let mut file_arguments = Vec::new();
     let mut messages = Vec::new();
     for argument in arguments {
@@ -2579,6 +2646,7 @@ fn prepare_prompt_input(
     }
 
     let mut file_text = String::new();
+    let mut total_text_bytes = 0u64;
     for file_argument in file_arguments {
         if file_argument.is_empty() {
             bail!("@file requires a path");
@@ -2591,32 +2659,110 @@ fn prepare_prompt_input(
                 .context("resolve @file from the current directory")?
                 .join(path)
         };
-        if !path.is_file() {
+        let mut file = File::open(&path)
+            .with_context(|| format!("file not found for @{file_argument}: {}", path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspect @file {}", path.display()))?;
+        if !metadata.is_file() {
             bail!("file not found for @{file_argument}: {}", path.display());
         }
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("read @file {}", path.display()))?;
-        if bytes.is_empty() {
+        let declared_len = metadata.len();
+        if declared_len == 0 {
             continue;
         }
-        match String::from_utf8(bytes.clone()) {
+        if declared_len > MAX_AT_FILE_IMAGE_BYTES {
+            bail!(
+                "@{} exceeds the {} MiB file limit",
+                path.display(),
+                MAX_AT_FILE_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
+
+        // Sniff the header before allocating large buffers so oversized text files fail fast.
+        let mut prefix = [0u8; 16];
+        let prefix_len = file
+            .read(&mut prefix)
+            .with_context(|| format!("read @file {}", path.display()))?;
+        if prefix_len == 0 {
+            continue;
+        }
+        let looks_like_image = has_supported_image_signature(&prefix[..prefix_len]);
+        let read_limit = if looks_like_image {
+            MAX_AT_FILE_IMAGE_BYTES
+        } else {
+            MAX_AT_FILE_TEXT_BYTES
+        };
+        if declared_len > read_limit {
+            bail!(
+                "@{} exceeds the {} MiB text file limit",
+                path.display(),
+                MAX_AT_FILE_TEXT_BYTES / (1024 * 1024)
+            );
+        }
+
+        let remaining_limit = read_limit.saturating_sub(prefix_len as u64);
+        let capacity = (declared_len.min(read_limit) as usize).max(prefix_len);
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.extend_from_slice(&prefix[..prefix_len]);
+        file.take(remaining_limit + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("read @file {}", path.display()))?;
+        if bytes.len() as u64 > read_limit {
+            if looks_like_image {
+                bail!(
+                    "@{} grew past the {} MiB image limit while being read",
+                    path.display(),
+                    MAX_AT_FILE_IMAGE_BYTES / (1024 * 1024)
+                );
+            }
+            bail!(
+                "@{} exceeds the {} MiB text file limit",
+                path.display(),
+                MAX_AT_FILE_TEXT_BYTES / (1024 * 1024)
+            );
+        }
+
+        match String::from_utf8(bytes) {
             Ok(contents) => {
                 let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-                file_text.push_str(&format!(
-                    "<file name=\"{}\">\n{contents}\n</file>\n",
-                    path.display()
-                ));
-            }
-            Err(_) => match RawImageContent::from_image_bytes(&bytes) {
-                Ok(image) => {
-                    file_text.push_str(&format!("<file name=\"{}\"></file>\n", path.display()));
-                    images.push(image);
+                if contents.len() as u64 > MAX_AT_FILE_TEXT_BYTES {
+                    bail!(
+                        "@{} exceeds the {} MiB text file limit",
+                        path.display(),
+                        MAX_AT_FILE_TEXT_BYTES / (1024 * 1024)
+                    );
                 }
-                Err(_) => bail!(
-                    "@{} is neither UTF-8 text nor a supported image",
-                    path.display()
-                ),
-            },
+                total_text_bytes = total_text_bytes.saturating_add(contents.len() as u64);
+                if total_text_bytes > MAX_AT_FILE_TOTAL_TEXT_BYTES {
+                    bail!(
+                        "@file text attachments exceed the {} MiB combined limit",
+                        MAX_AT_FILE_TOTAL_TEXT_BYTES / (1024 * 1024)
+                    );
+                }
+                file_text.reserve(contents.len() + 64);
+                let _ = writeln!(file_text, "<file name=\"{}\">", path.display());
+                file_text.push_str(contents);
+                file_text.push_str("\n</file>\n");
+            }
+            Err(error) => {
+                let bytes = error.into_bytes();
+                match RawImageContent::from_image_bytes(&bytes) {
+                    Ok(image) => {
+                        if images.len() >= MAX_PROMPT_IMAGES {
+                            bail!(
+                                "at most {MAX_PROMPT_IMAGES} images may be attached to one prompt"
+                            );
+                        }
+                        let _ = writeln!(file_text, "<file name=\"{}\"></file>", path.display());
+                        images.push(image);
+                    }
+                    Err(_) => bail!(
+                        "@{} is neither UTF-8 text nor a supported image",
+                        path.display()
+                    ),
+                }
+            }
         }
     }
 
@@ -2641,8 +2787,13 @@ fn prepare_prompt_input(
     {
         parts.push(first);
     }
+    let initial = match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(parts.concat()),
+    };
     Ok(PromptInput {
-        initial: (!parts.is_empty()).then(|| parts.join("")),
+        initial,
         remaining: messages.collect(),
     })
 }
@@ -3268,5 +3419,168 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert_eq!(stderr, b"Request aborted\n");
+    }
+
+    #[test]
+    fn print_mode_emits_every_prompt_and_preserves_failure_exit_code() {
+        let turn_event =
+            |stop_reason: &str, text: Option<&str>, error: Option<&str>| AgentEvent::TurnEnd {
+                turn: 1,
+                tool_calls: 0,
+                usage: None,
+                stop_reason: Some(stop_reason.to_owned()),
+                response_id: None,
+                error_message: error.map(str::to_owned),
+                message: text.map(|text| {
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": text}],
+                    })
+                }),
+                tool_results: Vec::new(),
+            };
+
+        // Two successful prompts both emit their final responses in order.
+        let mut output = TextPromptOutput {
+            final_only: true,
+            ..TextPromptOutput::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        output
+            .on_event(
+                turn_event("toolUse", Some("intermediate"), None),
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+        output
+            .on_event(
+                turn_event("stop", Some("first answer"), None),
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+        output.finish_prompt(&mut stdout, &mut stderr).unwrap();
+        output
+            .on_event(
+                turn_event("stop", Some("second answer"), None),
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+        output.finish_prompt(&mut stdout, &mut stderr).unwrap();
+        assert_eq!(
+            output.finish(&mut stdout, &mut stderr).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(stdout, b"first answer\nsecond answer\n");
+        assert!(stderr.is_empty());
+
+        // First prompt fails and second prompt succeeds -> exit code remains FAILURE.
+        let mut output = TextPromptOutput {
+            final_only: true,
+            ..TextPromptOutput::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        output
+            .on_event(
+                turn_event("error", None, Some("rate limited")),
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+        output.finish_prompt(&mut stdout, &mut stderr).unwrap();
+        output
+            .on_event(
+                turn_event("stop", Some("later answer"), None),
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+        output.finish_prompt(&mut stdout, &mut stderr).unwrap();
+        assert_eq!(
+            output.finish(&mut stdout, &mut stderr).unwrap(),
+            ExitCode::FAILURE
+        );
+        assert_eq!(stdout, b"later answer\n");
+        assert_eq!(stderr, b"rate limited\n");
+    }
+
+    #[test]
+    fn at_file_rejects_oversized_text_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.txt");
+        let file = File::create(&huge).unwrap();
+        file.set_len(MAX_AT_FILE_TEXT_BYTES + 1).unwrap();
+
+        let mut images = Vec::new();
+        let error = prepare_prompt_input(vec![format!("@{}", huge.display())], &mut images, true)
+            .err()
+            .expect("oversized @file must fail");
+        assert!(
+            error.to_string().contains("text file limit"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn normalize_vertex_run_config_clears_non_vertex_fields_consistently() {
+        let make_config = |provider: &str| RunConfig {
+            provider: provider.parse().unwrap(),
+            api: None,
+            model: "test-model".to_owned(),
+            api_key: String::new(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: Some("env-project".to_owned()),
+            google_cloud_location: Some("us-central1".to_owned()),
+            tool_dir: PathBuf::from("."),
+            workspace_trusted: false,
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: PathBuf::from("."),
+            agent_project_dir: PathBuf::from("."),
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Unspecified,
+            permission_mode: PermissionMode::Ask,
+            permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
+            tool_execution_mode: ToolExecutionMode::Parallel,
+            mcp: McpConfig::default(),
+            scoped_models: Vec::new(),
+            auto_resize_images: true,
+        };
+        let args = Args::try_parse_from(["vanora", "--print"]).unwrap().runtime;
+
+        // Non-Vertex configs drop google_cloud_project/location in both headless and CoreHost modes.
+        for defer in [false, true] {
+            let mut config = make_config("openai");
+            normalize_vertex_run_config(&mut config, &args, defer);
+            assert_eq!(config.google_cloud_project, None);
+            assert_eq!(config.google_cloud_location, None);
+        }
+
+        // Vertex configs preserve env values in headless mode, and defer non-explicit values on CoreHost.
+        let mut headless_vertex = make_config("google-vertex");
+        normalize_vertex_run_config(&mut headless_vertex, &args, false);
+        assert_eq!(
+            headless_vertex.google_cloud_project.as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            headless_vertex.google_cloud_location.as_deref(),
+            Some("us-central1")
+        );
+
+        let mut server_vertex = make_config("google-vertex");
+        normalize_vertex_run_config(&mut server_vertex, &args, true);
+        assert_eq!(server_vertex.google_cloud_project, None);
+        assert_eq!(server_vertex.google_cloud_location, None);
     }
 }
