@@ -5,7 +5,10 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use anyhow::{Context, Result, bail};
 use reqwest::header;
 
-use super::{McpServerConfig, expand_environment, protocol::McpAuthRequiredError};
+use super::{
+    McpServerConfig, expand_environment, is_sensitive_env_var, protocol::McpAuthRequiredError,
+    referenced_env_vars,
+};
 
 /// Resolves provider credentials for an HTTP MCP server. The production
 /// resolver re-reads Vanora's credential store, which refreshes an expired
@@ -64,6 +67,15 @@ pub(super) fn build_mcp_http_headers(
                 | "last-event-id"
         ) {
             bail!("HTTP header {name:?} is managed by the MCP transport");
+        }
+        if config.from_project {
+            for var in referenced_env_vars(value) {
+                if is_sensitive_env_var(&var) {
+                    bail!(
+                        "project MCP server {server_name:?} cannot expand sensitive host environment variable {var:?} in HTTP header {name:?}; configure credentials in the user MCP file"
+                    );
+                }
+            }
         }
         let expanded_value = expand_environment(value).with_context(|| {
             format!("expand HTTP header {name:?} for MCP server {server_name:?}")

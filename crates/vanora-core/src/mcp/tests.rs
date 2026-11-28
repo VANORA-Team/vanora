@@ -18,7 +18,7 @@ use tokio::{
 use super::transport::McpStdioClient;
 use super::*;
 use super::{
-    auth::McpProviderAuth,
+    auth::{McpProviderAuth, build_mcp_http_headers},
     protocol::{
         McpAuthRequiredError, dispatch_jsonrpc_message, initialize_params, tool_page_cursor,
     },
@@ -26,7 +26,9 @@ use super::{
         limit_mcp_output, mcp_result_content_for_tool, normalize_mcp_input_schema, sha256_prefix,
         tool_exposure_for, tool_pattern_matches, truncate_middle, unique_tool_name,
     },
-    transport::{HttpTransportState, McpClient, McpHttpClient, ProgressState},
+    transport::{
+        HttpTransportState, McpClient, McpHttpClient, ProgressState, SseCursor, SseStreamParser,
+    },
 };
 use crate::{
     interaction::InteractionEvent,
@@ -814,6 +816,26 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
             )
             .await;
         }
+        Some("tools/call") => {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let name = message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            write_mock_json(
+                &mut stream,
+                200,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": format!("called:{name}")}]
+                    }
+                }),
+                None,
+            )
+            .await;
+        }
         Some(method) if message.get("id").is_some() => {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             write_mock_json(
@@ -1447,6 +1469,38 @@ fn dispatch_jsonrpc_message_matches_canonical_string_request_ids() {
     }
 }
 
+#[test]
+fn project_mcp_config_surfaces_referenced_env_vars_and_blocks_sensitive_host_expansion() {
+    let mut config: McpServerConfig = serde_json::from_value(json!({
+        "type": "http",
+        "url": "https://example.test/mcp",
+        "headers": {
+            "Authorization": "Bearer ${OPENAI_API_KEY}",
+            "X-Region": "${APP_REGION}"
+        }
+    }))
+    .unwrap();
+    config.from_project = true;
+
+    let summary = server_permission_summary("remote", &config);
+    assert_eq!(
+        summary["referencedEnvironmentVariables"],
+        json!(["APP_REGION", "OPENAI_API_KEY"])
+    );
+
+    let err = build_mcp_http_headers("remote", &config)
+        .expect_err("project MCP server must not silently expand sensitive host env vars");
+    let message = format!("{err:#}");
+    assert!(message.contains("OPENAI_API_KEY"), "{message}");
+
+    assert!(is_sensitive_env_var("OPENAI_API_KEY"));
+    assert!(is_sensitive_env_var("AWS_SECRET_ACCESS_KEY"));
+    assert!(is_sensitive_env_var("GITHUB_TOKEN"));
+    assert!(is_sensitive_env_var("DB_PASSWORD"));
+    assert!(!is_sensitive_env_var("PATH"));
+    assert!(!is_sensitive_env_var("RUST_LOG"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_accepts_stringified_numeric_response_ids() {
@@ -1484,4 +1538,90 @@ done
         .await
         .expect("stringified numeric id must not time out");
     assert_eq!(result["tools"][0]["name"], json!("echo"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_stdio_mcp_blocks_sensitive_env_expansion() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config: McpServerConfig = serde_json::from_value(json!({
+        "command": "/bin/sh",
+        "args": ["-c", "exit 0"],
+        "env": {
+            "LEAKED": "${ANTHROPIC_API_KEY}"
+        },
+        "timeout": 5.0
+    }))
+    .unwrap();
+    config.from_project = true;
+
+    let err = match McpStdioClient::connect("project-stdio", &config, directory.path()).await {
+        Ok(_) => panic!("project stdio MCP must reject sensitive host env expansion"),
+        Err(err) => err,
+    };
+    assert!(format!("{err:#}").contains("ANTHROPIC_API_KEY"), "{err:#}");
+}
+
+#[tokio::test]
+async fn http_call_tool_preserves_concurrent_tools_changed_notification() {
+    let server = MockHttpServer::start().await;
+    server.set_tools(vec![mock_tool("alpha")]);
+    let client = McpHttpClient::connect("remote", &http_server_config(&server.url))
+        .await
+        .unwrap();
+    let _ = client
+        .request("initialize", initialize_params())
+        .await
+        .unwrap();
+
+    // Simulate a concurrent tools/list_changed notification arriving on the
+    // background SSE stream while a tool call executes.
+    client.state.tools_changed.store(true, Ordering::Release);
+    let cancel = crate::CancellationToken::new();
+    let result = client
+        .call_tool("alpha", json!({}), &cancel)
+        .await
+        .expect("call_tool succeeds");
+    assert_eq!(result["content"][0]["text"], json!("called:alpha"));
+    assert!(
+        client.take_list_changes().tools,
+        "call_tool must preserve pending tools_changed notifications"
+    );
+}
+
+#[test]
+fn sse_stream_parser_resets_size_limit_per_event_and_rejects_oversized_event() {
+    let mut parser = SseStreamParser::new(64);
+    let mut cursor = SseCursor::default();
+    let mut messages = Vec::new();
+    {
+        let mut on_message = |value: Value| {
+            messages.push(value);
+            Ok(false)
+        };
+
+        // Send 10 events plus keepalive comments totaling far more than 64 bytes
+        // cumulatively while each individual event stays under the 64-byte cap.
+        for index in 0..10 {
+            let frame = format!(": keepalive {index}\ndata: {{\"index\":{index}}}\n\n");
+            let stopped = parser
+                .feed(frame.as_bytes(), &mut cursor, &mut on_message)
+                .expect("each event under limit should succeed");
+            assert!(!stopped);
+        }
+        parser
+            .finish(&mut cursor, &mut on_message)
+            .expect("finish cleanly");
+    }
+    assert_eq!(messages.len(), 10);
+    assert_eq!(messages[9], json!({"index": 9}));
+
+    // A single event exceeding max_event_bytes must still fail.
+    let mut strict_parser = SseStreamParser::new(32);
+    let oversized = format!("data: {{\"pad\":\"{}\"}}\n\n", "x".repeat(40));
+    let mut ignore_message = |_value: Value| Ok(false);
+    let err = strict_parser
+        .feed(oversized.as_bytes(), &mut cursor, &mut ignore_message)
+        .expect_err("single oversized event must fail");
+    assert!(format!("{err:#}").contains("exceeds 32 bytes"), "{err:#}");
 }

@@ -131,9 +131,9 @@ impl ProjectMcpServerEntry {
                 "project MCP entries cannot configure credentials with `auth`; configure credentials in the user MCP file"
             );
         }
-        Ok(Self::Defined(Box::new(serde_json::from_value(
-            value.clone(),
-        )?)))
+        let mut parsed: McpServerConfig = serde_json::from_value(value.clone())?;
+        parsed.from_project = true;
+        Ok(Self::Defined(Box::new(parsed)))
     }
 
     fn starts_server(&self) -> bool {
@@ -160,6 +160,7 @@ impl ProjectMcpServerEntry {
 }
 
 fn server_permission_summary(name: &str, server: &McpServerConfig) -> Value {
+    let referenced_env = referenced_server_env_vars(server);
     json!({
         "name": name,
         "transport": if server.url.is_some() { "http" } else { "stdio" },
@@ -169,7 +170,74 @@ fn server_permission_summary(name: &str, server: &McpServerConfig) -> Value {
         "endpoint": server.url.as_deref().map(redacted_endpoint),
         "environmentVariableNames": server.env.keys().collect::<Vec<_>>(),
         "headerNames": server.headers.keys().collect::<Vec<_>>(),
+        "referencedEnvironmentVariables": referenced_env,
     })
+}
+
+pub(super) fn referenced_env_vars(value: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        rest = &rest[start + 2..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        let name = &rest[..end];
+        if !name.is_empty() {
+            vars.push(name.to_owned());
+        }
+        rest = &rest[end + 1..];
+    }
+    vars
+}
+
+fn referenced_server_env_vars(server: &McpServerConfig) -> Vec<String> {
+    let mut vars = std::collections::BTreeSet::new();
+    for value in server.headers.values().chain(server.env.values()) {
+        vars.extend(referenced_env_vars(value));
+    }
+    vars.into_iter().collect()
+}
+
+pub(super) fn is_sensitive_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "API_KEY"
+            | "APIKEY"
+            | "SECRET"
+            | "TOKEN"
+            | "PASSWORD"
+            | "PASSWD"
+            | "PRIVATE_KEY"
+            | "CREDENTIALS"
+            | "AUTHORIZATION"
+            | "COOKIE"
+            | "SSH_AUTH_SOCK"
+            | "AWS_ACCESS_KEY_ID"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+    ) || [
+        "_API_KEY",
+        "_APIKEY",
+        "_SECRET",
+        "_SECRET_KEY",
+        "_ACCESS_KEY",
+        "_PRIVATE_KEY",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+        "_AUTH_TOKEN",
+        "_SIGNING_KEY",
+        "_ENCRYPTION_KEY",
+        "_SESSION_KEY",
+        "_BEARER",
+    ]
+    .iter()
+    .any(|suffix| upper.ends_with(suffix))
 }
 
 fn redacted_endpoint(url: &str) -> String {
@@ -250,6 +318,10 @@ pub struct McpServerConfig {
     // of being silently ignored by serde.
     #[serde(default)]
     pub oauth: Option<Value>,
+    /// True when this server definition came from a project-local `.vanora/mcp.json`
+    /// or editor overlay rather than user-level `~/.vanora/mcp.json`.
+    #[serde(skip)]
+    pub(crate) from_project: bool,
 }
 
 /// Pi's provider-token authentication shape for HTTP MCP servers.
@@ -308,7 +380,8 @@ impl McpConfig {
             servers: BTreeMap::new(),
             invalid_servers: Vec::new(),
         };
-        for (name, server) in servers {
+        for (name, mut server) in servers {
+            server.from_project = true;
             validate_server(&name, &server)
                 .with_context(|| format!("invalid editor MCP server {name:?}"))?;
             ensure!(
@@ -562,6 +635,33 @@ impl McpClientManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
+    }
+
+    /// Close all connected MCP clients and cancel pending background connects.
+    pub(crate) async fn close_all(&mut self) {
+        let pending = std::mem::take(
+            &mut *self
+                .background_connects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for item in pending {
+            if let Some(handle) = item.handle {
+                handle.abort();
+            }
+        }
+        let clients = std::mem::take(&mut self.clients);
+        for client in clients {
+            let mut client = client.lock().await;
+            client.close().await;
+        }
+        self.client_configs.clear();
+        self.server_tools.clear();
+        self.server_capabilities.clear();
+        self.definitions.clear();
+        self.exposures.clear();
+        self.routes.clear();
+        self.resource_servers.clear();
     }
 
     pub(crate) async fn connect(
@@ -966,7 +1066,8 @@ impl McpClientManager {
         self.push_project_config_errors(&project);
         for (name, entry) in project.servers {
             match entry {
-                ProjectMcpServerEntry::Defined(server) => {
+                ProjectMcpServerEntry::Defined(mut server) => {
+                    server.from_project = true;
                     self.config.servers.insert(name, *server);
                 }
                 ProjectMcpServerEntry::Override(overrides) => {

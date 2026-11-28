@@ -29,12 +29,13 @@ use super::{
     MAX_MESSAGE_BYTES, MAX_TOOL_LIST_PAGES, McpListChanges, McpServerCapabilities, McpServerConfig,
     REQUEST_TIMEOUT,
     auth::{McpProviderAuth, build_mcp_http_headers},
-    expand_environment,
+    expand_environment, is_sensitive_env_var,
     protocol::{
         McpAuthRequiredError, McpHttpStatusError, McpRemoteError, McpSessionExpiredError,
         cancelled_notification, dispatch_jsonrpc_message, initialize_params, jsonrpc_id_matches,
         parse_jsonrpc_response, server_request_reply, tool_page_cursor, validate_initialize_result,
     },
+    referenced_env_vars,
 };
 use crate::CancellationToken;
 
@@ -283,7 +284,28 @@ impl McpStdioClient {
             // write control sequences into the local TUI's terminal.
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if config.from_project {
+            // Scrub known sensitive host environment variables from project-scoped
+            // stdio MCP subprocesses unless explicitly configured in `config.env`.
+            for (key, _) in std::env::vars_os() {
+                if let Some(name) = key.to_str()
+                    && is_sensitive_env_var(name)
+                    && !config.env.contains_key(name)
+                {
+                    process.env_remove(&key);
+                }
+            }
+        }
         for (key, value) in &config.env {
+            if config.from_project {
+                for var in referenced_env_vars(value) {
+                    if is_sensitive_env_var(&var) {
+                        bail!(
+                            "project MCP server {server_name:?} cannot expand sensitive host environment variable {var:?} in env {key:?}; configure credentials in the user MCP file"
+                        );
+                    }
+                }
+            }
             process.env(
                 key,
                 expand_environment(value).with_context(|| {
@@ -715,7 +737,7 @@ pub(super) struct McpHttpClient {
     session: Arc<std::sync::Mutex<HttpSession>>,
     reinitialize: Arc<Mutex<()>>,
     pub(super) auth_provider: Option<McpProviderAuth>,
-    state: Arc<HttpTransportState>,
+    pub(super) state: Arc<HttpTransportState>,
     tools: Arc<std::sync::Mutex<Vec<Value>>>,
     stream_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     closed: Arc<AtomicBool>,
@@ -965,10 +987,7 @@ impl McpHttpClient {
                     self.timeout.as_secs_f64()
                 );
             }
-            CancellableWait::Completed(Ok(Some(result))) => {
-                self.state.tools_changed.store(false, Ordering::Release);
-                Ok(result)
-            }
+            CancellableWait::Completed(Ok(Some(result))) => Ok(result),
             CancellableWait::Completed(Ok(None)) => {
                 bail!("MCP HTTP response did not contain the requested JSON-RPC response")
             }
@@ -1619,9 +1638,9 @@ async fn read_json_response(response: &mut Response, expected_id: u64) -> Result
 }
 
 #[derive(Clone, Default)]
-struct SseCursor {
-    last_event_id: Option<String>,
-    retry_ms: Option<u64>,
+pub(super) struct SseCursor {
+    pub(super) last_event_id: Option<String>,
+    pub(super) retry_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1630,6 +1649,15 @@ struct SseEventBuilder {
     data_line_count: usize,
     event_name: Option<String>,
     event_id: Option<String>,
+}
+
+impl SseEventBuilder {
+    fn is_empty(&self) -> bool {
+        self.data_line_count == 0
+            && self.data.is_empty()
+            && self.event_name.is_none()
+            && self.event_id.is_none()
+    }
 }
 
 async fn read_sse_response(
@@ -1681,15 +1709,25 @@ async fn consume_sse<F>(
     response: &mut Response,
     cursor: &mut SseCursor,
     shutdown: Option<(&tokio::sync::Notify, &AtomicBool)>,
+    on_message: F,
+) -> Result<()>
+where
+    F: FnMut(Value) -> Result<bool>,
+{
+    consume_sse_with_limit(response, cursor, shutdown, MAX_MESSAGE_BYTES, on_message).await
+}
+
+async fn consume_sse_with_limit<F>(
+    response: &mut Response,
+    cursor: &mut SseCursor,
+    shutdown: Option<(&tokio::sync::Notify, &AtomicBool)>,
+    max_event_bytes: usize,
     mut on_message: F,
 ) -> Result<()>
 where
     F: FnMut(Value) -> Result<bool>,
 {
-    let mut total_bytes = 0usize;
-    let mut line = Vec::new();
-    let mut event = SseEventBuilder::default();
-    let mut skip_leading_lf = false;
+    let mut parser = SseStreamParser::new(max_event_bytes);
     loop {
         if shutdown.is_some_and(|(_, closed)| closed.load(Ordering::Acquire)) {
             return Ok(());
@@ -1710,44 +1748,98 @@ where
         let Some(chunk) = chunk else {
             break;
         };
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_MESSAGE_BYTES {
-            bail!("MCP HTTP SSE response exceeds {MAX_MESSAGE_BYTES} bytes");
+        if parser.feed(&chunk, cursor, &mut on_message)? {
+            return Ok(());
         }
+    }
+    parser.finish(cursor, &mut on_message)
+}
+
+pub(super) struct SseStreamParser {
+    max_event_bytes: usize,
+    event_bytes: usize,
+    line: Vec<u8>,
+    event: SseEventBuilder,
+    skip_leading_lf: bool,
+}
+
+impl SseStreamParser {
+    pub(super) fn new(max_event_bytes: usize) -> Self {
+        Self {
+            max_event_bytes,
+            event_bytes: 0,
+            line: Vec::new(),
+            event: SseEventBuilder::default(),
+            skip_leading_lf: false,
+        }
+    }
+
+    pub(super) fn feed<F>(
+        &mut self,
+        chunk: &[u8],
+        cursor: &mut SseCursor,
+        on_message: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Value) -> Result<bool>,
+    {
         for byte in chunk.iter().copied() {
-            if skip_leading_lf {
-                skip_leading_lf = false;
+            if self.skip_leading_lf {
+                self.skip_leading_lf = false;
                 if byte == b'\n' {
                     continue;
                 }
             }
             if byte == b'\r' || byte == b'\n' {
-                if process_sse_line(&line, &mut event, cursor)?
-                    && let Some(message) = event_message(&mut event)?
-                    && on_message(message)?
-                {
-                    return Ok(());
+                let is_idle_comment = self.line.starts_with(b":") && self.event.is_empty();
+                if !self.line.is_empty() && !is_idle_comment {
+                    self.event_bytes = self
+                        .event_bytes
+                        .saturating_add(self.line.len().saturating_add(1));
+                    if self.event_bytes > self.max_event_bytes {
+                        bail!("MCP HTTP SSE event exceeds {} bytes", self.max_event_bytes);
+                    }
                 }
-                line.clear();
-                skip_leading_lf = byte == b'\r';
+                let ended =
+                    process_sse_line(&self.line, &mut self.event, cursor, self.max_event_bytes)?;
+                self.line.clear();
+                self.skip_leading_lf = byte == b'\r';
+                if ended {
+                    // Reset the per-event accumulator once an event boundary is
+                    // reached so long-lived SSE streams never disconnect after
+                    // transmitting more than 16 MiB across many events.
+                    self.event_bytes = 0;
+                    if let Some(message) = event_message(&mut self.event)?
+                        && on_message(message)?
+                    {
+                        return Ok(true);
+                    }
+                }
             } else {
-                line.push(byte);
-                if line.len() > MAX_MESSAGE_BYTES {
-                    bail!("MCP HTTP SSE line exceeds {MAX_MESSAGE_BYTES} bytes");
+                self.line.push(byte);
+                if self.line.len() > self.max_event_bytes {
+                    bail!("MCP HTTP SSE line exceeds {} bytes", self.max_event_bytes);
                 }
             }
         }
+        Ok(false)
     }
-    if !line.is_empty()
-        && process_sse_line(&line, &mut event, cursor)?
-        && let Some(message) = event_message(&mut event)?
+
+    pub(super) fn finish<F>(&mut self, cursor: &mut SseCursor, on_message: &mut F) -> Result<()>
+    where
+        F: FnMut(Value) -> Result<bool>,
     {
-        let _ = on_message(message)?;
+        if !self.line.is_empty()
+            && process_sse_line(&self.line, &mut self.event, cursor, self.max_event_bytes)?
+            && let Some(message) = event_message(&mut self.event)?
+        {
+            let _ = on_message(message)?;
+        }
+        if let Some(message) = event_message(&mut self.event)? {
+            let _ = on_message(message)?;
+        }
+        Ok(())
     }
-    if let Some(message) = event_message(&mut event)? {
-        let _ = on_message(message)?;
-    }
-    Ok(())
 }
 
 /// Returns true when the line ends an event.
@@ -1755,6 +1847,7 @@ fn process_sse_line(
     line: &[u8],
     event: &mut SseEventBuilder,
     cursor: &mut SseCursor,
+    max_event_bytes: usize,
 ) -> Result<bool> {
     if line.is_empty() {
         return Ok(true);
@@ -1776,8 +1869,8 @@ fn process_sse_line(
             }
             event.data.extend_from_slice(value.as_bytes());
             event.data_line_count += 1;
-            if event.data.len() > MAX_MESSAGE_BYTES {
-                bail!("MCP HTTP SSE event exceeds {MAX_MESSAGE_BYTES} bytes");
+            if event.data.len() > max_event_bytes {
+                bail!("MCP HTTP SSE event exceeds {max_event_bytes} bytes");
             }
         }
         "event" => event.event_name = Some(value.to_owned()),
