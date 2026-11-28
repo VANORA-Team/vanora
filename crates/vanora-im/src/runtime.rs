@@ -8,9 +8,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{
-    Bridge, ImConfig, ServerConfig, config, forward_inbound, spawn_channels, spool, supervisor,
-};
+use crate::{Bridge, ImConfig, ServerConfig, config, forward_inbound, spool, supervisor};
 
 /// A started bridge: its adapters, inbound forwarding, and spool pruning.
 pub struct RunningBridge {
@@ -33,21 +31,28 @@ impl RunningBridge {
 
     /// Stop the adapters and the bridge tasks.
     pub async fn stop(mut self) {
-        self.stop_forwarding();
+        // Stop accepting new inbound messages first while keeping adapters alive
+        // so in-flight outbound actions can finish cleanly during bridge stop.
+        self.stop_intake();
         if let Some(forwarding) = self.forwarding.take() {
             let _ = forwarding.await;
         }
         self.bridge.stop().await;
+        let _ = self.shutdown.send(true);
     }
 
-    fn stop_forwarding(&mut self) {
-        let _ = self.shutdown.send(true);
+    fn stop_intake(&mut self) {
         if let Some(pruner) = self.pruner.take() {
             pruner.abort();
         }
         if let Some(forwarding) = &self.forwarding {
             forwarding.abort();
         }
+    }
+
+    fn stop_forwarding(&mut self) {
+        let _ = self.shutdown.send(true);
+        self.stop_intake();
     }
 }
 
@@ -58,15 +63,36 @@ impl Drop for RunningBridge {
     }
 }
 
+/// Apply an in-process server override while preserving any `server.tokenEnv`
+/// name from the original configuration so child adapter processes still strip
+/// that environment variable.
+pub(crate) fn apply_server_override(
+    config: &mut ImConfig,
+    server: Option<ServerConfig>,
+) -> Vec<String> {
+    let mut secret_env = Vec::new();
+    if let Some(token_env) = config
+        .server
+        .as_ref()
+        .and_then(|existing| existing.token_env.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        secret_env.push(token_env.to_owned());
+    }
+    if let Some(server) = server {
+        config.server = Some(server);
+    }
+    secret_env
+}
+
 /// Start the bridge described by `config`.
 ///
 /// `server` replaces the configured server; `vanora serve --im` passes its own
 /// address and owner token so the token never needs to be written down.
 /// Returns once every enabled adapter completed its handshake.
 pub async fn start(mut config: ImConfig, server: Option<ServerConfig>) -> Result<RunningBridge> {
-    if let Some(server) = server {
-        config.server = Some(server);
-    }
+    let extra_secret_env = apply_server_override(&mut config, server);
     config.validate()?;
     config.require_server()?;
     let state = config.state_path();
@@ -80,7 +106,15 @@ pub async fn start(mut config: ImConfig, server: Option<ServerConfig>) -> Result
 
     let (inbound, inbound_rx) = mpsc::channel(256);
     let (shutdown, _) = watch::channel(false);
-    let channels = match spawn_channels(&config, inbound, &shutdown, &spool_root).await {
+    let channels = match supervisor::spawn_channels_with_extra_secrets(
+        &config,
+        &extra_secret_env,
+        inbound,
+        &shutdown,
+        &spool_root,
+    )
+    .await
+    {
         Ok(channels) => channels,
         Err(error) => {
             if let Some(pruner) = pruner {
@@ -135,4 +169,37 @@ pub async fn run(config_path: &Path) -> Result<()> {
     };
     bridge.stop().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_override_preserves_original_token_env_for_secret_scrubbing() {
+        let mut config: ImConfig = serde_json::from_value(serde_json::json!({
+            "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "CUSTOM_SERVER_TOKEN" },
+            "owners": ["echo:owner"],
+            "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+        }))
+        .expect("parse config");
+        let in_process = ServerConfig {
+            url: "http://127.0.0.1:9999".to_owned(),
+            token: Some("ephemeral-owner-token".to_owned()),
+            token_env: None,
+        };
+        let extra = apply_server_override(&mut config, Some(in_process));
+        assert_eq!(extra, vec!["CUSTOM_SERVER_TOKEN".to_owned()]);
+        assert_eq!(
+            config.server.as_ref().map(|server| server.url.as_str()),
+            Some("http://127.0.0.1:9999")
+        );
+        assert_eq!(
+            config
+                .server
+                .as_ref()
+                .and_then(|server| server.token_env.as_deref()),
+            None
+        );
+    }
 }

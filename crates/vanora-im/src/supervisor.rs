@@ -3,13 +3,13 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
     time::Duration,
 };
 
 use crate::channel::{
-    ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES,
+    ActionReply, AdapterRecord, BridgeRecord, Capabilities, HelloOk, MAX_RECORD_BYTES, NoticeLevel,
     PROTOCOL_VERSION, RecordReader,
     codec::write_record,
     sdk::{DURABLE_INBOUND, InboundJournal},
@@ -29,9 +29,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
-const MAX_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 const OUTBOUND_CAPACITY: usize = 64;
+/// How long to wait for a disconnected adapter to report its real exit status
+/// before killing it.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+/// Standard BSD `EX_CONFIG` exit code used by adapters to signal a permanent
+/// configuration or authentication failure that restarting will not fix.
+pub const FATAL_EXIT_CODE: i32 = 78;
 
 /// The action reached the adapter, but no reply arrived: the adapter timed out
 /// or disconnected. Sending it again may repeat its effect.
@@ -115,13 +121,7 @@ impl Channel {
     }
 
     pub(crate) fn complete_inbound(&self, event_id: &str) {
-        if !self
-            .current_capabilities()
-            .extensions
-            .get(DURABLE_INBOUND)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
+        if !self.uses_durable_inbound() {
             return;
         }
         if let Some(journal) = self.shared.inbound_journal.get()
@@ -132,6 +132,31 @@ impl Channel {
                 self.instance
             );
         }
+    }
+
+    pub(crate) async fn complete_inbound_async(&self, event_id: &str) {
+        if !self.uses_durable_inbound() || self.shared.inbound_journal.get().is_none() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let instance = self.instance.clone();
+        let event_id = event_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(journal) = shared.inbound_journal.get()
+                && let Err(error) = journal.complete(&event_id)
+            {
+                eprintln!("vanora im: could not complete inbound event for {instance}: {error:#}");
+            }
+        })
+        .await;
+    }
+
+    fn uses_durable_inbound(&self) -> bool {
+        self.current_capabilities()
+            .extensions
+            .get(DURABLE_INBOUND)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     }
 
     /// Reserve the next send slot under the adapter's `global_per_sec` limit
@@ -191,6 +216,20 @@ pub async fn spawn_channels(
     shutdown: &watch::Sender<bool>,
     spool_root: &Path,
 ) -> Result<Vec<Channel>> {
+    spawn_channels_with_extra_secrets(config, &[], inbound, shutdown, spool_root).await
+}
+
+/// Like [`spawn_channels`], also stripping `extra_secret_env` from adapter
+/// child processes (for example, an original `server.tokenEnv` captured before
+/// `vanora serve --im` replaces `config.server`).
+pub(crate) async fn spawn_channels_with_extra_secrets(
+    config: &ImConfig,
+    extra_secret_env: &[String],
+    inbound: mpsc::Sender<InboundRecord>,
+    shutdown: &watch::Sender<bool>,
+    spool_root: &Path,
+) -> Result<Vec<Channel>> {
+    let secret_env = collect_secret_env(config, extra_secret_env);
     let mut channels = Vec::new();
     for channel in config.channels.iter().filter(|channel| channel.enabled) {
         let spool_dir = spool_root.join(sanitize_name(&channel.name));
@@ -204,12 +243,7 @@ pub async fn spawn_channels(
             spool_dir: spool_dir.clone(),
             locale: config.locale.clone(),
             owners: config.owners.clone(),
-            secret_env: config
-                .server
-                .iter()
-                .filter_map(|server| server.token_env.clone())
-                .filter(|name| !name.is_empty())
-                .collect(),
+            secret_env: secret_env.clone(),
         };
         tokio::spawn(channel_task(
             runtime,
@@ -248,6 +282,83 @@ pub async fn spawn_channels(
     Ok(channels)
 }
 
+fn collect_secret_env(config: &ImConfig, extra_secret_env: &[String]) -> Vec<String> {
+    let mut secrets: Vec<String> = config
+        .server
+        .iter()
+        .filter_map(|server| server.token_env.as_deref())
+        .chain(extra_secret_env.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    secrets.sort();
+    secrets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    secrets
+}
+
+enum ConnectOutcome {
+    /// Clean stop requested by shutdown or closed bridge channels.
+    Shutdown,
+    /// Transient disconnect or crash; retry with exponential backoff.
+    Reconnect(Option<anyhow::Error>),
+    /// Permanent auth/configuration failure; stop supervising without tight-looping.
+    Fatal(anyhow::Error),
+}
+
+fn next_backoff(current: Duration, ran_for: Duration) -> Duration {
+    if ran_for >= HEALTHY_RUN {
+        INITIAL_BACKOFF
+    } else {
+        (current * 2).min(MAX_BACKOFF)
+    }
+}
+
+fn is_fatal_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "authentication failed",
+        "unauthorized",
+        "invalid token",
+        "token was rejected",
+        "4004",
+        "4010",
+        "4011",
+        "4012",
+        "4013",
+        "4014",
+        "privileged intent",
+        "message content intent",
+        "check discord_bot_token",
+        "app secret invalid",
+        "permission_denied",
+        "is required",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+fn fatal_exit_reason(
+    status: Option<ExitStatus>,
+    last_error_notice: Option<&str>,
+) -> Option<String> {
+    let status = status?;
+    if status.code() == Some(FATAL_EXIT_CODE) {
+        return Some(
+            last_error_notice
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("adapter exited with fatal config status {status}")),
+        );
+    }
+    if !status.success()
+        && let Some(notice) = last_error_notice
+        && is_fatal_error_message(notice)
+    {
+        return Some(format!("{notice} ({status})"));
+    }
+    None
+}
+
 async fn channel_task(
     runtime: ChannelRuntime,
     inbound: mpsc::Sender<InboundRecord>,
@@ -262,35 +373,44 @@ async fn channel_task(
             break;
         }
         let started = Instant::now();
-        let result =
+        let outcome =
             connect_once(&runtime, &inbound, &mut outbound, &mut shutdown, &mut ready).await;
         if let Some(ready) = ready.take() {
-            let error = result.err().unwrap_or_else(|| {
-                anyhow!(
+            let error = match outcome {
+                ConnectOutcome::Fatal(error) | ConnectOutcome::Reconnect(Some(error)) => error,
+                ConnectOutcome::Shutdown | ConnectOutcome::Reconnect(None) => anyhow!(
                     "channel {:?} stopped before completing the handshake",
                     runtime.config.name
-                )
-            });
+                ),
+            };
             let _ = ready.send(Err(error));
             return;
         }
         if inbound.is_closed() || outbound.is_closed() {
             break;
         }
-        if let Err(error) = &result {
-            eprintln!(
-                "vanora im: channel {} disconnected: {error:#}",
-                runtime.config.name
-            );
+        match outcome {
+            ConnectOutcome::Shutdown => break,
+            ConnectOutcome::Fatal(error) => {
+                eprintln!(
+                    "vanora im: channel {} stopped due to fatal auth/config error (not restarting): {error:#}",
+                    runtime.config.name
+                );
+                break;
+            }
+            ConnectOutcome::Reconnect(error) => {
+                if let Some(error) = error {
+                    eprintln!(
+                        "vanora im: channel {} disconnected: {error:#}",
+                        runtime.config.name
+                    );
+                }
+            }
         }
         if *shutdown.borrow() {
             break;
         }
-        backoff = if started.elapsed() >= HEALTHY_RUN {
-            INITIAL_BACKOFF
-        } else {
-            (backoff * 2).min(MAX_BACKOFF)
-        };
+        backoff = next_backoff(backoff, started.elapsed());
         tokio::select! {
             _ = sleep(backoff) => {}
             changed = shutdown.changed() => {
@@ -312,45 +432,69 @@ async fn connect_once(
     outbound: &mut mpsc::Receiver<Outbound>,
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
-) -> Result<()> {
-    let mut command = build_command(runtime)?;
+) -> ConnectOutcome {
+    let mut command = match build_command(runtime) {
+        Ok(command) => command,
+        Err(error) => return ConnectOutcome::Fatal(error),
+    };
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
-    let mut child = command
+    let mut child = match command
         .spawn()
-        .with_context(|| format!("start adapter {:?}", runtime.config.name))?;
-    let mut stdin = child.stdin.take().context("adapter stdin")?;
+        .with_context(|| format!("start adapter {:?}", runtime.config.name))
+    {
+        Ok(child) => child,
+        Err(error) => return ConnectOutcome::Reconnect(Some(error)),
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return ConnectOutcome::Reconnect(Some(anyhow!("adapter stdin")));
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        return ConnectOutcome::Reconnect(Some(anyhow!("adapter stdout")));
+    };
     // The read below races outbound actions in `select!`; the record reader
     // keeps a partly read record when another branch wins.
-    let mut stdout = RecordReader::new(
-        BufReader::new(child.stdout.take().context("adapter stdout")?),
-        MAX_RECORD_BYTES,
-    );
+    let mut stdout = RecordReader::new(BufReader::new(child_stdout), MAX_RECORD_BYTES);
 
     let hello = match timeout(HANDSHAKE_TIMEOUT, stdout.next_json::<AdapterRecord>()).await {
         Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
-        Ok(Ok(Some(other))) => bail!("adapter sent {other:?} before its hello record"),
-        Ok(Ok(None)) => bail!("adapter closed the channel before its hello record"),
-        Ok(Err(error)) => return Err(error).context("read adapter hello"),
-        Err(_) => bail!(
-            "adapter handshake timed out after {}s",
-            HANDSHAKE_TIMEOUT.as_secs()
-        ),
+        Ok(Ok(Some(other))) => {
+            return ConnectOutcome::Reconnect(Some(anyhow!(
+                "adapter sent {other:?} before its hello record"
+            )));
+        }
+        Ok(Ok(None)) => {
+            return ConnectOutcome::Reconnect(Some(anyhow!(
+                "adapter closed the channel before its hello record"
+            )));
+        }
+        Ok(Err(error)) => {
+            return ConnectOutcome::Reconnect(Some(error.context("read adapter hello")));
+        }
+        Err(_) => {
+            return ConnectOutcome::Reconnect(Some(anyhow!(
+                "adapter handshake timed out after {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            )));
+        }
     };
-    validate_hello(&hello)
-        .with_context(|| format!("adapter {:?} handshake", runtime.config.name))?;
+    if let Err(error) = validate_hello(&hello)
+        .with_context(|| format!("adapter {:?} handshake", runtime.config.name))
+    {
+        return ConnectOutcome::Fatal(error);
+    }
     if let Some(instance) = runtime.shared.instance.get()
         && *instance != hello.instance
     {
-        bail!(
+        return ConnectOutcome::Fatal(anyhow!(
             "adapter {:?} restarted as instance {:?} instead of {instance:?}; \
              restart the bridge to use the new instance",
             runtime.config.name,
             hello.instance
-        );
+        ));
     }
     let _ = runtime.shared.instance.set(hello.instance.clone());
     *runtime
@@ -365,10 +509,14 @@ async fn connect_once(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if durable_inbound && runtime.shared.inbound_journal.get().is_none() {
-        let journal = InboundJournal::open(&runtime.spool_dir, &hello.instance)?;
-        let _ = runtime.shared.inbound_journal.set(journal);
+        match InboundJournal::open(&runtime.spool_dir, &hello.instance) {
+            Ok(journal) => {
+                let _ = runtime.shared.inbound_journal.set(journal);
+            }
+            Err(error) => return ConnectOutcome::Reconnect(Some(error)),
+        }
     }
-    write_record(
+    if let Err(error) = write_record(
         &mut stdin,
         &BridgeRecord::HelloOk(HelloOk {
             protocol: PROTOCOL_VERSION,
@@ -382,17 +530,23 @@ async fn connect_once(
         }),
     )
     .await
-    .context("write hello_ok")?;
+    .context("write hello_ok")
+    {
+        return ConnectOutcome::Reconnect(Some(error));
+    }
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok((hello.instance.clone(), hello.capabilities.clone())));
     }
 
     let mut in_flight: HashMap<String, oneshot::Sender<Result<ActionReply>>> = HashMap::new();
-    let outcome = loop {
+    let mut last_error_notice: Option<String> = None;
+    let mut shutting_down = false;
+    let loop_error: Option<anyhow::Error> = loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    break Ok(());
+                    shutting_down = true;
+                    break None;
                 }
             }
             incoming = stdout.next_json::<AdapterRecord>() => {
@@ -409,6 +563,11 @@ async fn connect_once(
                         }
                     }
                     Ok(Some(record)) => {
+                        if let AdapterRecord::Notice(notice) = &record
+                            && notice.level == NoticeLevel::Error
+                        {
+                            last_error_notice = Some(notice.message.clone());
+                        }
                         if inbound
                             .send(InboundRecord {
                                 channel: runtime.config.name.clone(),
@@ -417,16 +576,18 @@ async fn connect_once(
                             .await
                             .is_err()
                         {
-                            break Ok(());
+                            shutting_down = true;
+                            break None;
                         }
                     }
-                    Ok(None) => break Ok(()),
-                    Err(error) => break Err(error),
+                    Ok(None) => break None,
+                    Err(error) => break Some(error),
                 }
             }
             outbound_record = outbound.recv() => {
                 let Some(outbound) = outbound_record else {
-                    break Ok(());
+                    shutting_down = true;
+                    break None;
                 };
                 let Some(id) = outbound.record.action_id().map(str::to_owned) else {
                     let _ = outbound.reply.send(Err(anyhow!("bridge record has no action id")));
@@ -444,7 +605,7 @@ async fn connect_once(
                             "write to adapter {:?} failed: {error:#}",
                             runtime.config.name
                         )));
-                        break Err(anyhow!("write to adapter workload failed: {error:#}"));
+                        break Some(anyhow!("write to adapter workload failed: {error:#}"));
                     }
                     Err(_) => {
                         let _ = outbound.reply.send(Err(anyhow!(
@@ -452,7 +613,7 @@ async fn connect_once(
                             runtime.config.name,
                             WRITE_TIMEOUT.as_secs()
                         )));
-                        break Err(anyhow!("adapter did not read its standard input"));
+                        break Some(anyhow!("adapter did not read its standard input"));
                     }
                 }
             }
@@ -465,9 +626,28 @@ async fn connect_once(
             runtime.config.name
         ))));
     }
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    outcome
+    drop(stdin);
+    let status = if shutting_down {
+        let _ = child.start_kill();
+        child.wait().await.ok()
+    } else {
+        // Wait briefly for the adapter's real exit status before killing it so
+        // fatal config/auth exit codes are preserved.
+        match timeout(EXIT_WAIT, child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            _ => {
+                let _ = child.start_kill();
+                child.wait().await.ok()
+            }
+        }
+    };
+    if shutting_down {
+        return ConnectOutcome::Shutdown;
+    }
+    if let Some(reason) = fatal_exit_reason(status, last_error_notice.as_deref()) {
+        return ConnectOutcome::Fatal(anyhow!("{reason}"));
+    }
+    ConnectOutcome::Reconnect(loop_error)
 }
 
 /// Variables a process needs to start and reach the network when the adapter
@@ -556,6 +736,14 @@ fn allowed_senders(owners: &[String], instance: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) struct GatedChannel {
+    pub(crate) channel: Channel,
+    pub(crate) records: Arc<Mutex<Vec<BridgeRecord>>>,
+    pub(crate) started: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
 impl Channel {
     /// A channel whose adapter accepts every action, for actor tests. Posts
     /// get the message IDs `m1`, `m2`, and so on; the returned list collects
@@ -607,6 +795,60 @@ impl Channel {
             shared,
         };
         (channel, log)
+    }
+
+    /// Like [`Self::accepting`], but each outbound action signals `started`
+    /// and waits for `release` before replying so tests can inspect in-flight
+    /// state and graceful shutdown.
+    pub(crate) fn gated(capabilities: Capabilities, spool_dir: PathBuf) -> GatedChannel {
+        let (outbound, mut received) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let records = log.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_signal = started.clone();
+        let release_wait = release.clone();
+        tokio::spawn(async move {
+            let mut posted = 0u64;
+            while let Some(outbound) = received.recv().await {
+                let reply_to = outbound.record.action_id().unwrap_or_default().to_owned();
+                let message_id = match &outbound.record {
+                    BridgeRecord::Post(_) => {
+                        posted += 1;
+                        Some(format!("m{posted}"))
+                    }
+                    BridgeRecord::Edit(edit) => Some(edit.message_id.clone()),
+                    _ => None,
+                };
+                started_signal.notify_waiters();
+                release_wait.notified().await;
+                records
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(outbound.record);
+                let _ = outbound.reply.send(Ok(ActionReply {
+                    reply_to,
+                    ok: true,
+                    message_id,
+                    error: None,
+                }));
+            }
+        });
+        let shared = Arc::new(ChannelShared::default());
+        let channel = Self {
+            name: "test".into(),
+            instance: "test".into(),
+            capabilities,
+            spool_dir,
+            outbound,
+            shared,
+        };
+        GatedChannel {
+            channel,
+            records: log,
+            started,
+            release,
+        }
     }
 }
 
@@ -738,5 +980,123 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_to_sixty_seconds_and_resets_after_healthy_run() {
+        let mut backoff = INITIAL_BACKOFF;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            backoff = next_backoff(backoff, Duration::from_secs(1));
+            seen.push(backoff);
+        }
+        assert_eq!(seen[0], Duration::from_millis(500));
+        assert_eq!(seen[1], Duration::from_secs(1));
+        assert_eq!(seen[2], Duration::from_secs(2));
+        assert_eq!(seen[3], Duration::from_secs(4));
+        assert_eq!(seen[4], Duration::from_secs(8));
+        assert_eq!(seen[5], Duration::from_secs(16));
+        assert_eq!(seen[6], Duration::from_secs(32));
+        assert_eq!(seen[7], Duration::from_secs(60));
+        assert_eq!(seen[8], Duration::from_secs(60));
+        assert_eq!(next_backoff(backoff, HEALTHY_RUN), INITIAL_BACKOFF);
+    }
+
+    #[test]
+    fn fatal_auth_and_config_errors_are_distinguished_from_transient_failures() {
+        assert!(is_fatal_error_message(
+            "discord closed the gateway (close code 4004): authentication failed; check DISCORD_BOT_TOKEN"
+        ));
+        assert!(is_fatal_error_message(
+            "telegram getMe failed: Unauthorized"
+        ));
+        assert!(is_fatal_error_message(
+            "the bot is not allowed a privileged intent (4014)"
+        ));
+        assert!(!is_fatal_error_message("connection reset by peer"));
+        assert!(!is_fatal_error_message("upstream 502 bad gateway"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fatal_auth_notice_stops_supervision_without_restarting() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let starts = dir.path().join("starts.log");
+        let hello = serde_json::to_string(&AdapterRecord::Hello(crate::channel::Hello {
+            protocol: PROTOCOL_VERSION,
+            channel: "fake".into(),
+            instance: "fake".into(),
+            account: None,
+            capabilities: Capabilities::minimal(1024),
+        }))
+        .expect("hello json");
+        let fatal = serde_json::to_string(&AdapterRecord::Notice(crate::channel::AdapterNotice {
+            level: NoticeLevel::Error,
+            message: "discord closed the gateway (close code 4004): authentication failed; check DISCORD_BOT_TOKEN".into(),
+            chat: None,
+        }))
+        .expect("notice json");
+        let script = format!(
+            "echo start >> '{log}'; printf '%s\\n' '{hello}'; read line; printf '%s\\n' '{fatal}'; exit 1",
+            log = starts.display()
+        );
+        let runtime = ChannelRuntime {
+            config: ChannelConfig {
+                name: "fake".into(),
+                adapter: None,
+                command: vec!["sh".into(), "-c".into(), script],
+                env: BTreeMap::new(),
+                enabled: true,
+                inherit_env: true,
+            },
+            spool_dir: dir.path().to_path_buf(),
+            locale: "en".into(),
+            owners: Vec::new(),
+            secret_env: Vec::new(),
+            shared: Default::default(),
+        };
+        let (inbound, mut inbound_rx) = mpsc::channel(8);
+        let (_outbound, outbound_rx) = mpsc::channel(8);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let handle = tokio::spawn(channel_task(
+            runtime,
+            inbound,
+            outbound_rx,
+            shutdown_rx,
+            ready_tx,
+        ));
+        ready_rx.await.expect("ready").expect("handshake succeeds");
+        let record = inbound_rx.recv().await.expect("fatal notice forwarded");
+        assert!(matches!(record.record, AdapterRecord::Notice(_)));
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor stops promptly instead of tight-looping")
+            .expect("task joins");
+        let run_count = std::fs::read_to_string(&starts)
+            .expect("starts log")
+            .lines()
+            .count();
+        assert_eq!(run_count, 1, "fatal auth failure must not restart adapter");
+    }
+
+    #[test]
+    fn collect_secret_env_keeps_original_token_env_after_override() {
+        let mut config: ImConfig = serde_json::from_value(serde_json::json!({
+            "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "MY_SECRET_TOKEN" },
+            "owners": ["echo:owner"],
+            "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+        }))
+        .expect("config");
+        let extra = crate::runtime::apply_server_override(
+            &mut config,
+            Some(crate::ServerConfig {
+                url: "http://127.0.0.1:8888".into(),
+                token: Some("inline-token".into()),
+                token_env: None,
+            }),
+        );
+        let secrets = collect_secret_env(&config, &extra);
+        assert_eq!(secrets, vec!["MY_SECRET_TOKEN".to_owned()]);
     }
 }

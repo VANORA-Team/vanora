@@ -3,12 +3,21 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use crate::channel::{AdapterRecord, BridgeRecord};
 use anyhow::{Context, Result, bail};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant, timeout_at},
+};
 use vanora_client::RemoteServerClient;
+
+/// How long graceful shutdown waits for binding actors to finish in-flight
+/// outbound sends before aborting them.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::{
     binding::{self, ActorContext, ActorMessage, BindingKey},
@@ -144,11 +153,36 @@ impl Bridge {
         self.send(&key, &channel, ActorMessage::Inbound(Box::new(record)))
     }
 
-    /// Stop all chats, including their outbound workers and server streams.
+    /// Stop all chats gracefully, allowing in-flight outbound sends to finish
+    /// within a bounded drain window before aborting stuck tasks.
     pub async fn stop(&self) {
-        for task in self.cancel_actors() {
-            let _ = task.await;
+        let tasks = self.close_actors();
+        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        for mut task in tasks {
+            if timeout_at(deadline, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         }
+    }
+
+    /// Close actor mailboxes without aborting tasks so in-flight outbound
+    /// requests can complete and settle their outbox entries.
+    fn close_actors(&self) -> Vec<JoinHandle<()>> {
+        let mut actors = self
+            .inner
+            .actors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        actors.stopped = true;
+        actors
+            .workers
+            .drain()
+            .map(|(_, worker)| {
+                drop(worker.sender);
+                worker.task
+            })
+            .collect()
     }
 
     pub(crate) fn cancel_actors(&self) -> Vec<JoinHandle<()>> {

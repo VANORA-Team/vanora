@@ -2,7 +2,7 @@
 
 use std::{
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError, mpsc as std_mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc},
     thread::JoinHandle,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -417,6 +417,28 @@ impl State {
         Ok(inserted == 1)
     }
 
+    /// Queue persistence of one outbound action immediately upon enqueue on the
+    /// dedicated outbox writer thread without blocking the async caller.
+    ///
+    /// Awaiting the returned receiver resolves once the SQLite transaction
+    /// commits so the caller can guarantee durability before handing the action
+    /// to an adapter.
+    pub fn enqueue_outbox(
+        &self,
+        action_id: &str,
+        instance: &str,
+        record: BridgeRecord,
+    ) -> Result<oneshot::Receiver<Result<()>>> {
+        let (done, finished) = oneshot::channel();
+        self.outbox.send(OutboxCommand::Record {
+            action_id: action_id.to_owned(),
+            instance: instance.to_owned(),
+            record,
+            done,
+        })?;
+        Ok(finished)
+    }
+
     /// Persist one outbound action before the adapter sees it.
     ///
     /// The outbox thread encodes and writes the record; this resolves once
@@ -427,16 +449,88 @@ impl State {
         instance: &str,
         record: BridgeRecord,
     ) -> Result<()> {
-        let (done, finished) = oneshot::channel();
-        self.outbox.send(OutboxCommand::Record {
-            action_id: action_id.to_owned(),
-            instance: instance.to_owned(),
-            record,
-            done,
-        })?;
+        let finished = self.enqueue_outbox(action_id, instance, record)?;
         finished
             .await
             .map_err(|_| anyhow!("the IM outbox writer stopped"))?
+    }
+
+    /// Non-blocking [`Self::binding`] offloaded onto Tokio's blocking pool.
+    pub async fn binding_async(
+        self: &Arc<Self>,
+        instance: String,
+        chat_id: String,
+        thread_id: String,
+    ) -> Result<Option<String>> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.binding(&instance, &chat_id, &thread_id))
+            .await
+            .context("join IM binding lookup")?
+    }
+
+    /// Non-blocking [`Self::bind`] offloaded onto Tokio's blocking pool.
+    pub async fn bind_async(
+        self: &Arc<Self>,
+        instance: String,
+        chat_id: String,
+        thread_id: String,
+        session_id: String,
+    ) -> Result<()> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            state.bind(&instance, &chat_id, &thread_id, &session_id)
+        })
+        .await
+        .context("join IM binding write")?
+    }
+
+    /// Non-blocking [`Self::was_seen`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn was_seen_async(
+        self: &Arc<Self>,
+        instance: String,
+        event_id: String,
+    ) -> Result<bool> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.was_seen(&instance, &event_id))
+            .await
+            .context("join IM seen lookup")?
+    }
+
+    /// Non-blocking [`Self::pending_inbound`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn pending_inbound_async(
+        self: &Arc<Self>,
+        instance: String,
+        event_id: String,
+    ) -> Result<Option<InboundRequest>> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.pending_inbound(&instance, &event_id))
+            .await
+            .context("join IM pending inbound lookup")?
+    }
+
+    /// Non-blocking [`Self::stage_inbound`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn stage_inbound_async(
+        self: &Arc<Self>,
+        instance: String,
+        event_id: String,
+        request: InboundRequest,
+    ) -> Result<()> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.stage_inbound(&instance, &event_id, &request))
+            .await
+            .context("join IM inbound stage write")?
+    }
+
+    /// Non-blocking [`Self::mark_seen`] offloaded onto Tokio's blocking pool.
+    pub async fn mark_seen_async(
+        self: &Arc<Self>,
+        instance: String,
+        event_id: String,
+    ) -> Result<bool> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.mark_seen(&instance, &event_id))
+            .await
+            .context("join IM seen write")?
     }
 
     /// Drop an outbound action that the adapter acknowledged or that cannot

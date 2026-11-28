@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until},
 };
@@ -178,6 +178,32 @@ enum PendingAction {
     Recovered,
 }
 
+/// An unrecoverable failure while replaying a durable inbound event (expired
+/// retry window, session switched/deleted, or corrupted record). Settling the
+/// event prevents a poison pill from looping forever across restarts.
+#[derive(Debug)]
+struct UnrecoverableInbound(String);
+
+impl std::fmt::Display for UnrecoverableInbound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnrecoverableInbound {}
+
+fn unrecoverable_inbound(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(UnrecoverableInbound(message.into()))
+}
+
+/// Whether an outbound record changes chat content and must survive restarts.
+fn is_durable_outbound(record: &BridgeRecord) -> bool {
+    matches!(
+        record,
+        BridgeRecord::Post(_) | BridgeRecord::Edit(_) | BridgeRecord::Delete(_)
+    )
+}
+
 /// One record handed to a binding's ordered outbound worker.
 struct OutboundRequest {
     action_id: String,
@@ -188,6 +214,9 @@ struct OutboundRequest {
     /// The record comes from the outbox of a previous run, so its persisted
     /// copy must be dropped even when it is never sent.
     recovered: bool,
+    /// Commit notification for the SQLite outbox write queued when this action
+    /// was enqueued, awaited before handing the action to the adapter.
+    persisted: Option<oneshot::Receiver<Result<()>>>,
 }
 
 /// Start a binding actor and its ordered outbound worker.
@@ -204,23 +233,27 @@ pub(crate) fn spawn_worker(
 ) -> (mpsc::UnboundedSender<ActorMessage>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::unbounded_channel();
     let (outbound, outbound_receiver) = mpsc::unbounded_channel();
-    let outbound_worker = run_outbound(
-        context.channel.clone(),
-        context.state.clone(),
-        sender.downgrade(),
-        outbound_receiver,
-    );
+    let channel = context.channel.clone();
+    let state = context.state.clone();
+    let report = sender.downgrade();
     let actor = BindingActor::new(context, receiver, outbound);
     let task = tokio::spawn(async move {
-        // Keep both halves in the same task so stop or idle retirement drops
-        // the server stream and outbound work together.
-        tokio::select! {
+        let mut outbound_worker =
+            std::pin::pin!(run_outbound(channel, state, report, outbound_receiver));
+        let actor_finished = tokio::select! {
             result = actor.run_until_idle(retire, BINDING_IDLE_TIMEOUT) => {
                 if let Err(error) = result {
                     eprintln!("vanora im: binding actor stopped: {error:#}");
                 }
+                true
             }
-            () = outbound_worker => {}
+            () = &mut outbound_worker => false,
+        };
+        // Graceful shutdown drops the actor (closing its outbound sender)
+        // before awaiting the worker so any in-flight Post send completes and
+        // settles its outbox row instead of being aborted blindly.
+        if actor_finished {
+            outbound_worker.await;
         }
     });
     (sender, task)
@@ -255,6 +288,12 @@ async fn run_outbound(
         while let Ok(request) = receiver.try_recv() {
             queue.push_back(request);
         }
+        // When the actor has already stopped (graceful shutdown), leave
+        // not-yet-started durable actions persisted in the SQLite outbox for
+        // replay on restart rather than blocking shutdown behind rate limits.
+        if closed && report.upgrade().is_none_or(|sender| sender.is_closed()) {
+            break;
+        }
         let Some(front) = queue.front() else {
             continue;
         };
@@ -281,21 +320,22 @@ async fn run_outbound(
         let Some(request) = queue.pop_front() else {
             continue;
         };
+        let action_id = request.action_id.clone();
         let outcome = if let Some(reason) = request.rejected {
             SendOutcome::Failed {
                 code: Some(crate::channel::error_code::INVALID_REQUEST.to_owned()),
                 error: reason,
             }
         } else if is_superseded(&request.record, &queue) {
-            if request.recovered {
-                // Otherwise the next restart would replay stale content
-                // over the newer edit.
-                state.complete_outbox(&request.action_id);
+            if request.recovered || is_durable_outbound(&request.record) {
+                // Drop the persisted outbox row so a restart cannot replay
+                // stale content over the newer edit.
+                state.complete_outbox(&action_id);
             }
             SendOutcome::Superseded
         } else {
             sleep_until(channel.reserve_slot()).await;
-            let outcome = deliver(&channel, &state, request.record).await;
+            let outcome = deliver(&channel, &state, request).await;
             pacer.record(&kind, Instant::now());
             outcome
         };
@@ -303,10 +343,7 @@ async fn run_outbound(
             break;
         };
         if report
-            .send(ActorMessage::Sent {
-                action_id: request.action_id,
-                outcome,
-            })
+            .send(ActorMessage::Sent { action_id, outcome })
             .is_err()
         {
             break;
@@ -366,8 +403,14 @@ pub fn recovery_plan(entries: Vec<OutboxEntry>) -> (Vec<BridgeRecord>, Vec<Strin
     (replay, dropped)
 }
 
-/// Persist one outbound action, deliver it, and retry non-permanent failures.
-async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> SendOutcome {
+/// Ensure one outbound action is persisted, deliver it, and retry non-permanent failures.
+async fn deliver(channel: &Channel, state: &State, request: OutboundRequest) -> SendOutcome {
+    let OutboundRequest {
+        record,
+        recovered,
+        persisted,
+        ..
+    } = request;
     let Some(action_id) = record.action_id().map(str::to_owned) else {
         return SendOutcome::Failed {
             code: Some(crate::channel::error_code::INVALID_REQUEST.to_owned()),
@@ -376,18 +419,28 @@ async fn deliver(channel: &Channel, state: &State, record: BridgeRecord) -> Send
     };
     // Typing indicators and button answers mean nothing after a restart, so
     // only actions that change chat content are kept for recovery.
-    let durable = matches!(
-        record,
-        BridgeRecord::Post(_) | BridgeRecord::Edit(_) | BridgeRecord::Delete(_)
-    );
-    // The outbox thread encodes and writes the record, so neither runs on an
-    // async worker; the row is committed before the adapter sees the action.
-    if durable
-        && let Err(error) = state
-            .record_outbox(&action_id, &channel.instance, record.clone())
-            .await
-    {
-        eprintln!("vanora im: persist action {action_id}: {error:#}");
+    let durable = is_durable_outbound(&record);
+    if durable {
+        // Durable records are queued into SQLite at enqueue time; await that
+        // commit here (or fall back to recording directly when constructed
+        // without enqueue persistence).
+        if let Some(committed) = persisted {
+            match committed.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("vanora im: persist action {action_id}: {error:#}");
+                }
+                Err(_) => {
+                    eprintln!("vanora im: persist action {action_id}: outbox writer stopped");
+                }
+            }
+        } else if !recovered
+            && let Err(error) = state
+                .record_outbox(&action_id, &channel.instance, record.clone())
+                .await
+        {
+            eprintln!("vanora im: persist action {action_id}: {error:#}");
+        }
     }
     let outcome = send_with_retries(channel, &record).await;
     // Every outcome ends the action: it was delivered, failed for good, or
@@ -557,6 +610,8 @@ struct BindingActor {
     session_id: Option<String>,
     /// Whether the current session socket accepts commands.
     session_ready: bool,
+    /// Last session rejection reported by the server while connecting.
+    last_rejection: Option<(u16, String)>,
     busy: bool,
     run: Option<RunState>,
     /// An acknowledged prompt whose first run event has not arrived yet.
@@ -590,6 +645,7 @@ impl BindingActor {
             coordinator: None,
             session_id: None,
             session_ready: false,
+            last_rejection: None,
             busy: false,
             run: None,
             accepted_prompt: None,
@@ -608,6 +664,17 @@ impl BindingActor {
         self.run_until_idle(|_| false, BINDING_IDLE_TIMEOUT).await
     }
 
+    /// Whether this actor holds no active work or pending interaction state
+    /// and may safely retire after being idle.
+    fn can_retire(&self) -> bool {
+        !self.busy
+            && self.pending.is_empty()
+            && self.tokens.is_empty()
+            && self.requests.is_empty()
+            && self.actions.is_empty()
+            && self.run.as_ref().is_none_or(|run| run.finalized)
+    }
+
     async fn run_until_idle(
         mut self,
         retire: impl Fn(&mpsc::UnboundedReceiver<ActorMessage>) -> bool,
@@ -620,11 +687,7 @@ impl BindingActor {
                 .as_ref()
                 .filter(|run| !run.finalized)
                 .and_then(|run| run.next_flush_at);
-            let can_retire = !self.busy
-                && self.pending.is_empty()
-                && self.requests.is_empty()
-                && self.actions.is_empty()
-                && self.run.as_ref().is_none_or(|run| run.finalized);
+            let can_retire = self.can_retire();
             if !can_retire {
                 idle_since = Instant::now();
             }
@@ -699,7 +762,7 @@ impl BindingActor {
 
     async fn on_message(&mut self, message: MessageEvent) {
         if message.sender.is_bot {
-            self.channel.complete_inbound(&message.event_id);
+            self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
         if !self.is_owner(&message.sender.id) {
@@ -707,7 +770,7 @@ impl BindingActor {
                 "vanora im: ignoring message from {} in {}: not an owner",
                 message.sender.id, message.chat.id
             );
-            self.channel.complete_inbound(&message.event_id);
+            self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
         self.chat = message.chat.clone();
@@ -720,13 +783,21 @@ impl BindingActor {
             && !message.mention
             && !message.text.trim_start().starts_with('/')
         {
-            self.channel.complete_inbound(&message.event_id);
+            self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
         match self.replay_inbound(&message.event_id, None).await {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
+                if error.downcast_ref::<UnrecoverableInbound>().is_some()
+                    && let Err(settle_error) = self.complete_inbound(&message.event_id).await
+                {
+                    eprintln!(
+                        "vanora im: could not settle unrecoverable inbound message {}: {settle_error:#}",
+                        message.event_id
+                    );
+                }
                 self.post_text(&format!("Could not deliver the message: {error:#}"));
                 return;
             }
@@ -739,7 +810,7 @@ impl BindingActor {
             return;
         }
 
-        let (images, notes) = self.attachment_content(&message);
+        let (images, notes) = self.attachment_content(&message).await;
         let mut prompt = message.text.trim().to_owned();
         if !notes.is_empty() {
             if !prompt.is_empty() {
@@ -751,17 +822,25 @@ impl BindingActor {
             }
         }
         if prompt.trim().is_empty() {
-            self.channel.complete_inbound(&message.event_id);
+            self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
         if let Err(error) = self.send_prompt(prompt, images, &message.event_id).await {
+            if error.downcast_ref::<UnrecoverableInbound>().is_some()
+                && let Err(settle_error) = self.complete_inbound(&message.event_id).await
+            {
+                eprintln!(
+                    "vanora im: could not settle unrecoverable prompt {}: {settle_error:#}",
+                    message.event_id
+                );
+            }
             self.post_text(&format!("Could not reach the session: {error:#}"));
         }
     }
 
     async fn on_action(&mut self, action: ActionEvent) {
         if action.sender.is_bot || !self.is_owner(&action.sender.id) {
-            self.channel.complete_inbound(&action.event_id);
+            self.channel.complete_inbound_async(&action.event_id).await;
             return;
         }
         self.chat = action.chat.clone();
@@ -769,6 +848,14 @@ impl BindingActor {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
+                if error.downcast_ref::<UnrecoverableInbound>().is_some()
+                    && let Err(settle_error) = self.complete_inbound(&action.event_id).await
+                {
+                    eprintln!(
+                        "vanora im: could not settle unrecoverable inbound action {}: {settle_error:#}",
+                        action.event_id
+                    );
+                }
                 self.post_text(&format!("Could not deliver the answer: {error:#}"));
                 return;
             }
@@ -781,12 +868,20 @@ impl BindingActor {
                     .reply_interaction(reply.interaction_id, reply.response, &action.event_id)
                     .await
                 {
+                    if error.downcast_ref::<UnrecoverableInbound>().is_some()
+                        && let Err(settle_error) = self.complete_inbound(&action.event_id).await
+                    {
+                        eprintln!(
+                            "vanora im: could not settle unrecoverable action reply {}: {settle_error:#}",
+                            action.event_id
+                        );
+                    }
                     self.post_text(&format!("Could not deliver the answer: {error:#}"));
                 }
             }
             None => {
                 self.acknowledge(&action, Some("This request is no longer active."));
-                self.channel.complete_inbound(&action.event_id);
+                self.channel.complete_inbound_async(&action.event_id).await;
             }
         }
     }
@@ -807,9 +902,11 @@ impl BindingActor {
             RemoteSessionUpdate::Connection(status) => match status {
                 vanora_client::RemoteSessionConnectionStatus::Ready { .. } => {
                     self.session_ready = true;
+                    self.last_rejection = None;
                 }
                 vanora_client::RemoteSessionConnectionStatus::Rejected { error } => {
                     self.session_ready = false;
+                    self.last_rejection = Some((error.status(), error.to_string()));
                     eprintln!("vanora im: session access rejected: {error}");
                     self.post_text(&format!("Session access rejected: {error}"));
                 }
@@ -1113,7 +1210,8 @@ impl BindingActor {
                 {
                     self.accepted_prompt = Some(id);
                 }
-                self.finish_inbound(&event_id, interaction_id, response);
+                self.finish_inbound(&event_id, interaction_id, response)
+                    .await;
             }
             RequestKind::Query => {
                 self.responses.insert(id, response);
@@ -1165,7 +1263,7 @@ impl BindingActor {
         self.rewrite_interaction(interaction_id, "resolved");
     }
 
-    fn finish_inbound(
+    async fn finish_inbound(
         &mut self,
         event_id: &str,
         interaction_id: Option<u64>,
@@ -1177,7 +1275,7 @@ impl BindingActor {
             .and_then(|data| serde_json::from_value::<ReplyInteractionResult>(data.clone()).ok())
             .map(|result| result.status);
         if response.success || interaction_status == Some(InteractionReplyStatus::NotPending) {
-            if let Err(error) = self.complete_inbound(event_id) {
+            if let Err(error) = self.complete_inbound(event_id).await {
                 eprintln!("vanora im: could not record the acknowledged delivery: {error:#}");
                 self.post_text(
                     "The server acknowledged the request, but recording it locally failed.",
@@ -1449,7 +1547,7 @@ impl BindingActor {
                 self.post_text(&format!("Unknown command `/{name}`. Try `/help`."))
             }
         }
-        self.complete_inbound(event_id)?;
+        self.complete_inbound(event_id).await?;
         Ok(())
     }
 
@@ -1460,7 +1558,7 @@ impl BindingActor {
             .create_session_with_request_id(&request_id)
             .await
             .context("create a new session")?;
-        self.bind_session(&session_id)?;
+        self.bind_session(&session_id).await?;
         self.post_text(&format!(
             "Started session `{}`.",
             commands::short_id(&session_id)
@@ -1477,7 +1575,7 @@ impl BindingActor {
         match matches.as_slice() {
             [] => self.post_text(&format!("No session matches `{prefix}`.")),
             [session] => {
-                self.bind_session(&session.session_id)?;
+                self.bind_session(&session.session_id).await?;
                 self.post_text(&format!(
                     "Using session `{}`.",
                     commands::short_id(&session.session_id)
@@ -1500,13 +1598,15 @@ impl BindingActor {
         Ok(())
     }
 
-    fn bind_session(&mut self, session_id: &str) -> Result<()> {
-        self.state.bind(
-            &self.key.instance,
-            &self.key.chat_id,
-            self.key.thread(),
-            session_id,
-        )?;
+    async fn bind_session(&mut self, session_id: &str) -> Result<()> {
+        self.state
+            .bind_async(
+                self.key.instance.clone(),
+                self.key.chat_id.clone(),
+                self.key.thread().to_owned(),
+                session_id.to_owned(),
+            )
+            .await?;
         if let Some(mut previous) = self.coordinator.take() {
             tokio::spawn(async move {
                 let _ = previous.close().await;
@@ -1531,6 +1631,7 @@ impl BindingActor {
         self.requests.clear();
         self.responses.clear();
         self.session_ready = false;
+        self.last_rejection = None;
         self.busy = false;
         self.run = None;
         self.accepted_prompt = None;
@@ -1555,7 +1656,12 @@ impl BindingActor {
         if self.session_id.is_none()
             && self
                 .state
-                .binding(&self.key.instance, &self.key.chat_id, self.key.thread())?
+                .binding_async(
+                    self.key.instance.clone(),
+                    self.key.chat_id.clone(),
+                    self.key.thread().to_owned(),
+                )
+                .await?
                 .is_none()
         {
             self.post_text("No session is active.");
@@ -1651,7 +1757,7 @@ impl BindingActor {
             match interactions::resolve_command(&self.pending, &command) {
                 Ok(reply) => reply,
                 Err(error) => {
-                    self.complete_inbound(event_id)?;
+                    self.complete_inbound(event_id).await?;
                     return Err(anyhow::Error::msg(error));
                 }
             };
@@ -1676,9 +1782,11 @@ impl BindingActor {
         .await
     }
 
-    fn complete_inbound(&self, event_id: &str) -> Result<()> {
-        self.state.mark_seen(&self.key.instance, event_id)?;
-        self.channel.complete_inbound(event_id);
+    async fn complete_inbound(&self, event_id: &str) -> Result<()> {
+        self.state
+            .mark_seen_async(self.key.instance.clone(), event_id.to_owned())
+            .await?;
+        self.channel.complete_inbound_async(event_id).await;
         Ok(())
     }
 
@@ -1695,14 +1803,29 @@ impl BindingActor {
         event_id: &str,
         action: Option<&ActionEvent>,
     ) -> Result<bool> {
-        if self.state.was_seen(&self.key.instance, event_id)? {
+        if self
+            .state
+            .was_seen_async(self.key.instance.clone(), event_id.to_owned())
+            .await?
+        {
             if let Some(action) = action {
                 self.acknowledge(action, None);
             }
-            self.channel.complete_inbound(event_id);
+            self.channel.complete_inbound_async(event_id).await;
             return Ok(true);
         }
-        let Some(request) = self.state.pending_inbound(&self.key.instance, event_id)? else {
+        let pending = self
+            .state
+            .pending_inbound_async(self.key.instance.clone(), event_id.to_owned())
+            .await
+            .map_err(|error| {
+                if format!("{error:#}").contains("decode IM delivery") {
+                    unrecoverable_inbound(format!("{error:#}"))
+                } else {
+                    error
+                }
+            })?;
+        let Some(request) = pending else {
             return Ok(false);
         };
         if let Some(action) = action {
@@ -1716,7 +1839,12 @@ impl BindingActor {
         let session_id = self.ensure_session().await?;
         let request = InboundRequest::new(session_id, command);
         self.state
-            .stage_inbound(&self.key.instance, event_id, &request)?;
+            .stage_inbound_async(
+                self.key.instance.clone(),
+                event_id.to_owned(),
+                request.clone(),
+            )
+            .await?;
         self.send_inbound(event_id, request).await
     }
 
@@ -1724,32 +1852,36 @@ impl BindingActor {
         let command_id = request
             .command
             .id()
-            .context("inbound delivery has no RPC correlation ID")?
+            .ok_or_else(|| unrecoverable_inbound("inbound delivery has no RPC correlation ID"))?
             .to_owned();
         if self.requests.contains_key(&command_id) {
             return Ok(());
         }
         if !request.can_replay() {
-            bail!(
-                "the retry window expired; inspect the session before sending it as a new message"
-            );
+            return Err(unrecoverable_inbound(
+                "the retry window expired; inspect the session before sending it as a new message",
+            ));
         }
         let session_id = self.ensure_session().await?;
         if session_id != request.session_id {
-            bail!(
-                "the original delivery belongs to another session; check that session before sending again"
-            );
+            return Err(unrecoverable_inbound(
+                "the original delivery belongs to another session; check that session before sending again",
+            ));
         }
         self.await_ready().await?;
         if !request.can_replay() {
-            bail!(
-                "the retry window expired while connecting; inspect the session before sending it as a new message"
-            );
+            return Err(unrecoverable_inbound(
+                "the retry window expired while connecting; inspect the session before sending it as a new message",
+            ));
         }
         let (operation, interaction_id) = match &request.command {
             RpcCommand::Prompt { .. } => ("prompt", None),
             RpcCommand::ReplyInteraction { interaction_id, .. } => ("reply", Some(*interaction_id)),
-            _ => bail!("unsupported inbound delivery command"),
+            _ => {
+                return Err(unrecoverable_inbound(
+                    "unsupported inbound delivery command",
+                ));
+            }
         };
         let request_id = self.inbound_request_id(operation, event_id);
         self.requests.insert(
@@ -1803,11 +1935,19 @@ impl BindingActor {
         {
             return Ok(session_id);
         }
-        let session_id = match self.session_id.clone().or(self.state.binding(
-            &self.key.instance,
-            &self.key.chat_id,
-            self.key.thread(),
-        )?) {
+        let stored_binding = match self.session_id.clone() {
+            Some(session_id) => Some(session_id),
+            None => {
+                self.state
+                    .binding_async(
+                        self.key.instance.clone(),
+                        self.key.chat_id.clone(),
+                        self.key.thread().to_owned(),
+                    )
+                    .await?
+            }
+        };
+        let session_id = match stored_binding {
             Some(session_id) => session_id,
             None => {
                 let request_id = format!("im-session-{}", self.key.hash());
@@ -1816,12 +1956,14 @@ impl BindingActor {
                     .create_session_with_request_id(&request_id)
                     .await
                     .context("create a session for this chat")?;
-                self.state.bind(
-                    &self.key.instance,
-                    &self.key.chat_id,
-                    self.key.thread(),
-                    &session_id,
-                )?;
+                self.state
+                    .bind_async(
+                        self.key.instance.clone(),
+                        self.key.chat_id.clone(),
+                        self.key.thread().to_owned(),
+                        session_id.clone(),
+                    )
+                    .await?;
                 session_id
             }
         };
@@ -1836,6 +1978,7 @@ impl BindingActor {
         );
         self.session_id = Some(session_id.clone());
         self.session_ready = false;
+        self.last_rejection = None;
         Ok(session_id)
     }
 
@@ -1846,6 +1989,13 @@ impl BindingActor {
         }
         let deadline = Instant::now() + QUERY_TIMEOUT;
         while !self.session_ready {
+            if let Some((status, error)) = self.last_rejection.clone()
+                && (matches!(status, 404 | 410) || is_missing_session_error(&error))
+            {
+                return Err(unrecoverable_inbound(format!(
+                    "the bound session no longer exists: {error}"
+                )));
+            }
             let polled = {
                 let Some(session) = self.coordinator.as_mut() else {
                     bail!("no session is active");
@@ -1983,11 +2133,29 @@ impl BindingActor {
                 self.key.instance, self.key.chat_id
             );
         }
+        // Persist durable outbound actions immediately upon enqueue so queued
+        // rate-limited messages survive a crash or restart before send.
+        let persisted =
+            if rejected.is_none() && is_durable_outbound(&record) && !self.outbound.is_closed() {
+                match self
+                    .state
+                    .enqueue_outbox(&action_id, &self.key.instance, record.clone())
+                {
+                    Ok(committed) => Some(committed),
+                    Err(error) => {
+                        eprintln!("vanora im: enqueue outbox action {action_id}: {error:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         let request = OutboundRequest {
             action_id: action_id.clone(),
             record,
             rejected,
             recovered: false,
+            persisted,
         };
         if self.outbound.send(request).is_err() {
             // No acknowledgement will arrive, so do not wait for one.
@@ -2016,6 +2184,7 @@ impl BindingActor {
             record,
             rejected: None,
             recovered: true,
+            persisted: None,
         };
         if self.outbound.send(request).is_ok() {
             self.actions.insert(action_id, PendingAction::Recovered);
@@ -2073,72 +2242,95 @@ impl BindingActor {
         }
     }
 
-    /// The images and file notes of one inbound message.
-    fn attachment_content(&self, message: &MessageEvent) -> (Vec<Value>, Vec<String>) {
-        let mut images = Vec::new();
-        let mut notes = Vec::new();
+    /// The images and file notes of one inbound message, read off the Tokio
+    /// blocking pool so large attachment files never stall async workers.
+    async fn attachment_content(&self, message: &MessageEvent) -> (Vec<Value>, Vec<String>) {
+        if message.attachments.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let attachments = message.attachments.clone();
+        let spool_dir = self.channel.spool_dir.clone();
         let max_bytes = match self.capabilities.inbound.attachments.max_bytes {
             0 => DEFAULT_MAX_IMAGE_BYTES,
             declared => declared,
         };
-        for attachment in &message.attachments {
-            let path = attachment
-                .path
-                .as_ref()
-                .and_then(|path| self.spool_path(path));
-            if attachment.kind == AttachmentKind::Image && images.len() < MAX_INBOUND_IMAGES {
-                match self.image_bytes(attachment, path.as_ref(), max_bytes) {
-                    Some(bytes) => images.push(serde_json::json!({
-                        "type": "image",
-                        "mimeType": image_mime(attachment),
-                        "data": BASE64.encode(bytes),
-                    })),
-                    None => notes.push(attachment_note(attachment, path.as_ref())),
-                }
-                continue;
-            }
-            notes.push(attachment_note(attachment, path.as_ref()));
-        }
-        (images, notes)
+        tokio::task::spawn_blocking(move || {
+            read_attachment_content(&attachments, &spool_dir, max_bytes)
+        })
+        .await
+        .unwrap_or_default()
     }
+}
 
-    fn image_bytes(
-        &self,
-        attachment: &Attachment,
-        path: Option<&PathBuf>,
-        max_bytes: u64,
-    ) -> Option<Vec<u8>> {
-        if attachment.size > max_bytes {
-            return None;
-        }
-        match (&attachment.data, path) {
-            (Some(data), _) => {
-                // Bound the encoded string before allocating the decoded copy.
-                let max_encoded = max_bytes.saturating_mul(4).div_ceil(3) + 4;
-                if data.len() as u64 > max_encoded {
-                    return None;
-                }
-                let bytes = BASE64.decode(data).ok()?;
-                (bytes.len() as u64 <= max_bytes).then_some(bytes)
+fn read_attachment_content(
+    attachments: &[Attachment],
+    spool_dir: &Path,
+    max_bytes: u64,
+) -> (Vec<Value>, Vec<String>) {
+    let mut images = Vec::new();
+    let mut notes = Vec::new();
+    let spool_root = spool_dir.canonicalize().ok();
+    for attachment in attachments {
+        let path = attachment
+            .path
+            .as_ref()
+            .and_then(|path| spool_path(spool_root.as_deref(), path));
+        if attachment.kind == AttachmentKind::Image && images.len() < MAX_INBOUND_IMAGES {
+            match image_bytes(attachment, path.as_ref(), max_bytes) {
+                Some(bytes) => images.push(serde_json::json!({
+                    "type": "image",
+                    "mimeType": image_mime(attachment),
+                    "data": BASE64.encode(bytes),
+                })),
+                None => notes.push(attachment_note(attachment, path.as_ref())),
             }
-            (None, Some(path)) => {
-                let metadata = std::fs::metadata(path).ok()?;
-                if metadata.len() > max_bytes {
-                    return None;
-                }
-                let bytes = std::fs::read(path).ok()?;
-                (bytes.len() as u64 <= max_bytes).then_some(bytes)
-            }
-            (None, None) => None,
+            continue;
         }
+        notes.push(attachment_note(attachment, path.as_ref()));
     }
+    (images, notes)
+}
 
-    /// A path that stays inside the adapter's spool directory.
-    fn spool_path(&self, path: &Path) -> Option<PathBuf> {
-        let root = self.channel.spool_dir.canonicalize().ok()?;
-        let candidate = path.canonicalize().ok()?;
-        candidate.starts_with(&root).then_some(candidate)
+fn image_bytes(attachment: &Attachment, path: Option<&PathBuf>, max_bytes: u64) -> Option<Vec<u8>> {
+    if attachment.size > max_bytes {
+        return None;
     }
+    match (&attachment.data, path) {
+        (Some(data), _) => {
+            // Bound the encoded string before allocating the decoded copy.
+            let max_encoded = max_bytes.saturating_mul(4).div_ceil(3) + 4;
+            if data.len() as u64 > max_encoded {
+                return None;
+            }
+            let bytes = BASE64.decode(data).ok()?;
+            (bytes.len() as u64 <= max_bytes).then_some(bytes)
+        }
+        (None, Some(path)) => {
+            let metadata = std::fs::metadata(path).ok()?;
+            if metadata.len() > max_bytes {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
+            (bytes.len() as u64 <= max_bytes).then_some(bytes)
+        }
+        (None, None) => None,
+    }
+}
+
+/// A path that stays inside the adapter's spool directory.
+fn spool_path(spool_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
+    let root = spool_root?;
+    let candidate = path.canonicalize().ok()?;
+    candidate.starts_with(root).then_some(candidate)
+}
+
+fn is_missing_session_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("404")
+        || lower.contains("deleted")
+        || lower.contains("no such session")
+        || lower.contains("does not exist")
 }
 
 fn requires_mention(kind: ChatKind) -> bool {
@@ -2258,6 +2450,7 @@ mod tests {
             })),
             rejected: None,
             recovered: false,
+            persisted: None,
         }
     }
 
@@ -2678,5 +2871,264 @@ mod tests {
             })
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn outbox_items_are_persisted_on_enqueue_before_delivery() {
+        let (directory, state) = test_state();
+        let (channel, _records) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, _outbound_rx) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+        // Enqueue without running the outbound worker (simulating rate-limit backlog).
+        actor.post_text("queued while rate limited");
+        let pending = state.pending_outbox("test").await.expect("pending outbox");
+        assert_eq!(
+            pending.len(),
+            1,
+            "durable outbound posts must be persisted immediately upon enqueue"
+        );
+        assert!(pending[0].payload.contains("queued while rate limited"));
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_for_an_inflight_post_to_finish() {
+        let (directory, state) = test_state();
+        let gated = Channel::gated(editable_capabilities(), directory.path().to_path_buf());
+        let (channel, records, started, release) =
+            (gated.channel, gated.records, gated.started, gated.release);
+        let (sender, task) = spawn_worker(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(vec!["test:owner".to_owned()]),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            |_| false,
+        );
+        sender
+            .send(ActorMessage::Inbound(Box::new(InboundRecord {
+                channel: "test".into(),
+                record: crate::channel::AdapterRecord::Message(Box::new(MessageEvent {
+                    event_id: "ev-help".into(),
+                    chat: ChatRef {
+                        id: "chat".into(),
+                        thread_id: None,
+                        kind: ChatKind::Dm,
+                        title: None,
+                    },
+                    sender: crate::channel::Sender {
+                        id: "owner".into(),
+                        name: None,
+                        is_bot: false,
+                        dm_chat: None,
+                    },
+                    message_id: None,
+                    text: "/help".into(),
+                    attachments: Vec::new(),
+                    reply_to: None,
+                    mention: true,
+                    timestamp_ms: 0,
+                    chat_capabilities: None,
+                })),
+            })))
+            .expect("send /help");
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("post enters adapter");
+
+        // Trigger graceful shutdown while the Post is still in flight.
+        drop(sender);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "graceful shutdown must not abort an in-flight post blindly"
+        );
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("worker finishes after in-flight post replies")
+            .expect("worker exits cleanly");
+        assert_eq!(records.lock().expect("records").len(), 1);
+        assert!(
+            state
+                .pending_outbox("test")
+                .await
+                .expect("outbox")
+                .is_empty(),
+            "completed in-flight post is settled in the outbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_durable_inbound_errors_settle_poison_pills() {
+        let (directory, state) = test_state();
+        let mut capabilities = editable_capabilities();
+        capabilities
+            .extensions
+            .insert(crate::channel::sdk::DURABLE_INBOUND.into(), true.into());
+        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
+        let journal = crate::channel::sdk::InboundJournal::open(directory.path(), "test")
+            .expect("open adapter journal");
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(vec!["test:owner".to_owned()]),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+
+        let make_msg = |event_id: &str| MessageEvent {
+            event_id: event_id.into(),
+            chat: ChatRef {
+                id: "chat".into(),
+                thread_id: None,
+                kind: ChatKind::Dm,
+                title: None,
+            },
+            sender: crate::channel::Sender {
+                id: "owner".into(),
+                name: None,
+                is_bot: false,
+                dm_chat: None,
+            },
+            message_id: None,
+            text: "hello".into(),
+            attachments: Vec::new(),
+            reply_to: None,
+            mention: true,
+            timestamp_ms: 0,
+            chat_capabilities: None,
+        };
+
+        // 1. Expired retry window must settle both bridge state and adapter journal.
+        journal
+            .stage("ev-expired", &"expired")
+            .expect("stage journal");
+        let mut expired = InboundRequest::new(
+            "session-a".into(),
+            RpcCommand::Prompt {
+                id: Some("rpc-expired".into()),
+                message: "hello".into(),
+                images: Vec::new(),
+                streaming_behavior: Some(StreamingBehavior::Steer),
+            },
+        );
+        expired.first_attempt_ms -= 20 * 60 * 1000;
+        state
+            .stage_inbound("test", "ev-expired", &expired)
+            .expect("stage bridge");
+        actor.on_message(make_msg("ev-expired")).await;
+        assert!(outgoing.try_recv().is_ok(), "user is notified");
+        assert!(state.was_seen("test", "ev-expired").expect("seen"));
+        assert_eq!(
+            state.pending_inbound("test", "ev-expired").expect("db"),
+            None
+        );
+        assert!(journal.pending::<String>().expect("journal").is_empty());
+
+        // 2. Staged request for an older session when the chat is now bound to
+        //    another session must also be settled so it cannot loop forever.
+        state
+            .bind("test", "chat", "", "session-new")
+            .expect("bind new session");
+        journal.stage("ev-moved", &"moved").expect("stage journal");
+        let moved = InboundRequest::new(
+            "session-old".into(),
+            RpcCommand::Prompt {
+                id: Some("rpc-moved".into()),
+                message: "hello".into(),
+                images: Vec::new(),
+                streaming_behavior: Some(StreamingBehavior::Steer),
+            },
+        );
+        state
+            .stage_inbound("test", "ev-moved", &moved)
+            .expect("stage bridge");
+        actor.on_message(make_msg("ev-moved")).await;
+        assert!(outgoing.try_recv().is_ok(), "user is notified");
+        assert!(state.was_seen("test", "ev-moved").expect("seen"));
+        assert_eq!(state.pending_inbound("test", "ev-moved").expect("db"), None);
+        assert!(journal.pending::<String>().expect("journal").is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_actor_does_not_retire_while_interaction_tokens_exist() {
+        let (directory, state) = test_state();
+        let mut capabilities = editable_capabilities();
+        capabilities.buttons = crate::channel::ButtonsCapability {
+            supported: true,
+            max_rows: 3,
+            max_per_row: 2,
+            callback_data_max_bytes: 64,
+        };
+        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, _outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+        assert!(actor.can_retire());
+        let buttons = actor.tokens.register(
+            7,
+            vec![vec![(
+                "Allow".to_owned(),
+                InteractionResponse::Permission(vanora_protocol::PermissionDecision::AllowOnce),
+            )]],
+            &actor.capabilities.buttons,
+        );
+        assert!(buttons.is_some());
+        assert!(
+            actor.pending.is_empty(),
+            "button prompts clear pending list"
+        );
+        assert!(
+            !actor.can_retire(),
+            "actor must not retire while interaction tokens are active"
+        );
+        actor.tokens.forget_interaction(7);
+        assert!(actor.can_retire());
     }
 }
