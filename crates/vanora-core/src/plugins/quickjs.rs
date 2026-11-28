@@ -31,6 +31,7 @@ use crate::tools::ToolResult;
 
 const PRELUDE: &str = include_str!("prelude.js");
 type ActionBridge = Arc<Mutex<Option<(Arc<PluginActions>, PluginPermissions)>>>;
+type CwdBridge = Arc<Mutex<Option<PathBuf>>>;
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -55,6 +56,7 @@ pub(crate) struct QuickJsHost {
     events: Vec<PluginEventName>,
     interrupt: Arc<AtomicBool>,
     current_actions: ActionBridge,
+    current_cwd: CwdBridge,
     command_lock: tokio::sync::Mutex<()>,
 }
 
@@ -116,6 +118,7 @@ impl QuickJsHost {
                 )
             })?;
         let current_actions = Arc::new(Mutex::new(None));
+        let current_cwd = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel();
         let worker_interrupt = Arc::clone(&interrupt);
         let thread = thread::Builder::new()
@@ -137,6 +140,7 @@ impl QuickJsHost {
                 source,
                 action_sender,
                 current_actions: Arc::clone(&current_actions),
+                current_cwd: Arc::clone(&current_cwd),
                 reply,
             })
             .map_err(|_| {
@@ -174,6 +178,7 @@ impl QuickJsHost {
             events: registrations.events,
             interrupt,
             current_actions,
+            current_cwd,
             command_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -210,7 +215,15 @@ impl QuickJsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             actions.map(|actions| (actions, permissions));
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
         let result = self.execute_tool_inner(name, args, cwd, session_id).await;
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .current_actions
             .lock()
@@ -254,9 +267,17 @@ impl QuickJsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             actions.map(|actions| (actions, permissions));
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
         let result = self
             .execute_command_inner(name, args, cwd, session_id)
             .await;
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .current_actions
             .lock()
@@ -300,7 +321,15 @@ impl QuickJsHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             actions.map(|actions| (actions, permissions));
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
         let result = self.dispatch_inner(event, payload, cwd, session_id).await;
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .current_actions
             .lock()
@@ -530,6 +559,7 @@ enum Command {
         source: String,
         action_sender: mpsc::Sender<ActionRequest>,
         current_actions: ActionBridge,
+        current_cwd: CwdBridge,
         reply: oneshot::Sender<PluginResult<Registrations>>,
     },
     ExecuteTool {
@@ -603,6 +633,7 @@ async fn handle_command(
             source,
             action_sender,
             current_actions,
+            current_cwd,
             reply,
         } => {
             let result = load_state(
@@ -612,6 +643,7 @@ async fn handle_command(
                 interrupt,
                 &action_sender,
                 &current_actions,
+                &current_cwd,
             )
             .await;
             match result {
@@ -695,6 +727,7 @@ async fn load_state(
     interrupt: &Arc<AtomicBool>,
     action_sender: &mpsc::Sender<ActionRequest>,
     current_actions: &ActionBridge,
+    current_cwd: &CwdBridge,
 ) -> PluginResult<Loaded> {
     let plugin = PluginId::from(manifest.name.clone());
     let runtime = AsyncRuntime::new().map_err(|error| {
@@ -803,19 +836,54 @@ async fn load_state(
             ctx.globals()
                 .set("__vanoraAborted", aborted)
                 .map_err(|error| format!("install abort bridge: {error}"))?;
+            let write_actions = Arc::clone(current_actions);
+            let write_cwd = Arc::clone(current_cwd);
             let fs_write = Function::new(
                 ctx.clone(),
                 move |path: String, content: String, cwd: String| {
-                    write_plugin_file(&path, &content, &cwd, fs_enabled)
+                    let active_actions = write_actions.lock().ok().and_then(|guard| guard.clone());
+                    let authoritative_cwd = active_actions
+                        .as_ref()
+                        .and_then(|(actions, _)| actions.workspace.local_root())
+                        .or_else(|| write_cwd.lock().ok().and_then(|guard| guard.clone()))
+                        .unwrap_or_else(|| PathBuf::from(&cwd));
+                    let session_permissions = active_actions
+                        .as_ref()
+                        .map(|(actions, _)| &actions.permissions);
+                    write_plugin_file(
+                        &path,
+                        &content,
+                        &authoritative_cwd,
+                        fs_enabled,
+                        session_permissions,
+                    )
                 },
             )
             .map_err(|error| format!("create fs bridge: {error}"))?;
+            let read_actions = Arc::clone(current_actions);
+            let read_cwd = Arc::clone(current_cwd);
             let fs_read = Function::new(ctx.clone(), move |path: String, cwd: String| {
-                read_plugin_file(&path, &cwd, fs_enabled)
+                let authoritative_cwd = read_actions
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .and_then(|(actions, _)| actions.workspace.local_root())
+                    .or_else(|| read_cwd.lock().ok().and_then(|guard| guard.clone()))
+                    .unwrap_or_else(|| PathBuf::from(&cwd));
+                read_plugin_file(&path, &authoritative_cwd, fs_enabled)
             })
             .map_err(|error| format!("create fs read bridge: {error}"))?;
+            let list_actions = Arc::clone(current_actions);
+            let list_cwd = Arc::clone(current_cwd);
             let fs_list = Function::new(ctx.clone(), move |path: String, cwd: String| {
-                list_plugin_file(&path, &cwd, fs_enabled)
+                let authoritative_cwd = list_actions
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .and_then(|(actions, _)| actions.workspace.local_root())
+                    .or_else(|| list_cwd.lock().ok().and_then(|guard| guard.clone()))
+                    .unwrap_or_else(|| PathBuf::from(&cwd));
+                list_plugin_file(&path, &authoritative_cwd, fs_enabled)
             })
             .map_err(|error| format!("create fs list bridge: {error}"))?;
             ctx.globals()
@@ -868,7 +936,7 @@ async fn load_state(
     })
 }
 
-fn read_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
+fn read_plugin_file(path: &str, cwd: &Path, enabled: bool) -> String {
     let result = (|| -> Result<String, String> {
         if !enabled {
             return Err("permission_denied: plugin did not request fs permission".to_owned());
@@ -892,7 +960,7 @@ fn read_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
     }
 }
 
-fn list_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
+fn list_plugin_file(path: &str, cwd: &Path, enabled: bool) -> String {
     let result = (|| -> Result<Vec<Value>, String> {
         if !enabled {
             return Err("permission_denied: plugin did not request fs permission".to_owned());
@@ -933,7 +1001,7 @@ fn list_plugin_file(path: &str, cwd: &str, enabled: bool) -> String {
     }
 }
 
-fn resolve_plugin_path(path: &str, cwd: &str) -> Result<PathBuf, String> {
+fn resolve_plugin_path(path: &str, cwd: &Path) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("path must not be empty".to_owned());
     }
@@ -945,7 +1013,7 @@ fn resolve_plugin_path(path: &str, cwd: &str) -> Result<PathBuf, String> {
     {
         return Err("path must be relative to the session working directory".to_owned());
     }
-    let cwd = PathBuf::from(cwd)
+    let cwd = cwd
         .canonicalize()
         .map_err(|error| format!("cannot resolve session cwd: {error}"))?;
     let target = cwd.join(path);
@@ -955,10 +1023,39 @@ fn resolve_plugin_path(path: &str, cwd: &str) -> Result<PathBuf, String> {
     if !target.starts_with(&cwd) {
         return Err("path escapes the session working directory".to_owned());
     }
+    if crate::permissions::is_protected_path(&target) {
+        return Err("permission_denied: path is protected by permission policy".to_owned());
+    }
     Ok(target)
 }
 
-fn write_plugin_file(path: &str, content: &str, cwd: &str, enabled: bool) -> String {
+fn is_forbidden_plugin_write_component(component: &std::ffi::OsStr) -> bool {
+    let lower = component.to_string_lossy().to_ascii_lowercase();
+    lower == ".git" || lower == ".vanora" || lower.starts_with(".env")
+}
+
+fn check_plugin_write_relative(relative: &Path) -> Result<(), String> {
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err("path must be relative to the session working directory".to_owned());
+        };
+        if is_forbidden_plugin_write_component(name) {
+            return Err(
+                "permission_denied: cannot write to protected path (.git, .env*, or .vanora)"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_plugin_file(
+    path: &str,
+    content: &str,
+    cwd: &Path,
+    enabled: bool,
+    session_permissions: Option<&crate::permissions::SessionPermissions>,
+) -> String {
     let result = (|| -> Result<String, String> {
         if !enabled {
             return Err("permission_denied: plugin did not request fs permission".to_owned());
@@ -966,43 +1063,267 @@ fn write_plugin_file(path: &str, content: &str, cwd: &str, enabled: bool) -> Str
         if content.len() > 16 * 1024 * 1024 {
             return Err("file exceeds the 16 MiB plugin limit".to_owned());
         }
-        if path.is_empty() {
+        if path.is_empty() || path.contains('\0') {
             return Err("path must not be empty".to_owned());
         }
-        let path = PathBuf::from(path);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err("path must be relative to the session working directory".to_owned());
+        // Lexically normalize the path and verify it stays strictly within cwd
+        // and does not target `.git`, `.env*`, or `.vanora` before touching
+        // the filesystem.
+        let mut normalized_parts = Vec::new();
+        for component in Path::new(path).components() {
+            match component {
+                Component::Normal(part) => normalized_parts.push(part.to_os_string()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err("path must be relative to the session working directory".to_owned());
+                }
+            }
         }
-        let cwd = PathBuf::from(cwd)
+        if normalized_parts.is_empty() {
+            return Err("path must name a file inside the session working directory".to_owned());
+        }
+        let relative = normalized_parts.iter().collect::<PathBuf>();
+        check_plugin_write_relative(&relative)?;
+        if crate::permissions::is_protected_path(&relative) {
+            return Err(
+                "permission_denied: cannot write to protected path (.git, .env*, or .vanora)"
+                    .to_owned(),
+            );
+        }
+
+        if let Some(permissions) = session_permissions {
+            if permissions.plan.is_active() {
+                return Err("permission_denied: file writes are disabled in plan mode".to_owned());
+            }
+            if permissions.effective_sandbox_mode() == crate::permissions::SandboxMode::ReadOnly {
+                return Err(
+                    "permission_denied: file writes are disabled in read-only mode".to_owned(),
+                );
+            }
+            let rel_str = relative.to_string_lossy().replace('\\', "/");
+            let write_input = json!({ "path": rel_str });
+            let decision = crate::permissions::decide(
+                &crate::permissions::PermissionCall::new("write", &write_input),
+                &permissions.context(crate::permissions::Boundary::InsideSandbox),
+            );
+            if !decision.is_allowed() {
+                return Err(format!("permission_denied: {}", decision.reason));
+            }
+        }
+
+        let canonical_cwd = cwd
             .canonicalize()
             .map_err(|error| format!("cannot resolve session cwd: {error}"))?;
-        let target = cwd.join(path);
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        let (file_name, parent_parts) = normalized_parts
+            .split_last()
+            .ok_or_else(|| "path must name a file".to_owned())?;
+
+        // Walk ancestor directories component-by-component before creating any
+        // missing directories so a symlink ancestor cannot direct directory
+        // creation outside `cwd` or into protected folders.
+        let mut current = canonical_cwd.clone();
+        for part in parent_parts {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        let resolved = current.canonicalize().map_err(|error| {
+                            format!("cannot resolve parent {}: {error}", current.display())
+                        })?;
+                        if !resolved.starts_with(&canonical_cwd) {
+                            return Err("path escapes the session working directory".to_owned());
+                        }
+                        if let Ok(resolved_rel) = resolved.strip_prefix(&canonical_cwd) {
+                            check_plugin_write_relative(resolved_rel)?;
+                        }
+                        if !resolved.is_dir() {
+                            return Err("parent path is not a directory".to_owned());
+                        }
+                        current = resolved;
+                    } else if !meta.is_dir() {
+                        return Err("parent path is not a directory".to_owned());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::create_dir(&current) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(err) => {
+                            return Err(format!("cannot create {}: {err}", current.display()));
+                        }
+                    }
+                    let meta = fs::symlink_metadata(&current)
+                        .map_err(|err| format!("cannot inspect {}: {err}", current.display()))?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err("parent path changed to a non-directory or symlink".to_owned());
+                    }
+                    let resolved = current
+                        .canonicalize()
+                        .map_err(|err| format!("cannot resolve {}: {err}", current.display()))?;
+                    if !resolved.starts_with(&canonical_cwd) {
+                        return Err("path escapes the session working directory".to_owned());
+                    }
+                    if let Ok(resolved_rel) = resolved.strip_prefix(&canonical_cwd) {
+                        check_plugin_write_relative(resolved_rel)?;
+                    }
+                    current = resolved;
+                }
+                Err(error) => {
+                    return Err(format!("cannot inspect {}: {error}", current.display()));
+                }
+            }
         }
-        let parent = target
-            .parent()
-            .ok_or_else(|| "target has no parent".to_owned())?
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve target parent: {error}"))?;
-        if !parent.starts_with(&cwd) {
-            return Err("path escapes the session working directory".to_owned());
-        }
-        fs::write(&target, content)
-            .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+
+        let target = current.join(file_name);
+        write_plugin_leaf(
+            &current,
+            file_name,
+            &target,
+            &canonical_cwd,
+            content.as_bytes(),
+        )?;
         Ok(target.to_string_lossy().into_owned())
     })();
     match result {
         Ok(path) => json!({ "ok": true, "path": path }).to_string(),
         Err(error) => json!({ "ok": false, "error": error }).to_string(),
     }
+}
+
+#[cfg(unix)]
+fn write_plugin_leaf(
+    parent: &Path,
+    file_name: &std::ffi::OsStr,
+    target: &Path,
+    canonical_cwd: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd as _;
+    use std::{fs::File, io::Write as _};
+
+    use rustix::{
+        fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, openat, stat, statat},
+        io::Errno,
+    };
+
+    let parent_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("cannot open parent directory {}: {error}", parent.display()))?;
+    let opened_parent_stat =
+        fstat(&parent_fd).map_err(|error| format!("cannot inspect parent directory: {error}"))?;
+    if FileType::from_raw_mode(opened_parent_stat.st_mode) != FileType::Directory {
+        return Err("parent path is not a directory".to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    let canonical_parent = std::fs::read_link(format!("/proc/self/fd/{}", parent_fd.as_raw_fd()))
+        .or_else(|_| parent.canonicalize())
+        .map_err(|error| format!("cannot resolve target parent: {error}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve target parent: {error}"))?;
+
+    let canonical_parent_stat = stat(&canonical_parent)
+        .map_err(|error| format!("cannot inspect canonical parent: {error}"))?;
+    if opened_parent_stat.st_dev != canonical_parent_stat.st_dev
+        || opened_parent_stat.st_ino != canonical_parent_stat.st_ino
+    {
+        return Err("target parent changed before write".to_owned());
+    }
+    if !canonical_parent.starts_with(canonical_cwd) {
+        return Err("path escapes the session working directory".to_owned());
+    }
+    if let Ok(resolved_rel) = canonical_parent.strip_prefix(canonical_cwd) {
+        check_plugin_write_relative(resolved_rel)?;
+    }
+
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let (handle, inspected) = match statat(&parent_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(inspected) => {
+            if FileType::from_raw_mode(inspected.st_mode) != FileType::RegularFile {
+                return Err(format!(
+                    "cannot write {}: target is a symlink or non-regular file",
+                    target.display()
+                ));
+            }
+            let handle = openat(&parent_fd, file_name, flags, Mode::empty())
+                .map_err(|error| format!("cannot open {}: {error}", target.display()))?;
+            (handle, Some(inspected))
+        }
+        Err(Errno::NOENT) => {
+            let handle = openat(
+                &parent_fd,
+                file_name,
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::from_bits_truncate(0o666),
+            )
+            .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+            (handle, None)
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", target.display()));
+        }
+    };
+    let opened =
+        fstat(&handle).map_err(|error| format!("cannot inspect {}: {error}", target.display()))?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "cannot write {}: target is not a regular file",
+            target.display()
+        ));
+    }
+    if let Some(inspected) = inspected
+        && (opened.st_dev != inspected.st_dev || opened.st_ino != inspected.st_ino)
+    {
+        return Err(format!(
+            "cannot write {}: target changed as it was opened",
+            target.display()
+        ));
+    }
+    let mut file = File::from(handle);
+    file.set_len(0)
+        .map_err(|error| format!("cannot truncate {}: {error}", target.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_plugin_leaf(
+    parent: &Path,
+    _file_name: &std::ffi::OsStr,
+    target: &Path,
+    canonical_cwd: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve target parent: {error}"))?;
+    if !canonical_parent.starts_with(canonical_cwd) {
+        return Err("path escapes the session working directory".to_owned());
+    }
+    if let Ok(resolved_rel) = canonical_parent.strip_prefix(canonical_cwd) {
+        check_plugin_write_relative(resolved_rel)?;
+    }
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "cannot write {}: target is a symlink or non-regular file",
+                    target.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot inspect {}: {error}", target.display())),
+    }
+    fs::write(target, bytes).map_err(|error| format!("cannot write {}: {error}", target.display()))
 }
 
 fn wrapped_entry(source: &str) -> String {
@@ -1738,6 +2059,184 @@ module.exports = function (vanora) {
             .await
             .expect("signal");
         assert_eq!(aborted.content, "true");
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fs_write_blocks_protected_paths_symlinks_and_read_only_sessions() {
+        let directory = tempdir().expect("tempdir");
+        let base = directory.path().canonicalize().expect("canonical base");
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).expect("workspace");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), "keep").expect("secret");
+        fs::write(root.join("target.txt"), "original").expect("target");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, root.join("escape_dir")).expect("symlink dir");
+            symlink(outside.join("secret.txt"), root.join("leaf_escape.txt"))
+                .expect("symlink leaf");
+            symlink(root.join("target.txt"), root.join("leaf_inside.txt")).expect("symlink inside");
+        }
+
+        fs::write(
+            root.join("index.js"),
+            r#"
+module.exports = function (vanora) {
+  vanora.registerTool({
+    name: "writer",
+    description: "Write file",
+    parameters: { type: "object" },
+    async execute(args, ctx) {
+      await ctx.fs.write(args.path, args.content);
+      return { content: "ok" };
+    }
+  });
+};
+"#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "fs-hardening-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" },
+            "permissions": { "fs": true }
+        }))
+        .expect("manifest");
+        let mut host = QuickJsHost::load(&manifest, &root)
+            .await
+            .expect("load plugin");
+
+        // Protected paths must fail BEFORE any directory is created.
+        for blocked in [
+            ".git/config",
+            ".env",
+            ".env.local",
+            ".vanora/mcp.json",
+            "nested/.vanora/rules.json",
+        ] {
+            assert!(
+                host.execute_tool(
+                    "writer",
+                    json!({ "path": blocked, "content": "bad" }),
+                    &root,
+                    "s1",
+                )
+                .await
+                .is_err(),
+                "{blocked} must be rejected"
+            );
+        }
+        assert!(!root.join(".git").exists());
+        assert!(!root.join(".vanora").exists());
+        assert!(!root.join("nested").exists());
+
+        #[cfg(unix)]
+        {
+            // Symlink ancestor escaping cwd must fail before creating directories inside outside.
+            assert!(
+                host.execute_tool(
+                    "writer",
+                    json!({ "path": "escape_dir/new_dir/pwned.txt", "content": "bad" }),
+                    &root,
+                    "s1",
+                )
+                .await
+                .is_err()
+            );
+            assert!(!outside.join("new_dir").exists());
+
+            // Symlink leaves (outside or inside) must be rejected.
+            for leaf in ["leaf_escape.txt", "leaf_inside.txt"] {
+                assert!(
+                    host.execute_tool(
+                        "writer",
+                        json!({ "path": leaf, "content": "bad" }),
+                        &root,
+                        "s1",
+                    )
+                    .await
+                    .is_err(),
+                    "{leaf} symlink leaf must be rejected"
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(outside.join("secret.txt")).expect("read secret"),
+                "keep"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("target.txt")).expect("read target"),
+                "original"
+            );
+        }
+
+        // ReadOnly and Plan session permissions must block ctx.fs.write.
+        let make_actions = |permissions: crate::permissions::SessionPermissions| {
+            Arc::new(crate::plugins::PluginActions {
+                session_info: json!({ "id": "s1" }),
+                session_messages: Arc::new(Mutex::new(Vec::new())),
+                session_entries: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
+                    id: vanora_session::SessionId::new(),
+                    created_at_ms: 0,
+                    metadata: vanora_session::SessionMetadata::new(json!({})),
+                    entries: Vec::new(),
+                    active_leaf: None,
+                })),
+                model_info: json!({}),
+                settings: None,
+                workspace: crate::tool_fs::ToolWorkspace::local(&root).expect("workspace"),
+                command_executor: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
+                interaction: None,
+                queue: None,
+                permissions,
+                allowed_tools: Mutex::new(HashSet::new()),
+                mcp: crate::mcp::McpClientManager::empty(root.clone()),
+                cancellation: crate::CancellationToken::new(),
+                image_resize: None,
+            })
+        };
+        let ro_actions = make_actions(crate::permissions::SessionPermissions::new(
+            crate::permissions::PermissionPreset::ReadOnly,
+            crate::permissions::PermissionRules::empty(),
+            true,
+        ));
+        assert!(
+            host.execute_tool_with_actions(
+                "writer",
+                json!({ "path": "ro.txt", "content": "nope" }),
+                &root,
+                "s1",
+                Some(ro_actions),
+                manifest.permissions.clone(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.join("ro.txt").exists());
+
+        let mut plan_perms = crate::permissions::SessionPermissions::new(
+            crate::permissions::PermissionPreset::AskForApproval,
+            crate::permissions::PermissionRules::empty(),
+            true,
+        );
+        plan_perms.enter_plan();
+        assert!(
+            host.execute_tool_with_actions(
+                "writer",
+                json!({ "path": "plan.txt", "content": "nope" }),
+                &root,
+                "s1",
+                Some(make_actions(plan_perms)),
+                manifest.permissions.clone(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!root.join("plan.txt").exists());
+
         host.shutdown().await;
     }
 }

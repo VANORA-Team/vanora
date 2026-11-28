@@ -447,6 +447,7 @@ impl ToolWorkspace {
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(LocalToolFileSystem {
+                    workspace_root: Some(root.clone()),
                     host_task_checkout: host_task_checkout.map(Path::to_path_buf),
                     #[cfg(target_os = "linux")]
                     linux_task_files: host_task_checkout
@@ -672,6 +673,7 @@ fn equivalent_editor_text(disk: &str, editor: &str) -> bool {
 pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
+    workspace_root: Option<PathBuf>,
     additional_roots: std::sync::RwLock<Arc<[PathBuf]>>,
     /// The checked-out task root, which can be above its working directory.
     host_task_checkout: Option<PathBuf>,
@@ -773,6 +775,11 @@ impl ToolFileSystem for LocalToolFileSystem {
             // leave the workspace for. Every lexically inside request must stay
             // canonically contained so an in-workspace symlink cannot redirect it.
             let requested_outside = !starts_with_native(&candidate, root);
+            // A request that did not explicitly name `.vanora` was authorized
+            // only as an ordinary workspace write; reject symlinks redirecting
+            // it into project configuration.
+            let requested_project_config =
+                requested_outside || path_in_project_config(&candidate, root);
             if !write_outside && requested_outside {
                 bail!("path escapes the working directory: {input}");
             }
@@ -791,6 +798,9 @@ impl ToolFileSystem for LocalToolFileSystem {
             if !requested_outside && !starts_with_native(&canonical_ancestor, root) {
                 bail!("path escapes the working directory: {input}");
             }
+            if !requested_project_config && path_in_project_config(&canonical_ancestor, root) {
+                bail!("path resolves into project configuration (.vanora): {input}");
+            }
 
             let missing_parent = parent
                 .strip_prefix(existing_ancestor)
@@ -808,6 +818,10 @@ impl ToolFileSystem for LocalToolFileSystem {
                         .with_context(|| format!("resolve {}", target.display()))?;
                     if !requested_outside && !starts_with_native(&canonical_target, root) {
                         bail!("path escapes the working directory: {input}");
+                    }
+                    if !requested_project_config && path_in_project_config(&canonical_target, root)
+                    {
+                        bail!("path resolves into project configuration (.vanora): {input}");
                     }
                     Ok(ToolPath::new(
                         canonical_target.to_string_lossy().into_owned(),
@@ -1325,10 +1339,27 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .context("read Host task edit target")?;
             }
             let path = self.check_read_target(local_path(path))?;
-            let bytes = fs::read(&path)
+            #[cfg(unix)]
+            {
+                let workspace_root = self.workspace_root.clone();
+                let host_task_checkout = self.host_task_checkout.clone();
+                tokio::task::spawn_blocking(move || {
+                    read_text_nofollow(
+                        &path,
+                        workspace_root.as_deref(),
+                        host_task_checkout.as_deref(),
+                    )
+                })
                 .await
-                .with_context(|| format!("read {} as text", path.display()))?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+                .context("read text file worker failed")?
+            }
+            #[cfg(not(unix))]
+            {
+                let bytes = fs::read(&path)
+                    .await
+                    .with_context(|| format!("read {} as text", path.display()))?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
         })
     }
 
@@ -1341,6 +1372,31 @@ impl ToolFileSystem for LocalToolFileSystem {
                     .await
                     .context("write Host task file")?;
             }
+            #[cfg(unix)]
+            {
+                let workspace_root = self.workspace_root.clone();
+                let additional_roots = self
+                    .additional_roots
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let host_task_checkout = self.host_task_checkout.clone();
+                let write_outside =
+                    host_task_checkout.is_none() && self.write_outside.load(Ordering::Acquire);
+                tokio::task::spawn_blocking(move || {
+                    write_file_nofollow(
+                        &path,
+                        &contents,
+                        workspace_root.as_deref(),
+                        &additional_roots,
+                        host_task_checkout.as_deref(),
+                        write_outside,
+                    )
+                })
+                .await
+                .context("write file worker failed")?
+            }
+            #[cfg(not(unix))]
             fs::write(&path, contents)
                 .await
                 .with_context(|| format!("write {}", path.display()))
@@ -1427,6 +1483,237 @@ pub(crate) fn workspace_relative_absolute_path(root: &Path, input: &str) -> Opti
 
 fn starts_with_native(path: &Path, root: &Path) -> bool {
     dunce::simplified(path).starts_with(dunce::simplified(root))
+}
+
+fn path_in_project_config(path: &Path, root: &Path) -> bool {
+    let Ok(relative) = dunce::simplified(path).strip_prefix(dunce::simplified(root)) else {
+        return false;
+    };
+    relative.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".vanora")
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_verified_parent(
+    path: &Path,
+    require_canonical_match: bool,
+) -> Result<(rustix::fd::OwnedFd, PathBuf, std::ffi::OsString)> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat, stat};
+
+    let parent = path.parent().context("file path has no parent directory")?;
+    let file_name = path
+        .file_name()
+        .context("file path has no file name")?
+        .to_os_string();
+    // Open the parent directory without following a symlinked leaf parent.
+    let parent_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open parent directory {}", parent.display()))?;
+    let opened_stat = fstat(&parent_fd)
+        .with_context(|| format!("inspect parent directory {}", parent.display()))?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(opened_stat.st_mode) == FileType::Directory,
+        "parent path is not a directory: {}",
+        parent.display()
+    );
+
+    #[cfg(target_os = "linux")]
+    let canonical_parent = std::fs::read_link(format!("/proc/self/fd/{}", parent_fd.as_raw_fd()))
+        .or_else(|_| parent.canonicalize())
+        .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+    #[cfg(not(target_os = "linux"))]
+    let canonical_parent = parent
+        .canonicalize()
+        .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+
+    let canonical_stat = stat(&canonical_parent).with_context(|| {
+        format!(
+            "inspect canonical parent directory {}",
+            canonical_parent.display()
+        )
+    })?;
+    anyhow::ensure!(
+        opened_stat.st_dev == canonical_stat.st_dev && opened_stat.st_ino == canonical_stat.st_ino,
+        "parent directory changed before operation: {}",
+        path.display()
+    );
+    if require_canonical_match && dunce::simplified(&canonical_parent) != dunce::simplified(parent)
+    {
+        bail!(
+            "parent directory changed or traverses a symlink: {}",
+            path.display()
+        );
+    }
+    Ok((parent_fd, canonical_parent, file_name))
+}
+
+#[cfg(unix)]
+fn read_text_nofollow(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    host_task_checkout: Option<&Path>,
+) -> Result<String> {
+    use std::{fs::File, io::Read as _};
+
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+
+    let (parent_fd, canonical_parent, file_name) = open_verified_parent(
+        path,
+        workspace_root.is_some() || host_task_checkout.is_some(),
+    )?;
+    let verified_target = canonical_parent.join(&file_name);
+    if crate::permissions::is_protected_path(&verified_target) {
+        bail!("path is protected by permission policy (.git or .env)");
+    }
+    if let Some(checkout) = host_task_checkout {
+        ensure_inside_task(&canonical_parent, checkout)?;
+    }
+
+    let inspected = statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW)
+        .with_context(|| format!("read {} as text", path.display()))?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(inspected.st_mode) == FileType::RegularFile,
+        "read target must be a regular file (refusing symlink or special file): {}",
+        path.display()
+    );
+    let handle = openat(
+        &parent_fd,
+        &file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("read {} as text", path.display()))?;
+    let opened = fstat(&handle).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile,
+        "read target must be a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        opened.st_dev == inspected.st_dev && opened.st_ino == inspected.st_ino,
+        "file changed as it was opened: {}",
+        path.display()
+    );
+    let mut file = File::from(handle);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read {} as text", path.display()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(unix)]
+fn write_file_nofollow(
+    path: &Path,
+    contents: &[u8],
+    workspace_root: Option<&Path>,
+    additional_roots: &[PathBuf],
+    host_task_checkout: Option<&Path>,
+    write_outside: bool,
+) -> Result<()> {
+    use std::{fs::File, io::Write as _};
+
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat},
+        io::Errno,
+    };
+
+    let (parent_fd, canonical_parent, file_name) = open_verified_parent(
+        path,
+        workspace_root.is_some() || host_task_checkout.is_some(),
+    )?;
+    let verified_target = canonical_parent.join(&file_name);
+    if crate::permissions::is_protected_path(&verified_target) {
+        bail!("path is protected by permission policy (.git or .env)");
+    }
+
+    if let Some(checkout) = host_task_checkout {
+        ensure_inside_task(&canonical_parent, checkout)?;
+        if path_in_project_config(&verified_target, checkout) {
+            bail!(
+                "path resolves into project configuration (.vanora): {}",
+                path.display()
+            );
+        }
+    } else if !write_outside && let Some(root) = workspace_root {
+        let matched_root = additional_roots
+            .iter()
+            .filter(|extra| starts_with_native(&canonical_parent, extra))
+            .max_by_key(|extra| extra.components().count())
+            .map(PathBuf::as_path)
+            .or_else(|| starts_with_native(&canonical_parent, root).then_some(root));
+        let Some(matched_root) = matched_root else {
+            bail!("path escapes the working directory: {}", path.display());
+        };
+        if path_in_project_config(&verified_target, matched_root) {
+            bail!(
+                "path resolves into project configuration (.vanora): {}",
+                path.display()
+            );
+        }
+    }
+
+    // Open the leaf relative to parent_fd without following symlinks so a leaf
+    // symlink swap after path verification cannot redirect the write.
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let (handle, inspected) = match statat(&parent_fd, &file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(inspected) => {
+            anyhow::ensure!(
+                FileType::from_raw_mode(inspected.st_mode) == FileType::RegularFile,
+                "write target must be a regular file (refusing symlink or special file): {}",
+                path.display()
+            );
+            // Truncation belongs after the opened inode has passed every check.
+            (
+                openat(&parent_fd, &file_name, flags, Mode::empty())
+                    .with_context(|| format!("write {}", path.display()))?,
+                Some(inspected),
+            )
+        }
+        Err(Errno::NOENT) => (
+            openat(
+                &parent_fd,
+                &file_name,
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::from_bits_truncate(0o666),
+            )
+            .with_context(|| format!("write {}", path.display()))?,
+            None,
+        ),
+        Err(error) => {
+            return Err(anyhow::Error::from(error))
+                .with_context(|| format!("write {}", path.display()));
+        }
+    };
+    let opened = fstat(&handle).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile,
+        "write target must be a regular file: {}",
+        path.display()
+    );
+    if let Some(inspected) = inspected {
+        anyhow::ensure!(
+            opened.st_dev == inspected.st_dev && opened.st_ino == inspected.st_ino,
+            "file changed as it was opened: {}",
+            path.display()
+        );
+    }
+    let mut file = File::from(handle);
+    file.set_len(0)
+        .with_context(|| format!("write {}", path.display()))?;
+    file.write_all(contents)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
 }
 
 fn ensure_inside_task(path: &Path, checkout: &Path) -> Result<()> {
@@ -1713,6 +2000,97 @@ mod tests {
             assert_eq!(entries, expected_entries);
             assert_eq!(finished, Some(expected_truncated));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaf_symlink_swap_in_local_write_is_rejected() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir(&root).await?;
+        fs::create_dir(&outside).await?;
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, "original").await?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        workspace.set_file_access(true, true);
+        let files = &workspace.file_system;
+
+        let target = files
+            .resolve_for_write(&workspace.root, "notes.txt")
+            .await?;
+        files.prepare_write(&workspace.root, &target).await?;
+        files.write(&target, b"initial".to_vec()).await?;
+        assert_eq!(files.read_text(&target).await?, "initial");
+
+        // Swap the verified regular file for a symlink before writing or reading.
+        files.verify_write(&workspace.root, &target).await?;
+        fs::remove_file(root.join("notes.txt")).await?;
+        symlink(&victim, root.join("notes.txt"))?;
+        assert!(files.write(&target, b"pwned".to_vec()).await.is_err());
+        assert!(files.read_text(&target).await.is_err());
+        assert_eq!(fs::read_to_string(&victim).await?, "original");
+
+        // Swap a previously absent leaf for a symlink before creation.
+        let fresh = files
+            .resolve_for_write(&workspace.root, "fresh.txt")
+            .await?;
+        files.prepare_write(&workspace.root, &fresh).await?;
+        symlink(&victim, root.join("fresh.txt"))?;
+        assert!(files.write(&fresh, b"pwned".to_vec()).await.is_err());
+        assert_eq!(fs::read_to_string(&victim).await?, "original");
+
+        // Swap a parent directory for a symlink after verification.
+        let nested = files
+            .resolve_for_write(&workspace.root, "sub/file.txt")
+            .await?;
+        files.prepare_write(&workspace.root, &nested).await?;
+        fs::remove_dir(root.join("sub")).await?;
+        symlink(&outside, root.join("sub"))?;
+        assert!(files.write(&nested, b"pwned".to_vec()).await.is_err());
+        assert!(!outside.join("file.txt").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_into_project_config_is_rejected_by_resolve_for_write() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join("workspace");
+        fs::create_dir_all(root.join(".vanora")).await?;
+        fs::write(root.join(".vanora/mcp.json"), "{}\n").await?;
+        symlink(".vanora", root.join("cfg"))?;
+        symlink(".vanora/mcp.json", root.join("alias.json"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        workspace.set_file_access(true, true);
+
+        for path in ["cfg/mcp.json", "cfg/new.json", "alias.json"] {
+            let error = workspace
+                .file_system
+                .resolve_for_write(&workspace.root, path)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{path} must not resolve into .vanora"));
+            assert!(error.to_string().contains(".vanora"), "{path}: {error}");
+        }
+
+        // Explicitly naming `.vanora` still resolves so approved OutsideSandbox edits work.
+        let explicit = workspace
+            .file_system
+            .resolve_for_write(&workspace.root, ".vanora/mcp.json")
+            .await?;
+        assert_eq!(
+            explicit.as_str(),
+            root.join(".vanora/mcp.json").to_string_lossy()
+        );
         Ok(())
     }
 }

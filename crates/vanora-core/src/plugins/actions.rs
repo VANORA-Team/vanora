@@ -247,6 +247,7 @@ impl PluginActions {
         let command = params
             .get("command")
             .and_then(Value::as_str)
+            .filter(|command| !command.trim().is_empty())
             .ok_or_else(|| invalid("exec requires a command"))?;
         let args = params
             .get("args")
@@ -259,18 +260,107 @@ impl PluginActions {
             })
             .unwrap_or_default();
         let options = params.get("options").cloned().unwrap_or_else(|| json!({}));
-        let cwd = options
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .or_else(|| self.workspace.local_root())
-            .ok_or_else(|| invalid("exec requires a working directory"))?;
+        let workspace_root = self
+            .workspace
+            .local_root()
+            .ok_or_else(|| invalid("exec requires a local workspace"))?
+            .canonicalize()
+            .map_err(|error| {
+                PluginError::new(
+                    PluginErrorCode::Io,
+                    format!("cannot resolve workspace root: {error}"),
+                )
+            })?;
+        let cwd = match options.get("cwd") {
+            None | Some(Value::Null) => workspace_root.clone(),
+            Some(Value::String(raw)) => {
+                if raw.trim().is_empty() {
+                    return Err(invalid("exec cwd must not be empty"));
+                }
+                let requested = PathBuf::from(raw);
+                let candidate = if requested.is_absolute() {
+                    requested
+                } else {
+                    workspace_root.join(requested)
+                };
+                let canonical = candidate.canonicalize().map_err(|error| {
+                    PluginError::new(
+                        PluginErrorCode::Io,
+                        format!("cannot resolve exec cwd {}: {error}", candidate.display()),
+                    )
+                })?;
+                if !canonical.is_dir() {
+                    return Err(invalid("exec cwd must be a directory"));
+                }
+                let simplified_root = dunce::simplified(&workspace_root);
+                let simplified_cwd = dunce::simplified(&canonical);
+                let Ok(relative) = simplified_cwd.strip_prefix(simplified_root) else {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PermissionDenied,
+                        "exec cwd escapes the session working directory",
+                    ));
+                };
+                if relative.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::Normal(name)
+                            if name.to_string_lossy().eq_ignore_ascii_case(".git")
+                                || name.to_string_lossy().eq_ignore_ascii_case(".vanora")
+                    )
+                }) {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PermissionDenied,
+                        "exec cwd cannot target protected directory (.git or .vanora)",
+                    ));
+                }
+                canonical
+            }
+            Some(_) => return Err(invalid("exec cwd must be a string")),
+        };
         let timeout_ms = options
             .get("timeoutMs")
             .and_then(Value::as_u64)
             .unwrap_or(30_000)
             .clamp(1, 300_000);
         let command_line = shell_command(command, &args);
+
+        let call = ToolCall {
+            id: "plugin-exec".to_owned(),
+            name: "bash".to_owned(),
+            input: json!({ "command": command_line }),
+            arguments_error: None,
+        };
+        let mut session_permissions = self.permissions.clone();
+        // Never assume confinement if the actual executor is unconfined.
+        if !self.command_executor.confinement().is_sandboxed() {
+            session_permissions.sandbox_active = false;
+        }
+        let mut allowed = self
+            .allowed_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Err(error) = tools::authorize(
+            &call,
+            &cwd,
+            &mut session_permissions,
+            self.interaction.as_ref(),
+            &mut allowed,
+            &self.cancellation,
+            None,
+        )
+        .await
+        {
+            return Err(PluginError::new(
+                PluginErrorCode::PermissionDenied,
+                format!("plugin exec was not authorized: {error:#}"),
+            ));
+        }
+        self.allowed_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(allowed);
+
         let output = self
             .command_executor
             .execute(ToolCommandRequest {
@@ -303,9 +393,10 @@ fn shell_command(command: &str, args: &[String]) -> String {
 }
 
 fn shell_quote(value: &str) -> String {
-    if value
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || "-_./:@".contains(character))
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_./:@".contains(character))
     {
         value.to_owned()
     } else {
@@ -315,4 +406,151 @@ fn shell_quote(value: &str) -> String {
 
 fn invalid(message: &str) -> PluginError {
     PluginError::new(PluginErrorCode::InvalidParams, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::{
+        ApprovalPolicy, PermissionAxes, PermissionPreset, PermissionRules, SandboxMode,
+    };
+
+    fn make_actions(root: &std::path::Path, permissions: SessionPermissions) -> PluginActions {
+        PluginActions {
+            session_info: json!({ "id": "s1" }),
+            session_messages: Arc::new(Mutex::new(Vec::new())),
+            session_entries: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
+                id: vanora_session::SessionId::new(),
+                created_at_ms: 0,
+                metadata: vanora_session::SessionMetadata::new(json!({})),
+                entries: Vec::new(),
+                active_leaf: None,
+            })),
+            model_info: json!({}),
+            settings: None,
+            workspace: ToolWorkspace::local(root).expect("workspace"),
+            command_executor: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
+            interaction: None,
+            queue: None,
+            permissions,
+            allowed_tools: Mutex::new(HashSet::new()),
+            mcp: McpClientManager::empty(root.to_path_buf()),
+            cancellation: CancellationToken::new(),
+            image_resize: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_validates_cwd_and_enforces_session_permissions() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let base = directory.path().canonicalize().expect("base");
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("sub")).expect("sub");
+        std::fs::create_dir_all(root.join(".vanora")).expect(".vanora");
+        std::fs::create_dir_all(&outside).expect("outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
+
+        let plugin_perms = PluginPermissions {
+            exec: true,
+            ..Default::default()
+        };
+
+        // FullAccess still rejects cwd escaping the workspace or targeting `.vanora`.
+        let full = make_actions(
+            &root,
+            SessionPermissions::new(
+                PermissionPreset::FullAccess,
+                PermissionRules::empty(),
+                false,
+            ),
+        );
+        for bad_cwd in [
+            outside.to_string_lossy().into_owned(),
+            "../outside".to_owned(),
+            ".vanora".to_owned(),
+        ] {
+            let err = full
+                .call(
+                    "exec",
+                    json!({ "command": "true", "options": { "cwd": bad_cwd } }),
+                    &plugin_perms,
+                )
+                .await
+                .expect_err("disallowed cwd must be rejected");
+            assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+        }
+        #[cfg(unix)]
+        {
+            let err = full
+                .call(
+                    "exec",
+                    json!({ "command": "true", "options": { "cwd": "escape" } }),
+                    &plugin_perms,
+                )
+                .await
+                .expect_err("symlinked cwd escaping workspace must be rejected");
+            assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+        }
+
+        // Valid workspace subdirectory succeeds under FullAccess.
+        let ok = full
+            .call(
+                "exec",
+                json!({ "command": "sh", "args": ["-c", "printf ok"], "options": { "cwd": "sub" } }),
+                &plugin_perms,
+            )
+            .await
+            .expect("valid workspace exec");
+        assert_eq!(ok["stdout"], json!("ok"));
+
+        // Plan mode without a sandbox denies exec.
+        let mut plan_perms = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            false,
+        );
+        plan_perms.enter_plan();
+        let plan_actions = make_actions(&root, plan_perms);
+        let err = plan_actions
+            .call("exec", json!({ "command": "true" }), &plugin_perms)
+            .await
+            .expect_err("plan mode without sandbox must deny exec");
+        assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+
+        // ApprovalPolicy::Never without a sandbox denies exec even if sandbox_active flag was stale.
+        let never_actions = make_actions(
+            &root,
+            SessionPermissions::from_axes(
+                PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
+                PermissionRules::empty(),
+                true,
+            ),
+        );
+        let err = never_actions
+            .call("exec", json!({ "command": "true" }), &plugin_perms)
+            .await
+            .expect_err("unconfined exec under Never must be denied");
+        assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+
+        // Explicit deny rule blocks exec even under FullAccess.
+        let denied_actions = make_actions(
+            &root,
+            SessionPermissions::new(
+                PermissionPreset::FullAccess,
+                PermissionRules::from_json(r#"{"deny":["Bash(rm:*)"]}"#).expect("rules"),
+                false,
+            ),
+        );
+        let err = denied_actions
+            .call(
+                "exec",
+                json!({ "command": "/bin/rm", "args": ["-rf", "/"] }),
+                &plugin_perms,
+            )
+            .await
+            .expect_err("deny rule must block plugin exec");
+        assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+    }
 }

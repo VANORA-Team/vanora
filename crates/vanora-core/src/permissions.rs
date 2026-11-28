@@ -48,6 +48,19 @@ impl SandboxMode {
             Self::DangerFullAccess => "danger-full-access",
         }
     }
+
+    /// Whether `self` grants strictly broader filesystem/execution access than `other`.
+    pub(crate) fn is_more_permissive_than(self, other: Self) -> bool {
+        self.permissiveness() > other.permissiveness()
+    }
+
+    fn permissiveness(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::DangerFullAccess => 2,
+        }
+    }
 }
 
 impl fmt::Display for SandboxMode {
@@ -436,6 +449,12 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
             Some("list" | "workspaces" | "status" | "wait" | "result") => ToolCapability::ReadOnly,
             _ => ToolCapability::Subagent,
         },
+        crate::tools::host_coordination::TOOL_NAME => {
+            match input.get("operation").and_then(Value::as_str) {
+                Some("discover" | "inspect" | "status") => ToolCapability::ReadOnly,
+                _ => ToolCapability::Subagent,
+            }
+        }
         _ if name.starts_with("mcp__") => ToolCapability::Mcp,
         _ => ToolCapability::Other,
     }
@@ -473,6 +492,13 @@ impl<'a> PermissionCall<'a> {
 
     fn command(&self) -> Option<&'a str> {
         self.input.get("command").and_then(Value::as_str)
+    }
+
+    fn stdin_chars(&self) -> Option<&'a str> {
+        self.input
+            .get("chars")
+            .and_then(Value::as_str)
+            .filter(|chars| !chars.is_empty())
     }
 
     fn path(&self) -> Option<&'a str> {
@@ -667,10 +693,15 @@ impl RuleMatcher {
                             || call.name.eq_ignore_ascii_case("write_stdin")))
             }
             Self::BashPrefix(prefix) => {
-                call.name.eq_ignore_ascii_case("bash")
+                (call.name.eq_ignore_ascii_case("bash")
                     && call
                         .command()
-                        .is_some_and(|command| exec_prefix_matches(prefix, command, action))
+                        .is_some_and(|command| exec_prefix_matches(prefix, command, action)))
+                    || (call.name.eq_ignore_ascii_case("write_stdin")
+                        && matches!(action, RuleAction::Deny | RuleAction::Ask)
+                        && call
+                            .stdin_chars()
+                            .is_some_and(|chars| exec_prefix_matches(prefix, chars, action)))
             }
             Self::ProcessStartPrefix(prefix) => {
                 (call.name.eq_ignore_ascii_case("bash")
@@ -877,15 +908,103 @@ fn exec_prefix_matches(prefix: &[String], command: &str, action: RuleAction) -> 
 }
 
 /// Deny and ask rules also cover any simple command inside a compound command,
-/// so `ls; rm -rf ~` still matches `Bash(rm:*)`.
+/// so `ls; rm -rf ~`, `FOO=1 /bin/rm -rf ~`, and `write_stdin` lines still
+/// match `Bash(rm:*)`.
 fn bash_segment_matches(prefix: &[String], command: &str) -> bool {
-    if !bash_is_compound(command) {
-        return tokens_match(&bash_tokens(command), prefix);
+    command
+        .split(|character| character == '\r' || SHELL_BOUNDARY_CHARACTERS.contains(&character))
+        .any(|segment| {
+            let tokens = bash_tokens(segment);
+            !tokens.is_empty() && deny_ask_tokens_match(&tokens, prefix)
+        })
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn strip_simple_quotes(token: &str) -> &str {
+    let token = token
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            token
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(token);
+    token.strip_prefix('\\').unwrap_or(token)
+}
+
+fn command_token_matches(token: &str, expected: &str) -> bool {
+    if token == expected {
+        return true;
     }
-    command.split(SHELL_BOUNDARY_CHARACTERS).any(|segment| {
-        let tokens = bash_tokens(segment);
-        !tokens.is_empty() && tokens_match(&tokens, prefix)
-    })
+    let unquoted = strip_simple_quotes(token);
+    if unquoted == expected {
+        return true;
+    }
+    if expected.contains('/') || expected.contains('\\') {
+        return false;
+    }
+    let basename = unquoted.rsplit(['/', '\\']).next().unwrap_or(unquoted);
+    let basename = basename.strip_suffix(".exe").unwrap_or(basename);
+    let expected = expected.strip_suffix(".exe").unwrap_or(expected);
+    basename == expected
+}
+
+fn deny_ask_tokens_match(tokens: &[&str], prefix: &[String]) -> bool {
+    if tokens.is_empty() || prefix.is_empty() {
+        return false;
+    }
+    let matches_at = |slice: &[&str]| -> bool {
+        slice.len() >= prefix.len()
+            && command_token_matches(slice[0], &prefix[0])
+            && prefix[1..]
+                .iter()
+                .zip(&slice[1..])
+                .all(|(expected, token)| strip_simple_quotes(token) == expected.as_str())
+    };
+    if matches_at(tokens) {
+        return true;
+    }
+    let mut index = 0;
+    while index < tokens.len() {
+        if is_env_assignment(tokens[index]) {
+            index += 1;
+            continue;
+        }
+        let command = strip_simple_quotes(tokens[index]);
+        let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+        if matches!(base, "env" | "command" | "exec") {
+            index += 1;
+            while index < tokens.len() {
+                if tokens[index] == "--" {
+                    index += 1;
+                    break;
+                }
+                if tokens[index] == "-u" && base == "env" {
+                    index = (index + 2).min(tokens.len());
+                    continue;
+                }
+                if tokens[index].starts_with('-') {
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    index < tokens.len() && matches_at(&tokens[index..])
 }
 
 /// Normalize a workspace-relative path for glob matching. Absolute paths and
@@ -1164,6 +1283,40 @@ pub struct PermissionContext<'a> {
     pub plan_active: bool,
 }
 
+/// Confinement recorded when an interactive shell session starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ShellSessionConfinement {
+    pub escalated: bool,
+    pub sandbox_mode: SandboxMode,
+}
+
+/// Interactive shell session confinement shared across one session's snapshots.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShellSessionTracker(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ShellSessionConfinement>>>,
+);
+
+impl ShellSessionTracker {
+    pub(crate) fn record(&self, session_id: &str, record: ShellSessionConfinement) {
+        let mut sessions = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.len() >= 256 && !sessions.contains_key(session_id) {
+            sessions.clear();
+        }
+        sessions.insert(session_id.to_owned(), record);
+    }
+
+    pub(crate) fn get(&self, session_id: &str) -> Option<ShellSessionConfinement> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .copied()
+    }
+}
+
 /// Everything the tool gate needs to know about one session's permissions.
 ///
 /// `sandbox_active` reports whether commands are actually confined; the axes
@@ -1186,6 +1339,8 @@ pub struct SessionPermissions {
     pub(crate) approval_lifetime: CancellationToken,
     /// Search routing is shared by this session's permission snapshots only.
     pub(crate) web_search: crate::tools::SearchSession,
+    /// Confinement metadata for persistent `bash` sessions started in this session.
+    pub(crate) shell_sessions: ShellSessionTracker,
 }
 
 /// Filesystem reach derived from the effective sandbox mode and approval
@@ -1214,6 +1369,7 @@ impl SessionPermissions {
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
+            shell_sessions: ShellSessionTracker::default(),
         }
     }
 
@@ -1231,7 +1387,31 @@ impl SessionPermissions {
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
+            shell_sessions: ShellSessionTracker::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_shell_session(
+        &self,
+        session_id: &str,
+        escalated: bool,
+        sandbox_mode: SandboxMode,
+    ) {
+        self.shell_sessions.record(
+            session_id,
+            ShellSessionConfinement {
+                escalated,
+                sandbox_mode,
+            },
+        );
+    }
+
+    pub(crate) fn shell_session_confinement(
+        &self,
+        session_id: &str,
+    ) -> Option<ShellSessionConfinement> {
+        self.shell_sessions.get(session_id)
     }
 
     /// Start a new approval lifetime and retire snapshots of the previous one.
@@ -1583,6 +1763,12 @@ pub(crate) fn decide_with_approval_kind(
             || call.input["access"] == "control")
     {
         return Decision::deny("the read-only session denies desktop input");
+    }
+    if context.axes.sandbox_mode == SandboxMode::ReadOnly
+        && call.name == crate::tools::host_coordination::TOOL_NAME
+        && capability != ToolCapability::ReadOnly
+    {
+        return Decision::deny("the read-only session denies Host task delegation");
     }
 
     if let Some(rule) = context.rules.ask_match(call) {
@@ -3223,6 +3409,125 @@ mod tests {
                 SandboxMode::WorkspaceWrite,
                 ApprovalPolicy::Granular(sandbox_off)
             ),
+            DecisionAction::Deny
+        );
+    }
+
+    #[test]
+    fn bash_prefix_hardens_deny_and_ask_for_bash_and_write_stdin() {
+        let configured = rules(
+            r#"{
+                "allow": ["Bash(git status:*)"],
+                "ask": ["Bash(git push:*)"],
+                "deny": ["Bash(rm:*)"]
+            }"#,
+        );
+        let ctx = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &configured,
+        );
+
+        for command in [
+            "FOO=1 rm -rf /",
+            "A=1 B=2 /bin/rm -rf /",
+            "env /usr/bin/rm -rf /",
+            "command -p /bin/rm -rf /",
+            "echo ok; FOO=bar /bin/rm -rf /",
+            "\\rm -rf /",
+        ] {
+            let input = json!({"command": command});
+            assert_eq!(
+                decide_for("bash", &input, &ctx).action,
+                DecisionAction::Deny,
+                "bash command should be denied: {command}"
+            );
+        }
+        for chars in [
+            "rm -rf /\n",
+            "echo hi\nFOO=1 /bin/rm -rf /\n",
+            "echo hi\r/usr/bin/rm -rf /\r",
+        ] {
+            let input = json!({"sessionId": "sbx-1", "chars": chars});
+            assert_eq!(
+                decide_for("write_stdin", &input, &ctx).action,
+                DecisionAction::Deny,
+                "write_stdin should be denied: {chars:?}"
+            );
+        }
+
+        for command in ["VAR=1 git push --force", "/usr/bin/git push origin main"] {
+            let input = json!({"command": command});
+            assert_eq!(
+                decide_for("bash", &input, &ctx).action,
+                DecisionAction::Ask,
+                "bash command should ask: {command}"
+            );
+        }
+        let stdin_push = json!({"sessionId": "sbx-1", "chars": "FOO=1 /usr/bin/git push\n"});
+        assert_eq!(
+            decide_for("write_stdin", &stdin_push, &ctx).action,
+            DecisionAction::Ask
+        );
+
+        // Allow rules must not widen to env-prefixed, path-qualified, or write_stdin calls.
+        let outside = context(
+            PermissionPreset::AskForApproval,
+            Boundary::OutsideSandbox,
+            &configured,
+        );
+        for (tool, input) in [
+            ("bash", json!({"command": "FOO=1 git status"})),
+            ("bash", json!({"command": "/usr/bin/git status"})),
+            (
+                "write_stdin",
+                json!({"sessionId": "s", "chars": "git status\n"}),
+            ),
+        ] {
+            assert_eq!(
+                decide_for(tool, &input, &outside).action,
+                DecisionAction::Ask,
+                "allow rule must not auto-allow {tool} {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_tasks_respects_read_only_plan_and_rules() {
+        let empty = PermissionRules::empty();
+        let read_only = context(PermissionPreset::ReadOnly, Boundary::InsideSandbox, &empty);
+        assert!(
+            decide_for("host_tasks", &json!({"operation": "discover"}), &read_only).is_allowed()
+        );
+        assert!(
+            decide_for("host_tasks", &json!({"operation": "inspect"}), &read_only).is_allowed()
+        );
+        assert!(decide_for("host_tasks", &json!({"operation": "status"}), &read_only).is_allowed());
+        assert_eq!(
+            decide_for("host_tasks", &json!({"operation": "delegate"}), &read_only).action,
+            DecisionAction::Deny
+        );
+
+        let plan = context(
+            PermissionPreset::AskForApproval,
+            Boundary::InsideSandbox,
+            &empty,
+        )
+        .with_plan_active(true);
+        assert!(decide_for("host_tasks", &json!({"operation": "discover"}), &plan).is_allowed());
+        assert_eq!(
+            decide_for("host_tasks", &json!({"operation": "delegate"}), &plan).action,
+            DecisionAction::Deny
+        );
+
+        let deny_host = rules(r#"{"deny": ["host_tasks"]}"#);
+        let denied_ctx = context(
+            PermissionPreset::FullAccess,
+            Boundary::InsideSandbox,
+            &deny_host,
+        );
+        assert_eq!(
+            decide_for("host_tasks", &json!({"operation": "discover"}), &denied_ctx).action,
             DecisionAction::Deny
         );
     }

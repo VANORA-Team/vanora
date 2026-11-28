@@ -914,20 +914,29 @@ fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
             return None;
         }
-        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        let header_ptr: *const ACE_HEADER = ace.cast_const().cast();
+        let (ace_type, ace_flags) = unsafe {
+            (
+                std::ptr::addr_of!((*header_ptr).AceType).read(),
+                std::ptr::addr_of!((*header_ptr).AceFlags).read(),
+            )
+        };
         // Deny entries can only narrow what is granted; entries that only
         // pass to children do not apply to `path` itself.
-        if header.AceType != ACCESS_ALLOWED || header.AceFlags & INHERIT_ONLY != 0 {
+        if ace_type != ACCESS_ALLOWED || ace_flags & INHERIT_ONLY != 0 {
             return None;
         }
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        if allowed.Mask & rights == 0 {
+        let ace_ptr: *const ACCESS_ALLOWED_ACE = ace.cast_const().cast();
+        let mask = unsafe { std::ptr::addr_of!((*ace_ptr).Mask).read() };
+        if mask & rights == 0 {
             return None;
         }
-        let sid = (&allowed.SidStart as *const u32)
+        // Compute the variable-length SID pointer from the raw ACE pointer so
+        // no intermediate reference narrows provenance to the 4-byte SidStart.
+        let sid_ptr = unsafe { std::ptr::addr_of!((*ace_ptr).SidStart) }
             .cast_mut()
             .cast::<c_void>();
-        sandbox_identity(sid)
+        sandbox_identity(sid_ptr)
     })
 }
 

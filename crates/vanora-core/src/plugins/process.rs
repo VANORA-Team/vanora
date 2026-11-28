@@ -648,7 +648,7 @@ while True:
                     "parameters": {"type": "object"},
                 },
                 {
-                    "name": "read",
+                    "name": "read_fixture",
                     "description": "Read through the host",
                     "parameters": {"type": "object"},
                 },
@@ -657,7 +657,7 @@ while True:
             "events": [],
         })
     elif kind == "executeTool":
-        if message.get("name") == "read":
+        if message.get("name") == "read_fixture":
             write({
                 "type": "action",
                 "id": 900,
@@ -779,7 +779,7 @@ while True:
         };
         let read = host
             .execute_tool_with_actions(
-                "read",
+                "read_fixture",
                 json!({}),
                 directory.path(),
                 "s1",

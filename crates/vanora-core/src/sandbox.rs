@@ -412,6 +412,23 @@ impl SandboxCommandExecutor {
             session.cancel();
         }
     }
+
+    fn cancel_sessions_more_permissive_than(&self, mode: SandboxMode) {
+        let downgraded = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let ids = sessions
+                .iter()
+                .filter(|(_, session)| session.mode.is_more_permissive_than(mode))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for session in downgraded {
+            session.cancel();
+        }
+    }
 }
 
 impl std::fmt::Debug for SandboxCommandExecutor {
@@ -621,6 +638,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                     input_rx,
                 )?;
                 Ok(SandboxSession {
+                    mode,
                     shared,
                     input,
                     worker: StdMutex::new(Some(worker)),
@@ -699,6 +717,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         }
         Box::pin(async move {
             let session = self.session(id)?;
+            let current_mode = self.current_mode();
+            if session.mode.is_more_permissive_than(current_mode) {
+                bail!(
+                    "command session {id:?} was started under a more permissive sandbox mode ({}) than the current mode ({current_mode})",
+                    session.mode
+                );
+            }
             if session.is_finished() {
                 bail!("command session {id:?} has already exited");
             }
@@ -779,6 +804,13 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             mode,
         );
         if previous != mode {
+            // Downgrading confinement terminates any running writable sandbox
+            // sessions and escalated local sessions so later `write_stdin`
+            // calls cannot keep mutating through an older permission level.
+            if previous.is_more_permissive_than(mode) {
+                self.cancel_sessions_more_permissive_than(mode);
+                self.local.reset_sessions();
+            }
             // Sessions are built for one mode, so the kept ones of the old
             // mode serve no further command; prepare one for the new mode.
             self.pool.retain_mode(mode);
@@ -1649,6 +1681,7 @@ enum SessionInput {
 /// workload handle, which keep the sandbox host (and with it the engine and
 /// the PTY master) alive until the command ends.
 struct SandboxSession {
+    mode: SandboxMode,
     shared: Arc<SandboxSessionShared>,
     input: mpsc::UnboundedSender<SessionInput>,
     worker: StdMutex<Option<JoinHandle<()>>>,
@@ -2459,5 +2492,47 @@ mod tests {
         assert!(text.contains("ready"), "{text}");
         assert!(text.contains("got:world"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn downgrade_cancels_more_permissive_sessions_and_keeps_stricter_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel();
+        let (ro_tx, mut ro_rx) = mpsc::unbounded_channel();
+        let write_session = Arc::new(SandboxSession {
+            mode: SandboxMode::WorkspaceWrite,
+            shared: Arc::new(SandboxSessionShared::new()),
+            input: write_tx,
+            worker: StdMutex::new(None),
+        });
+        let ro_session = Arc::new(SandboxSession {
+            mode: SandboxMode::ReadOnly,
+            shared: Arc::new(SandboxSessionShared::new()),
+            input: ro_tx,
+            worker: StdMutex::new(None),
+        });
+        let executor = SandboxCommandExecutor {
+            config: Arc::new(SandboxExecutorConfig {
+                workspace_root: dir.path().to_path_buf(),
+                settings: SandboxSettings::default(),
+                runner: None,
+                git_safe_directories: Vec::new(),
+            }),
+            mode: Arc::new(StdMutex::new(SandboxMode::WorkspaceWrite)),
+            sessions: Arc::new(StdMutex::new(HashMap::from([
+                ("sbx-write".to_owned(), write_session),
+                ("sbx-ro".to_owned(), ro_session),
+            ]))),
+            next_session_id: AtomicU64::new(0),
+            local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
+            pool: SandboxPool::new(),
+        };
+
+        executor.cancel_sessions_more_permissive_than(SandboxMode::ReadOnly);
+
+        assert!(matches!(write_rx.try_recv(), Ok(SessionInput::Cancel)));
+        assert!(ro_rx.try_recv().is_err());
+        assert!(!executor.session_available("sbx-write"));
+        assert!(executor.session_available("sbx-ro"));
     }
 }

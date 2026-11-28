@@ -743,6 +743,26 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
         .collect())
 }
 
+/// Whether `name` belongs to Vanora's built-in or reserved tool namespace
+/// and therefore cannot be registered or shadowed by a plugin.
+pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
+    let normalized = name.trim();
+    let lower = normalized.to_ascii_lowercase();
+    normalized.eq_ignore_ascii_case(SESSION_SEARCH_TOOL_NAME)
+        || normalized.eq_ignore_ascii_case(host_coordination::TOOL_NAME)
+        || normalized.eq_ignore_ascii_case(crate::computer_use::TOOL_NAME)
+        || normalized.eq_ignore_ascii_case(vanora_protocol::browser::TOOL_NAME)
+        || matches!(
+            lower.as_str(),
+            "glob" | "process" | "subagent" | "history" | "workflow_directory"
+        )
+        || is_mcp_resource_tool(&lower)
+        || lower.starts_with("mcp__")
+        || definitions()
+            .iter()
+            .any(|tool| tool.name.eq_ignore_ascii_case(normalized))
+}
+
 /// Combine the built-in catalog with tools available only in the current session.
 ///
 /// Plugin tools are model-visible only in the top-level session; callers that
@@ -761,11 +781,10 @@ pub(crate) fn definitions_for_with_plugins(
         definitions.push(session_search::definition());
     }
     for tool in plugins.into_iter().flat_map(PluginManager::tools) {
-        if tool.name == crate::computer_use::TOOL_NAME
-            || tool.name == vanora_protocol::browser::TOOL_NAME
+        if is_reserved_builtin_tool_name(&tool.name)
             || definitions
                 .iter()
-                .any(|existing| existing.name == tool.name)
+                .any(|existing| existing.name.eq_ignore_ascii_case(tool.name.trim()))
         {
             bail!("plugin tool {:?} conflicts with a built-in tool", tool.name);
         }
@@ -893,14 +912,9 @@ where
         ));
     }
 
-    if call.name == host_coordination::TOOL_NAME
-        && interaction.is_some_and(InteractionClient::host_coordination_available)
-    {
-        return host_coordination::execute(&call.input, interaction, !permissions.plan.is_active())
-            .await;
-    }
-
-    let is_known_tool = (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
+    let is_known_tool = (call.name == host_coordination::TOOL_NAME
+        && interaction.is_some_and(InteractionClient::host_coordination_available))
+        || (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
         || definitions()
             .iter()
             .any(|tool| tool.name.as_str() == call.name)
@@ -908,8 +922,11 @@ where
             .definitions()
             .iter()
             .any(|tool| tool.name.as_str() == call.name)
-        || plugins
-            .is_some_and(|plugins| plugins.tools().any(|tool| tool.name.as_str() == call.name));
+        || plugins.is_some_and(|plugins| {
+            plugins.tools().any(|tool| {
+                !is_reserved_builtin_tool_name(&tool.name) && tool.name.as_str() == call.name
+            })
+        });
     if !is_known_tool {
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
@@ -983,6 +1000,7 @@ where
             .await
             {
                 Ok(mut result) => {
+                    authorized.record_bash_session(&result);
                     register_process_completion(&mut result, command_executor.as_ref(), queue)
                         .await;
                     finalize_tool_result(result)
@@ -991,24 +1009,6 @@ where
             }
         })
         .await;
-    }
-
-    if let Some(plugins) = plugins
-        && plugins.tools().any(|tool| tool.name.as_str() == call.name)
-    {
-        return match plugins
-            .execute_tool_with_actions(
-                &call.name,
-                call.input.clone(),
-                root,
-                session_id,
-                plugin_actions.clone(),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => error_result(format!("tool error: {error:#}")),
-        };
     }
 
     if let Some(result) = dispatch_stateless(
@@ -1029,6 +1029,16 @@ where
     }
 
     let result = match call.name.as_str() {
+        host_coordination::TOOL_NAME => {
+            return host_coordination::execute(
+                &call.input,
+                interaction,
+                !permissions.plan.is_active()
+                    && permissions.effective_sandbox_mode()
+                        != crate::permissions::SandboxMode::ReadOnly,
+            )
+            .await;
+        }
         SESSION_SEARCH_TOOL_NAME => {
             let Some((store, current_session)) = session_search else {
                 return error_result(
@@ -1572,7 +1582,27 @@ where
                 Err(error) => error_result(format!("tool error: {error:#}")),
             };
         }
-        name => Err(anyhow::anyhow!("unknown tool: {name}")),
+        name => {
+            if !is_reserved_builtin_tool_name(name)
+                && let Some(plugins) = plugins
+                && plugins.tools().any(|tool| tool.name.as_str() == name)
+            {
+                return match plugins
+                    .execute_tool_with_actions(
+                        name,
+                        call.input.clone(),
+                        root,
+                        session_id,
+                        plugin_actions.clone(),
+                    )
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                };
+            }
+            Err(anyhow::anyhow!("unknown tool: {name}"))
+        }
     };
     match result {
         Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
@@ -1858,6 +1888,22 @@ async fn dispatch_stateless(
         "find" => find_files(&call.input, workspace, cancellation).await,
         "ls" => list_directory(&call.input, workspace, cancellation).await,
         "write" => {
+            if authorized.boundary == Boundary::InsideSandbox
+                && let Ok(path_arg) = string_arg(&call.input, "path")
+                && let Ok(resolved) = workspace
+                    .file_system
+                    .resolve_for_write(&workspace.root, path_arg)
+                    .await
+                && let Err(error) = ensure_write_target_not_protected(
+                    &resolved,
+                    root,
+                    &authorized.additional_workspace_roots,
+                    authorized.host_task_checkout.as_deref(),
+                    authorized.boundary,
+                )
+            {
+                return Some(error_result(format!("tool error: {error:#}")));
+            }
             return Some(
                 match write_file(&call.input, workspace, cancellation).await {
                     Ok(output) => {
@@ -1870,6 +1916,22 @@ async fn dispatch_stateless(
             );
         }
         "edit" => {
+            if authorized.boundary == Boundary::InsideSandbox
+                && let Ok(path_arg) = string_arg(&call.input, "path")
+                && let Ok(resolved) = workspace
+                    .file_system
+                    .resolve_for_write(&workspace.root, path_arg)
+                    .await
+                && let Err(error) = ensure_write_target_not_protected(
+                    &resolved,
+                    root,
+                    &authorized.additional_workspace_roots,
+                    authorized.host_task_checkout.as_deref(),
+                    authorized.boundary,
+                )
+            {
+                return Some(error_result(format!("tool error: {error:#}")));
+            }
             return Some(
                 match edit_file(&call.input, &call.id, workspace, cancellation, emit_event).await {
                     Ok(output) => finalize_tool_result(ToolResult {
@@ -1899,6 +1961,7 @@ async fn dispatch_stateless(
                 .await
                 {
                     Ok(mut result) => {
+                        authorized.record_bash_session(&result);
                         register_process_completion(&mut result, command_executor.as_ref(), queue)
                             .await;
                         finalize_tool_result(result)
@@ -1949,7 +2012,13 @@ async fn dispatch_stateless(
         }
         "ask" => {
             return Some(
-                match ask::run(&call.input, interaction, authorized.host_task).await {
+                match ask::run(
+                    &call.input,
+                    interaction,
+                    authorized.host_task_checkout.is_some(),
+                )
+                .await
+                {
                     Ok(result) => finalize_tool_result(result),
                     Err(error) => error_result(format!("tool error: {error:#}")),
                 },
@@ -1973,8 +2042,13 @@ async fn dispatch_stateless(
 /// Both dispatch entry points require this token before any tool can run.
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
+    boundary: Boundary,
     approval_lifetime: CancellationToken,
-    host_task: bool,
+    host_task_checkout: Option<PathBuf>,
+    additional_workspace_roots: Arc<[PathBuf]>,
+    shell_sessions: crate::permissions::ShellSessionTracker,
+    bash_sandbox_mode: crate::permissions::SandboxMode,
+    bash_escalated: bool,
     /// The permissions an `lsp` call was authorized under. The call itself
     /// only reads, but a language server it starts runs outside the shell
     /// sandbox, so starting one is decided where the server is chosen.
@@ -1983,15 +2057,41 @@ pub(crate) struct AuthorizedCall {
 }
 
 impl AuthorizedCall {
-    fn new(call: &ToolCall, permissions: &SessionPermissions) -> Self {
+    fn new(call: &ToolCall, permissions: &SessionPermissions, boundary: Boundary) -> Self {
+        let bash_escalated = !permissions.sandbox_active
+            || sandbox_permissions(&call.input) == Some("require_escalated");
         Self {
             call: call.clone(),
+            boundary,
             approval_lifetime: permissions.approval_lifetime.clone(),
-            host_task: permissions.host_task_checkout.is_some(),
+            host_task_checkout: permissions.host_task_checkout.clone(),
+            additional_workspace_roots: Arc::clone(&permissions.additional_workspace_roots),
+            shell_sessions: permissions.shell_sessions.clone(),
+            bash_sandbox_mode: permissions.effective_sandbox_mode(),
+            bash_escalated,
             language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
                 .then(|| Box::new(permissions.clone())),
             web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
         }
+    }
+
+    fn record_bash_session(&self, result: &ToolResult) {
+        let Some(details) = result.details.as_ref() else {
+            return;
+        };
+        if details["status"] != "running" {
+            return;
+        }
+        let Some(session_id) = details["sessionId"].as_str() else {
+            return;
+        };
+        self.shell_sessions.record(
+            session_id,
+            crate::permissions::ShellSessionConfinement {
+                escalated: self.bash_escalated,
+                sandbox_mode: self.bash_sandbox_mode,
+            },
+        );
     }
 
     pub(crate) fn call(&self) -> &ToolCall {
@@ -2013,11 +2113,10 @@ pub(crate) fn authorize_without_wait(
     if permissions.approval_lifetime.is_cancelled() {
         bail!("the session's permission settings changed");
     }
-    Ok(
-        check_authorization(call, root, permissions, session_allowed_tools)?
-            .is_none()
-            .then(|| AuthorizedCall::new(call, permissions)),
-    )
+    let (boundary, pending) = check_authorization(call, root, permissions, session_allowed_tools)?;
+    Ok(pending
+        .is_none()
+        .then(|| AuthorizedCall::new(call, permissions, boundary)))
 }
 
 pub(crate) async fn authorize(
@@ -2029,7 +2128,7 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
-    tokio::select! {
+    let boundary = tokio::select! {
         biased;
         _ = permissions.approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
         result = authorize_current(
@@ -2041,8 +2140,8 @@ pub(crate) async fn authorize(
             cancellation,
             reviewer,
         ) => result?,
-    }
-    Ok(AuthorizedCall::new(call, permissions))
+    };
+    Ok(AuthorizedCall::new(call, permissions, boundary))
 }
 
 async fn authorize_current(
@@ -2053,16 +2152,21 @@ async fn authorize_current(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
-) -> Result<()> {
-    let Some(pending) = check_authorization(call, root, permissions, session_allowed_tools)? else {
-        return Ok(());
+) -> Result<Boundary> {
+    let (boundary, pending) = check_authorization(call, root, permissions, session_allowed_tools)?;
+    let Some(pending) = pending else {
+        return Ok(boundary);
     };
 
-    if let (Some(boundary), Some(reviewer)) = (pending.review_boundary, reviewer) {
+    if let (Some(review_boundary), Some(reviewer)) = (pending.review_boundary, reviewer) {
         let permission_call = PermissionCall::new(&call.name, &call.input);
-        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
+        let request = ReviewRequest::new(
+            &permission_call,
+            review_boundary,
+            permissions.effective_axes(),
+        );
         match reviewer.review(&request).await {
-            ReviewDecision::Allow => return Ok(()),
+            ReviewDecision::Allow => return Ok(boundary),
             ReviewDecision::Ask => {}
             ReviewDecision::Deny => bail!("automatic review denied the tool call"),
         }
@@ -2077,7 +2181,8 @@ async fn authorize_current(
         &pending.reason,
         pending.prefix,
     )
-    .await
+    .await?;
+    Ok(boundary)
 }
 
 struct PendingAuthorization {
@@ -2092,7 +2197,7 @@ fn check_authorization(
     root: &Path,
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
-) -> Result<Option<PendingAuthorization>> {
+) -> Result<(Boundary, Option<PendingAuthorization>)> {
     if call.name == "web_search" && !permissions.web_search.enabled() {
         bail!("web_search is disabled");
     }
@@ -2113,7 +2218,7 @@ fn check_authorization(
         if !permissions.plan.is_active() {
             bail!("exit_plan_mode is only available while plan mode is active");
         }
-        return Ok(None);
+        return Ok((Boundary::InsideSandbox, None));
     }
     // CodeMode gates every nested tool, model call, and store write with this
     // same permission state, so the outer script container itself is not a
@@ -2131,19 +2236,22 @@ fn check_authorization(
             {
                 bail!("an ask rule matches this tool ({denial})");
             }
-            return Ok(Some(PendingAuthorization {
-                permission_key: session_permission_key(
-                    call,
-                    root,
-                    permissions,
-                    Boundary::InsideSandbox,
-                ),
-                reason: "an ask rule matches this tool".to_owned(),
-                prefix: None,
-                review_boundary: None,
-            }));
+            return Ok((
+                Boundary::InsideSandbox,
+                Some(PendingAuthorization {
+                    permission_key: session_permission_key(
+                        call,
+                        root,
+                        permissions,
+                        Boundary::InsideSandbox,
+                    ),
+                    reason: "an ask rule matches this tool".to_owned(),
+                    prefix: None,
+                    review_boundary: None,
+                }),
+            ));
         }
-        return Ok(None);
+        return Ok((Boundary::InsideSandbox, None));
     }
 
     let workspace_path = if matches!(call.name.as_str(), "write" | "edit") {
@@ -2174,7 +2282,19 @@ fn check_authorization(
     if call.name == "workflow_directory"
         && boundary == Boundary::OutsideSandbox
         && call.input["path"].as_str().is_some_and(|path| {
-            dunce::simplified(Path::new(path)).starts_with(dunce::simplified(root))
+            let simplified = dunce::simplified(Path::new(path));
+            let simplified_root = dunce::simplified(root);
+            !is_protected_path(simplified)
+                && simplified
+                    .strip_prefix(simplified_root)
+                    .is_ok_and(|relative| {
+                        relative.components().all(|component| {
+                            matches!(
+                                component,
+                                std::path::Component::Normal(_) | std::path::Component::CurDir
+                            )
+                        }) && !names_project_config(relative)
+                    })
         })
     {
         boundary = Boundary::InsideSandbox;
@@ -2196,7 +2316,7 @@ fn check_authorization(
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
-        DecisionAction::Allow => return Ok(None),
+        DecisionAction::Allow => return Ok((boundary, None)),
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask | DecisionAction::Review => {}
     }
@@ -2212,17 +2332,20 @@ fn check_authorization(
                 .as_ref()
                 .is_some_and(|scope| scope.is_granted(session_allowed_tools))
         {
-            return Ok(None);
+            return Ok((boundary, None));
         }
         prefix = scope.and_then(|scope| scope.proposed_grant(&call.input));
     }
 
-    Ok(Some(PendingAuthorization {
-        permission_key,
-        reason: decision.reason,
-        prefix,
-        review_boundary: (decision.action == DecisionAction::Review).then_some(boundary),
-    }))
+    Ok((
+        boundary,
+        Some(PendingAuthorization {
+            permission_key,
+            reason: decision.reason,
+            prefix,
+            review_boundary: (decision.action == DecisionAction::Review).then_some(boundary),
+        }),
+    ))
 }
 
 struct ProposedExecGrant {
@@ -2387,11 +2510,26 @@ pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissi
             if sandbox_permissions(&call.input) == Some("require_escalated") {
                 return Boundary::OutsideSandbox;
             }
-            if permissions.sandbox_active {
-                Boundary::InsideSandbox
-            } else {
-                Boundary::SandboxUnavailable
+            if !permissions.sandbox_active {
+                return Boundary::SandboxUnavailable;
             }
+            if call.name == "write_stdin" {
+                let session_id = call.input.get("sessionId").and_then(Value::as_str);
+                let current_mode = permissions.effective_sandbox_mode();
+                if let Some(record) =
+                    session_id.and_then(|id| permissions.shell_session_confinement(id))
+                {
+                    if record.escalated || record.sandbox_mode.is_more_permissive_than(current_mode)
+                    {
+                        return Boundary::OutsideSandbox;
+                    }
+                } else if !session_id.is_some_and(|id| id.starts_with("sbx-"))
+                    || current_mode == crate::permissions::SandboxMode::ReadOnly
+                {
+                    return Boundary::OutsideSandbox;
+                }
+            }
+            Boundary::InsideSandbox
         }
         ToolCapability::Other => Boundary::OutsideSandbox,
     }
@@ -2452,6 +2590,55 @@ pub(crate) fn ensure_target_not_protected(path: &crate::tool_fs::ToolPath) -> Re
         bail!("path is protected by permission policy (.git or .env)");
     }
     Ok(())
+}
+
+/// Refuse a resolved write/edit target that points into `.git`, `.env`, or
+/// (when the call was authorized only as `InsideSandbox`) project `.vanora`
+/// configuration.
+pub(crate) fn ensure_write_target_not_protected(
+    path: &crate::tool_fs::ToolPath,
+    root: &Path,
+    additional_roots: &[PathBuf],
+    host_task_checkout: Option<&Path>,
+    boundary: Boundary,
+) -> Result<()> {
+    ensure_target_not_protected(path)?;
+    if boundary == Boundary::InsideSandbox
+        && target_in_project_config(
+            Path::new(path.as_str()),
+            root,
+            additional_roots,
+            host_task_checkout,
+        )
+    {
+        bail!(
+            "path resolves into project configuration (.vanora) without outside-sandbox authorization"
+        );
+    }
+    Ok(())
+}
+
+fn target_in_project_config(
+    target: &Path,
+    root: &Path,
+    additional_roots: &[PathBuf],
+    host_task_checkout: Option<&Path>,
+) -> bool {
+    let simplified_target = dunce::simplified(target);
+    for base in std::iter::once(root)
+        .chain(host_task_checkout)
+        .chain(additional_roots.iter().map(PathBuf::as_path))
+    {
+        if let Ok(relative) = simplified_target.strip_prefix(dunce::simplified(base)) {
+            return names_project_config(relative);
+        }
+        if let Ok(canonical_base) = base.canonicalize()
+            && let Ok(relative) = simplified_target.strip_prefix(dunce::simplified(&canonical_base))
+        {
+            return names_project_config(relative);
+        }
+    }
+    names_project_config(simplified_target)
 }
 
 fn sandbox_permissions(input: &Value) -> Option<&str> {
@@ -6591,6 +6778,351 @@ mod tool_alignment_tests {
             );
         }
         assert!(old_grants.is_empty());
+    }
+
+    #[test]
+    fn workflow_directory_targeting_project_config_stays_outside_sandbox() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path().canonicalize()?;
+        let root = base.join(".vanora/subagent-worktrees/wt1");
+        fs::create_dir_all(root.join("src"))?;
+        fs::create_dir_all(root.join(".vanora"))?;
+        fs::create_dir_all(root.join("nested/.vanora"))?;
+
+        let permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            true,
+        );
+        let grants = HashSet::new();
+
+        // A normal subdirectory inside a worktree under `~/.vanora` stays InsideSandbox.
+        let src_call = tool_call(
+            "workflow_directory",
+            json!({"action": "write", "path": root.join("src"), "agent": "worker"}),
+        );
+        assert!(authorize_without_wait(&src_call, &root, &permissions, &grants)?.is_some());
+
+        // Project `.vanora` folders inside the workspace stay OutsideSandbox and require approval.
+        for path in [root.join(".vanora"), root.join("nested/.vanora")] {
+            let call = tool_call(
+                "workflow_directory",
+                json!({"action": "write", "path": path, "agent": "worker"}),
+            );
+            assert!(
+                authorize_without_wait(&call, &root, &permissions, &grants)?.is_none(),
+                "{path:?} must not downgrade to InsideSandbox"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_to_vanora_blocked_while_approved_vanora_write_succeeds() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join("workspace");
+        fs::create_dir_all(root.join(".vanora"))?;
+        fs::write(root.join(".vanora/mcp.json"), "{\"before\":true}\n")?;
+        symlink(".vanora", root.join("cfg"))?;
+
+        let workspace = ToolWorkspace::local(&root)?;
+        workspace.set_file_access(true, true);
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mcp = McpClientManager::empty(root.clone());
+        let cancellation = CancellationToken::new();
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            true,
+        );
+
+        // `cfg/mcp.json` authorizes as InsideSandbox without a prompt, but execution blocks it.
+        let symlink_write = tool_call("write", json!({"path": "cfg/mcp.json", "content": "bad"}));
+        let authorized =
+            authorize_without_wait(&symlink_write, &root, &permissions, &HashSet::new())?
+                .context("symlink alias initially appeared inside workspace")?;
+        let result = execute_parallel_tool(
+            authorized,
+            &root,
+            &workspace,
+            &executor,
+            None,
+            None,
+            &mcp,
+            &cancellation,
+            None,
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains(".vanora"), "{}", result.content);
+        assert_eq!(
+            fs::read_to_string(root.join(".vanora/mcp.json"))?,
+            "{\"before\":true}\n"
+        );
+
+        // Explicitly naming `.vanora/mcp.json` asks for OutsideSandbox approval and works once approved.
+        let explicit = tool_call(
+            "write",
+            json!({"path": ".vanora/mcp.json", "content": "{\"after\":true}\n"}),
+        );
+        assert!(authorize_without_wait(&explicit, &root, &permissions, &HashSet::new())?.is_none());
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected outside approval for .vanora write");
+            };
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowOnce,
+                ))
+                .unwrap();
+        });
+        let approved = authorize(
+            &explicit,
+            &root,
+            &mut permissions,
+            Some(&client),
+            &mut HashSet::new(),
+            &cancellation,
+            None,
+        )
+        .await?;
+        responder.await?;
+        let result = execute_parallel_tool(
+            approved,
+            &root,
+            &workspace,
+            &executor,
+            None,
+            None,
+            &mcp,
+            &cancellation,
+            None,
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            fs::read_to_string(root.join(".vanora/mcp.json"))?,
+            "{\"after\":true}\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_stdin_escalated_and_mode_downgrade_require_outside_approval() {
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            true,
+        );
+        permissions.record_shell_session("cmd-1", true, SandboxMode::WorkspaceWrite);
+        permissions.record_shell_session("sbx-write", false, SandboxMode::WorkspaceWrite);
+        permissions.record_shell_session("sbx-ro", false, SandboxMode::ReadOnly);
+
+        // Escalated session requires OutsideSandbox approval on write_stdin.
+        let escalated_stdin = tool_call(
+            "write_stdin",
+            json!({"sessionId": "cmd-1", "chars": "ls\n"}),
+        );
+        assert_eq!(
+            permission_boundary(&escalated_stdin, &permissions),
+            Boundary::OutsideSandbox
+        );
+        assert!(
+            authorize_without_wait(
+                &escalated_stdin,
+                Path::new("."),
+                &permissions,
+                &HashSet::new()
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Sandboxed WorkspaceWrite session stays InsideSandbox while in WorkspaceWrite.
+        let write_stdin = tool_call(
+            "write_stdin",
+            json!({"sessionId": "sbx-write", "chars": "ls\n"}),
+        );
+        assert_eq!(
+            permission_boundary(&write_stdin, &permissions),
+            Boundary::InsideSandbox
+        );
+
+        // Entering plan mode (ReadOnly) turns the prior WorkspaceWrite session into OutsideSandbox (denied in plan).
+        permissions.enter_plan();
+        assert_eq!(
+            permission_boundary(&write_stdin, &permissions),
+            Boundary::OutsideSandbox
+        );
+        assert!(
+            authorize_without_wait(&write_stdin, Path::new("."), &permissions, &HashSet::new())
+                .is_err()
+        );
+        // A session spawned under ReadOnly remains InsideSandbox in plan mode.
+        let ro_stdin = tool_call(
+            "write_stdin",
+            json!({"sessionId": "sbx-ro", "chars": "ls\n"}),
+        );
+        assert_eq!(
+            permission_boundary(&ro_stdin, &permissions),
+            Boundary::InsideSandbox
+        );
+        assert!(
+            authorize_without_wait(&ro_stdin, Path::new("."), &permissions, &HashSet::new())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let workspace = ToolWorkspace::local(&root)?;
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let (client, mut receiver) = InteractionClient::channel();
+        let client = client.with_host_coordination(Arc::new(AtomicBool::new(true)));
+        let cancellation = CancellationToken::new();
+
+        // Deny rule blocks host_tasks before any HostCoordination interaction is emitted.
+        let mut denied_perms = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::from_json(r#"{"deny":["host_tasks"]}"#)?,
+            true,
+        );
+        let mut mcp = McpClientManager::empty(root.clone());
+        let mut goal = GoalState::default();
+        let mut todos = TodoState::default();
+        let mut codemode_store = crate::codemode::CodeModeStore::default();
+        let mut codemode_cells = crate::codemode::CellRegistry::default();
+        let subagent_config = SubagentConfig {
+            provider: "anthropic".parse().expect("provider"),
+            api: None,
+            model: "test-model".to_owned(),
+            api_key: String::new(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            agent_user_dir: root.join("agents"),
+            agent_project_dir: root.join("project-agents"),
+            subagent_models: Default::default(),
+            fork_messages: Default::default(),
+            request_options: crate::ProviderRequestOptions::default(),
+            provider_overrides: Default::default(),
+            codemode_mode: crate::CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            system_prompt: String::new(),
+            origin: None,
+            team: Default::default(),
+        };
+        let mut allowed = HashSet::new();
+        let mut started_at = None;
+        let denied = execute(ToolExecuteContext {
+            call: &tool_call("host_tasks", json!({"operation": "discover"})),
+            root: &root,
+            workspace: &workspace,
+            command_executor: &executor,
+            desktop: None,
+            permissions: &mut denied_perms,
+            reviewer: None,
+            interaction: Some(&client),
+            queue: None,
+            session_allowed_tools: &mut allowed,
+            mcp: &mut mcp,
+            goal: &mut goal,
+            todos: &mut todos,
+            persist_goal: &mut |_| Ok(()),
+            persist_todos: &mut |_| Ok(()),
+            publish_preview: None,
+            persist_plan: &mut |_| Ok(()),
+            emit_event: &mut |_| Ok(()),
+            codemode_store: &mut codemode_store,
+            codemode_cells: &mut codemode_cells,
+            persist_codemode_store: &mut |_| Ok(()),
+            subagent_config: &subagent_config,
+            background_subagents: None,
+            cancellation: &cancellation,
+            allowed_tools: None,
+            model_image_resize: None,
+            execution_started_at: &mut started_at,
+            plugins: None,
+            session_id: "s1",
+            session_search: None,
+            plugin_actions: None,
+        })
+        .await;
+        assert!(denied.is_error);
+        assert!(
+            denied.content.contains("denied by permission rule"),
+            "{}",
+            denied.content
+        );
+
+        // ReadOnly mode denies host_tasks delegate even when plan mode is inactive.
+        let mut ro_perms =
+            SessionPermissions::new(PermissionPreset::ReadOnly, PermissionRules::empty(), true);
+        let ro_denied = execute(ToolExecuteContext {
+            call: &tool_call(
+                "host_tasks",
+                json!({
+                    "operation": "delegate",
+                    "host": "build",
+                    "workspace": "/work",
+                    "task": "run",
+                    "reason": "test",
+                    "version": {"from": "source_workspace"}
+                }),
+            ),
+            root: &root,
+            workspace: &workspace,
+            command_executor: &executor,
+            desktop: None,
+            permissions: &mut ro_perms,
+            reviewer: None,
+            interaction: Some(&client),
+            queue: None,
+            session_allowed_tools: &mut allowed,
+            mcp: &mut mcp,
+            goal: &mut goal,
+            todos: &mut todos,
+            persist_goal: &mut |_| Ok(()),
+            persist_todos: &mut |_| Ok(()),
+            publish_preview: None,
+            persist_plan: &mut |_| Ok(()),
+            emit_event: &mut |_| Ok(()),
+            codemode_store: &mut codemode_store,
+            codemode_cells: &mut codemode_cells,
+            persist_codemode_store: &mut |_| Ok(()),
+            subagent_config: &subagent_config,
+            background_subagents: None,
+            cancellation: &cancellation,
+            allowed_tools: None,
+            model_image_resize: None,
+            execution_started_at: &mut started_at,
+            plugins: None,
+            session_id: "s1",
+            session_search: None,
+            plugin_actions: None,
+        })
+        .await;
+        assert!(ro_denied.is_error);
+        assert!(
+            ro_denied.content.contains("read-only"),
+            "{}",
+            ro_denied.content
+        );
+        drop(client);
+        assert!(receiver.recv().await.is_none());
+        Ok(())
     }
 }
 
