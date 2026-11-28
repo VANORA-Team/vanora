@@ -2336,23 +2336,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if app.search.is_some() {
         return handle_transcript_search_key(app, &keymap, &key);
     }
-    if crate::computer_use::preview_visible(app) {
-        return match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                app.computer_use.close_preview();
-                Action::None
-            }
-            KeyCode::Char('p') if key.modifiers.is_empty() => Action::RunCommand("/computer pause"),
-            KeyCode::Char('r') if key.modifiers.is_empty() => {
-                Action::RunCommand("/computer resume")
-            }
-            KeyCode::Char('s') => Action::RunCommand("/computer stop"),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                Action::RunCommand("/computer stop")
-            }
-            _ => Action::None,
-        };
-    }
     // Esc takes the focus from a focused card before it does anything else; the card stays open
     // where it was scrolled.
     if key.code == KeyCode::Esc && key.modifiers.is_empty() && app.blur_card() {

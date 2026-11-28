@@ -738,30 +738,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         OptionalSettings(handle_tui_plan_command),
     )
     .arguments(Values(&["on", "off", "status", "set"])),
-    Command::new(
-        "browser",
-        "Start, inspect, or stop the local session's browser",
-        "[status|start <chromium|firefox> [--headless]|stop]",
-        Session(|ctx, prompt, arguments| {
-            let tab = &mut ctx.tabs[ctx.active_tab];
-            crate::browser::command(&mut tab.app, tab.id, ctx.event_tx, prompt, arguments)
-        }),
-    )
-    .arguments(Values(&["status", "start", "stop"]))
-    .nested_arguments(&[("start", &["chromium", "firefox"])])
-    .suggest_during(Both)
-    .local_only(),
-    Command::new(
-        "computer",
-        "Inspect, pause, resume, or stop Computer Use",
-        "[status|preview|pause|resume|stop]",
-        Session(|ctx, prompt, arguments| {
-            let tab = &mut ctx.tabs[ctx.active_tab];
-            crate::computer_use::command(&mut tab.app, tab.id, ctx.event_tx, prompt, arguments)
-        }),
-    )
-    .arguments(Values(&["status", "preview", "pause", "resume", "stop"]))
-    .suggest_during(Both),
     Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
     // Reloading replaces the instructions and skills the running task works with.
     Command::new(

@@ -18,8 +18,6 @@ use crate::CancellationToken;
 
 #[path = "macos_picker_smoke.rs"]
 mod macos_picker_smoke;
-#[path = "terminal_smoke.rs"]
-mod terminal_smoke;
 #[path = "windows_takeover_smoke.rs"]
 mod windows_takeover_smoke;
 

@@ -40,7 +40,7 @@ A `bash` launch still goes through command permission checks. If the configured 
 
 On the destination Host, set the test desktop's `workspace` to the project directory selected when submitting the task. A task submitted with the destination's owner credentials can use the matching test desktop during its foreground run. The desktop settings come from the destination Host's user configuration. The model runs project commands from the selected directory inside the verified private checkout, with the destination's command policy in effect.
 
-Open the task details through `/host-task` and press Enter to attach to its session. Use `/computer preview`, `/computer pause`, `/computer resume`, or `/computer stop` to inspect and control its grant. The task run owns the grant. Closing the preview leaves the task running, and completing or cancelling the run closes its grant. [Host tasks](server.md#delegate-work-to-another-host)
+Open the task details through `/host-task` and press Enter to attach to its session. The task run owns the grant; completing or cancelling the run closes it. [Host tasks](server.md#delegate-work-to-another-host)
 
 ## Connect a Windows service to a test desktop
 
@@ -94,13 +94,9 @@ In the local TUI, add a `personalDesktop` entry to the same user configuration. 
 
 With `clipboardWrite` enabled for the personal desktop, giving the model control and letting it replace clipboard text are two separate prompts. The clipboard write permission applies to that desktop grant. An action may report `clipboard_changed` if the clipboard was modified but the paste shortcut could not be confirmed. Check the new screenshot before retrying.
 
-On macOS, approve observation in Vanora and choose one window or display in the system sharing picker. Desktop helper protocol v8 and a matching `VanoraDesktop.app` enable this flow without a separate Screen Recording grant. The chosen source provides screenshots. Dismiss the picker to cancel, or use the macOS menu bar sharing control or `/computer stop` to end an active grant. Control and configured test desktops use the Screen Recording permission in System Settings. [Apple ScreenCaptureKit source selection](https://developer.apple.com/videos/play/wwdc2023/10053/?time=1521)
+On macOS, approve observation in Vanora and choose one window or display in the system sharing picker. Desktop helper protocol v8 and a matching `VanoraDesktop.app` enable this flow without a separate Screen Recording grant. The chosen source provides screenshots. Dismiss the picker to cancel, or use the macOS menu bar sharing control to end an active grant. Control and configured test desktops use the Screen Recording permission in System Settings. [Apple ScreenCaptureKit source selection](https://developer.apple.com/videos/play/wwdc2023/10053/?time=1521)
 
 On Windows, approve the request in Vanora and choose the source in the system's Windows Graphics Capture dialog. This requires desktop helper protocol v5. Control requires a display whose identity the system provides to Vanora. A picked window or a source with an opaque identity supports observation. Dismissing the dialog cancels the request. A configured test desktop uses its existing authorization and can open without the interactive dialog. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
-
-Use `/computer status` and `/computer preview` in the TUI to inspect the current grant, including its execution host and selected source. Use `/computer stop` to revoke the grant. Stopping is independent of the model's current call. An open preview reports when no grant remains or when its connection closes. The remote server offers live controls and preview on an explicitly opted-in owner connection. [Server desktop events](server.md)
-
-With desktop helper protocol v6, use `/computer pause` to take over the desktop during the current run. Vanora clears the preview, interrupts the current input batch, and confirms the pause after releasing held keys and buttons. The model can check status while you work. Use `/computer resume` to reuse the grant after Vanora verifies it and captures a fresh frame. Previously issued frames and accessibility references expire. The preview accepts `P` to pause, `R` to resume, and `S` to stop.
 
 When a desktop grant is paused or revoked before the model starts responding, Vanora rebuilds the pending model request without those desktop observations. Requests that carry desktop observations use SSE with Codex and skip provider continuation when the provider supports that option.
 

@@ -44,7 +44,7 @@ impl Browser {
             Some(Backend::Firefox(browser)) => browser.execute(request).await,
             None => Err(Failure::new(
                 ErrorCode::NotRunning,
-                "Start a browser with /browser start.",
+                "No managed browser is running.",
             )),
         };
 

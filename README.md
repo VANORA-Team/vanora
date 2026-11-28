@@ -86,9 +86,9 @@ _[OS sandbox & permissions](docs/sandbox.md)_
 
 ### 06 · Managed browser & desktop Computer Use
 
-Let vision models see and drive interfaces directly from your session. `/browser start` opens an isolated Chromium or Firefox instance to inspect pages, click around, and take screenshots; native Computer Use works across macOS, Windows, and Linux with live `/computer preview` right in your terminal, instant human takeover, and MCP export.
+Computer Use lets vision models inspect and operate authorized macOS, Windows, and Linux desktops. The managed browser backend supports Chromium (CDP) and Firefox (WebDriver BiDi), with DOM snapshots and viewport screenshots.
 
-![Using /browser to open pages and grab screenshots for debugging, alongside live /computer preview inside the terminal with instant human takeover.](assets/screenshots/tui-browser-computer-use.png)
+![Managed Chromium and Firefox browser control and scoped desktop access on macOS, Windows, and Linux.](assets/diagrams/browser-computer-use.svg)
 
 _[Managed browser](docs/browser.md) · [Computer Use](docs/computer-use.md) · [Design](docs/computer-use-design.md)_
 

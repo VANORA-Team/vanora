@@ -33,7 +33,6 @@ impl App {
 
     fn apply_worker_event(&mut self, event: UiEvent) {
         match event {
-            UiEvent::ComputerUsePreviewChanged => {}
             UiEvent::HistorySearchReady => {
                 if let Some(browser) = &mut self.history_search {
                     browser.update();
@@ -154,7 +153,7 @@ impl App {
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }
-            UiEvent::SessionRuntimeError(status) | UiEvent::BrowserCommandFinished(status) => {
+            UiEvent::SessionRuntimeError(status) => {
                 self.status = sanitize_terminal_text(&status);
             }
             UiEvent::TeamSnapshot(team) => self.apply_team_snapshot(team),

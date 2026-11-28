@@ -121,7 +121,7 @@ impl Tab {
         let session_reader = session.session_read_handle();
         let session_name_control = Some(session.session_name_control_handle());
         let bash_control = session.bash_control_handle();
-        let browser = session.enable_browser_control();
+        session.enable_browser_control();
         let computer_use = session.computer_use_control();
         computer_use.enable_local_target_selection();
         let queue_control = Some(session.queue_handle());
@@ -141,8 +141,6 @@ impl Tab {
             String::new(),
             session_id,
         );
-        app.browser = crate::browser::BrowserUi::local(browser);
-        app.computer_use = crate::computer_use::ComputerUseUi::local(computer_use);
         app.startup_resources = startup_resources_with_trust(
             settings
                 .workspace_trusted
@@ -281,13 +279,6 @@ impl Tab {
             ));
         }
         app.remote_access = Some(remote.access.clone());
-        if matches!(remote.access, vanora_client::RemoteAccess::Owner) {
-            app.computer_use = crate::computer_use::ComputerUseUi::remote(
-                remote.client.clone(),
-                session_id.clone(),
-                remote.host.as_deref(),
-            );
-        }
         if let Some(workspace) = &workspace
             && workspace.trusted.is_none()
         {

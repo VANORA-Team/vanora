@@ -5,6 +5,18 @@ use crate::slash_commands::{
     COMMANDS, CommandContext, PromptSubmission, SubmissionOutcome, command_blocked, find_command,
 };
 
+#[test]
+fn browser_and_computer_use_are_not_slash_commands() {
+    for name in ["browser", "computer", "automation"] {
+        assert!(find_command(name).is_none(), "/{name}");
+        assert!(
+            prompt_command_suggestions(name, RunState::Editing, &[])
+                .iter()
+                .all(|item| item.value != name)
+        );
+    }
+}
+
 fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome {
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,

@@ -1,32 +1,13 @@
 # Managed browser control
 
-A local Vanora TUI session can start a browser for the agent to inspect and
-operate. Each session owns its browser process and temporary profile. The
-browser starts with a separate set of tabs, cookies, and settings.
-
-## Start and stop
-
-```text
-/browser start chromium
-/browser start firefox --headless
-/browser status
-/browser stop
-```
-
-Use a locally installed Chrome or Chromium, or Firefox. Firefox also requires
-[geckodriver](https://firefox-source-docs.mozilla.org/testing/geckodriver/).
-Vanora searches for the browser and driver locally. To use a specific binary,
-set `VANORA_CHROMIUM`, `VANORA_FIREFOX`, or `VANORA_GECKODRIVER` before starting
-the TUI.
-
-The default opens a visible browser window. With `--headless`, the browser still
-renders pages and captures their pixels. Closing the session releases its
-browser and invalidates its tab and element references.
+The `browser` tool operates a managed browser owned by its session. A browser
+must already be running; the tool does not launch one, and the TUI no longer
+provides a launcher. Managed Chromium and Firefox instances use temporary
+profiles, separate from your everyday browser profile.
 
 ## Agent workflow
 
-Ask the agent to open the development server, verify a page interaction, and
-take a screenshot. The `browser` tool supports listing and opening tabs,
+With a running managed browser, the `browser` tool supports listing and opening tabs,
 navigation and closing, snapshots, clicks, filling, key presses, scrolling,
 and viewport screenshots.
 
@@ -58,19 +39,12 @@ in Vanora's temporary directory.
 
 ## Run native verification
 
-Install the engine binaries and set the overrides above if needed. Run each
-test family in the intended platform environment.
+Install Chromium or Chrome, or install Firefox and geckodriver. Run the native
+test in the intended platform environment.
 
 ```sh
 cargo test --locked -p vanora-browser --test native -- --ignored
-cargo test --locked -p vanora-cli --test browser_tui -- --ignored
 ```
 
-Set `VANORA_BROWSER_TEST_VISIBLE=1` to check visible mode. Record the operating
-system, browser and driver versions, and whether the display is physical or
-virtual. The browser conformance test exercises both tab targets, image pixels,
-trusted input, reference invalidation, and clean shutdown. The TUI test checks
-actual rendered pixels arriving in a loopback model request.
-
-Set `VANORA_BROWSER_TEST_BINARY` to an absolute path to exercise an installed
-or release Vanora binary with the same TUI test.
+The native test checks rendered pixels, input, reference invalidation, and
+clean shutdown.

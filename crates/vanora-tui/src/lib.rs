@@ -5,11 +5,9 @@
 //! conversation open until the user closes the screen.
 
 mod app;
-mod browser;
 mod bug_report;
 mod cli;
 mod commands;
-mod computer_use;
 mod conversation;
 mod draw;
 mod events;

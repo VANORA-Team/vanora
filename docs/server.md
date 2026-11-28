@@ -1661,10 +1661,6 @@ change model input revokes active desktop control and disables Computer Use
 for that session. The server restores this restriction when it opens the session
 again. View grants and paired-device reads keep the existing desktop access.
 
-The remote TUI opens these connections on demand through `/computer status`,
-`/computer stop`, and `/computer preview`. The preview panel uses `Esc` to
-close and `S` to request a stop.
-
 ### WebSocket liveness
 
 The server and Rust `RemoteSessionCoordinator` send a WebSocket Ping after

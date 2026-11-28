@@ -86,9 +86,9 @@ _[系统沙箱与权限](docs/sandbox.md)_
 
 ### 06 · 浏览器自动化与桌面控制（Computer Use）
 
-让视觉模型直接看懂界面、亲自动手操作。用 `/browser start` 就能给当前会话拉起一个隔离的 Chromium 或 Firefox，看页面、点按钮、截屏一条龙；原生桌面控制（Computer Use）支持 macOS、Windows 和 Linux，终端里开 `/computer preview` 就能实时盯着画面，随时接管，也能作为 MCP 工具接给别的客户端。
+Computer Use 让视觉模型查看并操作已授权的 macOS、Windows 和 Linux 桌面。托管浏览器后端支持 Chromium（CDP）和 Firefox（WebDriver BiDi），提供 DOM 快照和视口截图。
 
-![用 /browser 自动操作网页并截屏排错，也能在终端里通过 /computer preview 实时看桌面画面、随时接管。](assets/screenshots/tui-browser-computer-use.png)
+![托管 Chromium 和 Firefox 浏览器控制，以及 macOS、Windows 和 Linux 上按授权范围访问桌面的架构图。](assets/diagrams/browser-computer-use.svg)
 
 _[托管浏览器](docs/browser.md) · [Computer Use](docs/computer-use.md) · [设计文档](docs/computer-use-design.md)_
 

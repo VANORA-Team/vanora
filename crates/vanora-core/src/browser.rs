@@ -275,7 +275,7 @@ async fn stop_active(active: &mut Option<Active>) -> Result<(), Failure> {
 fn not_running() -> Failure {
     Failure::new(
         ErrorCode::NotRunning,
-        "Start a browser with /browser start in this TUI session.",
+        "No managed browser is running for this session.",
     )
 }
 
@@ -454,8 +454,8 @@ pub(crate) fn failure_details(failure: Failure) -> Value {
     let message = match failure.code {
         ErrorCode::UnsupportedAction => "This browser does not support that action.",
         ErrorCode::TargetChanged => "The target changed. Refresh the tab list or snapshot.",
-        ErrorCode::NotRunning => "Start a browser with /browser start in this TUI session.",
-        ErrorCode::LaunchFailed => "The browser could not start. Check /browser status.",
+        ErrorCode::NotRunning => "No managed browser is running for this session.",
+        ErrorCode::LaunchFailed => "The browser could not start.",
         ErrorCode::InvalidRequest => "Invalid browser action parameters.",
         ErrorCode::NavigationFailed => "Browser navigation did not complete.",
         ErrorCode::InputFailed => "Browser input did not complete.",
