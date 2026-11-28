@@ -3693,9 +3693,44 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
             "user"
         };
         let resolved = config.resolve_subagent_model(&definition);
+        let effective_tools = definition
+            .tools
+            .iter()
+            .filter(|tool| !definition.disallowed_tools.contains(tool))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let read_only = definition.isolation == crate::SubagentIsolation::None
+            || matches!(
+                definition.permission_mode.as_deref(),
+                Some("read-only" | "plan")
+            )
+            || (!effective_tools.is_empty()
+                && effective_tools
+                    .iter()
+                    .all(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly));
+        let access = if read_only { "read-only" } else { "writable" };
+        let default_isolation = match definition.isolation {
+            crate::SubagentIsolation::None => "direct",
+            crate::SubagentIsolation::Worktree => "worktree",
+        };
+        let tools_summary = if definition.tools.is_empty() {
+            if definition.disallowed_tools.is_empty() {
+                "inherited".to_owned()
+            } else {
+                format!(
+                    "inherited (except {})",
+                    definition.disallowed_tools.join(", ")
+                )
+            }
+        } else {
+            effective_tools.join(", ")
+        };
         output.push_str(&format!(
             "\n- `{}` ({source}): {}",
             definition.id, definition.description
+        ));
+        output.push_str(&format!(
+            "\n  access: {access}, default isolation: {default_isolation}, tools: {tools_summary}"
         ));
         output.push_str(&format!(
             "\n  model: {} ({})",
@@ -6493,9 +6528,26 @@ mod subagent_list_tests {
 
         let (output, is_error) = list_subagents(&json!({"action": "list"}), &config)?;
         assert!(!is_error);
+        assert!(output.contains("`explorer` (builtin)"));
+        assert!(
+            output.contains(
+                "access: read-only, default isolation: direct, tools: read, grep, find, ls, lsp, lsp_diagnostics"
+            ),
+            "{output}"
+        );
         assert!(output.contains("`worker` (builtin)"));
+        assert!(
+            output.contains(
+                "access: writable, default isolation: worktree, tools: read, write, edit"
+            ),
+            "{output}"
+        );
         assert!(output.contains("model: worker-model (user)"));
         assert!(output.contains("`reviewer` (builtin)"));
+        assert!(
+            output.contains("access: read-only, default isolation: worktree"),
+            "{output}"
+        );
         assert!(output.contains("model: parent-model (parent)"));
         Ok(())
     }
