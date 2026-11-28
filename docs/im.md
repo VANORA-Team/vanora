@@ -42,13 +42,18 @@ steps:
    Lark tenant token and bot info, WeCom `gettoken` and the app). A Discord
    check also produces the invite link, and a Feishu check learns
    `FEISHU_BOT_OPEN_ID`.
-5. **Pair**: the panel starts the real adapter and shows a six-digit code.
-   Send the code to the bot from your own account (on Telegram, the panel's
-   `t.me` link sends it with one tap); your sender becomes an owner and the
-   bot confirms in the chat. For Feishu, Lark, and WeCom the callback
-   listener runs during this step, so you can save the callback URL in the
-   developer console now. When a message cannot arrive, press `m` and type
-   your sender ID instead.
+5. **Pair**: the panel starts the real adapter and shows an 8-character
+   alphanumeric pairing code (`XXXX-XXXX`, using an unambiguous uppercase
+   alphabet that omits `0`, `O`, `1`, and `I`). Send the exact code to the bot
+   in a direct message from your own account — messages in groups, channels,
+   or threads and messages with surrounding text are rejected (on Telegram, the
+   panel's `t.me` link sends `/start <code>` in a DM with one tap). The code is
+   single-use and enforces a 2-second cooldown between failed attempts, locking
+   out after 5 failures until pairing is restarted with a new code. Once
+   matched, your sender becomes an owner and the bot confirms in the chat. For
+   Feishu, Lark, and WeCom the callback listener runs during this step, so you
+   can save the callback URL in the developer console now. When a message
+   cannot arrive, press `m` and type your sender ID instead.
 6. **Save**: choose whether the credentials go into `im.json` or stay in
    environment variables, review the change, and save. The previous file is
    kept as `im.json.bak`. The last screen shows the command that starts the
@@ -120,7 +125,7 @@ A complete example lives in [`examples/im/im.json`](../examples/im/im.json).
 | `channels` | Required. One entry per adapter process; at least one must be enabled. |
 | `server` | `url` plus `token` or `tokenEnv`. Required for `vanora im`; with `vanora serve --im` only `url` is read. |
 | `state` | Bridge database, default `~/.vanora/im/state.sqlite`. Downloaded attachments go to `spool/` next to it. |
-| `locale` | Locale passed to adapters, default `en`. |
+| `locale` | Locale tag forwarded to adapters in the `hello_ok` handshake, default `en`. Bridge-generated commands and prompts remain in English and the bundled adapters currently ignore this field; custom adapters may use it for localization. |
 | `spoolRetentionDays` | Days downloaded attachments are kept, default `7`; `0` keeps them forever. |
 
 Each channel entry:

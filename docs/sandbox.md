@@ -48,8 +48,16 @@ message that says so.
 
 Only shell commands run in the sandbox. Language servers started by the
 `lsp` tools run as you, so in a sandboxed session each one asks before it
-starts (see [lsp.md](lsp.md)); writes with the `write` and `edit` tools to the
-project's `.vanora` folder ask too, because what is there configures Vanora.
+starts (see [lsp.md](lsp.md)). Both the Linux and Windows OS sandboxes
+write-protect `<workspace>/.vanora` alongside `.git` and `.env` by default
+(blocking writes to existing files and, when absent, creating a read-only
+guard so project MCP, LSP, plugin, and permission configuration cannot be
+modified by sandboxed shell commands). Host-side `write` and `edit` tools
+enforce the same boundary: `.git` and `.env` are hard-protected paths, and
+writes to `<workspace>/.vanora` are write-protected by default and require
+outside-sandbox approval under the session's approval policy (symlinks
+resolving into `.vanora` without outside-sandbox authorization, as well as
+writes to `.vanora` during delegated Host tasks, are refused).
 On Windows, a sandboxed command cannot connect anywhere itself, but name
 lookups go through the DNS Client service and `\\host\share` paths through
 the SMB redirector, which the sandbox's firewall filters do not cover; data
@@ -101,8 +109,10 @@ permission rules still apply.
 
 In `workspace-write` mode, `write` and `edit` can use either a relative path
 or an absolute path within the workspace. Both forms match the same workspace
-path rules. Paths outside the workspace and writes to `.vanora` follow the
-session's approval policy.
+path rules. `.git` and `.env` are protected paths, and `<workspace>/.vanora` is
+write-protected by default in both the Linux and Windows OS sandboxes and in
+host-side `write`/`edit` tools; paths outside the workspace and explicit writes
+to `.vanora` follow the session's approval policy.
 
 When approval is needed, the Core sends its policy reason to the frontend.
 The approval panel also shows the justification requested by the tool when

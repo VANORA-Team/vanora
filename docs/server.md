@@ -571,34 +571,34 @@ goal needs to execute tools without a frontend.
 ## HTTP API
 
 All protected requests use the `Authorization: Bearer <token>` header. The
-server supports the owner token and session grant tokens; permissions differ
-by route.
+server supports the owner token, paired-device tokens (on LAN-paired hosts),
+and session grant tokens; permissions differ by route.
 
 | Method | Path | Access | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/v2/health` | Public | Return status and numeric protocol version. |
-| `GET` | `/v2/access` | Owner or grant | Identify the authenticated principal and, for a grant, its session and permission. |
-| `GET` | `/v2/models` | Owner or full grant | List provider models currently available to the server process. |
-| `GET` | `/v2/sessions` | Owner or grant | List active sessions. A grant sees only its granted session. |
-| `GET` | `/v2/sessions?archived=true` | Owner | List archived sessions. |
-| `POST` | `/v2/sessions` | Owner | Start a session using server startup configuration. History is saved on the first message. |
-| `POST` | `/v2/session-requests` | Owner | Create or fork a session using a durable request ID. |
-| `PUT` | `/v2/sessions/{session_id}/archive` | Owner | Archive a session and stop its worker. |
-| `DELETE` | `/v2/sessions/{session_id}/archive` | Owner | Return an archived session to the active list. |
-| `GET` | `/v2/sessions/{session_id}/snapshot` | Owner or matching grant | Read session state, history, and the cursor for resuming events in one response. |
-| `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner or matching grant | Read the current state, recent active-branch entries, and the event cursor. |
-| `GET` | `/v2/sessions/{session_id}/history` | Owner or matching grant | Read the saved ancestors preceding an entry. |
+| `GET` | `/v2/access` | Owner, paired device, or grant | Identify the authenticated principal (owner, paired device ID, or grant session and permission). |
+| `GET` | `/v2/models` | Owner, paired device, or full grant | List provider models currently available to the server process. |
+| `GET` | `/v2/sessions` | Owner, paired device, or grant | List active sessions. A grant sees only its granted session. |
+| `GET` | `/v2/sessions?archived=true` | Owner or paired device | List archived sessions. |
+| `POST` | `/v2/sessions` | Owner or paired device | Start a session using server startup configuration. History is saved on the first message. |
+| `POST` | `/v2/session-requests` | Owner or paired device | Create or fork a session using a durable request ID. |
+| `PUT` | `/v2/sessions/{session_id}/archive` | Owner or paired device | Archive a session and stop its worker. |
+| `DELETE` | `/v2/sessions/{session_id}/archive` | Owner or paired device | Return an archived session to the active list. |
+| `GET` | `/v2/sessions/{session_id}/snapshot` | Owner, paired device, or matching grant | Read session state, history, and the cursor for resuming events in one response. |
+| `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner, paired device, or matching grant | Read the current state, recent active-branch entries, and the event cursor. |
+| `GET` | `/v2/sessions/{session_id}/history` | Owner, paired device, or matching grant | Read the saved ancestors preceding an entry. |
 | `PATCH` | `/v2/sessions/{session_id}` | Owner or paired device | Rename a session using `{"name":"…"}`. |
 | `DELETE` | `/v2/sessions/{session_id}` | Owner or paired device | Delete a saved session after clients detach and active work settles. |
 | `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired device, or matching full grant | Complete relative paths in the session workspace. |
-| `GET` | `/v2/sessions/{session_id}/export.html` | Owner or matching grant | Download the saved session tree as a standalone HTML attachment. |
+| `GET` | `/v2/sessions/{session_id}/export.html` | Owner, paired device, or matching grant | Download the saved session tree as a standalone HTML attachment. |
 | `GET` | `/v2/sessions/{session_id}/export.jsonl` | Owner or paired device | Download the saved session in Vanora's native JSONL format. |
-| `GET` | `/v2/sessions/{session_id}/previews/{preview_id}` | Owner or matching grant | Download the latest HTML preview for that ID on the active branch. |
-| `POST` | `/v2/sessions/{session_id}/fork` | Owner | Create an independent session copied through a selected entry. |
+| `GET` | `/v2/sessions/{session_id}/previews/{preview_id}` | Owner, paired device, or matching grant | Download the latest HTML preview for that ID on the active branch. |
+| `POST` | `/v2/sessions/{session_id}/fork` | Owner or paired device | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
 | `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
-| `GET` | `/v2/sessions/{session_id}/ws` | Owner or matching grant | Upgrade to the session RPC and event stream. |
+| `GET` | `/v2/sessions/{session_id}/ws` | Owner, paired device, or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
 | `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition; optional `requestId` makes retries idempotent. |
 | `GET` | `/v2/durable/tasks` | Owner | List Durable task records. Without query parameters it returns every task. Optional `after` (a task ID) and `limit` (1–200, default 50) select one forward page in creation order, with `nextAfter` present only when more tasks follow; invalid values return `400` with `durable_tasks_invalid_limit` or `durable_tasks_invalid_after`. |
@@ -637,8 +637,8 @@ entry's Pi-shaped metadata subset contains `provider`, `id`, `name`, `api`,
 ```
 
 It never returns API keys, request headers, base URLs, or provider request
-options. Owner tokens and full session grants may list models; view-only grants
-cannot.
+options. Owner tokens, paired devices, and full session grants may list models;
+view-only grants cannot.
 
 `vanora-client::RemoteServerClient` wraps the Durable owner-only routes with
 methods for listing registered kinds/tasks, submitting or reading a task,
@@ -807,8 +807,9 @@ cursor.
 
 Responses include `protocolVersion: 4`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
-`principal: {"kind":"owner"}` for the owner or a grant principal containing
-`grantId`, `sessionId`, `permission`, and `expiresAtMs`.
+`principal: {"kind":"owner"}` for the owner, `{"kind":"paired","deviceId":"…"}`
+for a paired LAN device, or a grant principal containing `grantId`, `sessionId`,
+`permission`, and `expiresAtMs`.
 `GET /v2/sessions` returns the `sessions` array of IDs and a parallel
 `sessionSummaries` array. Each summary includes `sessionId`, `createdAtMs`,
 `entryCount`, optional `sessionName`, and optional `activeLeaf`. A grant token
@@ -904,37 +905,44 @@ after the owner restores a session.
 
 ## `view` and `full` access
 
-The owner token can access all persisted sessions and all owner-only HTTP
-operations. A session grant is a bearer capability for one session, not a user
-account.
+The owner token can access all persisted sessions and all owner-only HTTP and
+RPC operations. A paired LAN device has host-level access to manage and drive
+sessions, workspaces, provider credentials, and permissions, while grant
+management, Durable task routes, live Computer Use controls, and host-file
+export (`export_html`) remain strictly owner-only. A session grant is a bearer
+capability for one session, not a user account.
 
-| Capability | Owner | `view` grant | `full` grant |
-| --- | --- | --- | --- |
-| Read session state and history | Yes | Yes | Yes |
-| Download a saved session as HTML | Yes | Yes | Yes |
-| Prompt, steer, queue follow-up, abort, clear queue | Yes | No | Yes |
-| Answer `ask` questions or tool permission requests | Yes | No | Yes |
-| Change the session sandbox or approval policy | Yes | No | No |
-| Create or list grants; create sessions; fork over HTTP | Yes | No | No |
-| Switch to a new session; fork or clone over WebSocket | Yes | No | No |
-| Export a session to a host file | Yes | No | No |
+| Capability | Owner | Paired device | `view` grant | `full` grant |
+| --- | --- | --- | --- | --- |
+| Read session state and history | Yes | Yes | Yes | Yes |
+| Download a saved session as HTML (`GET …/export.html`) | Yes | Yes | Yes | Yes |
+| Prompt, steer, queue follow-up, abort, clear queue | Yes | Yes | No | Yes |
+| Answer `ask` questions or tool permission requests | Yes | Yes | No | Yes |
+| Change the session sandbox or approval policy | Yes | Yes | No | No |
+| Create, archive, rename, delete, or fork sessions over HTTP | Yes | Yes | No | No |
+| Switch to a new session; fork or clone over WebSocket | Yes | Yes | No | No |
+| Create, list, or revoke grants; manage Durable tasks | Yes | No | No | No |
+| Export a session to a host file (`export_html` RPC) | Yes (writable, non-task session) | No | No | No |
 
 The read-only RPC commands are `get_state`, `get_messages`,
 `get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`,
 `get_session_stats`, and `get_commands`. Both grant types may use these
 commands. `get_available_models` and `get_available_thinking_levels` are not in
 the `view` allowance: they expose the server-wide model catalog and require the
-owner or a `full` grant, matching the access rule for `GET /v2/models`. `full`
-also allows the normal session control commands and interaction replies, but it
-does not allow a grant holder to create grants or change which session the
-connection is attached to. Changing the permission preset or axes requires an
-owner or paired device connection.
+owner, a paired device, or a `full` grant, matching the access rule for
+`GET /v2/models`. `full` also allows the normal session control commands and
+interaction replies, but it does not allow a grant holder to create grants or
+change which session the connection is attached to. Changing the permission
+preset or axes requires an owner or paired-device connection. `export_html`
+writes directly to the Core host filesystem and is strictly owner-only: it is
+rejected for paired devices, session grants, Host task sessions, and sessions
+whose effective permissions are `read-only`.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`, `goal`,
-`todos`, `plan`, `permission`, `permission_preset`, `isBusy`, `isBashRunning`,
+`todos`, `plan`, `permission`, `permissionPreset`, `isBusy`, `isBashRunning`,
 `isCompacting`, and `pendingMessageCount`. `permission` reports the axes in
-force (`sandboxMode`, `approvalPolicy`, `autoReview`) and `permission_preset`
+force (`sandboxMode`, `approvalPolicy`, `autoReview`) and `permissionPreset`
 names the matching bundle, or `custom` after an axis was set individually.
 `pendingSteeringCount` and `pendingFollowUpCount` show the breakdown of the
 pending total. Model, thinking, and automatic-setting
@@ -1257,7 +1265,7 @@ new empty persistent session. Its optional `parentSession` value is recorded in
 the new session metadata. On success, the same WebSocket is rebound to the new
 session and the response data contains its `sessionId`; subsequent commands
 and events on that connection refer to the new session. This command is
-available to the owner connection, not session grants.
+available to owner and paired-device connections, not session grants.
 
 Alongside command responses, clients may receive runtime lifecycle and output
 events in Pi's JSON record shapes, plus a `session_settled` event when the
@@ -1480,13 +1488,16 @@ server broadcasts `goal_todo_state_changed`. While a turn is running the command
 fails instead of racing the session; Goal/TODO snapshots are otherwise delivered
 by `get_state`.
 
-`export_html` requires a persisted session, accepts an optional `outputPath`,
-and returns the written path in `data.path`. Without a path it writes
-`vanora-session-<session-id>.html` in the session working directory. The file
-is written on the CLI/server host; a remote client receives the server-side
-path. Parent directories must already exist. Session grants cannot export files;
-the owner token is required. Remote clients can download the same standalone
-document using the HTTP attachment route above.
+`export_html` requires a persisted session, accepts an optional `outputPath`
+(ending in `.html` or `.htm`), and returns the written path in `data.path`.
+Without a path it writes `vanora-session-<session-id>.html` in the session
+working directory. The file is written on the CLI/server host; a remote client
+receives the server-side path. Parent directories must already exist. Because
+it writes directly to the Core host filesystem, `export_html` is strictly
+owner-only: paired devices, session grants, delegated Host task sessions, and
+sessions with `read-only` permissions are all rejected. Remote clients can
+instead download the same standalone document using the HTTP attachment route
+`GET /v2/sessions/{session_id}/export.html`.
 
 Use [/share](session-sharing.md) in the TUI to share the active conversation.
 For remote sessions, the TUI downloads the selected session with Core owner
