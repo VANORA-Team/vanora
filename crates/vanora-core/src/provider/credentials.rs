@@ -117,8 +117,7 @@ pub async fn resolve_provider_auth(
         resolve_provider_auth_sources(provider, explicit_api_key, gateway, allow_generic_api_key)
             .await?;
     if is_vanora && auth.configured {
-        let models = super::vanora_api::models(&auth.api_key).await?;
-        super::vanora_api::remember_catalog(&auth.api_key, models);
+        super::vanora_api::refresh_catalog(&auth.api_key).await?;
         // Session metadata treats the OAuth credential marker as a subscription.
         auth.credential_type = auth.credential_type.filter(|kind| kind != "oauth");
     }

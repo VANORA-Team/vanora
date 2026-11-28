@@ -1305,6 +1305,17 @@ async fn refresh_provider_model_catalog_inner(
         refresh_radius_model_catalog_inner(credential, base_url).await;
         return;
     }
+    if provider_id == crate::provider::VANORA_PROVIDER_ID {
+        let result = if let Some(credential) = credential.filter(|key| !key.is_empty()) {
+            crate::provider::refresh_vanora_catalog(credential).await
+        } else {
+            crate::login_provider_models(provider_id).await.map(|_| ())
+        };
+        if let Err(error) = result {
+            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+        }
+        return;
+    }
 
     let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
         eprintln!("vanora: cannot locate the home directory; using bundled model catalog");

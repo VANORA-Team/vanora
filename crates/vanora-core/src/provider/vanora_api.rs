@@ -8,14 +8,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{ModelRecord, model_catalog::parse_provider_catalog};
 
-pub(super) const ID: &str = "vanora";
+pub(crate) const ID: &str = "vanora";
 pub(super) const BASE_URL: &str = "https://vanora.dev/v1";
 const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
 pub(super) const CLIENT_ID: &str = "vanora-desktop";
@@ -125,24 +125,56 @@ pub(super) async fn models(credential: &str) -> Result<Vec<ModelRecord>> {
     parse_models(payload)
 }
 
+pub(crate) async fn refresh_catalog(credential: &str) -> Result<()> {
+    let models = models(credential).await?;
+    remember_catalog(credential, models);
+    Ok(())
+}
+
 fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
-    let entries = payload
-        .get("models")
-        .and_then(Value::as_array)
-        .context("Vanora API config has no models array")?;
-    let chat_entries = entries
-        .iter()
-        .filter_map(|entry| {
-            let mut entry = entry.as_object()?.clone();
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GatewayConfig {
+        base_url: Option<String>,
+        models: Vec<Value>,
+    }
+
+    let config: GatewayConfig =
+        serde_json::from_value(payload).context("decode Vanora API model config")?;
+    let base_url = config.base_url.as_deref().unwrap_or(BASE_URL);
+    let endpoint = Url::parse(base_url).context("invalid Vanora API config baseUrl")?;
+    let origin = Url::parse(ORIGIN).expect("Vanora gateway has a valid origin");
+    // Requests reuse the credential that retrieved the catalog.
+    if endpoint.origin() != origin.origin()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        bail!("Vanora API config baseUrl must be a gateway URL");
+    }
+    let base_url = endpoint.as_str().trim_end_matches('/');
+    let google_url = origin.join("/v1beta")?;
+    let chat_entries = config
+        .models
+        .into_iter()
+        .filter_map(|mut model| {
+            let entry = model.as_object_mut()?;
+            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
             let api = entry.get("api")?.as_str()?;
-            let base_url = match api {
-                "openai-completions" | "openai-responses" | "anthropic-messages" => BASE_URL,
-                "google-generative-ai" => "https://vanora.dev/v1beta",
+            let endpoint = match api {
+                "openai-completions" | "openai-responses" | "anthropic-messages" => base_url,
+                "google-generative-ai" => google_url.as_str(),
                 _ => return None,
             };
-            entry.insert("baseUrl".to_owned(), Value::String(base_url.to_owned()));
+            entry.insert("baseUrl".to_owned(), Value::String(endpoint.to_owned()));
             entry.remove("headers");
-            Some(Value::Object(entry))
+            if entry.get("cost").is_some_and(Value::is_null) {
+                entry.remove("cost");
+            }
+            Some(model)
         })
         .collect::<Vec<_>>();
     parse_provider_catalog(ID, Value::Array(chat_entries))
@@ -225,5 +257,73 @@ impl KeyUsage {
             }
         }
         parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn vanora_config_loads_enabled_chat_models_and_advertised_metadata() {
+        let models = parse_models(json!({
+            "baseUrl": "https://vanora.dev/gateway/v1/",
+            "models": [
+                {
+                    "id": "z-ai/glm-5.3-flash",
+                    "type": "chat",
+                    "api": "openai-completions",
+                    "enabled": true,
+                    "reasoning": true,
+                    "thinkingLevelMap": { "off": null, "medium": null, "high": "high" },
+                    "input": ["text", "image"],
+                    "maxTokens": 131072
+                },
+                { "id": "disabled", "type": "chat", "api": "openai-completions", "enabled": false },
+                { "id": "image", "type": "image", "api": "openai-completions" },
+                { "id": "gemini", "api": "google-generative-ai", "cost": null }
+            ],
+            "profiles": [{ "id": "profile-without-a-model" }]
+        }))
+        .unwrap();
+
+        let [gemini, glm] = models.as_slice() else {
+            panic!("expected two chat models");
+        };
+        assert_eq!(gemini.id, "gemini");
+        assert_eq!(gemini.api, "google-generative-ai");
+        assert_eq!(
+            gemini.base_url.as_deref(),
+            Some("https://vanora.dev/v1beta")
+        );
+        assert_eq!(gemini.cost, Default::default());
+        assert_eq!(glm.id, "z-ai/glm-5.3-flash");
+        assert_eq!(
+            glm.base_url.as_deref(),
+            Some("https://vanora.dev/gateway/v1")
+        );
+        assert_eq!(glm.max_output_tokens, 131072);
+        assert_eq!(glm.cost, Default::default());
+        assert!(glm.capabilities.reasoning);
+        let levels = glm.thinking_level_map.as_ref().unwrap();
+        assert_eq!(levels["medium"], None);
+        assert_eq!(levels["high"].as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn vanora_config_uses_the_default_endpoint_for_legacy_payloads() {
+        let models = parse_models(json!({
+            "models": [{ "id": "legacy", "api": "openai-responses" }]
+        }))
+        .unwrap();
+        assert_eq!(models[0].base_url.as_deref(), Some(BASE_URL));
+        assert!(
+            parse_models(json!({
+                "baseUrl": "https://other.example/v1",
+                "models": []
+            }))
+            .is_err()
+        );
     }
 }

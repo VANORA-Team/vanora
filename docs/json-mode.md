@@ -402,6 +402,8 @@ Use a configured provider and model ID together to set the startup preference.
 Vanora checks that pair against the authenticated models available at startup
 and falls back to automatic selection when the pair is unavailable.
 `--provider` or `VANORA_PROVIDER` limits model selection to that provider.
+The built-in `vanora` provider loads its model catalog and reasoning levels from
+its authenticated `/v1/config` endpoint.
 `--model` selects a model explicitly. `--thinking` overrides the configured
 thinking level, which otherwise applies to new sessions. `modelThinkingLevels`
 sets a per-model default keyed by `provider/modelId`; a matching entry takes

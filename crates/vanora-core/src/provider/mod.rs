@@ -101,6 +101,8 @@ pub use request::{
     ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
     StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
 };
+pub(crate) use vanora_api::ID as VANORA_PROVIDER_ID;
+pub(crate) use vanora_api::refresh_catalog as refresh_vanora_catalog;
 
 static HTTP_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
 
