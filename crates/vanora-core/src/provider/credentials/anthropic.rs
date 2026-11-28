@@ -765,12 +765,13 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
         .await
         .context("read Pi Anthropic OAuth refresh response")?;
     if !status.is_success() {
+        let diagnostic = redact_federation_error_body(body.as_bytes(), refresh_token);
         bail!(
-            "Anthropic token refresh request failed. url={TOKEN_URL}; status={status}; body={body}"
+            "Anthropic token refresh request failed. url={TOKEN_URL}; status={status}; detail={diagnostic}"
         );
     }
     let payload: Value = serde_json::from_str(&body).with_context(|| {
-        format!("Anthropic token refresh returned invalid JSON. url={TOKEN_URL}; body={body}")
+        format!("Anthropic token refresh returned invalid JSON. url={TOKEN_URL}")
     })?;
     let access = require_string(&payload, "access_token")?;
     let refresh = require_string(&payload, "refresh_token")?;
@@ -794,4 +795,25 @@ fn require_string(payload: &Value, field: &str) -> Result<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .with_context(|| format!("Anthropic OAuth refresh response has no {field}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_error_redaction_strips_tokens_and_raw_secrets() {
+        let body = serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "invalid token sk-ant-oat01-secret and rt-live-token",
+            "access_token": "sk-ant-oat01-leaked",
+            "refresh_token": "rt-live-token"
+        })
+        .to_string();
+        let diagnostic = redact_federation_error_body(body.as_bytes(), "rt-live-token");
+        assert!(diagnostic.contains("invalid_grant"), "{diagnostic}");
+        assert!(!diagnostic.contains("sk-ant-oat01-secret"), "{diagnostic}");
+        assert!(!diagnostic.contains("sk-ant-oat01-leaked"), "{diagnostic}");
+        assert!(!diagnostic.contains("rt-live-token"), "{diagnostic}");
+    }
 }

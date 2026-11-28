@@ -5,8 +5,9 @@ use reqwest::Url;
 use serde_json::{Map, Value, json};
 
 use super::support::{
-    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, expiry_millis, generate_pkce, http_client,
-    open_browser, post_form, random_base64url, require_string, wait_callback_or_manual,
+    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, constant_time_eq, expiry_millis,
+    generate_pkce, http_client, open_browser, post_form, random_base64url, require_string,
+    wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions};
 
@@ -122,13 +123,15 @@ pub(super) fn parse_manual_callback(input: &str, expected_state: &str) -> Result
         .query_pairs()
         .find(|(key, _)| key == "code")
         .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
         .context("Missing authorization code")?;
     let state = url
         .query_pairs()
         .find(|(key, _)| key == "state")
         .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
         .context("Missing OAuth state")?;
-    if state != expected_state {
+    if expected_state.is_empty() || !constant_time_eq(&state, expected_state) {
         bail!("OAuth state mismatch");
     }
     let client_id = url

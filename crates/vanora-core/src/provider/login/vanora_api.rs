@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::super::vanora_api::{self, CLIENT_ID, TokenResponse};
 use super::support::{
-    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, generate_pkce, http_client, open_browser,
-    post_form, random_hex, wait_callback_or_manual,
+    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, constant_time_eq, generate_pkce,
+    http_client, open_browser, post_form, random_hex, wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, oauth_json};
 
@@ -96,9 +96,10 @@ fn parse_manual_callback(input: &str, state: &str) -> Result<String> {
     if url.as_str() != REDIRECT_URI {
         bail!("unexpected Vanora OAuth callback URL");
     }
-    if !params
-        .iter()
-        .any(|(key, value)| key == "state" && value == state)
+    if state.is_empty()
+        || !params.iter().any(|(key, value)| {
+            key == "state" && !value.is_empty() && constant_time_eq(value, state)
+        })
     {
         bail!("Vanora OAuth callback state does not match");
     }

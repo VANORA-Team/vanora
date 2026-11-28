@@ -76,6 +76,19 @@ pub(super) fn random_hex(bytes: usize) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+pub(super) fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&lhs, &rhs) in left.iter().zip(right.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 pub(super) fn now_millis() -> Result<u128> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -268,6 +281,7 @@ pub(super) async fn get_json(
 #[derive(Debug)]
 pub(super) struct CallbackCode {
     pub code: String,
+    pub state: Option<String>,
     pub client_id: Option<String>,
 }
 
@@ -276,6 +290,67 @@ pub(super) struct CallbackServer {
     receiver: oneshot::Receiver<Result<CallbackCode>>,
     task: tokio::task::JoinHandle<()>,
     timeout: Duration,
+}
+
+fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    const EAFNOSUPPORT: i32 = 97;
+    #[cfg(target_os = "macos")]
+    const EAFNOSUPPORT: i32 = 47;
+    #[cfg(windows)]
+    const EAFNOSUPPORT: i32 = 10047;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        error.raw_os_error() == Some(EAFNOSUPPORT)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        false
+    }
+}
+
+async fn bind_localhost_listeners(port: u16) -> Result<(TcpListener, Option<TcpListener>, u16)> {
+    const EPHEMERAL_ATTEMPTS: usize = 8;
+    let max_attempts = if port == 0 { EPHEMERAL_ATTEMPTS } else { 1 };
+    let mut held_v4 = Vec::new();
+    let mut last_error = None;
+    for _ in 0..max_attempts {
+        let v4 = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("bind IPv4 OAuth callback server on 127.0.0.1:{port}"))?;
+        let local_port = v4
+            .local_addr()
+            .context("read IPv4 OAuth callback server address")?
+            .port();
+        match TcpListener::bind(("::1", local_port)).await {
+            Ok(v6) => return Ok((v4, Some(v6), local_port)),
+            Err(error) if is_ipv6_unavailable(&error) => return Ok((v4, None, local_port)),
+            Err(error) if port == 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
+                // Keep the IPv4 listener alive until the retry completes so the
+                // OS selects a different ephemeral port on the next attempt.
+                held_v4.push(v4);
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("bind IPv6 OAuth callback server on [::1]:{local_port}")
+                });
+            }
+        }
+    }
+    Err(last_error.map_or_else(
+        || anyhow::anyhow!("bind dual-stack localhost OAuth callback server"),
+        |error| {
+            anyhow::Error::new(error)
+                .context("bind dual-stack localhost OAuth callback server on 127.0.0.1 and [::1]")
+        },
+    ))
 }
 
 impl CallbackServer {
@@ -287,13 +362,29 @@ impl CallbackServer {
         expected_state: Option<String>,
         timeout: Duration,
     ) -> Result<Self> {
-        let listener = TcpListener::bind((host, port))
-            .await
-            .with_context(|| format!("bind OAuth callback server on {host}:{port}"))?;
-        let local_port = listener
-            .local_addr()
-            .context("read OAuth callback server address")?
-            .port();
+        let normalized_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let is_loopback_bind = normalized_host.eq_ignore_ascii_case("localhost")
+            || normalized_host == "127.0.0.1"
+            || normalized_host == "::1";
+        let is_localhost_callback = normalized_host.eq_ignore_ascii_case("localhost")
+            || (is_loopback_bind
+                && redirect_host.is_some_and(|h| h.trim().eq_ignore_ascii_case("localhost")));
+
+        let (listener, secondary_listener, local_port) = if is_localhost_callback {
+            // Browsers resolving `localhost` may connect over either IPv4 or
+            // IPv6. Bind both loopback families so a local attacker cannot
+            // squat `[::1]:<port>` while we only listen on `127.0.0.1:<port>`.
+            bind_localhost_listeners(port).await?
+        } else {
+            let listener = TcpListener::bind((host, port))
+                .await
+                .with_context(|| format!("bind OAuth callback server on {host}:{port}"))?;
+            let local_port = listener
+                .local_addr()
+                .context("read OAuth callback server address")?
+                .port();
+            (listener, None, local_port)
+        };
         let host = redirect_host.unwrap_or(host);
         let host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
@@ -304,6 +395,7 @@ impl CallbackServer {
         let (sender, receiver) = oneshot::channel();
         let task = tokio::spawn(run_callback_server(
             listener,
+            secondary_listener,
             path.to_owned(),
             expected_state,
             sender,
@@ -335,15 +427,29 @@ impl Drop for CallbackServer {
     }
 }
 
+async fn accept_any(
+    primary: &TcpListener,
+    secondary: Option<&TcpListener>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    match secondary {
+        Some(secondary) => tokio::select! {
+            result = primary.accept() => result.map(|(stream, _)| stream),
+            result = secondary.accept() => result.map(|(stream, _)| stream),
+        },
+        None => primary.accept().await.map(|(stream, _)| stream),
+    }
+}
+
 async fn run_callback_server(
     listener: TcpListener,
+    secondary_listener: Option<TcpListener>,
     path: String,
     expected_state: Option<String>,
     sender: oneshot::Sender<Result<CallbackCode>>,
 ) {
     let mut sender = Some(sender);
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
+        let Ok(mut stream) = accept_any(&listener, secondary_listener.as_ref()).await else {
             return;
         };
         let mut request = Vec::new();
@@ -385,12 +491,15 @@ async fn run_callback_server(
             let _ = write_callback_page(&mut stream, 404, "Callback route not found.").await;
             continue;
         }
+        let state = url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.to_string())
+            .filter(|value| !value.is_empty());
         if let Some(expected) = expected_state.as_deref()
-            && url
-                .query_pairs()
-                .find(|(key, _)| key == "state")
-                .map(|(_, value)| value)
-                != Some(expected.into())
+            && !state.as_deref().is_some_and(|received| {
+                !expected.is_empty() && constant_time_eq(received, expected)
+            })
         {
             let _ = write_callback_page(&mut stream, 400, "OAuth state mismatch.").await;
             continue;
@@ -410,6 +519,7 @@ async fn run_callback_server(
             .query_pairs()
             .find(|(key, _)| key == "code")
             .map(|(_, value)| value.to_string())
+            .filter(|value| !value.is_empty())
         else {
             let _ = write_callback_page(&mut stream, 400, "Missing authorization code.").await;
             continue;
@@ -426,7 +536,11 @@ async fn run_callback_server(
         )
         .await;
         if let Some(sender) = sender.take() {
-            let _ = sender.send(Ok(CallbackCode { code, client_id }));
+            let _ = sender.send(Ok(CallbackCode {
+                code,
+                state,
+                client_id,
+            }));
         }
         return;
     }

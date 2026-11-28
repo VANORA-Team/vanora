@@ -5,8 +5,9 @@ use reqwest::Url;
 use serde_json::{Value, json};
 
 use super::support::{
-    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, expiry_millis, generate_pkce, http_client,
-    open_browser, post_json, require_string, wait_callback_or_manual,
+    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, constant_time_eq, expiry_millis,
+    generate_pkce, http_client, open_browser, post_json, random_base64url, require_string,
+    wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
@@ -15,7 +16,6 @@ const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CALLBACK_PORT: u16 = 53692;
 const CALLBACK_PATH: &str = "/callback";
-const REDIRECT_URI: &str = "http://localhost:53692/callback";
 const COPY_CODE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
 const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
@@ -39,16 +39,19 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
 
 async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -> Result<Value> {
     let pkce = generate_pkce();
-    let verifier = pkce.verifier.clone();
+    // Use an independent CSPRNG state token so the PKCE verifier is never
+    // exposed in the authorization URL, browser history, or callback query.
+    let expected_state = random_base64url(32);
     let host = options.callback_host();
     let mut callback = None;
+    let mut last_error = None;
     for port in [CALLBACK_PORT, 0] {
         match CallbackServer::start(
             &host,
             port,
             CALLBACK_PATH,
             Some("localhost"),
-            Some(verifier.clone()),
+            Some(expected_state.clone()),
             BROWSER_LOGIN_TIMEOUT,
         )
         .await
@@ -57,15 +60,21 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
                 callback = Some(server);
                 break;
             }
-            Err(_) => continue,
+            Err(error) => {
+                last_error = Some(error);
+            }
         }
     }
-    let redirect_uri = callback
-        .as_ref()
-        .map(|server| server.redirect_uri.clone())
-        .unwrap_or_else(|| REDIRECT_URI.to_owned());
+    let callback = match callback {
+        Some(server) => server,
+        None => {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("bind Anthropic OAuth callback server")));
+        }
+    };
+    let redirect_uri = callback.redirect_uri.clone();
 
-    let authorize = authorization_url(&verifier, &pkce.challenge, &redirect_uri);
+    let authorize = authorization_url(&expected_state, &pkce.challenge, &redirect_uri);
     interaction.notify(LoginNotice::AuthUrl {
         url: authorize.clone(),
         instructions: Some(
@@ -79,25 +88,24 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
 
     let wait = wait_callback_or_manual(
         interaction,
-        callback,
+        Some(callback),
         "Complete login in your browser, or paste the authorization code / redirect URL here:",
         Some(&redirect_uri),
     )
     .await?;
     let (code, state) = match wait {
-        CallbackWait::Callback(callback) => (callback.code, verifier.clone()),
-        CallbackWait::Manual(input) => {
-            let parsed = parse_authorization_input(&input);
-            if let Some(state) = parsed.state.as_deref()
-                && state != verifier
-            {
+        CallbackWait::Callback(callback) => {
+            let returned_state = callback
+                .state
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .context("Missing OAuth state")?;
+            if !constant_time_eq(returned_state, &expected_state) {
                 bail!("OAuth state mismatch");
             }
-            (
-                parsed.code.with_context(|| "Missing authorization code")?,
-                parsed.state.unwrap_or_else(|| verifier.clone()),
-            )
+            (callback.code, returned_state.to_owned())
         }
+        CallbackWait::Manual(input) => parse_manual_authorization(&input, &expected_state)?,
     };
     interaction.notify(LoginNotice::progress(
         "Exchanging authorization code for tokens...",
@@ -106,7 +114,7 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
         TOKEN_URL,
         &code,
         &state,
-        &verifier,
+        &pkce.verifier,
         &redirect_uri,
         interaction,
     )
@@ -115,7 +123,8 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
 
 async fn copy_code_login(interaction: &LoginInteraction, options: &LoginOptions) -> Result<Value> {
     let pkce = generate_pkce();
-    let authorize = authorization_url(&pkce.verifier, &pkce.challenge, COPY_CODE_REDIRECT_URI);
+    let expected_state = random_base64url(32);
+    let authorize = authorization_url(&expected_state, &pkce.challenge, COPY_CODE_REDIRECT_URI);
     interaction.notify(LoginNotice::AuthUrl {
         url: authorize.clone(),
         instructions: Some(
@@ -132,20 +141,14 @@ async fn copy_code_login(interaction: &LoginInteraction, options: &LoginOptions)
             placeholder: Some("code#state".to_owned()),
         })
         .await?;
-    let parsed = parse_authorization_input(&input);
-    if let Some(state) = parsed.state.as_deref()
-        && state != pkce.verifier
-    {
-        bail!("OAuth state mismatch");
-    }
-    let code = parsed.code.with_context(|| "Missing authorization code")?;
+    let (code, state) = parse_manual_authorization(&input, &expected_state)?;
     interaction.notify(LoginNotice::progress(
         "Exchanging authorization code for tokens...",
     ));
     exchange_code(
         TOKEN_URL,
         &code,
-        parsed.state.as_deref().unwrap_or(&pkce.verifier),
+        &state,
         &pkce.verifier,
         COPY_CODE_REDIRECT_URI,
         interaction,
@@ -153,7 +156,7 @@ async fn copy_code_login(interaction: &LoginInteraction, options: &LoginOptions)
     .await
 }
 
-fn authorization_url(state: &str, challenge: &str, redirect_uri: &str) -> String {
+pub(super) fn authorization_url(state: &str, challenge: &str, redirect_uri: &str) -> String {
     let mut url = Url::parse(AUTHORIZE_URL).expect("Anthropic authorize URL is valid");
     url.query_pairs_mut()
         .append_pair("code", "true")
@@ -165,6 +168,26 @@ fn authorization_url(state: &str, challenge: &str, redirect_uri: &str) -> String
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state);
     url.to_string()
+}
+
+pub(super) fn parse_manual_authorization(
+    input: &str,
+    expected_state: &str,
+) -> Result<(String, String)> {
+    let parsed = parse_authorization_input(input);
+    let returned_state = parsed
+        .state
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .context("Missing OAuth state")?;
+    if expected_state.is_empty() || !constant_time_eq(returned_state, expected_state) {
+        bail!("OAuth state mismatch");
+    }
+    let code = parsed
+        .code
+        .filter(|value| !value.is_empty())
+        .context("Missing authorization code")?;
+    Ok((code, returned_state.to_owned()))
 }
 
 pub(super) struct AuthorizationInput {
@@ -185,20 +208,22 @@ pub(super) fn parse_authorization_input(input: &str) -> AuthorizationInput {
             code: url
                 .query_pairs()
                 .find(|(key, _)| key == "code")
-                .map(|(_, value)| value.to_string()),
+                .map(|(_, value)| value.to_string())
+                .filter(|value| !value.is_empty()),
             state: url
                 .query_pairs()
                 .find(|(key, _)| key == "state")
-                .map(|(_, value)| value.to_string()),
+                .map(|(_, value)| value.to_string())
+                .filter(|value| !value.is_empty()),
         };
     }
     if let Some((code, state)) = value.split_once('#') {
         return AuthorizationInput {
-            code: Some(code.to_owned()),
-            state: Some(state.to_owned()),
+            code: (!code.is_empty()).then(|| code.to_owned()),
+            state: (!state.is_empty()).then(|| state.to_owned()),
         };
     }
-    if value.contains("code=") {
+    if value.contains("code=") || value.contains("state=") {
         let Ok(url) = Url::parse(&format!("http://localhost?{value}")) else {
             return AuthorizationInput {
                 code: None,
@@ -209,11 +234,13 @@ pub(super) fn parse_authorization_input(input: &str) -> AuthorizationInput {
             code: url
                 .query_pairs()
                 .find(|(key, _)| key == "code")
-                .map(|(_, value)| value.to_string()),
+                .map(|(_, value)| value.to_string())
+                .filter(|value| !value.is_empty()),
             state: url
                 .query_pairs()
                 .find(|(key, _)| key == "state")
-                .map(|(_, value)| value.to_string()),
+                .map(|(_, value)| value.to_string())
+                .filter(|value| !value.is_empty()),
         };
     }
     AuthorizationInput {

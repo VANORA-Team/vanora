@@ -330,6 +330,203 @@ async fn callback_server_accepts_matching_state_and_rejects_mismatches() {
     assert!(error.to_string().contains("timed out"));
 }
 
+#[test]
+fn anthropic_manual_auth_requires_non_empty_matching_state_and_independent_state_url() {
+    let pkce = super::support::generate_pkce();
+    let state = super::support::random_base64url(32);
+    assert_ne!(state, pkce.verifier);
+    let url = super::anthropic::authorization_url(
+        &state,
+        &pkce.challenge,
+        "http://localhost:53692/callback",
+    );
+    assert!(url.contains(&format!("state={state}")));
+    assert!(!url.contains(&pkce.verifier));
+
+    let (code, returned_state) =
+        super::anthropic::parse_manual_authorization(&format!("auth-code#{state}"), &state)
+            .expect("matching code#state succeeds");
+    assert_eq!(code, "auth-code");
+    assert_eq!(returned_state, state);
+
+    let (code, returned_state) = super::anthropic::parse_manual_authorization(
+        &format!("http://localhost:53692/callback?code=url-code&state={state}"),
+        &state,
+    )
+    .expect("matching redirect URL succeeds");
+    assert_eq!(code, "url-code");
+    assert_eq!(returned_state, state);
+
+    assert!(
+        super::anthropic::parse_manual_authorization("bare-code-without-state", &state).is_err()
+    );
+    assert!(super::anthropic::parse_manual_authorization("code#", &state).is_err());
+    assert!(
+        super::anthropic::parse_manual_authorization(
+            "http://localhost:53692/callback?code=url-code&state=",
+            &state
+        )
+        .is_err()
+    );
+    assert!(super::anthropic::parse_manual_authorization("code#wrong-state", &state).is_err());
+    assert!(super::anthropic::parse_manual_authorization(&format!("#{state}"), &state).is_err());
+}
+
+#[test]
+fn manual_callback_paste_enforces_non_empty_state_across_providers() {
+    let state = "expected-csrf-state-token";
+
+    // Radius
+    assert_eq!(
+        super::radius::parse_code(
+            &format!("http://127.0.0.1:1456/oauth/callback?code=r-code&state={state}"),
+            state
+        )
+        .expect("radius valid URL"),
+        "r-code"
+    );
+    assert!(super::radius::parse_code("bare-code", state).is_err());
+    assert!(
+        super::radius::parse_code("http://127.0.0.1:1456/oauth/callback?code=r-code", state)
+            .is_err()
+    );
+    assert!(
+        super::radius::parse_code(
+            "http://127.0.0.1:1456/oauth/callback?code=r-code&state=",
+            state
+        )
+        .is_err()
+    );
+    assert!(
+        super::radius::parse_code(
+            "http://127.0.0.1:1456/oauth/callback?code=r-code&state=wrong",
+            state
+        )
+        .is_err()
+    );
+
+    // OpenRouter
+    assert_eq!(
+        super::openrouter::parse_code(
+            &format!("http://127.0.0.1:9999/oauth/callback/abc?code=or-code&state={state}"),
+            state
+        )
+        .expect("openrouter valid URL"),
+        "or-code"
+    );
+    assert!(super::openrouter::parse_code("bare-code", state).is_err());
+    assert!(
+        super::openrouter::parse_code(
+            "http://127.0.0.1:9999/oauth/callback/abc?code=or-code",
+            state
+        )
+        .is_err()
+    );
+    assert!(
+        super::openrouter::parse_code(
+            "http://127.0.0.1:9999/oauth/callback/abc?code=or-code&state=",
+            state
+        )
+        .is_err()
+    );
+    assert!(
+        super::openrouter::parse_code(
+            "http://127.0.0.1:9999/oauth/callback/abc?code=or-code&state=wrong",
+            state
+        )
+        .is_err()
+    );
+
+    // OpenAI Codex
+    assert_eq!(
+        super::openai_codex::parse_manual_callback(
+            &format!("http://localhost:1455/auth/callback?code=cx-code&state={state}"),
+            state
+        )
+        .expect("codex valid URL"),
+        "cx-code"
+    );
+    assert!(super::openai_codex::parse_manual_callback("bare-code", state).is_err());
+    assert!(
+        super::openai_codex::parse_manual_callback(
+            "http://localhost:1455/auth/callback?code=cx-code",
+            state
+        )
+        .is_err()
+    );
+    assert!(
+        super::openai_codex::parse_manual_callback(
+            "http://localhost:1455/auth/callback?code=cx-code&state=",
+            state
+        )
+        .is_err()
+    );
+    assert!(
+        super::openai_codex::parse_manual_callback(
+            "http://localhost:1455/auth/callback?code=cx-code&state=wrong",
+            state
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn localhost_callback_server_binds_dual_stack_and_rejects_ipv6_squatting() {
+    let Ok(squatter) = TcpListener::bind(("::1", 0)).await else {
+        // Host has IPv6 loopback disabled; nothing to squat.
+        return;
+    };
+    let squatted_port = squatter.local_addr().expect("read squatter port").port();
+
+    // Even when 127.0.0.1:<port> is free, CallbackServer::start MUST fail if
+    // [::1]:<port> is already occupied so local IPv6 squatting cannot hijack callbacks.
+    let error = CallbackServer::start(
+        "127.0.0.1",
+        squatted_port,
+        "/callback",
+        Some("localhost"),
+        Some("expected-state".to_owned()),
+        Duration::from_secs(2),
+    )
+    .await
+    .err()
+    .expect("IPv6 port squatter must prevent localhost callback bind");
+    assert!(
+        format!("{error:#}").contains("[::1]") || format!("{error:#}").contains("IPv6"),
+        "{error:#}"
+    );
+    drop(squatter);
+
+    // When both families are free, callbacks arriving over IPv6 [::1] succeed too.
+    let mut server = CallbackServer::start(
+        "127.0.0.1",
+        0,
+        "/callback",
+        Some("localhost"),
+        Some("dual-stack-state".to_owned()),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("bind dual-stack localhost callback server");
+    let port = server
+        .redirect_uri
+        .strip_prefix("http://localhost:")
+        .expect("localhost redirect URI")
+        .split('/')
+        .next()
+        .expect("port")
+        .to_owned();
+    let response = send_callback_request(
+        &format!("[::1]:{port}"),
+        "/callback?code=v6-code&state=dual-stack-state",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let callback = server.wait().await.expect("IPv6 callback completes");
+    assert_eq!(callback.code, "v6-code");
+    assert_eq!(callback.state.as_deref(), Some("dual-stack-state"));
+}
+
 async fn send_callback_request(address: &str, target: &str) -> String {
     let mut stream = TcpStream::connect(address)
         .await

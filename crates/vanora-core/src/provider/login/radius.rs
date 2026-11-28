@@ -5,8 +5,9 @@ use reqwest::Url;
 use serde_json::Value;
 
 use super::support::{
-    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DevicePoll, generate_pkce, get_json,
-    http_client, poll_device, post_form, random_hex, trusted_http_url, wait_callback_or_manual,
+    BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DevicePoll, constant_time_eq,
+    generate_pkce, get_json, http_client, poll_device, post_form, random_hex, trusted_http_url,
+    wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
@@ -132,7 +133,7 @@ async fn browser_login(gateway: &Url, interaction: &LoginInteraction) -> Result<
     .await?;
     let code = match wait {
         CallbackWait::Callback(callback) => callback.code,
-        CallbackWait::Manual(input) => parse_code(&input)?,
+        CallbackWait::Manual(input) => parse_code(&input, &state)?,
     };
     let token_url = gateway
         .join("/v1/oauth/token")
@@ -251,29 +252,40 @@ async fn device_code_login(gateway: &Url, interaction: &LoginInteraction) -> Res
     .await
 }
 
-fn parse_code(input: &str) -> Result<String> {
+pub(super) fn parse_code(input: &str, expected_state: &str) -> Result<String> {
     let value = input.trim();
     if value.is_empty() {
         bail!("Missing authorization code");
     }
-    if let Ok(url) = Url::parse(value) {
-        return url
-            .query_pairs()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.to_string())
-            .context("Missing authorization code");
+    let url = if let Ok(url) = Url::parse(value) {
+        url
+    } else if value.contains("code=") || value.contains("state=") {
+        Url::parse(&format!("http://localhost?{value}")).context("Missing authorization code")?
+    } else {
+        bail!("Missing OAuth state");
+    };
+    if let Some(error) = url
+        .query_pairs()
+        .find(|(key, _)| key == "error")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+    {
+        bail!("Radius authorization failed: {error}");
     }
-    if value.contains("code=") {
-        let Ok(url) = Url::parse(&format!("http://localhost?{value}")) else {
-            bail!("Missing authorization code");
-        };
-        return url
-            .query_pairs()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.to_string())
-            .context("Missing authorization code");
+    let state = url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+        .context("Missing OAuth state")?;
+    if expected_state.is_empty() || !constant_time_eq(&state, expected_state) {
+        bail!("OAuth state mismatch");
     }
-    Ok(value.to_owned())
+    url.query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+        .context("Missing authorization code")
 }
 
 fn credential_from_token(payload: &Value) -> Result<Value> {

@@ -258,6 +258,12 @@ impl FromStr for ProviderKind {
     }
 }
 
+#[derive(Clone, Debug)]
+enum DynamicOAuthSource {
+    Vanora { session_id: String },
+    Stored { gateway: Option<String> },
+}
+
 /// A client for the session's model. Clones share one adapter, so a request made on the side of
 /// the conversation (a `/btw` question) uses the same connection pool and credentials as the turn
 /// it runs beside.
@@ -265,7 +271,7 @@ impl FromStr for ProviderKind {
 pub(crate) struct ProviderClient {
     adapter: std::sync::Arc<ProviderAdapter>,
     model_cost: Option<ModelCost>,
-    vanora_oauth_session: Option<String>,
+    dynamic_oauth: Option<DynamicOAuthSource>,
     model_reasoning: bool,
     model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
@@ -280,6 +286,52 @@ pub(crate) struct ProviderClient {
     provider_id: String,
     api: ChatApi,
     model: String,
+}
+
+fn supports_dynamic_oauth_refresh(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "anthropic"
+            | "github-copilot"
+            | "kimi-coding"
+            | "meta"
+            | "openai"
+            | "openai-codex"
+            | "radius"
+            | "xai"
+    )
+}
+
+fn matches_stored_oauth_credential(provider_id: &str, api_key: &str) -> bool {
+    if api_key.is_empty() || !supports_dynamic_oauth_refresh(provider_id) {
+        return false;
+    }
+    let Ok(stored) = credentials::stored_credentials() else {
+        return false;
+    };
+    let Some(credential) = stored.get(provider_id).and_then(Value::as_object) else {
+        return false;
+    };
+    if credential.get("type").and_then(Value::as_str) != Some("oauth") {
+        return false;
+    }
+    if credential
+        .get("access")
+        .and_then(Value::as_str)
+        .is_some_and(|access| access == api_key)
+    {
+        return true;
+    }
+    // OpenAI Codex only supports OAuth; if another process rotated the stored
+    // access token between auth resolution and client construction, match the
+    // stable ChatGPT account ID carried in the JWT.
+    if provider_id == "openai-codex"
+        && let Ok(account_id) = openai_codex::extract_account_id(api_key)
+        && credential.get("accountId").and_then(Value::as_str) == Some(account_id.as_str())
+    {
+        return true;
+    }
+    false
 }
 
 enum ProviderAdapter {
@@ -392,8 +444,13 @@ impl ProviderClient {
             ChatApi::GoogleVertex | ChatApi::BedrockConverseStream => base_url.or(default_url),
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
-        let vanora_oauth_session = if kind.id() == vanora_api::ID {
+        let dynamic_oauth = if kind.id() == vanora_api::ID {
             vanora_api::oauth_session_id(&api_key)
+                .map(|session_id| DynamicOAuthSource::Vanora { session_id })
+        } else if matches_stored_oauth_credential(kind.id(), &api_key) {
+            Some(DynamicOAuthSource::Stored {
+                gateway: (kind.id() == "radius").then(|| base_url.clone()).flatten(),
+            })
         } else {
             None
         };
@@ -622,7 +679,7 @@ impl ProviderClient {
         Ok(Self {
             adapter: std::sync::Arc::new(provider),
             model_cost,
-            vanora_oauth_session,
+            dynamic_oauth,
             model_reasoning,
             model_thinking_level_map,
             model_image_resize,
@@ -1060,6 +1117,29 @@ impl ProviderClient {
         self.model_image_resize.as_ref()
     }
 
+    async fn resolve_dynamic_oauth_token(&self) -> Result<Option<String>> {
+        let Some(source) = self.dynamic_oauth.as_ref() else {
+            return Ok(None);
+        };
+        match source {
+            DynamicOAuthSource::Vanora { session_id } => {
+                credentials::live_vanora_token(session_id).await
+            }
+            DynamicOAuthSource::Stored { gateway } => {
+                if credentials::stored_credential_type(&self.provider_id)?.as_deref()
+                    != Some("oauth")
+                {
+                    return Ok(None);
+                }
+                credentials::resolve_pi_credential_token_for_gateway(
+                    &self.provider_id,
+                    gateway.as_deref(),
+                )
+                .await
+            }
+        }
+    }
+
     /// Run the provider's native server-side context compaction, if it has one.
     pub(crate) async fn compact_context(
         &self,
@@ -1068,11 +1148,17 @@ impl ProviderClient {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<Option<CodexServerCompaction>> {
+        let mut effective_options = options.clone();
+        if options.api_key.is_none()
+            && let Some(token) = self.resolve_dynamic_oauth_token().await?
+        {
+            effective_options.api_key = Some(SecretString::from(token));
+        }
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 let mut on_text = |_text: &str| Ok(());
                 provider
-                    .compact_context(messages, system, tools, options, &mut on_text)
+                    .compact_context(messages, system, tools, &effective_options, &mut on_text)
                     .await
                     .map(Some)
             }
@@ -1153,8 +1239,7 @@ impl ProviderClient {
         };
         let mut effective_options = options.clone();
         if options.api_key.is_none()
-            && let Some(session_id) = self.vanora_oauth_session.as_deref()
-            && let Some(token) = credentials::live_vanora_token(session_id).await?
+            && let Some(token) = self.resolve_dynamic_oauth_token().await?
         {
             effective_options.api_key = Some(SecretString::from(token));
         }
@@ -2290,5 +2375,359 @@ mod tests {
         assert_eq!(calculated.output, 20.0);
         assert_eq!(calculated.cache_read, 0.0);
         assert_eq!(calculated.cache_write, 0.0);
+    }
+
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(entries: &[(&'static str, String)]) -> Self {
+            let mut saved = Vec::with_capacity(entries.len());
+            for (name, value) in entries {
+                saved.push((*name, std::env::var_os(name)));
+                // SAFETY: tests touching process environment serialize on TEST_OAUTH_ENV_LOCK.
+                unsafe {
+                    std::env::set_var(name, value);
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (name, previous) in self.saved.drain(..).rev() {
+                // SAFETY: tests touching process environment serialize on TEST_OAUTH_ENV_LOCK.
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    static TEST_OAUTH_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    fn codex_jwt(account_id: &str, nonce: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+                "jti": nonce
+            }))
+            .expect("serialize JWT claims"),
+        );
+        format!("header.{payload}.sig")
+    }
+
+    fn builtin_oauth_client(
+        provider_id: &str,
+        api: ChatApi,
+        model_id: &str,
+        api_key: &str,
+    ) -> (ProviderClient, Arc<CaptureTransport>) {
+        let transport = Arc::new(CaptureTransport::default());
+        let mut model = configured_model(api);
+        model.provider = provider_id.to_owned();
+        model.id = model_id.to_owned();
+        let kind = ProviderKind::with_runtime(
+            get_provider(provider_id),
+            ConfiguredProviderRuntime {
+                id: provider_id.to_owned(),
+                name: Some(provider_id.to_owned()),
+                base_url: Some("https://example.test/v1".to_owned()),
+                api_key: None,
+                api: Some(api),
+                headers: BTreeMap::new(),
+                auth_header: false,
+                models: vec![model],
+            },
+        );
+        let client = ProviderClient::new(
+            kind,
+            Some(api),
+            model_id,
+            api_key.to_owned(),
+            Some("https://example.test/v1".to_owned()),
+            None,
+            None,
+        )
+        .expect("build OAuth provider client");
+        (client, transport)
+    }
+
+    async fn captured_auth_header(
+        client: &ProviderClient,
+        transport: &Arc<CaptureTransport>,
+        options: ProviderRequestOptions,
+    ) -> BTreeMap<String, String> {
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..options
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &[Message::User("ping".to_owned())],
+                "system",
+                &[],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        requests
+            .last()
+            .expect("captured provider request")
+            .headers
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn dynamic_oauth_refreshes_expired_kimi_and_picks_up_rotated_tokens_for_all_providers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = TEST_OAUTH_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let home = tempfile::tempdir().expect("temp home");
+        let auth_path = home.path().join(".vanora").join("auth.json");
+        std::fs::create_dir_all(auth_path.parent().expect("auth parent")).unwrap();
+
+        // Start a local mock OAuth server for Kimi token refresh.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock kimi oauth server");
+        let addr = listener.local_addr().expect("read mock server addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept refresh request");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"access_token":"kimi-fresh-token","refresh_token":"kimi-refresh-2","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let future_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let codex_v1 = codex_jwt("acct-1", "v1");
+        let codex_v2 = codex_jwt("acct-1", "v2");
+
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec_pretty(&json!({
+                "kimi-coding": {
+                    "type": "oauth",
+                    "access": "kimi-expired-token",
+                    "refresh": "kimi-refresh-1",
+                    "expires": 1
+                },
+                "github-copilot": {
+                    "type": "oauth",
+                    "access": "copilot-v1",
+                    "refresh": "ghu-refresh",
+                    "expires": future_ms
+                },
+                "anthropic": {
+                    "type": "oauth",
+                    "access": "sk-ant-oat01-v1",
+                    "refresh": "ant-refresh",
+                    "expires": future_ms
+                },
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": codex_v1,
+                    "refresh": "codex-refresh",
+                    "expires": future_ms,
+                    "accountId": "acct-1"
+                },
+                "openai": {
+                    "type": "oauth",
+                    "access": "openai-oauth-v1",
+                    "refresh": "openai-refresh",
+                    "expires": future_ms,
+                    "clientId": "client-1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::set(&[
+            ("HOME", home.path().display().to_string()),
+            ("USERPROFILE", home.path().display().to_string()),
+            ("KIMI_CODE_OAUTH_HOST", format!("http://{addr}")),
+        ]);
+
+        let (kimi_client, kimi_transport) = builtin_oauth_client(
+            "kimi-coding",
+            ChatApi::OpenAiCompletions,
+            "kimi-k2",
+            "kimi-expired-token",
+        );
+        let (copilot_client, copilot_transport) = builtin_oauth_client(
+            "github-copilot",
+            ChatApi::OpenAiCompletions,
+            "gpt-4o",
+            "copilot-v1",
+        );
+        let (anthropic_client, anthropic_transport) = builtin_oauth_client(
+            "anthropic",
+            ChatApi::AnthropicMessages,
+            "claude-sonnet-4-5",
+            "sk-ant-oat01-v1",
+        );
+        let (explicit_anthropic_client, explicit_anthropic_transport) = builtin_oauth_client(
+            "anthropic",
+            ChatApi::AnthropicMessages,
+            "claude-sonnet-4-5",
+            "sk-ant-api03-explicit",
+        );
+        let (codex_client, codex_transport) = builtin_oauth_client(
+            "openai-codex",
+            ChatApi::OpenAiCodexResponses,
+            "gpt-5-codex",
+            &codex_v1,
+        );
+        let (openai_client, openai_transport) = builtin_oauth_client(
+            "openai",
+            ChatApi::OpenAiResponses,
+            "gpt-5",
+            "openai-oauth-v1",
+        );
+
+        // 1. Expired Kimi token refreshes transparently over HTTP before dispatch.
+        let headers = captured_auth_header(
+            &kimi_client,
+            &kimi_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        server.await.expect("mock kimi server completes");
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer kimi-fresh-token")
+        );
+
+        // 2. Simulate rotated tokens written to auth.json mid-session and ensure
+        // long-lived clients pick them up transparently on subsequent requests.
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec_pretty(&json!({
+                "github-copilot": {
+                    "type": "oauth",
+                    "access": "copilot-v2",
+                    "refresh": "ghu-refresh",
+                    "expires": future_ms
+                },
+                "anthropic": {
+                    "type": "oauth",
+                    "access": "sk-ant-oat01-v2",
+                    "refresh": "ant-refresh",
+                    "expires": future_ms
+                },
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": codex_v2,
+                    "refresh": "codex-refresh",
+                    "expires": future_ms,
+                    "accountId": "acct-1"
+                },
+                "openai": {
+                    "type": "oauth",
+                    "access": "openai-oauth-v2",
+                    "refresh": "openai-refresh",
+                    "expires": future_ms,
+                    "clientId": "client-1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let copilot_headers = captured_auth_header(
+            &copilot_client,
+            &copilot_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            copilot_headers.get("authorization").map(String::as_str),
+            Some("Bearer copilot-v2")
+        );
+
+        let anthropic_headers = captured_auth_header(
+            &anthropic_client,
+            &anthropic_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            anthropic_headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-ant-oat01-v2")
+        );
+
+        let codex_headers = captured_auth_header(
+            &codex_client,
+            &codex_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            codex_headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {codex_v2}")).as_deref()
+        );
+
+        let openai_headers = captured_auth_header(
+            &openai_client,
+            &openai_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            openai_headers.get("authorization").map(String::as_str),
+            Some("Bearer openai-oauth-v2")
+        );
+
+        // 3. Explicit API-key clients and explicit per-request api_key overrides
+        // must never be replaced by stored OAuth credentials.
+        let explicit_headers = captured_auth_header(
+            &explicit_anthropic_client,
+            &explicit_anthropic_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            explicit_headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-api03-explicit")
+        );
+
+        let override_headers = captured_auth_header(
+            &copilot_client,
+            &copilot_transport,
+            ProviderRequestOptions {
+                api_key: Some(SecretString::from("override-key")),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            override_headers.get("authorization").map(String::as_str),
+            Some("Bearer override-key")
+        );
     }
 }

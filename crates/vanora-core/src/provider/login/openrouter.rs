@@ -7,8 +7,8 @@ use reqwest::Url;
 use serde_json::{Value, json};
 
 use super::support::{
-    CallbackServer, CallbackWait, generate_pkce, http_client, post_json, random_hex,
-    wait_callback_or_manual,
+    CallbackServer, CallbackWait, constant_time_eq, generate_pkce, http_client, post_json,
+    random_base64url, random_hex, wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, oauth_json};
 
@@ -19,14 +19,18 @@ const MAX_SAFE_EXPIRY: u64 = 9_007_199_254_740_991;
 
 pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions) -> Result<Value> {
     let pkce = generate_pkce();
+    let state = random_base64url(32);
     let path = format!("/oauth/callback/{}", random_hex(16));
     let host = options.callback_host();
-    let callback = CallbackServer::start(&host, 0, &path, None, None, LOGIN_TIMEOUT).await?;
+    let callback =
+        CallbackServer::start(&host, 0, &path, None, Some(state.clone()), LOGIN_TIMEOUT).await?;
     let redirect_uri = callback.redirect_uri.clone();
+    let mut callback_url = Url::parse(&redirect_uri).context("parse OpenRouter redirect URI")?;
+    callback_url.query_pairs_mut().append_pair("state", &state);
     let mut authorize = Url::parse(AUTHORIZE_URL).expect("OpenRouter authorize URL is valid");
     authorize
         .query_pairs_mut()
-        .append_pair("callback_url", &redirect_uri)
+        .append_pair("callback_url", callback_url.as_str())
         .append_pair("code_challenge", &pkce.challenge)
         .append_pair("code_challenge_method", "S256");
     interaction.notify(LoginNotice::progress(format!(
@@ -43,13 +47,13 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
     let wait = wait_callback_or_manual(
         interaction,
         Some(callback),
-        "Complete sign-in in your browser, or paste the authorization code / redirect URL here:",
+        "Complete sign-in in your browser, or paste the final redirect URL here:",
         Some(&redirect_uri),
     )
     .await?;
     let code = match wait {
         CallbackWait::Callback(callback) => callback.code,
-        CallbackWait::Manual(input) => parse_code(&input)?,
+        CallbackWait::Manual(input) => parse_code(&input, &state)?,
     };
     interaction.notify(LoginNotice::progress(
         "Exchanging authorization code for an API key...",
@@ -57,29 +61,40 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
     exchange_code(TOKEN_URL, &code, &pkce.verifier, interaction).await
 }
 
-fn parse_code(input: &str) -> Result<String> {
+pub(super) fn parse_code(input: &str, expected_state: &str) -> Result<String> {
     let value = input.trim();
     if value.is_empty() {
         bail!("Missing authorization code");
     }
-    if let Ok(url) = Url::parse(value) {
-        return url
-            .query_pairs()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.to_string())
-            .context("Missing authorization code");
+    let url = if let Ok(url) = Url::parse(value) {
+        url
+    } else if value.contains("code=") || value.contains("state=") {
+        Url::parse(&format!("http://localhost?{value}")).context("Missing authorization code")?
+    } else {
+        bail!("Missing OAuth state");
+    };
+    if let Some(error) = url
+        .query_pairs()
+        .find(|(key, _)| key == "error")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+    {
+        bail!("OpenRouter authorization failed: {error}");
     }
-    if value.contains("code=") {
-        let Ok(url) = Url::parse(&format!("http://localhost?{value}")) else {
-            bail!("Missing authorization code");
-        };
-        return url
-            .query_pairs()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.to_string())
-            .context("Missing authorization code");
+    let state = url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+        .context("Missing OAuth state")?;
+    if expected_state.is_empty() || !constant_time_eq(&state, expected_state) {
+        bail!("OAuth state mismatch");
     }
-    Ok(value.to_owned())
+    url.query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.is_empty())
+        .context("Missing authorization code")
 }
 
 pub(super) async fn exchange_code(

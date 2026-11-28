@@ -80,11 +80,11 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
             ));
             continue;
         }
-        let text = body
-            .as_ref()
-            .map(Value::to_string)
-            .unwrap_or_else(|| "null".to_owned());
-        bail!("Kimi Code token refresh failed with status {status}: {text}");
+        let detail = safe_error_detail(body.as_ref(), refresh_token);
+        if detail.is_empty() {
+            bail!("Kimi Code token refresh failed with status {status}");
+        }
+        bail!("Kimi Code token refresh failed with status {status}: {detail}");
     }
     bail!(
         "{}",
@@ -107,10 +107,20 @@ fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value > 0.0);
     let (Some(access), Some(refresh), Some(expires_in)) = (access, refresh, expires_in) else {
-        let json = payload
-            .map(Value::to_string)
-            .unwrap_or_else(|| "null".to_owned());
-        bail!("Kimi Code token refresh response missing fields: {json}");
+        let mut missing = Vec::new();
+        if access.is_none() {
+            missing.push("access_token");
+        }
+        if refresh.is_none() {
+            missing.push("refresh_token");
+        }
+        if expires_in.is_none() {
+            missing.push("expires_in");
+        }
+        bail!(
+            "Kimi Code token refresh response missing fields: {}",
+            missing.join(", ")
+        );
     };
     let expires = super::now_millis()?
         // Pi stores Date.now() + expires_in * 1000 without rounding. The
@@ -126,6 +136,34 @@ fn parse_token(payload: Option<&Value>) -> Result<RefreshedToken> {
     ))
 }
 
+fn safe_error_detail(payload: Option<&Value>, refresh_token: &str) -> String {
+    let Some(object) = payload.and_then(Value::as_object) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for field in ["error", "error_description", "detail", "message"] {
+        if let Some(value) = object
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let redacted = if refresh_token.is_empty() {
+                value.to_owned()
+            } else {
+                value.replace(refresh_token, "[REDACTED]")
+            };
+            parts.push(redacted);
+        }
+    }
+    let detail = parts.join(": ");
+    if detail.chars().count() > 300 {
+        format!("{}…", detail.chars().take(300).collect::<String>())
+    } else {
+        detail
+    }
+}
+
 fn oauth_host() -> String {
     env::var("KIMI_CODE_OAUTH_HOST")
         .ok()
@@ -138,4 +176,40 @@ fn oauth_host() -> String {
         .unwrap_or_else(|| DEFAULT_OAUTH_HOST.to_owned())
         .trim_end_matches('/')
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_token_error_omits_secret_tokens() {
+        let payload = json!({
+            "access_token": "kimi-secret-access-token",
+            "refresh_token": "kimi-secret-refresh-token"
+        });
+        let error = parse_token(Some(&payload))
+            .err()
+            .expect("missing expires_in must fail");
+        let message = error.to_string();
+        assert!(message.contains("expires_in"), "{message}");
+        assert!(!message.contains("kimi-secret-access-token"), "{message}");
+        assert!(!message.contains("kimi-secret-refresh-token"), "{message}");
+    }
+
+    #[test]
+    fn safe_error_detail_omits_token_fields_and_redacts_refresh_token() {
+        let payload = json!({
+            "error": "invalid_request",
+            "error_description": "rejected rt-secret-123",
+            "access_token": "at-secret-456",
+            "refresh_token": "rt-secret-123"
+        });
+        let detail = safe_error_detail(Some(&payload), "rt-secret-123");
+        assert!(detail.contains("invalid_request"), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(!detail.contains("rt-secret-123"), "{detail}");
+        assert!(!detail.contains("at-secret-456"), "{detail}");
+    }
 }

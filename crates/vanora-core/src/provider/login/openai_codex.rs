@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use super::anthropic::parse_authorization_input;
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DEVICE_LOGIN_TIMEOUT, DevicePoll,
-    generate_pkce, http_client, jwt_claim_string, open_browser, poll_device, post_form, post_json,
-    random_hex, require_string, wait_callback_or_manual,
+    constant_time_eq, generate_pkce, http_client, jwt_claim_string, open_browser, poll_device,
+    post_form, post_json, random_hex, require_string, wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
@@ -50,12 +50,16 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
         &host,
         CALLBACK_PORT,
         CALLBACK_PATH,
-        None,
+        Some("localhost"),
         Some(state.clone()),
         BROWSER_LOGIN_TIMEOUT,
     )
     .await
-    .ok();
+    .with_context(|| {
+        format!(
+            "Port {CALLBACK_PORT} is unavailable for the OpenAI Codex OAuth callback; close any conflicting listener or unfinished login and try again."
+        )
+    })?;
 
     let authorize = authorization_url(&pkce.challenge, &state);
     interaction.notify(LoginNotice::AuthUrl {
@@ -68,24 +72,32 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
 
     let wait = wait_callback_or_manual(
         interaction,
-        callback,
-        "Complete login in your browser, or paste the authorization code / redirect URL here:",
+        Some(callback),
+        "Complete login in your browser, or paste the final redirect URL here:",
         Some(REDIRECT_URI),
     )
     .await?;
     let code = match wait {
         CallbackWait::Callback(callback) => callback.code,
-        CallbackWait::Manual(input) => {
-            let parsed = parse_authorization_input(&input);
-            if let Some(parsed_state) = parsed.state.as_deref()
-                && parsed_state != state
-            {
-                bail!("OAuth state mismatch");
-            }
-            parsed.code.context("Missing authorization code")?
-        }
+        CallbackWait::Manual(input) => parse_manual_callback(&input, &state)?,
     };
     exchange_code(TOKEN_URL, &code, &pkce.verifier, REDIRECT_URI, interaction).await
+}
+
+pub(super) fn parse_manual_callback(input: &str, expected_state: &str) -> Result<String> {
+    let parsed = parse_authorization_input(input);
+    let parsed_state = parsed
+        .state
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .context("Missing OAuth state")?;
+    if expected_state.is_empty() || !constant_time_eq(parsed_state, expected_state) {
+        bail!("OAuth state mismatch");
+    }
+    parsed
+        .code
+        .filter(|value| !value.is_empty())
+        .context("Missing authorization code")
 }
 
 fn authorization_url(challenge: &str, state: &str) -> String {
