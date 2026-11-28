@@ -1826,3 +1826,164 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
     model.abort();
     let _ = model.await;
 }
+
+#[tokio::test]
+async fn view_grant_request_ids_do_not_starve_shared_idempotency_ledger() {
+    let server = TestServer::start().await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = owner.create_session().await.expect("create session");
+    let view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+    let viewer = server.client(&view.bearer_token);
+    let (mut view_writer, mut view_reader) = viewer
+        .connect_session(&session)
+        .await
+        .expect("connect view client")
+        .into_parts();
+
+    // Send more than the 1,024-entry shared ledger capacity of read-only RPCs
+    // with unique requestIds from the View grant.
+    const PROBES: usize = 1_030;
+    for batch_start in (0..PROBES).step_by(32) {
+        let batch_end = (batch_start + 32).min(PROBES);
+        for index in batch_start..batch_end {
+            let id = format!("view-probe-{index}");
+            view_writer
+                .send_request(
+                    &format!("view-req-{index}"),
+                    RpcCommand::GetState { id: Some(id) },
+                )
+                .await
+                .expect("send view get_state");
+        }
+        for _ in batch_start..batch_end {
+            let reply = next_response(&mut view_reader).await;
+            assert!(reply.success, "view read must succeed: {reply:?}");
+        }
+    }
+    view_writer.close().await.expect("close viewer");
+
+    // The owner's mutating RPC with a requestId must still succeed instead of
+    // being starved by the View grant's read-only queries.
+    let (mut owner_writer, mut owner_reader) = owner
+        .connect_session(&session)
+        .await
+        .expect("connect owner")
+        .into_parts();
+    owner_writer
+        .send_request(
+            "owner-rename-after-view-flood",
+            RpcCommand::SetSessionName {
+                id: Some("owner-rename".to_owned()),
+                name: "still-works".to_owned(),
+            },
+        )
+        .await
+        .expect("send owner request");
+    let owner_reply = next_response(&mut owner_reader).await;
+    assert!(
+        owner_reply.success,
+        "owner mutating request must not be starved by view-only requests: {owner_reply:?}"
+    );
+    owner_writer.close().await.expect("close owner");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed() {
+    use vanora_core::{ModelSpeed, permissions::PermissionPreset};
+
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let mut config = test_config(directory.path(), "gpt-5.5", ThinkingSelection::Unspecified);
+    config.provider = "openai-codex".parse().expect("openai-codex provider");
+    config.api = Some(ProviderApi::OpenAiCodexResponses);
+    config.permission_preset = Some(PermissionPreset::ApproveForMe);
+    config.request_options.model_speed = Some(ModelSpeed::Fast);
+    let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind server");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let durable = DurableManager::open(directory.path().join("durable.sqlite"))
+        .expect("open Durable database");
+    let server_task = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        durable,
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+
+    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let session = owner.create_session().await.expect("create session");
+
+    // Immediately after creation (before any live model switch event), HTTP
+    // snapshot must report actual permission_preset, permission, and fast speed.
+    let snapshot = owner
+        .session_snapshot(&session)
+        .await
+        .expect("read initial HTTP snapshot");
+    assert_eq!(
+        snapshot.state.permission_preset,
+        Some(vanora_protocol::PermissionPreset::ApproveForMe)
+    );
+    let permission = snapshot
+        .state
+        .permission
+        .expect("initial snapshot must populate permission axes");
+    assert_eq!(
+        permission.sandbox_mode,
+        vanora_protocol::SandboxMode::WorkspaceWrite
+    );
+    assert!(permission.auto_review);
+    assert_eq!(
+        snapshot
+            .state
+            .model
+            .as_ref()
+            .and_then(|model| model.get("modelSpeed"))
+            .and_then(serde_json::Value::as_str),
+        Some("fast"),
+        "initial HTTP snapshot must report initial modelSpeed: {:?}",
+        snapshot.state.model
+    );
+
+    // Updating permissions must immediately sync into HTTP snapshots as well.
+    let (mut writer, mut reader) = owner
+        .connect_session(&session)
+        .await
+        .expect("connect owner")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetPermissionPreset {
+            id: Some("set-ro".to_owned()),
+            preset: vanora_protocol::PermissionPreset::ReadOnly,
+        }))
+        .await
+        .expect("switch to ReadOnly");
+    assert!(next_success(&mut reader).await.success);
+
+    let updated = owner
+        .session_snapshot(&session)
+        .await
+        .expect("read updated HTTP snapshot");
+    assert_eq!(
+        updated.state.permission_preset,
+        Some(vanora_protocol::PermissionPreset::ReadOnly)
+    );
+    assert_eq!(
+        updated
+            .state
+            .permission
+            .expect("updated permission")
+            .sandbox_mode,
+        vanora_protocol::SandboxMode::ReadOnly
+    );
+
+    writer.close().await.expect("close owner");
+    server_task.abort();
+    let _ = server_task.await;
+    sessions.shutdown_workers().await.expect("stop workers");
+}

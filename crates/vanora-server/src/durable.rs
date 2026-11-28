@@ -720,10 +720,10 @@ impl IntoResponse for DurableTasksHttpError {
     }
 }
 
-/// List Durable tasks. Without `after` or `limit` the route returns every
-/// task in its original shape. Either argument selects one forward keyset
-/// page in creation order, with `nextAfter` present only when more tasks
-/// follow. Task IDs only grow, so a cursor need not name an existing task.
+/// List Durable tasks as one forward keyset page in creation order.
+/// Omitting `limit` enforces `DEFAULT_DURABLE_PAGE_LIMIT` so large task tables
+/// cannot produce unbounded responses. `nextAfter` is present only when more
+/// tasks follow. Task IDs only grow, so a cursor need not name an existing task.
 pub(crate) async fn list_durable_tasks(
     State(state): State<ServerState>,
     Query(query): Query<DurableTasksQuery>,
@@ -731,17 +731,6 @@ pub(crate) async fn list_durable_tasks(
 ) -> Result<Json<DurableTaskListResponse<TaskRecord>>, DurableTasksHttpError> {
     authorize(&headers, &state.owner_token)?;
     let durable = state.durable()?;
-    if query.after.is_none() && query.limit.is_none() {
-        let tasks = durable
-            .run_blocking(|durable| durable.tasks())
-            .await?
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        return Ok(Json(DurableTaskListResponse {
-            protocol_version: PROTOCOL_VERSION,
-            tasks,
-            next_after: None,
-        }));
-    }
 
     let limit =
         parse_page_limit(query.limit.as_deref()).ok_or(DurableTasksHttpError::InvalidLimit)?;

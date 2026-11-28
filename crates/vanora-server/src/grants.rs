@@ -8,7 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, atomic::AtomicI64},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -120,6 +120,7 @@ pub(crate) struct SessionGrantStore {
     connection: Mutex<Connection>,
     _process_lock: File,
     database_path: PathBuf,
+    pub(crate) last_pairing_cleanup_ms: AtomicI64,
 }
 
 impl SessionGrantStore {
@@ -169,6 +170,7 @@ impl SessionGrantStore {
             connection: Mutex::new(connection),
             _process_lock: process_lock,
             database_path,
+            last_pairing_cleanup_ms: AtomicI64::new(0),
         })
     }
 

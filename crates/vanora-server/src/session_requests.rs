@@ -109,8 +109,18 @@ pub(super) async fn request_session(
         }
     };
 
-    // A destination is assigned before opening the session. Retries share its
-    // attachment gate and reuse either the live draft or its saved history.
+    if let SessionOperation::Fork {
+        source_session_id, ..
+    } = operation
+        && source_session_id == id
+    {
+        return Err(StatusCode::CONFLICT.into());
+    }
+
+    // A destination is assigned before opening the session. Acquire
+    // workspace_gate before attach_gate(id) to match attach_session and
+    // set_workspace_trust and avoid AB-BA deadlocks across concurrent retries.
+    let workspace_guard = sessions.lock_workspace_gate().await;
     let gate = sessions.supervisor.attach_gate(id);
     let _guard = gate.lock().await;
     let already_created = if sessions.supervisor.get(id).is_some() {
@@ -145,7 +155,7 @@ pub(super) async fn request_session(
         SessionOperation::Create => {
             if !already_created {
                 sessions
-                    .create_session_at(id, None)
+                    .create_session_at_locked(&workspace_guard, id, None)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
@@ -156,9 +166,6 @@ pub(super) async fn request_session(
             entry_id,
             position,
         } => {
-            if source_session_id == id {
-                return Err(StatusCode::CONFLICT.into());
-            }
             let (text, images) = if already_created {
                 // A selected prompt is an immutable source entry. Replay the
                 // prefill even if the source later advances or is archived.
@@ -175,7 +182,13 @@ pub(super) async fn request_session(
                 }
             } else {
                 let (_, text, images) = sessions
-                    .fork_session_with_target(source_session_id, entry_id, position, Some(id))
+                    .fork_session_with_target_locked(
+                        &workspace_guard,
+                        source_session_id,
+                        entry_id,
+                        position,
+                        Some(id),
+                    )
                     .await
                     .map_err(|error| fork_session_http_error(source_session_id, error))?;
                 (text, images)
@@ -184,4 +197,199 @@ pub(super) async fn request_session(
         }
     };
     Ok(response.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use vanora_core::{SessionMetadata, SessionStore, ThinkingSelection};
+
+    fn owner_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn request_session_enforces_workspace_gate_before_attach_gate_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let store = SessionStore::project(workspace);
+        let sessions = crate::SessionManager::new(
+            store,
+            crate::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state =
+            crate::http::lan_state_for_test(sessions.clone(), &workspace.join("grants.sqlite"))
+                .unwrap();
+
+        // Pre-reserve the session ID for this request_id so we know which
+        // attach_gate request_session will target.
+        let operation = SessionOperation::Create;
+        let fingerprint: [u8; 32] = Sha256::digest(serde_json::to_vec(&operation).unwrap()).into();
+        let SessionRequestReservation::Reserved(reserved_id) = sessions
+            .runtime_store()
+            .unwrap()
+            .reserve_session_request("lock-order-create", fingerprint)
+            .unwrap()
+        else {
+            panic!("expected reservation");
+        };
+
+        // Hold workspace_gate first (just as attach_session and
+        // set_workspace_trust do), then start request_session concurrently.
+        let workspace_guard = sessions.lock_workspace_gate().await;
+        let request_state = state.clone();
+        let headers = owner_headers(&state.owner_token);
+        let request_task = tokio::spawn(async move {
+            request_session(
+                State(request_state),
+                headers,
+                Json(SessionRequest {
+                    request_id: "lock-order-create".to_owned(),
+                    operation: SessionOperation::Create,
+                }),
+            )
+            .await
+        });
+
+        // Give request_session time to pass reservation and reach its first gate.
+        // Under the buggy attach_gate -> workspace_gate order, request_task
+        // would already hold attach_gate(reserved_id) and block on workspace_gate,
+        // causing the lock below to AB-BA deadlock.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let attach_gate = sessions.supervisor.attach_gate(reserved_id);
+        let attach_guard = timeout(Duration::from_secs(2), attach_gate.lock())
+            .await
+            .expect("attach_gate must not be held ahead of workspace_gate");
+        drop(attach_guard);
+        drop(workspace_guard);
+
+        let response = timeout(Duration::from_secs(5), request_task)
+            .await
+            .expect("request_session did not deadlock")
+            .expect("join request_session")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "request_session failed with status {}",
+                    error.into_response().status()
+                )
+            });
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(sessions.supervisor.get(reserved_id).is_some());
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_attach_and_session_request_retries_do_not_deadlock() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let store = SessionStore::project(workspace);
+        let source_id = store
+            .create(SessionMetadata::new(serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+            })))
+            .unwrap()
+            .id;
+        store
+            .append(
+                source_id,
+                "message",
+                serde_json::json!({"type": "user", "payload": "seed message"}),
+            )
+            .unwrap();
+        let sessions = crate::SessionManager::new(
+            store,
+            crate::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state =
+            crate::http::lan_state_for_test(sessions.clone(), &workspace.join("grants.sqlite"))
+                .unwrap();
+        let headers = owner_headers(&state.owner_token);
+
+        timeout(Duration::from_secs(10), async {
+            let mut handles = Vec::new();
+            for round in 0..8 {
+                let create_id = format!("concurrent-create-{round}");
+                let fork_id = format!("concurrent-fork-{round}");
+                for _ in 0..3 {
+                    let s = state.clone();
+                    let h = headers.clone();
+                    let req = create_id.clone();
+                    handles.push(tokio::spawn(async move {
+                        let resp = request_session(
+                            State(s),
+                            h,
+                            Json(SessionRequest {
+                                request_id: req,
+                                operation: SessionOperation::Create,
+                            }),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "create request failed with status {}",
+                                error.into_response().status()
+                            )
+                        });
+                        assert_eq!(resp.status(), StatusCode::OK);
+                    }));
+                }
+                for _ in 0..2 {
+                    let s = state.clone();
+                    let h = headers.clone();
+                    let req = fork_id.clone();
+                    handles.push(tokio::spawn(async move {
+                        let resp = request_session(
+                            State(s),
+                            h,
+                            Json(SessionRequest {
+                                request_id: req,
+                                operation: SessionOperation::Fork {
+                                    source_session_id: source_id,
+                                    entry_id: None,
+                                    position: None,
+                                },
+                            }),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "fork request failed with status {}",
+                                error.into_response().status()
+                            )
+                        });
+                        assert_eq!(resp.status(), StatusCode::OK);
+                    }));
+                }
+                let mgr = sessions.clone();
+                handles.push(tokio::spawn(async move {
+                    mgr.attach_session(source_id)
+                        .await
+                        .expect("concurrent attach succeeds");
+                }));
+            }
+            for handle in handles {
+                handle.await.expect("task joined without panic");
+            }
+        })
+        .await
+        .expect("concurrent attach + session_request retries completed without deadlock");
+        sessions.shutdown_workers().await.unwrap();
+    }
 }

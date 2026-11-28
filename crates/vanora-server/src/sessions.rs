@@ -1,6 +1,7 @@
 //! Session workers, supervisors, event hubs, and client attachments.
 
 use anyhow::{Result, bail};
+use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -55,6 +56,10 @@ const COMMAND_CAPACITY: usize = 128;
 const SESSION_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SESSION_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const SESSION_WORKER_IDLE_CHECK: Duration = Duration::from_secs(30);
+/// Prune unreferenced per-session gate entries once a gate map reaches this size.
+const SESSION_GATE_PRUNE_THRESHOLD: usize = 256;
+/// Upper bound on retained finished worker handles awaiting shutdown inspection.
+const MAX_FINISHED_TASKS: usize = 256;
 
 pub(crate) type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 pub(crate) type PendingInteractionRouter = Arc<RwLock<PendingInteractions>>;
@@ -288,6 +293,8 @@ pub(crate) struct EventJournal {
     last_compaction: Option<SessionCompactionSummary>,
     pending_counts: (usize, usize),
     model_speed: ModelSpeed,
+    permission_preset: Option<vanora_protocol::PermissionPreset>,
+    permission: Option<vanora_protocol::PermissionSettings>,
 }
 
 pub(crate) enum ActivityUpdate<'a> {
@@ -304,6 +311,8 @@ pub(crate) enum ActivityUpdate<'a> {
 pub(crate) struct SessionActivitySnapshot {
     pub(crate) cursor: u64,
     pub(crate) model_speed: ModelSpeed,
+    pub(crate) permission_preset: Option<vanora_protocol::PermissionPreset>,
+    pub(crate) permission: Option<vanora_protocol::PermissionSettings>,
     pub(crate) active_run: Option<SessionActiveRun>,
     pub(crate) last_run: Option<SessionRunSummary>,
     pub(crate) active_bash: Option<SessionActiveBash>,
@@ -421,7 +430,8 @@ pub struct SessionSupervisor {
     pub(crate) sessions: Arc<RwLock<HashMap<SessionId, SessionWorker>>>,
     operation_gates: Arc<Mutex<HashMap<SessionId, Arc<Semaphore>>>>,
     attach_gates: Arc<Mutex<HashMap<SessionId, Arc<AsyncMutex<()>>>>>,
-    finished_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    finished_tasks: Arc<Mutex<VecDeque<tokio::task::JoinHandle<()>>>>,
+    finished_task_error: Arc<Mutex<Option<tokio::task::JoinError>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
     model_scope_defaults: Option<Arc<vanora_core::ScopedModelDefaults>>,
@@ -447,6 +457,9 @@ impl SessionSupervisor {
 
     fn operation_gate(&self, session_id: SessionId) -> Arc<Semaphore> {
         let mut operation_gates = mutex_lock(&self.operation_gates);
+        if operation_gates.len() >= SESSION_GATE_PRUNE_THRESHOLD {
+            operation_gates.retain(|id, gate| *id == session_id || Arc::strong_count(gate) > 1);
+        }
         Arc::clone(
             operation_gates
                 .entry(session_id)
@@ -459,6 +472,9 @@ impl SessionSupervisor {
     /// operation gate, which a running worker may hold for a whole turn.
     pub(crate) fn attach_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
         let mut attach_gates = mutex_lock(&self.attach_gates);
+        if attach_gates.len() >= SESSION_GATE_PRUNE_THRESHOLD {
+            attach_gates.retain(|id, gate| *id == session_id || Arc::strong_count(gate) > 1);
+        }
         Arc::clone(
             attach_gates
                 .entry(session_id)
@@ -481,9 +497,32 @@ impl SessionSupervisor {
             return;
         }
         if let Some(worker) = sessions.remove(&session_id) {
-            // Keep the completed task handle so shutdown can still observe a
-            // worker panic after the session has been reopened.
-            mutex_lock(&self.finished_tasks).push(worker.task);
+            self.record_finished_task(worker.task);
+        }
+    }
+
+    fn record_finished_task(&self, mut task: tokio::task::JoinHandle<()>) {
+        // Poll the already-finished handle right away so clean exits free their
+        // JoinHandle immediately while the first worker panic is still retained
+        // for shutdown to report.
+        match (&mut task).now_or_never() {
+            Some(Ok(())) => return,
+            Some(Err(error)) => {
+                eprintln!("vanora: retired session worker exited with error: {error}");
+                mutex_lock(&self.finished_task_error).get_or_insert(error);
+                return;
+            }
+            None => {}
+        }
+        let mut finished_tasks = mutex_lock(&self.finished_tasks);
+        finished_tasks.push_back(task);
+        while finished_tasks.len() > MAX_FINISHED_TASKS {
+            if let Some(mut oldest) = finished_tasks.pop_front()
+                && let Some(Err(error)) = (&mut oldest).now_or_never()
+            {
+                eprintln!("vanora: retired session worker exited with error: {error}");
+                mutex_lock(&self.finished_task_error).get_or_insert(error);
+            }
         }
     }
 
@@ -536,7 +575,17 @@ impl SessionSupervisor {
         }
         // Recover only after excluding an existing live worker. Reopening
         // must never settle an active marker owned by another caller.
-        let event_tx = SessionEventHub::new(persistence)?;
+        let initial_model_speed = crate::session_worker::agent_model_speed(&agent);
+        let initial_permission_preset =
+            crate::session_worker::rpc_permission_preset(agent.permission_preset());
+        let initial_permission =
+            crate::session_worker::rpc_permission_settings(agent.permission_axes());
+        let event_tx = SessionEventHub::new(
+            persistence,
+            initial_model_speed,
+            Some(initial_permission_preset),
+            Some(initial_permission),
+        )?;
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
         let computer_use = agent.computer_use_control();
@@ -706,7 +755,7 @@ impl SessionSupervisor {
         tasks.extend(std::mem::take(&mut *mutex_lock(&self.finished_tasks)));
         let deadline = tokio::time::Instant::now() + SESSION_WORKER_SHUTDOWN_GRACE;
         let mut timed_out = false;
-        let mut join_error = None;
+        let mut join_error = mutex_lock(&self.finished_task_error).take();
         for mut task in tasks {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -738,7 +787,12 @@ impl SessionSupervisor {
 }
 
 impl SessionEventHub {
-    fn new(persistence: Option<SessionRuntimeStore>) -> Result<Self> {
+    fn new(
+        persistence: Option<SessionRuntimeStore>,
+        initial_model_speed: ModelSpeed,
+        initial_permission_preset: Option<vanora_protocol::PermissionPreset>,
+        initial_permission: Option<vanora_protocol::PermissionSettings>,
+    ) -> Result<Self> {
         let last_run = match &persistence {
             Some(persistence) => persistence
                 .store
@@ -751,6 +805,9 @@ impl SessionEventHub {
             journal: Arc::new(Mutex::new(EventJournal {
                 cursor: Uuid::new_v4().as_u128() as u64 & ((1_u64 << 52) - 1),
                 last_run,
+                model_speed: initial_model_speed,
+                permission_preset: initial_permission_preset,
+                permission: initial_permission,
                 ..EventJournal::default()
             })),
             persistence,
@@ -1003,11 +1060,45 @@ impl SessionEventHub {
         mutex_lock(&self.journal).model_speed
     }
 
+    pub(crate) fn set_model_speed(&self, model_speed: ModelSpeed) {
+        mutex_lock(&self.journal).model_speed = model_speed;
+    }
+
+    pub(crate) fn set_permissions(
+        &self,
+        preset: vanora_protocol::PermissionPreset,
+        permission: vanora_protocol::PermissionSettings,
+    ) {
+        let mut journal = mutex_lock(&self.journal);
+        journal.permission_preset = Some(preset);
+        journal.permission = Some(permission);
+    }
+
+    pub(crate) fn permissions(
+        &self,
+    ) -> (
+        Option<vanora_protocol::PermissionPreset>,
+        Option<vanora_protocol::PermissionSettings>,
+    ) {
+        let journal = mutex_lock(&self.journal);
+        (journal.permission_preset, journal.permission)
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        let journal = mutex_lock(&self.journal);
+        journal.permission_preset == Some(vanora_protocol::PermissionPreset::ReadOnly)
+            || journal
+                .permission
+                .is_some_and(|p| p.sandbox_mode == vanora_protocol::SandboxMode::ReadOnly)
+    }
+
     pub(crate) fn snapshot_activity(&self) -> SessionActivitySnapshot {
         let journal = mutex_lock(&self.journal);
         SessionActivitySnapshot {
             cursor: journal.cursor,
             model_speed: journal.model_speed,
+            permission_preset: journal.permission_preset,
+            permission: journal.permission,
             active_run: journal.active_run.as_ref().map(ActiveRun::snapshot),
             last_run: journal.last_run.clone(),
             active_bash: journal.active_bash.clone(),
@@ -1374,6 +1465,12 @@ impl SessionManager {
         self.start_worker(SessionId::new(), None, config, None)
     }
 
+    /// Acquire the global workspace gate before any per-session `attach_gate`
+    /// to preserve the strict `workspace_gate` -> `attach_gate(id)` lock order.
+    pub(crate) async fn lock_workspace_gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.workspace_gate.lock().await
+    }
+
     /// Start a live session at a new or reserved ID, optionally recording its parent.
     pub(crate) async fn create_session_at(
         &self,
@@ -1381,6 +1478,23 @@ impl SessionManager {
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
         self.create_workspace_session_with_parent(
+            session_id,
+            self.default_workspace(),
+            parent_session,
+        )
+        .await
+    }
+
+    /// Start a live session at a new or reserved ID while the caller already
+    /// holds [`Self::lock_workspace_gate`].
+    pub(crate) async fn create_session_at_locked(
+        &self,
+        workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        session_id: SessionId,
+        parent_session: Option<&str>,
+    ) -> Result<SessionHandle> {
+        self.create_workspace_session_with_parent_locked(
+            workspace_guard,
             session_id,
             self.default_workspace(),
             parent_session,
@@ -1403,7 +1517,23 @@ impl SessionManager {
         workspace: &Path,
         parent_session: Option<&str>,
     ) -> Result<SessionHandle> {
-        let _change = self.workspace_gate.lock().await;
+        let change = self.workspace_gate.lock().await;
+        self.create_workspace_session_with_parent_locked(
+            &change,
+            session_id,
+            workspace,
+            parent_session,
+        )
+        .await
+    }
+
+    async fn create_workspace_session_with_parent_locked(
+        &self,
+        _workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        session_id: SessionId,
+        workspace: &Path,
+        parent_session: Option<&str>,
+    ) -> Result<SessionHandle> {
         let resources = self.workspace_resources(workspace).await?;
         let config = self
             .start_config(self.workspace_run_config(workspace), resources.as_ref())
@@ -1621,7 +1751,26 @@ impl SessionManager {
         target_session_id: Option<SessionId>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
-        let _change = self.workspace_gate.lock().await;
+        let change = self.workspace_gate.lock().await;
+        self.fork_session_with_target_locked(
+            &change,
+            source_id,
+            entry_id,
+            position,
+            target_session_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn fork_session_with_target_locked(
+        &self,
+        _workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<SessionForkPosition>,
+        target_session_id: Option<SessionId>,
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
         let attach_gate = self.supervisor.attach_gate(source_id);
         let _attach = attach_gate.lock().await;
         if self
@@ -2038,6 +2187,23 @@ impl SessionManager {
         config_override: Option<RunConfig>,
         legacy_grants: Option<Arc<SessionGrantStore>>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        // Live-worker fast path: avoid contending on workspace_gate when a
+        // worker is already active. Release attach_gate before taking
+        // workspace_gate on the cold path to uphold workspace_gate -> attach_gate.
+        {
+            let attach = self.supervisor.attach_gate(session_id);
+            let _attach = attach.lock().await;
+            if self
+                .archived_at(session_id)
+                .map_err(SessionAccessError::Failed)?
+                .is_some()
+            {
+                return Err(SessionAccessError::Archived(session_id));
+            }
+            if let Some(session) = self.supervisor.get(session_id) {
+                return Ok(session);
+            }
+        }
         let change = Arc::clone(&self.workspace_gate).lock_owned().await;
         // Archive, restore, and opening an existing worker share this gate.
         let attach = self.supervisor.attach_gate(session_id).lock_owned().await;
@@ -2717,5 +2883,74 @@ mod tests {
         assert!(snapshot.active_run.is_some());
         manager.shutdown_workers().await.expect("shutdown");
         model.abort();
+    }
+
+    #[test]
+    fn unused_session_gates_are_pruned_above_threshold() {
+        let supervisor = SessionSupervisor::default();
+        let active_id = SessionId::new();
+        let held_attach = supervisor.attach_gate(active_id);
+        let held_op = supervisor.operation_gate(active_id);
+
+        for _ in 0..(SESSION_GATE_PRUNE_THRESHOLD + 64) {
+            let id = SessionId::new();
+            let _ = supervisor.attach_gate(id);
+            let _ = supervisor.operation_gate(id);
+        }
+
+        // Trigger one more lookup after all transient gates dropped.
+        let tail_id = SessionId::new();
+        let _tail_attach = supervisor.attach_gate(tail_id);
+        let _tail_op = supervisor.operation_gate(tail_id);
+
+        let attach_gates = mutex_lock(&supervisor.attach_gates);
+        let op_gates = mutex_lock(&supervisor.operation_gates);
+        assert!(
+            attach_gates.len() <= SESSION_GATE_PRUNE_THRESHOLD,
+            "attach_gates should stay bounded, got {}",
+            attach_gates.len()
+        );
+        assert!(
+            op_gates.len() <= SESSION_GATE_PRUNE_THRESHOLD,
+            "operation_gates should stay bounded, got {}",
+            op_gates.len()
+        );
+        assert!(attach_gates.contains_key(&active_id));
+        assert!(op_gates.contains_key(&active_id));
+        drop(held_attach);
+        drop(held_op);
+    }
+
+    #[tokio::test]
+    async fn finished_tasks_reaps_clean_exits_and_retains_panic_for_shutdown() {
+        let supervisor = SessionSupervisor::default();
+        for _ in 0..(MAX_FINISHED_TASKS + 32) {
+            let handle = tokio::spawn(async {});
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            supervisor.record_finished_task(handle);
+        }
+        assert!(
+            mutex_lock(&supervisor.finished_tasks).len() <= MAX_FINISHED_TASKS,
+            "finished_tasks must remain bounded"
+        );
+        assert!(mutex_lock(&supervisor.finished_task_error).is_none());
+
+        let panicked = tokio::spawn(async {
+            panic!("synthetic worker panic");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        supervisor.record_finished_task(panicked);
+        let shutdown_error = supervisor
+            .shutdown()
+            .await
+            .expect_err("shutdown must report retained worker panic");
+        assert!(
+            format!("{shutdown_error:#}").contains("join Vanora session worker during shutdown"),
+            "{shutdown_error:#}"
+        );
     }
 }

@@ -19,8 +19,12 @@ use tokio::{
 };
 use vanora_client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionReader,
 };
 use vanora_core::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora_protocol::{
+    PermissionPreset, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SandboxMode,
+};
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-export-test-token";
@@ -197,6 +201,202 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
     assert!(!project.join("missing-workspace").exists());
 }
 
+#[tokio::test]
+async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let project = directory.path();
+    let store = SessionStore::project(project);
+    let session_id = store
+        .create(SessionMetadata::new(json!({
+            "name": "RPC export guard",
+            "provider": "openai",
+            "model": "chat-latest",
+        })))
+        .expect("create persisted session")
+        .id;
+    store
+        .append(
+            session_id,
+            "message",
+            json!({"type": "user", "payload": "export guard message"}),
+        )
+        .expect("append entry");
+
+    let server = TestServer::start_in(project, project).await;
+    let owner = server.client(OWNER_TOKEN);
+    let session = session_id.to_string();
+
+    let view = owner
+        .create_session_grant(&session, RemoteGrantPermission::View)
+        .await
+        .expect("create view grant");
+    let full = owner
+        .create_session_grant(&session, RemoteGrantPermission::Full)
+        .await
+        .expect("create full grant");
+
+    // 1. Both View and Full grants are forbidden from invoking export_html.
+    for (label, token) in [("view", &view.bearer_token), ("full", &full.bearer_token)] {
+        let client = server.client(token);
+        let (mut writer, mut reader) = client
+            .connect_session(&session)
+            .await
+            .expect("connect grant socket")
+            .into_parts();
+        let target = project.join(format!("{label}.html"));
+        let req_id = format!("{label}-export");
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+                id: Some(req_id.clone()),
+                output_path: Some(target.to_string_lossy().into_owned()),
+            }))
+            .await
+            .expect("send grant export_html");
+        let reply = next_response_with_id(&mut reader, &req_id).await;
+        assert!(!reply.success, "{label} grant must be forbidden: {reply:?}");
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("permission denied")),
+            "{reply:?}"
+        );
+        assert!(!target.exists());
+        writer.close().await.expect("close grant socket");
+    }
+
+    // 2. Owner succeeds with .html and case-insensitive .HTM paths, and default path.
+    let (mut owner_writer, mut owner_reader) = owner
+        .connect_session(&session)
+        .await
+        .expect("connect owner socket")
+        .into_parts();
+    for (id, file) in [("html-ok", "export.html"), ("htm-ok", "EXPORT.HTM")] {
+        let target = project.join(file);
+        owner_writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+                id: Some(id.to_owned()),
+                output_path: Some(target.to_string_lossy().into_owned()),
+            }))
+            .await
+            .expect("send owner export_html");
+        let reply = next_response_with_id(&mut owner_reader, id).await;
+        assert!(reply.success, "owner {file} export must succeed: {reply:?}");
+        assert!(target.exists(), "exported file {file} must exist");
+    }
+
+    // 3. Owner is rejected for non-.html/.htm output paths.
+    for (id, bad_file) in [
+        ("bad-txt", "overwrite.txt"),
+        ("bad-sh", "overwrite.sh"),
+        ("bad-slash", "dir.html/"),
+    ] {
+        let target = project.join(bad_file);
+        owner_writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+                id: Some(id.to_owned()),
+                output_path: Some(target.to_string_lossy().into_owned()),
+            }))
+            .await
+            .expect("send bad path export_html");
+        let reply = next_response_with_id(&mut owner_reader, id).await;
+        assert!(
+            !reply.success,
+            "non-HTML path {bad_file} must fail: {reply:?}"
+        );
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains(".html or .htm")),
+            "{reply:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    // 4. Owner is rejected when session permissions are ReadOnly (preset or custom sandbox_mode).
+    owner_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetPermissionPreset {
+            id: Some("set-ro".to_owned()),
+            preset: PermissionPreset::ReadOnly,
+        }))
+        .await
+        .expect("set read-only preset");
+    assert!(
+        next_response_with_id(&mut owner_reader, "set-ro")
+            .await
+            .success
+    );
+
+    let ro_target = project.join("readonly.html");
+    owner_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+            id: Some("ro-export".to_owned()),
+            output_path: Some(ro_target.to_string_lossy().into_owned()),
+        }))
+        .await
+        .expect("send export in read-only preset");
+    let reply = next_response_with_id(&mut owner_reader, "ro-export").await;
+    assert!(!reply.success, "ReadOnly preset must block export_html");
+    assert!(
+        reply
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("read-only")),
+        "{reply:?}"
+    );
+    assert!(!ro_target.exists());
+
+    // Custom permissions with ReadOnly sandbox mode also block export_html.
+    owner_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetPermissions {
+            id: Some("set-custom-ro".to_owned()),
+            preset: Some(PermissionPreset::AskForApproval),
+            sandbox_mode: Some(SandboxMode::ReadOnly),
+            approval_policy: None,
+            auto_review: None,
+        }))
+        .await
+        .expect("set custom read-only sandbox");
+    assert!(
+        next_response_with_id(&mut owner_reader, "set-custom-ro")
+            .await
+            .success
+    );
+    owner_writer
+        .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+            id: Some("custom-ro-export".to_owned()),
+            output_path: Some(ro_target.to_string_lossy().into_owned()),
+        }))
+        .await
+        .expect("send export in custom read-only sandbox");
+    let reply = next_response_with_id(&mut owner_reader, "custom-ro-export").await;
+    assert!(!reply.success, "ReadOnly sandbox must block export_html");
+    assert!(!ro_target.exists());
+
+    owner_writer.close().await.expect("close owner socket");
+    server.stop().await;
+}
+
+async fn next_response_with_id(reader: &mut RemoteSessionReader, expected_id: &str) -> RpcResponse {
+    timeout(WAIT, async {
+        loop {
+            let record = reader
+                .receive_record()
+                .await
+                .expect("read WS record")
+                .expect("WS remained open");
+            if let RpcOutputRecord::Response(reply) = record
+                && reply.id.as_deref() == Some(expected_id)
+            {
+                return reply;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for response {expected_id}"))
+}
+
 async fn download(client: &RemoteServerClient, session: &str) -> String {
     let mut html = Vec::new();
     timeout(WAIT, client.download_session_html(session, &mut html))
@@ -233,7 +433,12 @@ struct TestServer {
 
 impl TestServer {
     async fn start(project: &Path) -> Self {
+        Self::start_in(project, &project.join("missing-workspace")).await
+    }
+
+    async fn start_in(project: &Path, workspace: &Path) -> Self {
         let project = project.to_path_buf();
+        let workspace = workspace.to_path_buf();
         let (ready, address) = oneshot::channel();
         let (shutdown, stopping) = oneshot::channel();
         // Dropping the dedicated runtime also releases the listener's database handles.
@@ -243,11 +448,8 @@ impl TestServer {
                 .build()
                 .expect("build server runtime")
                 .block_on(async move {
-                    let config = test_config(
-                        &project.join("missing-workspace"),
-                        "chat-latest",
-                        ThinkingSelection::Unspecified,
-                    );
+                    let config =
+                        test_config(&workspace, "chat-latest", ThinkingSelection::Unspecified);
                     let sessions = SessionManager::new(SessionStore::project(&project), config);
                     let durable =
                         DurableManager::open(project.join("durable.sqlite")).expect("open Durable");

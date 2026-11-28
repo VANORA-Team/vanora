@@ -9,6 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use vanora_core::{SessionError, SessionId};
 use vanora_protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
 
@@ -277,6 +278,31 @@ pub(crate) fn authorize_rpc_input(
     if matches!(principal, AuthenticatedPrincipal::Owner) {
         return Ok(RpcAccess::Allowed);
     }
+    if matches!(
+        record,
+        RpcInputRecord::Command(RpcCommand::ExportHtml { .. })
+    ) {
+        // ExportHtml writes directly to the Core host filesystem and is
+        // strictly Owner-only. Still detect revoked credentials so the socket
+        // is terminated cleanly when a paired device or grant was revoked.
+        return match principal {
+            AuthenticatedPrincipal::Owner => unreachable!(),
+            AuthenticatedPrincipal::Paired(device_id) => {
+                Ok(if grants.lan_device_active(device_id)? {
+                    RpcAccess::Forbidden
+                } else {
+                    RpcAccess::Revoked
+                })
+            }
+            AuthenticatedPrincipal::Grant { .. } => {
+                if active_grant_for_connection(principal, attached_session, grants)?.is_some() {
+                    Ok(RpcAccess::Forbidden)
+                } else {
+                    Ok(RpcAccess::Revoked)
+                }
+            }
+        };
+    }
     if let AuthenticatedPrincipal::Paired(device_id) = principal {
         return Ok(if grants.lan_device_active(device_id)? {
             RpcAccess::Allowed
@@ -439,15 +465,18 @@ pub(crate) fn grant_recheck_delay(principal: &AuthenticatedPrincipal) -> std::ti
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (*left ^ *right)
-        })
-        == 0
+    // Hash both sides to fixed 32-byte digests before comparing so differing
+    // lengths cannot return early and leak the secret's length via timing.
+    let left_digest: [u8; 32] = Sha256::digest(left).into();
+    let right_digest: [u8; 32] = Sha256::digest(right).into();
+    let digest_diff = left_digest
+        .iter()
+        .zip(right_digest.iter())
+        .fold(0_u8, |difference, (left_byte, right_byte)| {
+            difference | (*left_byte ^ *right_byte)
+        });
+    let length_diff = left.len() ^ right.len();
+    (usize::from(std::hint::black_box(digest_diff)) | std::hint::black_box(length_diff)) == 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -572,6 +601,72 @@ mod tests {
                     before + 1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn constant_time_equal_handles_matching_and_differing_lengths() {
+        assert!(constant_time_equal(b"", b""));
+        assert!(constant_time_equal(
+            b"owner-secret-token",
+            b"owner-secret-token"
+        ));
+        assert!(!constant_time_equal(
+            b"owner-secret-token",
+            b"owner-secret-tokeN"
+        ));
+        assert!(!constant_time_equal(b"short", b"longer-secret-token"));
+        assert!(!constant_time_equal(b"longer-secret-token", b"short"));
+        assert!(!constant_time_equal(b"", b"non-empty"));
+    }
+
+    #[test]
+    fn export_html_rpc_is_strictly_owner_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let grants = SessionGrantStore::open(directory.path().join("grants.sqlite")).unwrap();
+        let session = SessionId::new();
+        let export = RpcInputRecord::Command(RpcCommand::ExportHtml {
+            id: Some("export-1".to_owned()),
+            output_path: Some("out.html".to_owned()),
+        });
+
+        assert_eq!(
+            authorize_rpc_input(&AuthenticatedPrincipal::Owner, &export, session, &grants).unwrap(),
+            RpcAccess::Allowed
+        );
+
+        let paired = crate::pairing::pair_device_for_test(&grants).unwrap();
+        let paired_principal = AuthenticatedPrincipal::Paired(paired.device.id.clone());
+        assert_eq!(
+            authorize_rpc_input(&paired_principal, &export, session, &grants).unwrap(),
+            RpcAccess::Forbidden
+        );
+        // Revoking the paired device returns Revoked even on ExportHtml.
+        grants
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM lan_devices WHERE id = ?1", [&paired.device.id])
+            .unwrap();
+        assert_eq!(
+            authorize_rpc_input(&paired_principal, &export, session, &grants).unwrap(),
+            RpcAccess::Revoked
+        );
+
+        for permission in [SessionGrantPermission::View, SessionGrantPermission::Full] {
+            let created = grants.create(session, permission, None).unwrap();
+            let principal = AuthenticatedPrincipal::Grant {
+                grant: created.grant.clone(),
+                bearer_token: created.bearer_token,
+            };
+            assert_eq!(
+                authorize_rpc_input(&principal, &export, session, &grants).unwrap(),
+                RpcAccess::Forbidden
+            );
+            assert!(grants.revoke(created.grant.id).unwrap());
+            assert_eq!(
+                authorize_rpc_input(&principal, &export, session, &grants).unwrap(),
+                RpcAccess::Revoked
+            );
         }
     }
 }

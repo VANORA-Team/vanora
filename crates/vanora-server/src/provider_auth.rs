@@ -118,6 +118,7 @@ async fn connection(mut socket: WebSocket, state: ServerState, principal: Authen
     if host_access_active(&state.grants, &principal) {
         let _ = send(&mut socket, event).await;
     }
+    let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
 }
 
 fn host_access_active(grants: &SessionGrantStore, principal: &AuthenticatedPrincipal) -> bool {
@@ -133,6 +134,72 @@ enum Interaction {
     Notice(LoginNotice),
 }
 
+/// Cancels an active login flow whenever the handler returns early, drops on
+/// disconnect, or is cancelled by the login timeout.
+struct CancelOnDrop {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(token: CancellationToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    fn cancel(&mut self) {
+        self.armed = false;
+        self.token.cancel();
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
+
+fn format_notice_event(
+    mut notice: LoginNotice,
+    pending: &mut Option<(u64, oneshot::Sender<String>)>,
+) -> ProviderAuthEvent {
+    if let LoginNotice::AuthUrl { instructions, .. } = &mut notice {
+        *instructions = Some(
+            "Open the URL in your browser. Paste the final callback URL or authorization code when prompted."
+                .to_owned(),
+        );
+    }
+    if matches!(notice, LoginNotice::ClearPrompt) {
+        *pending = None;
+    }
+    ProviderAuthEvent::Notice { notice }
+}
+
+async fn flush_trailing_notices(
+    socket: &mut WebSocket,
+    incoming: &mut mpsc::Receiver<Interaction>,
+    grants: &SessionGrantStore,
+    principal: &AuthenticatedPrincipal,
+    pending: &mut Option<(u64, oneshot::Sender<String>)>,
+) {
+    if !host_access_active(grants, principal) {
+        return;
+    }
+    while let Ok(event) = incoming.try_recv() {
+        if let Interaction::Notice(notice) = event {
+            let event = format_notice_event(notice, pending);
+            if send(socket, event).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
 async fn login(
     socket: &mut WebSocket,
     grants: &SessionGrantStore,
@@ -141,6 +208,7 @@ async fn login(
     auth_type: LoginAuthType,
 ) -> Result<Option<LoginOutcome>> {
     let cancel = CancellationToken::new();
+    let mut cancel_guard = CancelOnDrop::new(cancel.clone());
     let (events, mut incoming) = mpsc::channel(32);
     let prompt_events = events.clone();
     let interaction = LoginInteraction::new(
@@ -174,12 +242,14 @@ async fn login(
             biased;
             _ = recheck.tick() => {
                 if !host_access_active(grants, principal) {
+                    cancel_guard.cancel();
                     return Ok(None);
                 }
             }
-            request = receive(socket) => match request? {
-                Some(ProviderAuthRequest::Answer { id, value }) => {
+            request = receive(socket) => match request {
+                Ok(Some(ProviderAuthRequest::Answer { id, value })) => {
                     if !host_access_active(grants, principal) {
+                        cancel_guard.cancel();
                         return Ok(None);
                     }
                     if pending.as_ref().is_some_and(|(prompt_id, _)| *prompt_id == id)
@@ -188,10 +258,24 @@ async fn login(
                         let _ = sender.send(value);
                     }
                 }
-                None => return Ok(None),
-                Some(_) => bail!("unexpected provider authentication request"),
+                Ok(None) => {
+                    cancel_guard.cancel();
+                    return Ok(None);
+                }
+                Ok(Some(_)) => {
+                    cancel_guard.cancel();
+                    bail!("unexpected provider authentication request");
+                }
+                Err(error) => {
+                    cancel_guard.cancel();
+                    return Err(error);
+                }
             },
-            outcome = &mut flow => return outcome.map(Some),
+            outcome = &mut flow => {
+                cancel_guard.disarm();
+                flush_trailing_notices(socket, &mut incoming, grants, principal, &mut pending).await;
+                return outcome.map(Some);
+            }
             Some(event) = incoming.recv() => {
                 let event = match event {
                     Interaction::Prompt(prompt, reply) => {
@@ -200,17 +284,12 @@ async fn login(
                         pending = Some((id, reply));
                         ProviderAuthEvent::Prompt { id, prompt }
                     }
-                    Interaction::Notice(mut notice) => {
-                        if let LoginNotice::AuthUrl { instructions, .. } = &mut notice {
-                            *instructions = Some("Open the URL in your browser. Paste the final callback URL or authorization code when prompted.".to_owned());
-                        }
-                        if matches!(notice, LoginNotice::ClearPrompt) {
-                            pending = None;
-                        }
-                        ProviderAuthEvent::Notice { notice }
-                    }
+                    Interaction::Notice(notice) => format_notice_event(notice, &mut pending),
                 };
-                send(socket, event).await?;
+                if let Err(error) = send(socket, event).await {
+                    cancel_guard.cancel();
+                    return Err(error);
+                }
             }
         }
     }
@@ -241,5 +320,36 @@ async fn send(socket: &mut WebSocket, event: ProviderAuthEvent) -> Result<()> {
 fn failed(error: &str) -> ProviderAuthEvent {
     ProviderAuthEvent::Failed {
         error: error.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_on_drop_cancels_on_timeout_and_respects_disarm() {
+        let token = CancellationToken::new();
+        let observed = token.clone();
+        let timed_out = timeout(Duration::from_millis(10), async move {
+            let _guard = CancelOnDrop::new(token);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(timed_out.is_err());
+        assert!(
+            observed.is_cancelled(),
+            "dropping a timed-out login future must cancel its CancellationToken"
+        );
+
+        let completed_token = CancellationToken::new();
+        {
+            let mut guard = CancelOnDrop::new(completed_token.clone());
+            guard.disarm();
+        }
+        assert!(
+            !completed_token.is_cancelled(),
+            "a disarmed guard must not cancel after normal completion"
+        );
     }
 }

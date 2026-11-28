@@ -917,6 +917,19 @@ async fn websocket_connection(
                                 }
                                 match authorize_rpc_input(&principal, &record, attached_session_id, &grants) {
                                     Ok(RpcAccess::Allowed) => {
+                                        // View grants are restricted to read-only RPCs, which are
+                                        // naturally idempotent. Skipping the shared mutating ledger
+                                        // prevents a view-only client from starving owner/full
+                                        // requests across the 1,024-entry retention window.
+                                        let request_id = if matches!(
+                                            &principal,
+                                            AuthenticatedPrincipal::Grant { grant, .. }
+                                                if grant.permission == SessionGrantPermission::View
+                                        ) {
+                                            None
+                                        } else {
+                                            request_id
+                                        };
                                         if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
                                             break;
                                         }
@@ -1430,7 +1443,6 @@ fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
                     | RpcCommand::GetScopedModels { .. }
                     | RpcCommand::GetAvailableThinkingLevels { .. }
                     | RpcCommand::ReplyInteraction { .. }
-                    | RpcCommand::ExportHtml { .. }
                     | RpcCommand::GetTeam { .. }
                     | RpcCommand::GetWorkflows { .. }
             )
@@ -1649,5 +1661,138 @@ mod tests {
                 .unwrap()
                 .contains("the WebSocket limit")
         );
+    }
+
+    #[test]
+    fn host_task_rpc_allowed_rejects_export_html() {
+        let export = RpcInputRecord::Command(RpcCommand::ExportHtml {
+            id: Some("task-export".to_owned()),
+            output_path: Some("out.html".to_owned()),
+        });
+        assert!(
+            !host_task_rpc_allowed(&export),
+            "Host task sessions must not allow ExportHtml RPCs"
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_device_websocket_rejects_export_html_while_owner_succeeds() {
+        use axum::{Router, routing::get};
+        use vanora_core::{SessionMetadata, SessionStore, ThinkingSelection};
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let store = SessionStore::project(workspace);
+        let session_id = store
+            .create(SessionMetadata::new(json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+            })))
+            .unwrap()
+            .id;
+        store
+            .append(
+                session_id,
+                "message",
+                json!({"type": "user", "payload": "export test"}),
+            )
+            .unwrap();
+        let sessions = SessionManager::new(
+            store,
+            crate::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let grants_path = workspace.join("grants.sqlite");
+        let state = crate::http::lan_state_for_test(sessions.clone(), &grants_path).unwrap();
+        let paired = crate::pairing::pair_device_for_test(&state.grants).unwrap();
+        let owner_token = state.owner_token.to_string();
+
+        let app = Router::new()
+            .route(
+                "/v2/health",
+                get(|| async {
+                    axum::Json(json!({
+                        "status": "ok",
+                        "protocolVersion": vanora_protocol::PROTOCOL_VERSION,
+                    }))
+                }),
+            )
+            .route("/v2/sessions/{session_id}/ws", get(session_websocket))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let session_text = session_id.to_string();
+        let paired_client =
+            vanora_client::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
+        let (mut paired_writer, mut paired_reader) = paired_client
+            .connect_session(&session_text)
+            .await
+            .unwrap()
+            .into_parts();
+        let paired_out = workspace.join("paired.html");
+        paired_writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+                id: Some("paired-export".to_owned()),
+                output_path: Some(paired_out.to_string_lossy().into_owned()),
+            }))
+            .await
+            .unwrap();
+        let paired_reply = loop {
+            if let Some(RpcOutputRecord::Response(reply)) =
+                paired_reader.receive_record().await.unwrap()
+                && reply.id.as_deref() == Some("paired-export")
+            {
+                break reply;
+            }
+        };
+        assert!(!paired_reply.success, "{paired_reply:?}");
+        assert!(
+            paired_reply
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("permission denied")),
+            "{paired_reply:?}"
+        );
+        assert!(!paired_out.exists());
+        paired_writer.close().await.unwrap();
+
+        let owner_client = vanora_client::RemoteServerClient::new(&url, &owner_token).unwrap();
+        let (mut owner_writer, mut owner_reader) = owner_client
+            .connect_session(&session_text)
+            .await
+            .unwrap()
+            .into_parts();
+        let owner_out = workspace.join("owner.html");
+        owner_writer
+            .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
+                id: Some("owner-export".to_owned()),
+                output_path: Some(owner_out.to_string_lossy().into_owned()),
+            }))
+            .await
+            .unwrap();
+        let owner_reply = loop {
+            if let Some(RpcOutputRecord::Response(reply)) =
+                owner_reader.receive_record().await.unwrap()
+                && reply.id.as_deref() == Some("owner-export")
+            {
+                break reply;
+            }
+        };
+        assert!(owner_reply.success, "{owner_reply:?}");
+        assert!(owner_out.exists());
+        owner_writer.close().await.unwrap();
+
+        server.abort();
+        let _ = server.await;
+        sessions.shutdown_workers().await.unwrap();
     }
 }

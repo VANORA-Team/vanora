@@ -723,6 +723,7 @@ pub(crate) async fn run_worker(
                         &mut model_snapshot,
                     )
                     .await;
+                    sync_agent_state(&agent, &events);
                     let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
                     let tree_event = match &response {
                         Ok(Some(RpcOutputRecord::Response(reply))) => {
@@ -930,7 +931,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
@@ -970,6 +971,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                                 id,
                                 output_path.as_deref(),
                                 session_reader,
+                                events.is_read_only(),
                             );
                         }
                         RpcInputRecord::Command(command @ (
@@ -1010,6 +1012,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         }
     };
     agent.finish_live_permissions();
+    sync_agent_state(agent, events);
     let (cancelled, exit_code) = result
         .as_ref()
         .map_or((false, None), |result| (result.cancelled, result.exit_code));
@@ -1123,7 +1126,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                 let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
@@ -1177,6 +1180,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                             id,
                             output_path.as_deref(),
                             session_reader,
+                            events.is_read_only(),
                         );
                     }
                     RpcInputRecord::Command(command @ (
@@ -1217,6 +1221,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
     };
     drop(compact_future);
     agent.finish_live_permissions();
+    sync_agent_state(agent, events);
 
     match result {
         Ok(result) => match compact_result_value(result) {
@@ -1254,12 +1259,42 @@ fn send_failure(
     send_response(response, RpcResponse::failure(id, command, error));
 }
 
+fn validate_export_html_request(
+    output_path: Option<&str>,
+    read_only: bool,
+) -> std::result::Result<(), String> {
+    if read_only {
+        return Err("export_html is disabled when session permissions are read-only".to_owned());
+    }
+    let Some(path) = output_path else {
+        return Ok(());
+    };
+    if path.trim().is_empty() {
+        return Err("HTML export output path cannot be empty".to_owned());
+    }
+    if path.ends_with('/') || path.ends_with('\\') {
+        return Err("HTML export output path must end with .html or .htm".to_owned());
+    }
+    let has_html_ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !has_html_ext {
+        return Err("HTML export output path must end with .html or .htm".to_owned());
+    }
+    Ok(())
+}
+
 fn send_export_html_response(
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     id: Option<String>,
     output_path: Option<&str>,
     reader: Option<&SessionReadHandle>,
+    read_only: bool,
 ) {
+    if let Err(error) = validate_export_html_request(output_path, read_only) {
+        return send_failure(response, id, "export_html", error);
+    }
     let Some(reader) = reader else {
         return send_failure(
             response,
@@ -1341,7 +1376,7 @@ fn permission_preset_from_command(
     Ok(core_permission_preset(preset))
 }
 
-fn rpc_permission_preset(
+pub(crate) fn rpc_permission_preset(
     preset: vanora_core::permissions::PermissionPreset,
 ) -> vanora_protocol::PermissionPreset {
     match preset {
@@ -1387,7 +1422,7 @@ fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_proto
     }
 }
 
-fn rpc_permission_settings(
+pub(crate) fn rpc_permission_settings(
     axes: vanora_core::permissions::PermissionAxes,
 ) -> vanora_protocol::PermissionSettings {
     vanora_protocol::PermissionSettings {
@@ -1395,6 +1430,26 @@ fn rpc_permission_settings(
         approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,
     }
+}
+
+pub(crate) fn agent_model_speed(agent: &AgentSession) -> vanora_core::ModelSpeed {
+    agent
+        .model_info()
+        .ok()
+        .and_then(|info| {
+            info.get("modelSpeed")
+                .and_then(serde_json::Value::as_str)
+                .map(|speed| vanora_core::ModelSpeed::from_fast(speed == "fast"))
+        })
+        .unwrap_or(vanora_core::ModelSpeed::Standard)
+}
+
+fn sync_agent_state(agent: &AgentSession, events: &SessionEventHub) {
+    events.set_permissions(
+        rpc_permission_preset(agent.permission_preset()),
+        rpc_permission_settings(agent.permission_axes()),
+    );
+    events.set_model_speed(agent_model_speed(agent));
 }
 
 /// Start from the preset when the client supplied one, then apply the explicit
@@ -1438,6 +1493,7 @@ fn updated_permission_axes(
 fn handle_live_permissions(
     request: WorkerRpcRequest,
     control: &vanora_core::SessionPermissionControl,
+    events: &SessionEventHub,
 ) -> Option<WorkerRpcRequest> {
     let (id, name, result) = match &request.record {
         RpcInputRecord::Command(RpcCommand::SetPermissionPreset { id, preset }) => (
@@ -1445,7 +1501,11 @@ fn handle_live_permissions(
             "set_permission_preset",
             permission_preset_from_command(*preset)
                 .and_then(|preset| control.update(|_| preset.axes()))
-                .map(|(preset, _)| json!({ "preset": rpc_permission_preset(preset) })),
+                .map(|(preset, axes)| {
+                    let rpc_preset = rpc_permission_preset(preset);
+                    events.set_permissions(rpc_preset, rpc_permission_settings(axes));
+                    json!({ "preset": rpc_preset })
+                }),
         ),
         RpcInputRecord::Command(RpcCommand::SetPermissions {
             id,
@@ -1467,9 +1527,12 @@ fn handle_live_permissions(
                     )
                 })
                 .map(|(preset, axes)| {
+                    let rpc_preset = rpc_permission_preset(preset);
+                    let rpc_settings = rpc_permission_settings(axes);
+                    events.set_permissions(rpc_preset, rpc_settings);
                     json!({
-                        "preset": rpc_permission_preset(preset),
-                        "permission": rpc_permission_settings(axes),
+                        "preset": rpc_preset,
+                        "permission": rpc_settings,
                     })
                 }),
         ),
@@ -1864,6 +1927,13 @@ async fn handle_idle_command(
             Err(error) => Ok(Some(failure(id, "set_permissions", format!("{error:#}")))),
         },
         RpcCommand::ExportHtml { id, output_path } => {
+            let read_only = agent.permission_preset()
+                == vanora_core::permissions::PermissionPreset::ReadOnly
+                || agent.permission_axes().sandbox_mode
+                    == vanora_core::permissions::SandboxMode::ReadOnly;
+            if let Err(error) = validate_export_html_request(output_path.as_deref(), read_only) {
+                return Ok(Some(failure(id, "export_html", error)));
+            }
             let reader = agent.session_read_handle();
             match reader
                 .as_ref()
@@ -2133,7 +2203,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control))
+                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
@@ -2183,6 +2253,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         }
     };
     agent.finish_live_permissions();
+    sync_agent_state(agent, events);
     let mut prompt_succeeded = result.is_ok();
     let mut settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
@@ -2412,9 +2483,13 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             "plan changes are unavailable while a turn is running; wait for it to finish"
                 .to_owned(),
         ),
-        RpcCommand::ExportHtml { id, output_path } => {
-            send_export_html_response(response, id, output_path.as_deref(), session_reader)
-        }
+        RpcCommand::ExportHtml { id, output_path } => send_export_html_response(
+            response,
+            id,
+            output_path.as_deref(),
+            session_reader,
+            events.is_read_only(),
+        ),
         RpcCommand::ClearQueue { id } => {
             let cleared = queue.clear_queue();
             send_response(
@@ -2628,6 +2703,7 @@ pub(crate) fn capture_session_snapshot(
         activity.active_compaction.is_some(),
         activity.model_speed,
         reader.image_auto_resize().enabled(),
+        (activity.permission_preset, activity.permission),
     );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -2721,7 +2797,12 @@ fn session_state_from_snapshot(
     compacting: bool,
     model_speed: vanora_core::ModelSpeed,
     auto_resize_images: bool,
+    permissions: (
+        Option<vanora_protocol::PermissionPreset>,
+        Option<vanora_protocol::PermissionSettings>,
+    ),
 ) -> RpcSessionState {
+    let (permission_preset, permission) = permissions;
     let queue_status = queue.map(queue_status_from_snapshot);
     RpcSessionState {
         session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
@@ -2752,8 +2833,8 @@ fn session_state_from_snapshot(
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
         plan: snapshot.plan.clone(),
-        permission_preset: None,
-        permission: None,
+        permission_preset,
+        permission,
     }
 }
 
@@ -2789,6 +2870,7 @@ fn session_read_response(
                 let snapshot = reader.load_state()?;
                 let queue = queue.snapshot();
                 events.publish_queue_state(queue_status_from_snapshot(&queue));
+                let permissions = events.permissions();
                 Ok(serde_json::to_value(session_state_from_snapshot(
                     &snapshot,
                     Some(&queue),
@@ -2796,6 +2878,7 @@ fn session_read_response(
                     events.is_compacting(),
                     events.model_speed(),
                     reader.image_auto_resize().enabled(),
+                    permissions,
                 ))?)
             }),
         ),
@@ -2886,5 +2969,35 @@ mod permission_preset_tests {
                 core
             );
         }
+    }
+
+    #[test]
+    fn export_html_validation_enforces_readonly_and_html_extension() {
+        assert!(validate_export_html_request(None, false).is_ok());
+        assert!(validate_export_html_request(Some("report.html"), false).is_ok());
+        assert!(validate_export_html_request(Some("REPORT.HTML"), false).is_ok());
+        assert!(validate_export_html_request(Some("nested/page.htm"), false).is_ok());
+        assert!(validate_export_html_request(Some("nested/page.HtM"), false).is_ok());
+
+        for bad in [
+            "",
+            "   ",
+            "script.sh",
+            "notes.txt",
+            ".bashrc",
+            ".html",
+            "report.html.txt",
+            "dir.html/",
+            "dir.html\\",
+            "report.html ",
+        ] {
+            assert!(
+                validate_export_html_request(Some(bad), false).is_err(),
+                "path {bad:?} must be rejected"
+            );
+        }
+
+        assert!(validate_export_html_request(None, true).is_err());
+        assert!(validate_export_html_request(Some("report.html"), true).is_err());
     }
 }

@@ -29,6 +29,9 @@ use crate::{
 };
 
 pub(crate) const DEVICE_TOKEN_PREFIX: &str = "vlan_";
+/// Minimum interval between expired pairing invitation DELETE writes triggered
+/// by unauthenticated `/v2/lan/pair` requests.
+const EXPIRED_INVITATION_CLEANUP_DEBOUNCE_MS: i64 = 5_000;
 pub(crate) const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS lan_invitation (
     slot INTEGER PRIMARY KEY CHECK (slot = 1),
@@ -58,6 +61,15 @@ fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+fn fixed_digest_equal(stored: &[u8], expected: &[u8; 32]) -> bool {
+    let mut diff = stored.len() ^ expected.len();
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let stored_byte = stored.get(index).copied().unwrap_or(0);
+        diff |= usize::from(stored_byte ^ *expected_byte);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 #[cfg(test)]
 pub(crate) fn pair_device_for_test(store: &SessionGrantStore) -> Result<PairingResponse> {
     let challenge = secret();
@@ -84,11 +96,33 @@ impl SessionGrantStore {
         code: &str,
         device_name: String,
     ) -> Result<Option<PairingResponse>> {
+        let provided_digest = token_digest(code);
+        let now = now_ms()?;
         let mut connection = self.connection()?;
+        // Inspect the single invitation slot with a read-only query before
+        // starting a SQLite write transaction, so unauthenticated `/v2/lan/pair`
+        // requests with missing, invalid, or expired codes cannot force write
+        // locks on every probe.
+        let stored = connection
+            .prepare_cached("SELECT code_hash, expires_ms FROM lan_invitation WHERE slot = 1")?
+            .query_row([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        let Some((stored_hash, expires_ms)) = stored else {
+            return Ok(None);
+        };
+        if expires_ms <= now {
+            self.maybe_cleanup_expired_invitation(&connection, now)?;
+            return Ok(None);
+        }
+        if !fixed_digest_equal(&stored_hash, &provided_digest) {
+            return Ok(None);
+        }
         let transaction = connection.transaction()?;
         let deleted = transaction.execute(
-            "DELETE FROM lan_invitation WHERE code_hash = ?1 AND expires_ms > ?2",
-            params![token_digest(code), now_ms()?],
+            "DELETE FROM lan_invitation WHERE slot = 1 AND code_hash = ?1 AND expires_ms > ?2",
+            params![provided_digest.as_slice(), now],
         )?;
         if deleted == 0 {
             return Ok(None);
@@ -107,6 +141,24 @@ impl SessionGrantStore {
             device,
             bearer_token,
         }))
+    }
+
+    fn maybe_cleanup_expired_invitation(
+        &self,
+        connection: &rusqlite::Connection,
+        now: i64,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let last = self.last_pairing_cleanup_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < EXPIRED_INVITATION_CLEANUP_DEBOUNCE_MS {
+            return Ok(());
+        }
+        self.last_pairing_cleanup_ms.store(now, Ordering::Relaxed);
+        connection.execute(
+            "DELETE FROM lan_invitation WHERE slot = 1 AND expires_ms <= ?1",
+            params![now],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn lookup_lan_device(&self, token: &str) -> Result<Option<String>> {
@@ -417,6 +469,56 @@ mod tests {
                 .redeem_invitation(&expired, "Late device".into())?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_invitation_cleanup_is_debounced_on_unauthenticated_probes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = SessionGrantStore::open(root.path().join("grants.sqlite"))?;
+        let count_invitations = || -> Result<i64> {
+            Ok(store
+                .connection()?
+                .query_row("SELECT COUNT(*) FROM lan_invitation", [], |row| row.get(0))?)
+        };
+
+        // First expired attempt triggers cleanup and deletes the expired row.
+        let expired_one = secret();
+        store.issue_invitation(&expired_one)?;
+        store
+            .connection()?
+            .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
+        assert!(
+            store
+                .redeem_invitation(&expired_one, "Probe 1".into())?
+                .is_none()
+        );
+        assert_eq!(count_invitations()?, 0);
+
+        // Within the debounce window, another expired row is NOT deleted on
+        // unauthenticated probes, avoiding repeated SQLite write transactions.
+        let expired_two = secret();
+        store.issue_invitation(&expired_two)?;
+        store
+            .connection()?
+            .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
+        assert!(
+            store
+                .redeem_invitation(&expired_two, "Probe 2".into())?
+                .is_none()
+        );
+        assert_eq!(count_invitations()?, 1);
+
+        // Once the debounce interval elapses, cleanup runs again.
+        store
+            .last_pairing_cleanup_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            store
+                .redeem_invitation(&expired_two, "Probe 3".into())?
+                .is_none()
+        );
+        assert_eq!(count_invitations()?, 0);
         Ok(())
     }
 }
