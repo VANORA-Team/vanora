@@ -153,6 +153,7 @@ pub(crate) struct App {
     pub(crate) keymap: keymap::KeymapCell,
     pub(crate) show_thinking_blocks: bool,
     pub(crate) show_cache_miss_notices: bool,
+    pub(crate) show_tips: bool,
     /// Diagnostics of the previous assistant reply, for Pi's new-loss comparison.
     pub(crate) last_dropped_reasoning: Option<DroppedReasoning>,
     pub(crate) editor_padding_x: usize,
@@ -613,6 +614,7 @@ impl App {
             keymap,
             show_thinking_blocks: !tui_preferences.hide_thinking_block,
             show_cache_miss_notices: tui_preferences.show_cache_miss_notices,
+            show_tips: tui_preferences.show_tips,
             last_dropped_reasoning: None,
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,

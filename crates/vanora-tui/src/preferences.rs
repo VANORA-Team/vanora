@@ -33,6 +33,7 @@ const NOTIFICATIONS: &str = "notifications";
 const TASK_COMPLETION: &str = "taskCompletion";
 const HIDE_THINKING_BLOCK: &str = "hideThinkingBlock";
 const SHOW_CACHE_MISS_NOTICES: &str = "showCacheMissNotices";
+const SHOW_TIPS: &str = "showTips";
 const QUIET_STARTUP: &str = "quietStartup";
 const DOUBLE_ESCAPE_ACTION: &str = "doubleEscapeAction";
 const TREE_FILTER_MODE: &str = "treeFilterMode";
@@ -299,6 +300,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) hide_thinking_block: bool,
     /// `showCacheMissNotices`: report cache costs and withheld provider diagnostics.
     pub(crate) show_cache_miss_notices: bool,
+    /// `showTips`: render rotating contextual tips beneath the working indicator.
+    pub(crate) show_tips: bool,
     pub(crate) quiet_startup: bool,
     pub(crate) double_escape_action: DoubleEscapeAction,
     pub(crate) tree_filter_mode: SessionTreeFilter,
@@ -341,6 +344,7 @@ impl Default for TuiPreferences {
             task_completion_notification_mode: TaskCompletionNotificationMode::Background,
             hide_thinking_block: false,
             show_cache_miss_notices: false,
+            show_tips: true,
             quiet_startup: false,
             double_escape_action: DoubleEscapeAction::Tree,
             tree_filter_mode: SessionTreeFilter::Default,
@@ -392,6 +396,7 @@ impl TuiPreferences {
             value.get(SHOW_CACHE_MISS_NOTICES),
             defaults.show_cache_miss_notices,
         );
+        let show_tips = bool_setting(value.get(SHOW_TIPS), defaults.show_tips);
         let quiet_startup = bool_setting(value.get(QUIET_STARTUP), defaults.quiet_startup);
         let double_escape_action = value
             .get(DOUBLE_ESCAPE_ACTION)
@@ -490,6 +495,7 @@ impl TuiPreferences {
             task_completion_notification_mode,
             hide_thinking_block,
             show_cache_miss_notices,
+            show_tips,
             quiet_startup,
             double_escape_action,
             tree_filter_mode,
@@ -554,6 +560,10 @@ impl TuiPreferences {
 
     pub(crate) fn next_show_cache_miss_notices(&self) -> bool {
         !self.show_cache_miss_notices
+    }
+
+    pub(crate) fn next_show_tips(&self) -> bool {
+        !self.show_tips
     }
 
     pub(crate) fn next_quiet_startup(&self) -> bool {
@@ -854,6 +864,12 @@ pub(crate) fn set_show_cache_miss_notices(value: bool) -> Result<()> {
     })
 }
 
+pub(crate) fn set_show_tips(value: bool) -> Result<()> {
+    persist(SHOW_TIPS, json!(value), |preferences| {
+        preferences.show_tips = value;
+    })
+}
+
 pub(crate) fn set_quiet_startup(value: bool) -> Result<()> {
     persist(QUIET_STARTUP, json!(value), |preferences| {
         preferences.quiet_startup = value;
@@ -1056,6 +1072,7 @@ mod tests {
         );
         assert!(!defaults.hide_thinking_block);
         assert!(!defaults.show_cache_miss_notices);
+        assert!(defaults.show_tips);
         assert!(!defaults.quiet_startup);
         assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
         assert_eq!(defaults.tree_filter_mode, SessionTreeFilter::Default);
@@ -1089,6 +1106,7 @@ mod tests {
             "notifications": {"taskCompletion": "always"},
             "hideThinkingBlock": true,
             "showCacheMissNotices": true,
+            "showTips": false,
             "quietStartup": true,
             "doubleEscapeAction": "fork",
             "treeFilterMode": "user-only",
@@ -1118,6 +1136,7 @@ mod tests {
         );
         assert!(clamped.hide_thinking_block);
         assert!(clamped.show_cache_miss_notices);
+        assert!(!clamped.show_tips);
         assert!(clamped.quiet_startup);
         assert_eq!(clamped.double_escape_action, DoubleEscapeAction::Fork);
         assert_eq!(clamped.tree_filter_mode, SessionTreeFilter::UserOnly);
@@ -1144,6 +1163,7 @@ mod tests {
         let invalid = TuiPreferences::from_json(&json!({
             "hideThinkingBlock": "yes",
             "showCacheMissNotices": "yes",
+            "showTips": "no",
             "quietStartup": 1,
             "doubleEscapeAction": "explode",
             "treeFilterMode": "everything",
@@ -1166,6 +1186,7 @@ mod tests {
         }));
         assert!(!invalid.hide_thinking_block);
         assert!(!invalid.show_cache_miss_notices);
+        assert!(invalid.show_tips);
         assert!(!invalid.quiet_startup);
         assert_eq!(invalid.double_escape_action, DoubleEscapeAction::Tree);
         assert_eq!(invalid.tree_filter_mode, SessionTreeFilter::Default);
@@ -1431,6 +1452,7 @@ mod tests {
         }
 
         assert!(preferences.next_hide_thinking_block());
+        assert!(!preferences.next_show_tips());
         assert!(preferences.next_quiet_startup());
         assert!(!preferences.next_enable_skill_commands());
 

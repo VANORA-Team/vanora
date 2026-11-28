@@ -503,6 +503,7 @@ pub(crate) enum SettingsRow {
     ClearOnShrink,
     HideThinking,
     ShowCacheMissNotices,
+    ShowTips,
     QuietStartup,
     InstallTelemetry,
     DoubleEscape,
@@ -545,6 +546,7 @@ impl SettingsRow {
             Self::ClearOnShrink => "Clear on shrink",
             Self::HideThinking => "Hide thinking",
             Self::ShowCacheMissNotices => "Cache miss notices",
+            Self::ShowTips => "Show tips",
             Self::QuietStartup => "Quiet startup",
             Self::InstallTelemetry => "Install telemetry",
             Self::DoubleEscape => "Double-escape action",
@@ -606,6 +608,9 @@ impl SettingsRow {
             }
             Self::ShowCacheMissNotices => {
                 "Show transcript notices for cache costs and withheld provider diagnostics"
+            }
+            Self::ShowTips => {
+                "Show rotating usage tips beneath the working indicator while a turn runs"
             }
             Self::QuietStartup => "Hide the startup logo, key hints, and onboarding rows",
             Self::InstallTelemetry => {

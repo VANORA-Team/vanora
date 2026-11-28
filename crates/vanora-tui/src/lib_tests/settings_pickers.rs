@@ -233,6 +233,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::ClearOnShrink,
             SettingsRow::HideThinking,
             SettingsRow::ShowCacheMissNotices,
+            SettingsRow::ShowTips,
             SettingsRow::QuietStartup,
             SettingsRow::InstallTelemetry,
             SettingsRow::DoubleEscape,
@@ -253,7 +254,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 37);
+    assert_eq!(available_settings_rows(&app).len(), 38);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -291,6 +292,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
         "false"
     );
+    assert_eq!(settings_row_value(&app, SettingsRow::ShowTips), "true");
     assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "false");
     assert_eq!(
         settings_row_value(&app, SettingsRow::InstallTelemetry),
@@ -336,6 +338,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
     app.show_thinking_blocks = false;
     app.show_cache_miss_notices = true;
+    app.show_tips = false;
     app.quiet_startup = true;
     app.install_telemetry = false;
     app.double_escape_action = preferences::DoubleEscapeAction::Fork;
@@ -355,6 +358,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
         "true"
     );
+    assert_eq!(settings_row_value(&app, SettingsRow::ShowTips), "false");
     assert_eq!(settings_row_value(&app, SettingsRow::QuietStartup), "true");
     assert_eq!(
         settings_row_value(&app, SettingsRow::InstallTelemetry),
