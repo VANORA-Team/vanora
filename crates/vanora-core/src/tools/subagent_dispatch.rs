@@ -66,6 +66,41 @@ pub(super) async fn dispatch_subagent_work(
     {
         task.isolation.get_or_insert(SubagentExecutionMode::Direct);
     }
+    // Read-only `isolation: none` roles follow an explicit `cwd` directly
+    // (including non-Git or external directories) unless they are part of a
+    // chain that shares an isolated worktree checkout.
+    if workspace.has_local_skill_reader() && workspace.local_root().is_some() {
+        let shares_chain_worktree = matches!(
+            &invocation,
+            SubagentInvocation::Chain(tasks)
+                if tasks.iter().any(|task| {
+                    task.isolation.is_none()
+                        && definitions
+                            .get(&task.agent)
+                            .is_some_and(|definition| {
+                                definition.isolation == SubagentIsolation::Worktree
+                            })
+                })
+        );
+        if !shares_chain_worktree {
+            let tasks: &mut [SubagentTask] = match &mut invocation {
+                SubagentInvocation::Single(task) => std::slice::from_mut(task),
+                SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => {
+                    tasks.as_mut_slice()
+                }
+            };
+            for task in tasks {
+                if task.isolation.is_none()
+                    && task.cwd.is_some()
+                    && definitions
+                        .get(&task.agent)
+                        .is_some_and(|definition| definition.isolation == SubagentIsolation::None)
+                {
+                    task.isolation = Some(SubagentExecutionMode::Direct);
+                }
+            }
+        }
+    }
     if !super::invocation_tasks(&invocation)
         .iter()
         .any(|task| task.isolation.is_some())

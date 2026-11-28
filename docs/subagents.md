@@ -131,10 +131,15 @@ the session's effective permissions and stays within its role's tool restriction
 For an external directory, the session's policy can allow the request, prompt
 for approval, or deny it. If approval is required, the child waits before starting.
 
-Choose `isolation: "worktree"` to create a Git worktree from the selected
-repository and receive its changes as a branch and diff. Top-level calls without
-an explicit isolation setting continue to use the role's isolation defaults.
-Set the mode on individual entries when passing a `tasks` or `chain` array.
+Built-in `explorer` uses `isolation = "none"` (alongside `read`, `grep`, `find`,
+`ls`, `lsp`, and `lsp_diagnostics` when a language server is available), so it
+runs read-only in place by default and follows `cwd` directly without creating a
+Git worktree. Pass `isolation: "worktree"` when an explorer needs an isolated
+Git snapshot away from concurrent edits. Writable roles default to `worktree`:
+choose `isolation: "worktree"` (or omit `isolation` on a `worktree` role) to
+create a Git worktree from the selected repository and receive its changes as a
+branch and diff. Set the mode on individual entries when passing a `tasks` or
+`chain` array.
 
 Task metadata is written atomically to
 `<workspace>/.vanora/subagents/tasks.json`. The file is bounded to 64 records;

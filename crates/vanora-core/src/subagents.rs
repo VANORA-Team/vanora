@@ -182,12 +182,12 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             name: "explorer".to_owned(),
             builtin: true,
             description: "Use to map unfamiliar code, trace a flow, or gather evidence without editing.".to_owned(),
-            tools: ["read", "grep", "find", "ls"]
+            tools: ["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
             model: None,
-            isolation: SubagentIsolation::Worktree,
+            isolation: SubagentIsolation::None,
             disallowed_tools: Vec::new(),
             permission_mode: None,
             max_turns: None,
@@ -679,7 +679,19 @@ mod tests {
 
     #[test]
     fn catalog_lists_builtins_one_line_each() {
-        let catalog = available_subagents_prompt(&builtin_agents());
+        let builtins = builtin_agents();
+        for definition in &builtins {
+            validate_definition_isolation(definition).expect("valid built-in isolation");
+        }
+        let explorer = builtins
+            .iter()
+            .find(|definition| definition.id == "explorer")
+            .expect("explorer");
+        assert_eq!(explorer.isolation, SubagentIsolation::None);
+        assert!(explorer.tools.iter().any(|tool| tool == "lsp"));
+        assert!(explorer.tools.iter().any(|tool| tool == "lsp_diagnostics"));
+
+        let catalog = available_subagents_prompt(&builtins);
         assert!(catalog.starts_with("<available_subagents>"));
         assert!(catalog.ends_with("</available_subagents>"));
         assert!(catalog.contains("- worker: Use for a scoped implementation"));

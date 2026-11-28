@@ -3395,9 +3395,11 @@ impl ModelToolCatalog {
     }
 
     pub(crate) fn restrict_to_workspace(&mut self, workspace: &ToolWorkspace) {
-        if self.compact && workspace.lsp().is_none() {
+        if workspace.lsp().is_none() {
             self.remove("lsp");
             self.remove("lsp_diagnostics");
+            self.codemode_tools
+                .retain(|tool| !matches!(tool.name.as_str(), "lsp" | "lsp_diagnostics"));
         }
     }
 
@@ -3570,6 +3572,32 @@ fn compact_discovery_omits_unavailable_language_servers() -> Result<()> {
             .deferred
             .iter()
             .any(|tool| tool.name.starts_with("lsp"))
+    );
+
+    let allowed = HashSet::from([
+        "read".to_owned(),
+        "lsp".to_owned(),
+        "lsp_diagnostics".to_owned(),
+    ]);
+    let mut subagent_catalog =
+        ModelToolCatalog::new(&mcp, None, Some(&allowed), CodeModeMode::On, false, true)?;
+    subagent_catalog.restrict_to_workspace(&workspace);
+    assert!(
+        !subagent_catalog
+            .visible(&[], &mcp, None, false, false, |_| false)
+            .iter()
+            .any(|tool| tool.name.starts_with("lsp"))
+    );
+
+    let trusted = ToolWorkspace::local(root.path())?;
+    let mut trusted_catalog =
+        ModelToolCatalog::new(&mcp, None, Some(&allowed), CodeModeMode::On, false, true)?;
+    trusted_catalog.restrict_to_workspace(&trusted);
+    assert!(
+        trusted_catalog
+            .visible(&[], &mcp, None, false, false, |_| false)
+            .iter()
+            .any(|tool| tool.name == "lsp")
     );
     Ok(())
 }

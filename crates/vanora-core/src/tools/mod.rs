@@ -2958,12 +2958,18 @@ async fn run_subagents(
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
         let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
-        let interaction =
-            if permission.workflow.is_some() || tasks.iter().any(|task| task.isolation.is_some()) {
-                interaction.map(InteractionClient::blocking_only)
-            } else {
-                None
-            };
+        let interaction = if permission.workflow.is_some()
+            || tasks.iter().any(|task| {
+                task.isolation.is_some()
+                    || (task.cwd.is_some()
+                        && definitions.get(&task.agent).is_some_and(|definition| {
+                            definition.isolation == crate::SubagentIsolation::None
+                        }))
+            }) {
+            interaction.map(InteractionClient::blocking_only)
+        } else {
+            None
+        };
         let invocation = parsed.invocation;
         let config = config.clone();
         let root = root.to_path_buf();
@@ -7010,5 +7016,59 @@ pub(crate) mod subagent_sync_tests {
             "frontend"
         );
         assert!(!root.join("index.html").exists());
+    }
+
+    #[tokio::test]
+    async fn builtin_explorer_follows_cwd_in_a_non_git_directory_without_explicit_isolation() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path();
+        let target = target_dir.path().canonicalize().unwrap();
+        fs::write(target.join("notes.txt"), "explorer target content").unwrap();
+        let transport = MockTransport::with_responses(vec![
+            agent_response(
+                json!({
+                    "type": "tool_use", "id": "read_notes", "name": "read",
+                    "input": {"path": "notes.txt"}
+                }),
+                "tool_use",
+            ),
+            agent_response(
+                json!({"type": "text", "text": "found explorer target content"}),
+                "end_turn",
+            ),
+        ]);
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = sync_test_config(root, transport);
+        let cancellation = CancellationToken::new();
+        let result = super::run_subagents(
+            &json!({"agent": "explorer", "task": "Read notes.txt", "cwd": target, "background": false}),
+            root,
+            &workspace,
+            &executor,
+            super::ChildPermission {
+                axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+                rules: PermissionRules::empty(),
+                approval_lifetime: CancellationToken::new(),
+                web_search: SearchSession::default(),
+                workflow: None,
+            },
+            None,
+            &mut HashSet::new(),
+            &config,
+            None,
+            None,
+            &cancellation,
+            &mut SubagentToolMetadata::default(),
+        )
+        .await
+        .expect("explorer in non-git cwd");
+        assert!(!result.1, "{}", result.0);
+        assert!(
+            result.0.contains("found explorer target content"),
+            "{}",
+            result.0
+        );
     }
 }
