@@ -491,27 +491,67 @@ impl SubagentConfig {
             .resolve(&definition.id, definition.model.as_deref(), &self.model)
     }
 
-    pub(crate) fn validate_subagent_model(&self, resolved: &ResolvedSubagentModel) -> Result<()> {
-        if resolved.model == self.model {
-            return Ok(());
-        }
-        let configured = self.provider.configured_runtime().is_some_and(|runtime| {
-            runtime
-                .models
-                .iter()
-                .any(|model| model.id == resolved.model)
-        });
+    fn subagent_model_selection<'a>(
+        &self,
+        resolved: &'a ResolvedSubagentModel,
+    ) -> Result<(Option<&'a str>, &'a str)> {
+        let selector = resolved.model.as_str();
+        let configured = self
+            .provider
+            .configured_runtime()
+            .is_some_and(|runtime| runtime.models.iter().any(|model| model.id == selector));
+        // Some providers already use slash-containing IDs in their own catalog.
         if configured
-            || crate::model_catalog::find_model(self.provider.id(), &resolved.model).is_some()
+            || selector == self.model
+            || crate::model_catalog::find_model(self.provider.id(), selector).is_some()
         {
-            return Ok(());
+            return Ok((None, selector));
+        }
+        if let Some((provider, model)) = selector.split_once('/') {
+            if provider == self.provider.id() && model == self.model {
+                return Ok((None, model));
+            }
+            if crate::model_selection::model_record_for_identity(provider, model)?.is_some() {
+                return Ok((Some(provider), model));
+            }
         }
         anyhow::bail!(
-            "subagent model {:?} ({}) is not in the {} model catalog",
+            "subagent model {:?} ({}) is not in the model catalog",
             resolved.model,
-            resolved.source.label(),
-            self.provider.id()
+            resolved.source.label()
         )
+    }
+
+    pub(crate) fn validate_subagent_model(&self, resolved: &ResolvedSubagentModel) -> Result<()> {
+        let (provider, model) = self.subagent_model_selection(resolved)?;
+        if provider.is_none() {
+            self.provider_client(Some(model))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn subagent_client(
+        &self,
+        resolved: &ResolvedSubagentModel,
+    ) -> Result<(provider::ProviderClient, Option<Box<Self>>)> {
+        let (provider, model) = self.subagent_model_selection(resolved)?;
+        if let Some(provider) = provider {
+            let prepared = crate::model_selection::prepare_model_switch(
+                provider,
+                model,
+                &self.request_options,
+                ThinkingSelection::Unspecified,
+                &self.provider_overrides,
+                self,
+                provider == self.provider.id(),
+            )
+            .await?;
+            return Ok((
+                prepared.provider_client,
+                Some(Box::new(prepared.subagent_config)),
+            ));
+        }
+        Ok((self.provider_client(Some(model))?, None))
     }
 
     pub(crate) fn provider_overrides_map(

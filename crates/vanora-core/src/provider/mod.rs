@@ -81,6 +81,7 @@ pub use credentials::{
     resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
 };
 pub(crate) use credentials::{resolve_pi_credential_token_with_env, stored_credential_type};
+pub(crate) use default_model::configured_chat_models_with_auth_policy;
 pub use default_model::{
     ConfiguredProviderModels, configured_chat_models, configured_chat_models_with_config,
     select_configured_chat_model,

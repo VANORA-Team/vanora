@@ -165,6 +165,7 @@ pub async fn restore_session_run_config_with_auth(
         &selection.model_id,
         explicit_api_key,
         base_url_override,
+        true,
     )
     .await?;
     let api = selection
@@ -631,6 +632,7 @@ impl AgentSession {
                             branch_thinking_selection,
                             &self.runtime_provider_overrides,
                             &self.subagent_config,
+                            true,
                         )
                         .await?,
                     )

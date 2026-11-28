@@ -2933,17 +2933,14 @@ async fn run_subagents(
             .get(&task.agent)
             .expect("task definitions were validated");
         let resolved = config.resolve_subagent_model(definition);
-        config.validate_subagent_model(&resolved)?;
-        config
-            .provider_client(Some(&resolved.model))
-            .with_context(|| {
-                format!(
-                    "subagent {:?} model {:?} ({}) is unavailable",
-                    task.agent,
-                    resolved.model,
-                    resolved.source.label()
-                )
-            })?;
+        config.validate_subagent_model(&resolved).with_context(|| {
+            format!(
+                "subagent {:?} model {:?} ({}) is unavailable",
+                task.agent,
+                resolved.model,
+                resolved.source.label()
+            )
+        })?;
     }
 
     for task in &tasks {
@@ -4029,6 +4026,17 @@ async fn run_child_agent(
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
     }
+    let resolved = config.resolve_subagent_model(&definition);
+    let (provider, child_config) = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => bail!("subagent execution cancelled before start"),
+        result = Box::pin(config.subagent_client(&resolved)) => result?,
+    };
+    let child_config = child_config.as_deref().unwrap_or(config);
+    let mut child_request_options = child_config.request_options.clone();
+    if let Some(level) = definition_thinking_level(&definition)? {
+        child_request_options.reasoning = Some(level);
+    }
     let max_turns = definition.max_turns;
     let limit_reached = Arc::new(AtomicBool::new(false));
     let child_cancellation = CancellationToken::new();
@@ -4041,13 +4049,6 @@ async fn run_child_agent(
                 _ = child.cancelled() => {}
             }
         })
-    };
-    let child_request_options = {
-        let mut options = config.request_options.clone();
-        if let Some(level) = definition_thinking_level(&definition)? {
-            options.reasoning = Some(level);
-        }
-        options
     };
     let allowed_tools = if definition.tools.is_empty() {
         definitions()
@@ -4071,8 +4072,6 @@ async fn run_child_agent(
     if matches!(location, SubagentLocation::Direct(true)) {
         allowed_tools.retain(|name| classify_tool(name, &Value::Null) == ToolCapability::ReadOnly);
     }
-    let provider =
-        config.provider_client(Some(&config.resolve_subagent_model(&definition).model))?;
     let parent_system_prompt = strip_subagent_catalog(&config.system_prompt);
     let isolation = match location {
         SubagentLocation::Worktree(worktree_root) => format!(
@@ -4202,7 +4201,7 @@ async fn run_child_agent(
         None,
         &mut child_goal,
         &mut child_todos,
-        config,
+        child_config,
         background_subagents,
         &mut child_mid_convo,
         task.task,
@@ -6745,6 +6744,33 @@ mod subagent_list_tests {
                 })
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qualified_role_model_uses_its_own_provider() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = test_config(directory.path());
+        config.provider_overrides.insert(
+            "openai".to_owned(),
+            crate::session_config::RuntimeProviderOverrides {
+                api_key: Some("test-openai-key".to_owned()),
+                ..Default::default()
+            },
+        );
+        let resolved = ResolvedSubagentModel {
+            model: "openai/gpt-4.1-mini".to_owned(),
+            source: SubagentModelSource::User,
+        };
+        config.validate_subagent_model(&resolved)?;
+        let (provider, child) = config.subagent_client(&resolved).await?;
+        assert_eq!(provider.history_identity().0, "openai");
+        assert_eq!(provider.history_identity().2, "gpt-4.1-mini");
+        assert_eq!(
+            child.context("child provider settings")?.api_key,
+            "test-openai-key"
+        );
+        assert_eq!(config.provider.id(), "anthropic");
         Ok(())
     }
 }

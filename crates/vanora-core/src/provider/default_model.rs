@@ -45,6 +45,26 @@ pub async fn configured_chat_models_with_config(
     base_url: Option<&str>,
     model_config: Option<&ModelConfig>,
 ) -> Result<Vec<ConfiguredProviderModels>> {
+    let allow_generic_api_key = provider_filter.is_some();
+    configured_chat_models_with_auth_policy(
+        provider_filter,
+        api_filter,
+        explicit_api_key,
+        base_url,
+        model_config,
+        allow_generic_api_key,
+    )
+    .await
+}
+
+pub(crate) async fn configured_chat_models_with_auth_policy(
+    provider_filter: Option<ProviderKind>,
+    api_filter: Option<ProviderApi>,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    model_config: Option<&ModelConfig>,
+    allow_generic_api_key: bool,
+) -> Result<Vec<ConfiguredProviderModels>> {
     let mut available = Vec::new();
     let mut providers = Vec::new();
     let has_provider_filter = provider_filter.is_some();
@@ -77,7 +97,6 @@ pub async fn configured_chat_models_with_config(
         if provider_apis.is_empty() || api_filter.is_some_and(|api| !provider_apis.contains(&api)) {
             continue;
         }
-        let allow_generic_api_key = has_provider_filter;
         let key = if has_provider_filter {
             explicit_api_key.clone()
         } else {

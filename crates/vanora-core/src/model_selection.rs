@@ -381,6 +381,7 @@ pub(crate) async fn configured_model_for_selection(
     model_id: &str,
     explicit_api_key: Option<String>,
     base_url: Option<&str>,
+    allow_generic_api_key: bool,
 ) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
     let provider = model_config
         .provider_kind(provider_id)?
@@ -395,12 +396,13 @@ pub(crate) async fn configured_model_for_selection(
         anyhow::bail!("provider {} does not use chat API {api}", provider.id());
     }
 
-    let configured = configured_chat_models_with_config(
+    let configured = provider::configured_chat_models_with_auth_policy(
         Some(provider.clone()),
         None,
         explicit_api_key,
         base_url,
         Some(model_config),
+        allow_generic_api_key,
     )
     .await?;
     let available = configured
@@ -436,6 +438,7 @@ pub(crate) async fn prepare_model_switch(
     thinking_selection: ThinkingSelection,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     subagent_config: &SubagentConfig,
+    allow_generic_api_key: bool,
 ) -> Result<PreparedModelSwitch> {
     let runtime_overrides = runtime_provider_overrides.get(provider_id);
     let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
@@ -448,6 +451,7 @@ pub(crate) async fn prepare_model_switch(
         model_id,
         explicit_api_key,
         base_url_override,
+        allow_generic_api_key,
     )
     .await?;
     let credential_type = session_credential_type(
@@ -607,6 +611,7 @@ pub(crate) async fn apply_model_switch(
         *thinking_selection,
         runtime_provider_overrides,
         subagent_config,
+        true,
     )
     .await?;
     let speed = selected_model_speed(&switch.model, speed)?;

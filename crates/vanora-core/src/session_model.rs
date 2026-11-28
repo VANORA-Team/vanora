@@ -392,6 +392,7 @@ impl AgentSession {
             self.thinking_selection,
             &self.runtime_provider_overrides,
             &self.subagent_config,
+            true,
         )
         .await?;
         let speed = selected_model_speed(&switch.model, speed)?;

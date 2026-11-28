@@ -38,6 +38,15 @@ accepted only when `tools` is a non-empty read-only list (`read`, `grep`,
 `find`, `ls`, `lsp`, `lsp_diagnostics`, `web_fetch`, `web_search`).
 `permission_mode` is `default`, `accept-edits`, `plan`, or `read-only`.
 
+## Role models
+
+A model in the role's TOML definition takes precedence, followed by the
+project's role setting, the user's role setting, `subagents.model`, and the
+parent model. A bare model ID uses the parent provider. A qualified selector
+can use a different configured provider.
+
+## Tool access
+
 Child agents cannot invoke orchestration tools (`agent`, task tools,
 `workflow`, `list_agents`, `agent_workspaces`); a definition that names one is
 rejected. `codemode` can be granted, but its script manifest also excludes
