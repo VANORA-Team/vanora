@@ -4250,30 +4250,36 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         {
             return Action::Access(AccessAction::Close);
         }
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if let Some(confirmation) = &panel.confirmation {
             return match (confirmation, key.code) {
-                (_, KeyCode::Char('y')) | (AccessConfirmation::Revoke(_), KeyCode::Enter) => {
+                (_, KeyCode::Char('y')) if unmodified => Action::Access(AccessAction::Confirm),
+                (AccessConfirmation::Revoke(_), KeyCode::Enter) => {
                     Action::Access(AccessAction::Confirm)
                 }
-                (_, KeyCode::Char('n')) => Action::Access(AccessAction::CancelConfirmation),
+                (_, KeyCode::Char('n')) if unmodified => {
+                    Action::Access(AccessAction::CancelConfirmation)
+                }
                 _ => Action::None,
             };
         }
-        if panel.created_token.is_some() && key.code == KeyCode::Char('c') {
+        if unmodified && panel.created_token.is_some() && key.code == KeyCode::Char('c') {
             return Action::Access(AccessAction::AcknowledgeToken);
         }
         if matches!(&panel.identity, RemoteAccess::Owner) {
             return match key.code {
-                KeyCode::Char('r') => Action::Access(AccessAction::Refresh),
-                KeyCode::Char('v') => {
+                KeyCode::Char('r') if unmodified => Action::Access(AccessAction::Refresh),
+                KeyCode::Char('v') if unmodified => {
                     Action::Access(AccessAction::Create(RemoteGrantPermission::View))
                 }
-                KeyCode::Char('f') => {
+                KeyCode::Char('f') if unmodified => {
                     Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
                 }
                 KeyCode::Up => Action::Access(AccessAction::MoveUp),
                 KeyCode::Down => Action::Access(AccessAction::MoveDown),
-                KeyCode::Char('d') => Action::Access(AccessAction::BeginRevoke),
+                KeyCode::Char('d') if unmodified => Action::Access(AccessAction::BeginRevoke),
                 _ => Action::None,
             };
         }
@@ -4676,11 +4682,18 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         PermissionDecision::AllowPrefix,
                     ];
                     let last_choice = if prefix_rule.is_some() { 3 } else { 2 };
+                    let unmodified = !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                     let selected = match key.code {
-                        KeyCode::Char('p') | KeyCode::Char('4') if prefix_rule.is_some() => Some(3),
-                        KeyCode::Char('a') | KeyCode::Char('1') => Some(0),
-                        KeyCode::Char('s') | KeyCode::Char('2') => Some(1),
-                        KeyCode::Char('d') | KeyCode::Char('3') => Some(2),
+                        KeyCode::Char('p') | KeyCode::Char('4')
+                            if unmodified && prefix_rule.is_some() =>
+                        {
+                            Some(3)
+                        }
+                        KeyCode::Char('a') | KeyCode::Char('1') if unmodified => Some(0),
+                        KeyCode::Char('s') | KeyCode::Char('2') if unmodified => Some(1),
+                        KeyCode::Char('d') | KeyCode::Char('3') if unmodified => Some(2),
                         KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
                         KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
                         _ => None,
@@ -4709,8 +4722,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 }
                 Some(InteractionKind::PlanApproval { .. }) => {
                     let last_choice = PLAN_APPROVAL_CHOICES.len() - 1;
+                    let unmodified = !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                     let selected = match key.code {
-                        KeyCode::Char(ch @ '1'..='3') => Some(ch as usize - '1' as usize),
+                        KeyCode::Char(ch @ '1'..='3') if unmodified => {
+                            Some(ch as usize - '1' as usize)
+                        }
                         KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
                         KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
                         _ => None,
@@ -5093,5 +5111,131 @@ mod search_corpus_tests {
             transcript_search_matches(&search.query, &reflowed)
         );
         assert!(!update_search_matches(&mut search, &reflowed));
+    }
+}
+
+#[cfg(test)]
+mod authorization_key_tests {
+    use super::*;
+
+    fn app_with_permission_prompt() -> App {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+            id: 1,
+            kind: InteractionKind::Permission {
+                tool_name: "bash".to_owned(),
+                input: serde_json::json!({"command": "echo hi"}),
+                reason: None,
+                prefix_rule: Some(vec!["echo".to_owned()]),
+            },
+            deferred: false,
+        }));
+        app
+    }
+
+    fn owner_access_panel() -> AccessPanel {
+        AccessPanel {
+            identity: RemoteAccess::Owner,
+            session_id: "session".to_owned(),
+            grants: Vec::new(),
+            selected: 0,
+            created_token: None,
+            confirmation: None,
+            status: String::new(),
+        }
+    }
+
+    #[test]
+    fn modified_keys_do_not_auto_approve_permission_prompts() {
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for ch in ['a', 's', 'd', 'p', '1', '2', '3', '4'] {
+                let mut app = app_with_permission_prompt();
+                let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), modifiers), 80);
+                assert!(
+                    matches!(action, Action::None),
+                    "expected {modifiers:?}+{ch:?} not to respond to permission prompt"
+                );
+            }
+        }
+
+        let mut app = app_with_permission_prompt();
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                80
+            ),
+            Action::Respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce
+            ))
+        ));
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                80
+            ),
+            Action::Respond(InteractionResponse::Permission(
+                PermissionDecision::AllowPrefix
+            ))
+        ));
+    }
+
+    #[test]
+    fn modified_keys_do_not_trigger_access_panel_authorization_actions() {
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for ch in ['f', 'v', 'd', 'r'] {
+                let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+                app.access_panel = Some(owner_access_panel());
+                let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), modifiers), 80);
+                assert!(
+                    matches!(action, Action::None),
+                    "expected {modifiers:?}+{ch:?} not to trigger access panel action"
+                );
+            }
+
+            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+            let mut panel = owner_access_panel();
+            panel.created_token = Some(RemoteCreatedGrant {
+                grant: RemoteSessionGrant {
+                    grant_id: "g1".to_owned(),
+                    session_id: "session".to_owned(),
+                    permission: RemoteGrantPermission::View,
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                    revoked_at_ms: None,
+                },
+                bearer_token: "secret".to_owned(),
+            });
+            app.access_panel = Some(panel);
+            let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('c'), modifiers), 80);
+            assert!(
+                matches!(action, Action::None),
+                "expected {modifiers:?}+'c' not to acknowledge created token"
+            );
+
+            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+            let mut panel = owner_access_panel();
+            panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(
+                RemoteGrantPermission::Full,
+            ));
+            app.access_panel = Some(panel);
+            let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('y'), modifiers), 80);
+            assert!(
+                matches!(action, Action::None),
+                "expected {modifiers:?}+'y' not to confirm access panel action"
+            );
+        }
+
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.access_panel = Some(owner_access_panel());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                80
+            ),
+            Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
+        ));
     }
 }

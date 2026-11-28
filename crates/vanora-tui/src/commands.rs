@@ -126,8 +126,9 @@ fn parse_tui_plan_command(prompt: &str) -> Option<std::result::Result<serde_json
         return None;
     }
     let argument = argument.trim();
-    let input = if argument.is_empty()
-        || argument.eq_ignore_ascii_case("on")
+    let input = if argument.is_empty() || argument.eq_ignore_ascii_case("status") {
+        json!({"action": "status"})
+    } else if argument.eq_ignore_ascii_case("on")
         || argument.eq_ignore_ascii_case("enter")
         || argument.eq_ignore_ascii_case("start")
     {
@@ -137,8 +138,6 @@ fn parse_tui_plan_command(prompt: &str) -> Option<std::result::Result<serde_json
         || argument.eq_ignore_ascii_case("stop")
     {
         json!({"action": "off"})
-    } else if argument.eq_ignore_ascii_case("status") {
-        json!({"action": "status"})
     } else if let Some(plan) = argument.strip_prefix("set ") {
         let plan = plan.trim();
         if plan.is_empty() {
@@ -183,8 +182,13 @@ pub(crate) fn handle_tui_plan_command(
         clear_submitted_command(app, prompt);
         return true;
     };
+    let status = if input["action"] == "status" {
+        "Checking plan mode…".to_owned()
+    } else {
+        "Updating plan mode…".to_owned()
+    };
     match setting_tx.send(SessionSettingRequest::Plan(input)) {
-        Ok(()) => app.status = "Updating plan mode…".to_owned(),
+        Ok(()) => app.status = status,
         Err(_) => {
             app.status =
                 "Plan changes are unavailable; the session worker is not running".to_owned()

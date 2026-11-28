@@ -207,18 +207,20 @@ pub(crate) fn draw_workspace_dialog(app: &super::App, frame: &mut ratatui::Frame
     } else if let Some(super::hosts::HostPicker::WorkspaceTrust {
         host,
         path,
+        attached,
         mode,
         selected,
         ..
     }) = &app.host_picker
     {
+        let restricted_on_escape = *attached && matches!(mode, WorkspaceTrustMode::Open);
         paint_workspace_dialog(
             frame,
             host.as_deref().unwrap_or("Remote Core"),
             path,
             *mode,
             *selected,
-            false,
+            restricted_on_escape,
         );
     } else {
         return false;
@@ -418,7 +420,7 @@ fn prompt_when(
 fn write_heading(stdout: &mut impl Write, entries: &[(String, String)]) -> io::Result<()> {
     writeln!(stdout, "Project plugins:")?;
     for (name, _) in entries {
-        writeln!(stdout, "  {name}")?;
+        writeln!(stdout, "  {}", sanitize_single_line(name))?;
     }
     writeln!(stdout)?;
     write!(
@@ -613,5 +615,22 @@ mod tests {
             .unwrap(),
             TrustPromptChoice::Skip
         );
+    }
+
+    #[test]
+    fn write_heading_sanitizes_untrusted_plugin_names() {
+        let mut output = Vec::new();
+        write_heading(
+            &mut output,
+            &[(
+                String::from("evil\x1b[31m\nfake\x1b]52;c;AAAA\x07plugin"),
+                String::from("sha256:hash"),
+            )],
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert!(text.contains("  evil [31m fake ]52;c;AAAA plugin\n"));
     }
 }

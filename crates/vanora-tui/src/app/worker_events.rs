@@ -1066,6 +1066,7 @@ impl App {
                         result.retained_messages
                     );
                     if let Some(summary) = result.summary.filter(|summary| !summary.is_empty()) {
+                        let summary = sanitize_terminal_text(&summary);
                         self.finish_assistant_markdown();
                         self.transcript.push_str("\n[manual compaction summary]\n");
                         self.transcript.begin_markdown();
@@ -1719,5 +1720,43 @@ impl App {
         {
             self.update_interaction_status();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn export_finished_and_manual_compaction_sanitize_terminal_escapes() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.handle_worker_event(UiEvent::ExportFinished {
+            format: vanora_core::SessionExportFormat::Jsonl,
+            result: Ok(PathBuf::from("/tmp/out\x1b]52;c;AAAA\x07\x1b[31m.jsonl")),
+        });
+        assert!(!app.status.contains('\x1b'));
+        assert!(!app.status.contains('\x07'));
+        assert!(!app.transcript.text.contains('\x1b'));
+        assert!(!app.transcript.text.contains('\x07'));
+
+        app.handle_worker_event(UiEvent::ManualCompactionFinished {
+            command: "/compact".to_owned(),
+            result: Some(CompactResult {
+                summary: Some("Keep\x1b]52;c;AAAA\x07 \x1b[31mclean\nline 2".to_owned()),
+                tokens_before: 1000,
+                estimated_tokens_after: 400,
+                first_kept_entry_id: None,
+                retained_messages: 4,
+                usage: None,
+            }),
+            error: None,
+            uncertain: false,
+        });
+        let text = &app.transcript.text;
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert!(text.contains("Keep\u{fffd}]52;c;AAAA\u{fffd} \u{fffd}[31mclean\nline 2"));
     }
 }

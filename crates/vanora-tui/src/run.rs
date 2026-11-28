@@ -833,7 +833,9 @@ async fn run_with_args(
                                     "vanora-tui: could not save project plugin trust: {error:#}"
                                 );
                             }
-                            args.trust_project = true;
+                            // Record only the hashes the user approved so vanora-core still
+                            // verifies every project plugin's uncached hash before loading it.
+                            vanora_settings.trusted_plugins.extend(entries);
                         }
                         Ok(trust_prompt::TrustPromptChoice::Skip) => {}
                         Err(error) => {
@@ -2196,12 +2198,14 @@ async fn run_with_args(
                         Action::Suspend => {
                             #[cfg(unix)]
                             {
+                                terminal_events.suspend();
                                 session.terminal_io().restore();
                                 let pid = std::process::id().to_string();
                                 let _ = std::process::Command::new("kill")
                                     .args(["-TSTP", &pid])
                                     .status();
                                 session.reenter(preferences::current().show_hardware_cursor)?;
+                                terminal_events.resume();
                             }
                             #[cfg(not(unix))]
                             {
@@ -3224,7 +3228,9 @@ async fn run_with_args(
                             }
                         }
                         Action::ExternalEditor => {
+                            terminal_events.suspend();
                             run_external_editor(&mut tabs[active_tab].app, &session);
+                            terminal_events.resume();
                         }
                         Action::FocusToolDetails => {
                             tabs[active_tab].app.focus_tool_details();

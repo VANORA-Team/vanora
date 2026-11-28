@@ -1749,8 +1749,19 @@ fn plan_command_requests_plan_actions() {
     ));
     assert!(matches!(
         setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Plan(input)) if input["action"] == "status"
+    ));
+    assert_eq!(app.status, "Checking plan mode…");
+    assert!(handle_tui_plan_command(
+        &mut app,
+        Some(&setting_tx),
+        "/plan on"
+    ));
+    assert!(matches!(
+        setting_rx.try_recv(),
         Ok(SessionSettingRequest::Plan(input)) if input["action"] == "on"
     ));
+    assert_eq!(app.status, "Updating plan mode…");
     assert!(handle_tui_plan_command(
         &mut app,
         Some(&setting_tx),

@@ -87,7 +87,7 @@ pub(crate) enum HostWorkspaceAction {
 
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let picker = app.host_picker.as_mut()?;
-    if key.code == KeyCode::Esc {
+    if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
         if !matches!(
             picker,
             HostPicker::Pairing | HostPicker::StartingHost | HostPicker::WorkspaceLoading { .. }
@@ -276,8 +276,19 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             selected,
         } => {
             if trust_prompt::workspace_cancel(key) {
+                // Cancelling an open-time prompt for an already-attached remote
+                // session must explicitly persist restricted mode instead of
+                // dismissing the gate while leaving the session active.
+                let restrict_path =
+                    (*attached && matches!(mode, WorkspaceTrustMode::Open)).then(|| path.clone());
                 app.host_picker = None;
-                return Some(Action::None);
+                return Some(match restrict_path {
+                    Some(path) => Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
+                        path,
+                        trusted: false,
+                    }),
+                    None => Action::None,
+                });
             }
             if let Some(trusted) = trust_prompt::workspace_choice(key, selected) {
                 if let Some(pending) = pending.take() {
@@ -572,7 +583,9 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
         .as_ref()
         .and_then(|qr| qr.rows(usize::from(area.width)));
     if let Some(rows) = qr.filter(|rows| rows.len() + qr_row <= usize::from(area.height)) {
-        let qr_style = Style::default().fg(Color::Black).bg(Color::White);
+        let qr_style = Style::default()
+            .fg(Color::Rgb(0, 0, 0))
+            .bg(Color::Rgb(255, 255, 255));
         for (offset, row) in rows.into_iter().enumerate() {
             paint_line(frame, qr_row + offset, Line::styled(row, qr_style));
         }
@@ -590,9 +603,10 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
 pub(crate) struct Hosts {
     profiles: HostProfiles,
     purposes: BTreeMap<String, String>,
+    primary_host: Option<Arc<str>>,
+    primary_mode: SessionMode,
     modes: HashMap<Option<Arc<str>>, SessionMode>,
     pending: HashSet<(Arc<str>, Arc<str>)>,
-    primary: Option<Arc<str>>,
     pub(crate) autocomplete: Arc<[PromptAutocompleteItem]>,
 }
 
@@ -614,26 +628,42 @@ impl Hosts {
         Self {
             profiles,
             purposes: load_host_purposes().unwrap_or_default(),
-            modes: HashMap::from([(primary.host.clone(), mode)]),
+            primary_host: primary.host.clone(),
+            primary_mode: mode,
+            modes: HashMap::new(),
             pending: HashSet::new(),
-            primary: primary.host.clone(),
             autocomplete,
         }
     }
 
     pub(crate) fn mode(&self, tab: &Tab) -> &SessionMode {
-        &self.modes[&tab.host]
+        if tab.host == self.primary_host {
+            &self.primary_mode
+        } else {
+            self.modes.get(&tab.host).unwrap_or(&self.primary_mode)
+        }
     }
 
     pub(crate) fn mode_mut(&mut self, tab: &Tab) -> &mut SessionMode {
-        self.modes.get_mut(&tab.host).expect("registered tab host")
+        if tab.host == self.primary_host {
+            &mut self.primary_mode
+        } else {
+            self.modes
+                .get_mut(&tab.host)
+                .unwrap_or(&mut self.primary_mode)
+        }
     }
 
     pub(crate) fn primary(&self) -> &SessionMode {
-        &self.modes[&self.primary]
+        &self.primary_mode
     }
 
     pub(crate) fn client_for(&self, name: &str) -> Result<RemoteServerClient> {
+        if self.primary_host.as_deref() == Some(name)
+            && let SessionMode::Remote(remote) = &self.primary_mode
+        {
+            return Ok(remote.client.clone());
+        }
         if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
             return Ok(remote.client.clone());
         }
@@ -910,8 +940,13 @@ impl Hosts {
                 Tab::new_remote(id, connection, &remote, workspace, None, event_tx.clone());
             tab.app.host_tasks.managed_task_id = managed_task_id;
             tab.app.host_autocomplete_items = Arc::clone(&self.autocomplete);
-            self.modes
-                .insert(Some(name), SessionMode::Remote(Box::new(remote)));
+            let host_key = Some(name);
+            if host_key == self.primary_host {
+                self.primary_mode = SessionMode::Remote(Box::new(remote));
+            } else {
+                self.modes
+                    .insert(host_key, SessionMode::Remote(Box::new(remote)));
+            }
             tabs.push(tab);
             if requester_is_active {
                 *active = tabs.len() - 1;
@@ -1467,5 +1502,46 @@ mod tests {
             Some(Action::HostWorkspace(HostWorkspaceAction::Open { host, path, decision: Some(false) }))
                 if host == name && path == directory
         ));
+    }
+
+    #[test]
+    fn cancelling_attached_workspace_trust_prompt_restricts_the_workspace() {
+        for cancel_key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+            review_attached_workspace(&mut app, Some(Arc::from("build-host")), "/srv/project");
+            let action = handle_picker_key(&mut app, cancel_key);
+            assert!(app.host_picker.is_none());
+            assert!(matches!(
+                action,
+                Some(Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
+                    ref path,
+                    trusted: false,
+                })) if path == "/srv/project"
+            ));
+        }
+    }
+
+    #[test]
+    fn cancelling_unopened_workspace_trust_prompt_cancels_opening() {
+        for cancel_key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+            app.host_picker = Some(HostPicker::WorkspaceTrust {
+                host: Some(Arc::from("build-host")),
+                path: "/srv/project".to_owned(),
+                attached: false,
+                pending: None,
+                mode: WorkspaceTrustMode::Open,
+                selected: true,
+            });
+            let action = handle_picker_key(&mut app, cancel_key);
+            assert!(app.host_picker.is_none());
+            assert!(matches!(action, Some(Action::None)));
+        }
     }
 }
