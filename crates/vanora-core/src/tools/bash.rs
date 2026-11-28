@@ -345,11 +345,17 @@ async fn run_shell_with_session(
             .as_deref()
             .map(|error| format!("Full output could not be saved: {error}"))
             .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned());
+        let structured_full_output_error = if truncation.truncated && full_output_path.is_none() {
+            full_output_error.as_deref()
+        } else {
+            None
+        };
         return Ok(tool_error_result(
             combined,
             bash_output_truncation_details(
                 &truncation,
                 full_output_path.as_deref(),
+                structured_full_output_error,
                 &unavailable_reason,
             ),
         ));
@@ -389,9 +395,15 @@ async fn run_shell_with_session(
             .map(|error| format!("Full output could not be saved: {error}"))
             .unwrap_or_else(|| "Bash output is retained as a bounded tail.".to_owned())
     };
+    let structured_full_output_error = if truncation.truncated && full_output_path.is_none() {
+        full_output_error.as_deref()
+    } else {
+        None
+    };
     let mut details = bash_output_truncation_details(
         &truncation,
         full_output_path.as_deref(),
+        structured_full_output_error,
         &unavailable_reason,
     );
 
@@ -401,12 +413,19 @@ async fn run_shell_with_session(
                 combined.push_str("(no output yet)");
             }
             combined.push_str(&format!("\n\nProcess running with session ID {session_id}"));
-            let structured_output = json!({
+            let mut structured_output = json!({
                 "output": raw_display_output,
                 "truncated": truncation.truncated,
                 "session_id": session_id,
                 "wall_time_seconds": (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             });
+            if truncation.truncated {
+                if let Some(path) = full_output_path.as_deref() {
+                    structured_output["full_output_path"] = json!(path);
+                } else if let Some(error) = structured_full_output_error {
+                    structured_output["full_output_error"] = json!(error);
+                }
+            }
             let details = details.get_or_insert_with(|| json!({}));
             details["sessionId"] = structured_output["session_id"].clone();
             details["status"] = json!("running");
@@ -433,6 +452,7 @@ async fn run_shell_with_session(
                     build_bash_structured_output(
                         raw_display_output,
                         full_output_path.as_deref(),
+                        structured_full_output_error,
                         truncation.truncated,
                         exit_code,
                         started_at.elapsed(),
@@ -604,6 +624,7 @@ const STRUCTURED_BASH_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 async fn build_bash_structured_output(
     display_output: String,
     full_output_path: Option<&str>,
+    full_output_error: Option<&str>,
     display_truncated: bool,
     exit_code: i32,
     wall_time: Duration,
@@ -619,9 +640,9 @@ async fn build_bash_structured_output(
             .await
             .ok()
             .and_then(Result::ok)
-            .unwrap_or((display_output, false))
+            .unwrap_or((display_output, true))
         }
-        _ => (display_output, false),
+        _ => (display_output, display_truncated),
     };
     let mut value = json!({
         "output": output,
@@ -629,8 +650,12 @@ async fn build_bash_structured_output(
         "exit_code": exit_code,
         "wall_time_seconds": (wall_time.as_secs_f64() * 10.0).round() / 10.0,
     });
-    if truncated && let Some(path) = full_output_path {
-        value["full_output_path"] = json!(path);
+    if truncated {
+        if let Some(path) = full_output_path {
+            value["full_output_path"] = json!(path);
+        } else if let Some(error) = full_output_error {
+            value["full_output_error"] = json!(error);
+        }
     }
     value
 }
@@ -671,6 +696,7 @@ fn read_structured_output(path: &str, max_bytes: usize) -> std::io::Result<(Stri
 fn bash_output_truncation_details(
     truncation: &BashTruncation,
     full_output_path: Option<&str>,
+    full_output_error: Option<&str>,
     reason: &str,
 ) -> Option<Value> {
     let mut details = truncation_details(
@@ -686,6 +712,8 @@ fn bash_output_truncation_details(
     )?;
     if let Some(path) = full_output_path {
         details["truncation"]["fullOutput"] = json!({"available": true, "path": path});
+    } else if let Some(error) = full_output_error {
+        details["fullOutputError"] = json!(error);
     }
     Some(details)
 }
@@ -739,13 +767,19 @@ where
         Some(Ok(exit_code)) => (exit_code, false),
         Some(Err(error)) => return Err(error),
     };
-    let (output, truncation, full_output_path, _) = output.finish(true);
+    let (output, truncation, full_output_path, full_output_error) = output.finish(true);
+    let full_output_error = if truncation.truncated && full_output_path.is_none() {
+        full_output_error
+    } else {
+        None
+    };
     Ok(BashExecutionResult {
         output,
         exit_code,
         cancelled,
         truncated: truncation.truncated,
         full_output_path,
+        full_output_error,
     })
 }
 
@@ -1058,6 +1092,44 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[tokio::test]
+    async fn structured_output_and_details_expose_full_output_error_when_truncated_without_file() {
+        let truncation = BashTruncation {
+            truncated: true,
+            truncated_by_lines: false,
+            total_lines: 100,
+            output_lines: 20,
+            total_bytes: 120_000,
+            output_bytes: 50_000,
+            last_line_partial: false,
+            last_line_bytes: 0,
+        };
+        let details = bash_output_truncation_details(
+            &truncation,
+            None,
+            Some("read-only filesystem"),
+            "Full output could not be saved: read-only filesystem",
+        )
+        .expect("truncation details");
+        assert_eq!(details["fullOutputError"], json!("read-only filesystem"));
+
+        let structured = build_bash_structured_output(
+            "tail".to_owned(),
+            None,
+            Some("read-only filesystem"),
+            true,
+            0,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert_eq!(structured["truncated"], json!(true));
+        assert_eq!(
+            structured["full_output_error"],
+            json!("read-only filesystem")
+        );
+        assert!(structured.get("full_output_path").is_none());
     }
 }
 

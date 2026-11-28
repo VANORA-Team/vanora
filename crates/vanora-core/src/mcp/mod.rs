@@ -1531,6 +1531,12 @@ impl McpClientManager {
             return ToolResult::text(format!("unknown MCP tool {exposed_name:?}"), true);
         };
         let server_name = self.client_configs[client_index].0.clone();
+        let coerced = self
+            .definitions
+            .iter()
+            .find(|tool| tool.name == exposed_name)
+            .map(|tool| crate::tools::coerce_tool_arguments(&tool.input_schema, arguments));
+        let arguments = coerced.as_ref().unwrap_or(arguments);
         let Some(arguments) = arguments.as_object() else {
             return ToolResult::text("MCP tool arguments must be a JSON object".to_owned(), true);
         };

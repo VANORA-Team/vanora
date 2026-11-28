@@ -32,7 +32,7 @@ use super::{
     expand_environment,
     protocol::{
         McpAuthRequiredError, McpHttpStatusError, McpRemoteError, McpSessionExpiredError,
-        cancelled_notification, dispatch_jsonrpc_message, initialize_params,
+        cancelled_notification, dispatch_jsonrpc_message, initialize_params, jsonrpc_id_matches,
         parse_jsonrpc_response, server_request_reply, tool_page_cursor, validate_initialize_result,
     },
 };
@@ -604,10 +604,7 @@ impl McpStdioClient {
                 }
                 continue;
             }
-            let Some(id) = message.get("id").and_then(Value::as_u64) else {
-                continue;
-            };
-            if id != expected_id {
+            if !jsonrpc_id_matches(message.get("id"), expected_id) {
                 continue;
             }
             if let Some(error) = message.get("error") {

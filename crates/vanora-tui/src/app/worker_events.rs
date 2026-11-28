@@ -879,6 +879,7 @@ impl App {
                         cancelled: result.cancelled,
                         exit_code: result.exit_code,
                         full_output_path: result.full_output_path,
+                        full_output_error: result.full_output_error,
                         exclude_from_context,
                         truncated: result.truncated,
                     });

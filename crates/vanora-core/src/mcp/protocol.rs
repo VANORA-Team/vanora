@@ -89,6 +89,18 @@ pub(super) struct JsonRpcDispatch {
     pub(super) reply: Option<Value>,
 }
 
+pub(super) fn jsonrpc_id_matches(id: Option<&Value>, expected_id: u64) -> bool {
+    match id {
+        Some(Value::Number(number)) => number.as_u64() == Some(expected_id),
+        Some(Value::String(text)) => {
+            !text.starts_with('+')
+                && text.parse::<u64>() == Ok(expected_id)
+                && text == &expected_id.to_string()
+        }
+        _ => false,
+    }
+}
+
 /// Handle a JSON-RPC message from a POST SSE body or the server-to-client GET
 /// stream. Notifications update progress, logging, and list-change state;
 /// server requests produce a reply; a response to one of our requests is
@@ -164,7 +176,7 @@ pub(super) fn dispatch_jsonrpc_message(
     let Some(expected_id) = expected_id else {
         return Ok(JsonRpcDispatch::default());
     };
-    if message.get("id").and_then(Value::as_u64) != Some(expected_id) {
+    if !jsonrpc_id_matches(message.get("id"), expected_id) {
         return Ok(JsonRpcDispatch::default());
     }
     match (message.get("result"), message.get("error")) {

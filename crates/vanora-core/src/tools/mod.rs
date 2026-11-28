@@ -8,6 +8,7 @@ mod grep;
 pub(crate) mod host_coordination;
 mod ls;
 mod read;
+mod schema_coerce;
 mod session_search;
 mod subagent_dispatch;
 mod web;
@@ -62,7 +63,47 @@ use std::{
 use tempfile::Builder as TempFileBuilder;
 
 pub(crate) use self::bash::{bash_desktop_session_id, run_rpc_bash};
+pub(crate) use self::schema_coerce::coerce_tool_arguments;
 pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
+
+pub(crate) fn coerce_call_for_known_tool(
+    call: &mut ToolCall,
+    mcp: &McpClientManager,
+    plugins: Option<&PluginManager>,
+) {
+    if call.arguments_error.is_some() {
+        return;
+    }
+    let schema = if call.name == SESSION_SEARCH_TOOL_NAME {
+        Some(session_search::definition().input_schema)
+    } else if call.name == html_preview::TOOL_NAME {
+        Some(html_preview::tool_spec().input_schema)
+    } else if call.name == host_coordination::TOOL_NAME {
+        Some(host_coordination::definition().input_schema)
+    } else {
+        definitions()
+            .into_iter()
+            .find(|tool| tool.name == call.name)
+            .map(|tool| tool.input_schema)
+            .or_else(|| {
+                mcp.definitions()
+                    .iter()
+                    .find(|tool| tool.name == call.name)
+                    .map(|tool| tool.input_schema.clone())
+            })
+            .or_else(|| {
+                plugins.and_then(|plugins| {
+                    plugins
+                        .tools()
+                        .find(|tool| tool.name == call.name)
+                        .map(|tool| tool.parameters.clone())
+                })
+            })
+    };
+    if let Some(schema) = schema {
+        call.input = coerce_tool_arguments(&schema, &call.input);
+    }
+}
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -912,6 +953,9 @@ where
         ));
     }
 
+    let mut call = call.clone();
+    coerce_call_for_known_tool(&mut call, mcp, plugins);
+
     let is_known_tool = (call.name == host_coordination::TOOL_NAME
         && interaction.is_some_and(InteractionClient::host_coordination_available))
         || (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
@@ -931,7 +975,6 @@ where
         return error_result(format!("tool error: unknown tool: {}", call.name));
     }
 
-    let mut call = call.clone();
     if let Some(plugins) = plugins {
         let mut payload = json!({
             "toolCallId": call.id,
@@ -954,6 +997,7 @@ where
                 }
                 if let Some(input) = decision.input {
                     call.input = input;
+                    coerce_call_for_known_tool(&mut call, mcp, Some(plugins));
                 }
             }
             Err(error) => {

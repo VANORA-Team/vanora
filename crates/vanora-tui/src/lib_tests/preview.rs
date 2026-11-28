@@ -295,6 +295,7 @@ fn conversation_app() -> App {
         cancelled: false,
         exit_code: Some(1),
         full_output_path: None,
+        full_output_error: None,
         exclude_from_context: false,
         truncated: false,
     });

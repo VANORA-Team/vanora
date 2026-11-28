@@ -862,7 +862,8 @@ async fn run_with_args(
             .provider
             .clone()
             .or_else(|| env::var("VANORA_PROVIDER").ok());
-        let model_config = ModelConfig::load_default_shared()?;
+        let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
+        startup_warnings.extend(model_config_warnings);
         let requested_provider = provider_name
             .as_deref()
             .map(|provider| {

@@ -147,6 +147,7 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
                         "output": {"type": "string"},
                         "truncated": {"type": "boolean"},
                         "full_output_path": {"type": "string"},
+                        "full_output_error": {"type": "string"},
                         "exit_code": {"type": "number"},
                         "wall_time_seconds": {"type": "number"}
                     },
@@ -159,6 +160,7 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
                         "output": {"type": "string"},
                         "truncated": {"type": "boolean"},
                         "full_output_path": {"type": "string"},
+                        "full_output_error": {"type": "string"},
                         "session_id": {"type": "string"},
                         "wall_time_seconds": {"type": "number"}
                     },

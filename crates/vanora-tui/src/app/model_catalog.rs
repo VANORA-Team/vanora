@@ -75,7 +75,7 @@ async fn refresh_model_catalog_items(provider: &str) -> ModelCatalogRefreshResul
     if !completed {
         return Err(format!("timed out after {} ms", timeout.as_millis()));
     }
-    let config = ModelConfig::load_default_shared().map_err(|error| format!("{error:#}"))?;
+    let (config, _) = ModelConfig::load_default_lenient();
     let records = config
         .chat_models(provider)
         .map_err(|error| format!("{error:#}"))?;

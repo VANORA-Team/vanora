@@ -161,12 +161,13 @@ impl PluginActions {
             .cloned()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        let call = ToolCall {
+        let mut call = ToolCall {
             id: "plugin-action".to_owned(),
             name: name.to_owned(),
             input,
             arguments_error: None,
         };
+        tools::coerce_call_for_known_tool(&mut call, &self.mcp, None);
         let root = self
             .workspace
             .local_root()

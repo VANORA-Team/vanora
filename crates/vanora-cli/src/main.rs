@@ -1974,7 +1974,10 @@ async fn build_run_config(
     mode: RunConfigMode,
 ) -> Result<RunConfig> {
     let tool_dir = args.tool_dir();
-    let model_config = ModelConfig::load_default()?;
+    let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
+    for warning in &model_config_warnings {
+        eprintln!("vanora: warning: {warning}");
+    }
     let provider_name = args
         .provider
         .clone()

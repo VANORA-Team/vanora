@@ -1495,3 +1495,57 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
         goal_entries_before
     );
 }
+
+#[tokio::test]
+async fn rpc_surfaces_invalid_models_json_provider_warning_on_stderr() {
+    let project = TestProject::new();
+    let models = json!({
+        "providers": {
+            (PROVIDER): {
+                "api": "openai-completions",
+                "apiKey": "session-fixture-key",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "models": [{"id": MODEL}],
+            },
+            "broken-provider": {
+                "api": "openai-completions",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "models": [{"id": "bad", "contextWindow": "32000"}],
+            },
+        },
+    });
+    let models_path = project.0.join("models-with-typo.json");
+    fs::write(&models_path, models.to_string()).expect("write models.json fixture");
+
+    let mut child = project.spawn_rpc(&["--provider", PROVIDER, "--model", MODEL], &models_path);
+    let mut stdin = child.stdin.take().expect("rpc stdin");
+    stdin
+        .write_all(b"{\"type\":\"get_state\",\"id\":\"state\"}\n")
+        .await
+        .expect("write get_state request");
+    drop(stdin);
+
+    let output = child.wait_with_output().await.expect("wait for rpc exit");
+    assert!(
+        output.status.success(),
+        "rpc should succeed despite broken sibling provider; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let records: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("stdout must stay pure JSONL"))
+        .collect();
+    let state = records
+        .iter()
+        .find(|record| record["id"] == "state")
+        .expect("get_state response");
+    assert_eq!(state["success"], true, "{state}");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ignoring invalid model provider") && stderr.contains("broken-provider"),
+        "expected models.json warning on stderr, got: {stderr:?}"
+    );
+}

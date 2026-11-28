@@ -4047,8 +4047,16 @@ where
     P: FnMut(&Message) -> Result<()> + ?Sized,
     F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
+    let calls = calls
+        .iter()
+        .cloned()
+        .map(|mut call| {
+            tools::coerce_call_for_known_tool(&mut call, mcp, None);
+            call
+        })
+        .collect::<Vec<_>>();
     let mut prepared = Vec::with_capacity(calls.len());
-    for call in calls {
+    for call in &calls {
         sink(AgentEvent::ToolCallStart {
             id: call.id.clone(),
             name: call.name.clone(),
@@ -4081,7 +4089,7 @@ where
             let authorization = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    Err("tool was not executed because the agent was cancelled".to_owned())
+                    Err("Operation aborted".to_owned())
                 }
                 result = async {
                     match prepared? {
@@ -4302,6 +4310,113 @@ mod parallel_tool_tests {
             "{messages:?}"
         );
     }
+
+    #[tokio::test]
+    async fn parallel_batch_coerces_arguments_and_aborts_skipped_calls_with_operation_aborted() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("lines.txt"), "one\ntwo\nthree\n").unwrap();
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let mcp = McpClientManager::empty(root.to_owned());
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut permissions = SessionPermissions::new(
+            PermissionPreset::AskForApproval,
+            PermissionRules::empty(),
+            false,
+        );
+        let tool_names = HashSet::from(["read".to_owned(), "bash".to_owned()]);
+        let calls = [
+            ToolCall {
+                id: "coerced-read".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "lines.txt", "offset": "2", "limit": null}),
+                arguments_error: None,
+            },
+            ToolCall {
+                id: "aborted-bash".to_owned(),
+                name: "bash".to_owned(),
+                input: json!({
+                    "command": "echo never",
+                    "sandboxPermissions": "require_escalated",
+                    "justification": "Cancel before approval"
+                }),
+                arguments_error: None,
+            },
+        ];
+        let (interaction, mut interactions) = InteractionClient::channel();
+        let (events, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut session_allowed = HashSet::new();
+        let cancellation = CancellationToken::new();
+        let mut messages = Vec::new();
+        let mut tool_result_values = Vec::new();
+        let mut persist = |_: &Message| Ok(());
+        let mut sink = |event| Ok(events.send(event)?);
+
+        let cancelled = {
+            let batch = execute_parallel_tool_batch(
+                &calls,
+                &tool_names,
+                root,
+                &workspace,
+                &executor,
+                &mcp,
+                &mut permissions,
+                None,
+                Some(&interaction),
+                None,
+                &mut session_allowed,
+                &cancellation,
+                None,
+                &mut messages,
+                &mut tool_result_values,
+                &mut persist,
+                &mut sink,
+            );
+            let frontend = async {
+                let Some(InteractionEvent::Request(_request)) = interactions.recv().await else {
+                    panic!("expected approval request");
+                };
+                loop {
+                    if let AgentEvent::ToolCallEnd { id, .. } = event_receiver.recv().await.unwrap()
+                        && id == "coerced-read"
+                    {
+                        break;
+                    }
+                }
+                cancellation.cancel();
+            };
+            let (cancelled, ()) = tokio::join!(batch, frontend);
+            cancelled.unwrap()
+        };
+        assert!(cancelled);
+        assert_eq!(messages.len(), 2);
+        match &messages[0] {
+            Message::ToolResult {
+                id,
+                content,
+                is_error,
+                ..
+            } => {
+                assert_eq!(id, "coerced-read");
+                assert!(!is_error, "{content}");
+                assert!(content.contains("two\nthree"), "{content}");
+            }
+            other => panic!("expected read result, got {other:?}"),
+        }
+        match &messages[1] {
+            Message::ToolResult {
+                id,
+                content,
+                is_error,
+                ..
+            } => {
+                assert_eq!(id, "aborted-bash");
+                assert!(*is_error);
+                assert_eq!(content, "Operation aborted");
+            }
+            other => panic!("expected aborted bash result, got {other:?}"),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4335,7 +4450,7 @@ where
         let content = if index == first_unfinished && first_was_dispatched {
             "tool execution interrupted by cancellation; side effects may have completed"
         } else {
-            "tool was not executed because the agent was cancelled"
+            "Operation aborted"
         };
 
         if index != first_unfinished || !first_was_started {

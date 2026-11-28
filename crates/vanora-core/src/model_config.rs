@@ -290,9 +290,21 @@ static MODEL_STORE_CACHE: ParsedFileCache<BTreeMap<String, Value>> = ParsedFileC
 #[derive(Clone, Debug, Default)]
 pub struct ModelConfig {
     providers: BTreeMap<String, ModelProviderConfig>,
+    warnings: Vec<String>,
 }
 
 impl ModelConfig {
+    fn default_path() -> Option<PathBuf> {
+        env::var_os("VANORA_MODELS_PATH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME")
+                    .or_else(|| env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".vanora").join("models.json"))
+            })
+    }
+
     /// Load Vanora's user provider file (`~/.vanora/models.json`).
     ///
     /// `VANORA_MODELS_PATH` may point to another file. Missing files mean an
@@ -307,15 +319,30 @@ impl ModelConfig {
     /// parse comes back as an `Arc` instead of the deep clone `load` hands to
     /// owners.
     pub fn load_default_shared() -> Result<Arc<Self>> {
-        let path = env::var_os("VANORA_MODELS_PATH")
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("HOME")
-                    .or_else(|| env::var_os("USERPROFILE"))
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".vanora").join("models.json"))
-            });
-        Self::load_shared(path)
+        Self::load_shared(Self::default_path())
+    }
+
+    /// Load Vanora's user provider file without failing startup on malformed
+    /// JSON, returning any per-provider or whole-file diagnostics as warnings.
+    pub fn load_default_lenient() -> (Arc<Self>, Vec<String>) {
+        Self::load_lenient(Self::default_path())
+    }
+
+    /// Load one `models.json` file leniently, falling back to an empty config
+    /// with a diagnostic warning if the file cannot be read or parsed.
+    pub fn load_lenient(path: Option<PathBuf>) -> (Arc<Self>, Vec<String>) {
+        match Self::load_shared(path) {
+            Ok(config) => {
+                let warnings = config.warnings().to_vec();
+                (config, warnings)
+            }
+            Err(error) => (Arc::new(Self::default()), vec![format!("{error:#}")]),
+        }
+    }
+
+    /// Non-fatal diagnostics recorded while loading providers from `models.json`.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Load one models.json file. A missing path or file yields an empty config.
@@ -364,34 +391,38 @@ impl ModelConfig {
             .with_context(|| format!("parse model configuration {}", path.display()))?;
         let _ = file.schema;
         let mut providers = BTreeMap::new();
+        let mut warnings = Vec::new();
         for (provider_id, value) in file.providers {
             let config = match serde_json::from_value::<ModelProviderConfig>(value) {
                 Ok(config) => config,
                 Err(error) => {
-                    eprintln!(
-                        "vanora: ignoring invalid model provider {provider_id:?} in {}: {error}",
+                    warnings.push(format!(
+                        "ignoring invalid model provider {provider_id:?} in {}: {error}",
                         path.display()
-                    );
+                    ));
                     continue;
                 }
             };
             if let Err(error) = Self::validate_provider(&provider_id, &config) {
-                eprintln!(
-                    "vanora: ignoring invalid model provider {provider_id:?} in {}: {error:#}",
+                warnings.push(format!(
+                    "ignoring invalid model provider {provider_id:?} in {}: {error:#}",
                     path.display()
-                );
+                ));
                 continue;
             }
             providers.insert(provider_id, config);
         }
-        let mut config = Self { providers };
+        let mut config = Self {
+            providers,
+            warnings,
+        };
         let provider_ids = config.provider_ids().map(str::to_owned).collect::<Vec<_>>();
         for provider_id in provider_ids {
             if let Err(error) = config.provider_kind(&provider_id) {
-                eprintln!(
-                    "vanora: ignoring invalid model provider {provider_id:?} in {}: {error:#}",
+                config.warnings.push(format!(
+                    "ignoring invalid model provider {provider_id:?} in {}: {error:#}",
                     path.display()
-                );
+                ));
                 config.providers.remove(&provider_id);
             }
         }
@@ -1608,6 +1639,43 @@ mod model_config_tests {
         // The invalid override is removed, so the bundled OpenAI catalog remains.
         assert!(config.provider_kind("openai").unwrap().is_some());
         assert!(!config.chat_models("openai").unwrap().is_empty());
+        assert_eq!(config.warnings().len(), 2, "{:?}", config.warnings());
+    }
+
+    #[test]
+    fn cached_loads_retain_provider_field_type_warnings_and_lenient_load_recovers_from_syntax_errors()
+     {
+        let typo_file = write_models(
+            r#"{
+                "providers": {
+                    "typo-provider": {
+                        "api": "openai-completions",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "models": [{"id": "m", "contextWindow": "32000"}]
+                    }
+                }
+            }"#,
+        );
+        let path = typo_file.path().to_path_buf();
+        let first = ModelConfig::load_shared(Some(path.clone())).unwrap();
+        let second = ModelConfig::load_shared(Some(path.clone())).unwrap();
+        assert_eq!(first.warnings().len(), 1, "{:?}", first.warnings());
+        assert!(
+            first.warnings()[0].contains("typo-provider"),
+            "{:?}",
+            first.warnings()
+        );
+        assert_eq!(second.warnings(), first.warnings());
+
+        let broken_file = write_models("{\"providers\": {");
+        let (fallback, warnings) =
+            ModelConfig::load_lenient(Some(broken_file.path().to_path_buf()));
+        assert!(fallback.provider_ids().next().is_none());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("parse model configuration"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

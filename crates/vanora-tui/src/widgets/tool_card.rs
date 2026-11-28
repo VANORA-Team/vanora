@@ -1063,18 +1063,21 @@ fn tool_output_notices(details: &Value, shown_lines: usize) -> Vec<String> {
     } else if let Some(notice) = truncation_text {
         notices.push(format!("[{notice}]"));
     }
+    let explicit_error = details.get("fullOutputError").and_then(Value::as_str);
     if explicit_path.is_none()
         && truncation_path.is_none()
-        && let Some(reason) = truncation
-            .and_then(|truncation| truncation.get("fullOutput"))
-            .filter(|full_output| {
-                !full_output
-                    .get("available")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
-            .and_then(|full_output| full_output.get("reason"))
-            .and_then(Value::as_str)
+        && let Some(reason) = explicit_error.or_else(|| {
+            truncation
+                .and_then(|truncation| truncation.get("fullOutput"))
+                .filter(|full_output| {
+                    !full_output
+                        .get("available")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .and_then(|full_output| full_output.get("reason"))
+                .and_then(Value::as_str)
+        })
     {
         notices.push(format!(
             "[Full output unavailable: {}]",

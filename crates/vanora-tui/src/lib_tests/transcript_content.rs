@@ -145,6 +145,7 @@ fn finished_bash_block_paints_pis_box_and_status() {
         cancelled: false,
         exit_code: Some(1),
         full_output_path: None,
+        full_output_error: None,
         exclude_from_context: false,
         truncated: false,
     };
@@ -193,6 +194,23 @@ fn finished_bash_block_paints_pis_box_and_status() {
     assert!(expanded.contains("line 0"), "{expanded}");
     assert!(expanded.contains("(ctrl+o to collapse)"), "{expanded}");
     assert!(!expanded.contains("more lines"), "{expanded}");
+
+    let truncated_without_file = BashBlock {
+        truncated: true,
+        full_output_path: None,
+        full_output_error: Some("disk full".to_owned()),
+        ..long
+    };
+    let truncated_text = strip_ansi(&crate::widgets::text::to_ansi(&bash_block_rows(
+        &truncated_without_file,
+        80,
+        false,
+        "ctrl+o",
+    )));
+    assert!(
+        truncated_text.contains("Output truncated. Full output unavailable: disk full"),
+        "{truncated_text}"
+    );
 }
 
 #[test]
@@ -322,6 +340,7 @@ fn live_bash_streams_the_command_and_its_output() {
             cancelled: false,
             truncated: false,
             full_output_path: None,
+            full_output_error: None,
         }),
         error: None,
     });

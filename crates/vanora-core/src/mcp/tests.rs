@@ -1399,3 +1399,89 @@ done
             .any(|line| line.contains("hello from stdio"))
     );
 }
+
+#[test]
+fn dispatch_jsonrpc_message_matches_canonical_string_request_ids() {
+    let ok_numeric = json!({"jsonrpc": "2.0", "id": 7, "result": {"ok": true}});
+    assert_eq!(
+        dispatch_jsonrpc_message(&ok_numeric, Some(7), None, None, None)
+            .unwrap()
+            .response,
+        Some(json!({"ok": true}))
+    );
+
+    let ok_string = json!({"jsonrpc": "2.0", "id": "7", "result": {"ok": "from-string"}});
+    assert_eq!(
+        dispatch_jsonrpc_message(&ok_string, Some(7), None, None, None)
+            .unwrap()
+            .response,
+        Some(json!({"ok": "from-string"}))
+    );
+
+    let err_string = json!({
+        "jsonrpc": "2.0",
+        "id": "7",
+        "error": {"code": -32000, "message": "boom"}
+    });
+    let error = dispatch_jsonrpc_message(&err_string, Some(7), None, None, None)
+        .err()
+        .expect("matching string id error must surface");
+    assert!(error.to_string().contains("boom"), "{error:#}");
+
+    for ignored_id in [
+        json!("8"),
+        json!("07"),
+        json!("+7"),
+        json!(" 7 "),
+        json!(null),
+        json!(8),
+    ] {
+        let message = json!({"jsonrpc": "2.0", "id": ignored_id, "result": {"ok": true}});
+        assert_eq!(
+            dispatch_jsonrpc_message(&message, Some(7), None, None, None)
+                .unwrap()
+                .response,
+            None,
+            "id {ignored_id} must not match expected id 7"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_accepts_stringified_numeric_response_ids() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("mock-string-id-mcp.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"tools":[{"name":"echo","description":"echo tool","inputSchema":{"type":"object"}}]}}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+    let config: McpServerConfig = serde_json::from_value(json!({
+        "command": "/bin/sh",
+        "args": [script.to_str().unwrap()],
+        "timeout": 5.0
+    }))
+    .unwrap();
+    let mut client = McpStdioClient::connect("mock", &config, directory.path())
+        .await
+        .unwrap();
+    let result = client
+        .request("tools/list", json!({}))
+        .await
+        .expect("stringified numeric id must not time out");
+    assert_eq!(result["tools"][0]["name"], json!("echo"));
+}

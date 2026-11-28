@@ -1434,8 +1434,9 @@ server-generated `executionId`. Updates and the original RPC response also
 carry the caller's `id` when it was supplied.
 
 The original RPC response returns `output`, `cancelled`, and `truncated`,
-plus `exitCode` when available and `fullOutputPath` when a complete-output
-file was saved.
+plus `exitCode` when available, `fullOutputPath` when a complete-output
+file was saved, and `fullOutputError` when truncated output could not be saved
+to a temporary file.
 The result is added to the session conversation. Set
 `excludeFromContext` to `true` to keep that result in history while excluding
 it from the next model request. Vanora keeps a bounded output tail in the

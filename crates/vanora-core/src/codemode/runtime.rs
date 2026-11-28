@@ -2054,12 +2054,13 @@ async fn run_cell<S: CellEventSink>(
                     cost: None,
                     started_at: nested_started_at,
                 });
-                let nested_call = ToolCall {
+                let mut nested_call = ToolCall {
                     id: nested.id,
                     name: nested.name,
                     input: nested.input,
                     arguments_error: None,
                 };
+                tools::coerce_call_for_known_tool(&mut nested_call, &mcp_snapshot, None);
 
                 let authorized = tokio::select! {
                     biased;

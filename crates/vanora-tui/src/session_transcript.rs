@@ -252,6 +252,10 @@ fn bash_block_from_metadata(value: &serde_json::Value) -> Option<BashBlock> {
             .get("fullOutputPath")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        full_output_error: value
+            .get("fullOutputError")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         exclude_from_context: value
             .get("excludeFromContext")
             .and_then(serde_json::Value::as_bool)
@@ -272,10 +276,30 @@ fn parse_rpc_bash_text(text: &str) -> Option<BashBlock> {
     let body = rest[command_end + 1..].trim_start();
     let body = body.strip_prefix("```")?.trim_start_matches('\n');
     let body = body.strip_suffix("```")?.trim_end_matches('\n');
-    let (output, full_output_path) = match body.rsplit_once("\n\n[Full output: ") {
-        Some((output, path)) => (output, path.strip_suffix(']').map(str::to_owned)),
-        None => (body, None),
-    };
+    let (output, full_output_path, full_output_error, truncated) =
+        if let Some((output, path)) = body.rsplit_once("\n\n[Full output: ") {
+            (
+                output,
+                path.strip_suffix(']').map(str::to_owned),
+                None,
+                false,
+            )
+        } else if let Some((output, error)) =
+            body.rsplit_once("\n\n[Output truncated. Full output unavailable: ")
+        {
+            (
+                output,
+                None,
+                error.strip_suffix(']').map(str::to_owned),
+                true,
+            )
+        } else if let Some(output) =
+            body.strip_suffix("\n\n[Output truncated. Full output unavailable]")
+        {
+            (output, None, None, true)
+        } else {
+            (body, None, None, false)
+        };
     let output = if output == "(no output)" {
         String::new()
     } else {
@@ -288,8 +312,9 @@ fn parse_rpc_bash_text(text: &str) -> Option<BashBlock> {
         cancelled: false,
         exit_code: None,
         full_output_path,
+        full_output_error,
         exclude_from_context: false,
-        truncated: false,
+        truncated,
     })
 }
 

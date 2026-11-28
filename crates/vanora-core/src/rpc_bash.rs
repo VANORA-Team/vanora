@@ -124,6 +124,8 @@ pub struct BashExecutionResult {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_output_error: Option<String>,
 }
 
 pub(crate) struct PendingRpcBashResult {
@@ -263,6 +265,13 @@ where
     };
     let context_output = if let Some(path) = completed.result.full_output_path.as_deref() {
         format!("{context_output}\n\n[Full output: {path}]")
+    } else if completed.result.truncated {
+        match completed.result.full_output_error.as_deref() {
+            Some(error) => {
+                format!("{context_output}\n\n[Output truncated. Full output unavailable: {error}]")
+            }
+            None => format!("{context_output}\n\n[Output truncated. Full output unavailable]"),
+        }
     } else {
         context_output.to_owned()
     };
@@ -285,6 +294,7 @@ where
                 "cancelled": completed.result.cancelled,
                 "truncated": completed.result.truncated,
                 "fullOutputPath": completed.result.full_output_path,
+                "fullOutputError": completed.result.full_output_error,
                 "excludeFromContext": completed.exclude_from_context,
             }),
         );

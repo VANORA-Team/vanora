@@ -27,6 +27,7 @@ pub(crate) struct BashBlock {
     pub(crate) cancelled: bool,
     pub(crate) exit_code: Option<i32>,
     pub(crate) full_output_path: Option<String>,
+    pub(crate) full_output_error: Option<String>,
     pub(crate) exclude_from_context: bool,
     pub(crate) truncated: bool,
 }
@@ -74,13 +75,18 @@ pub(crate) fn bash_block_rows(
             },
         )]));
     }
-    if block.truncated
-        && let Some(path) = block.full_output_path.as_deref()
-    {
-        rows.push(text::line(vec![text::span(
-            theme::fg("warning"),
-            format!("Output truncated. Full output: {path}"),
-        )]));
+    if block.truncated {
+        let notice = if let Some(path) = block.full_output_path.as_deref() {
+            format!("Output truncated. Full output: {path}")
+        } else if let Some(error) = block.full_output_error.as_deref() {
+            format!(
+                "Output truncated. Full output unavailable: {}",
+                sanitize_single_line(error)
+            )
+        } else {
+            "Output truncated. Full output unavailable".to_owned()
+        };
+        rows.push(text::line(vec![text::span(theme::fg("warning"), notice)]));
     }
     // The outcome rides on the bottom border, the way a card carries its timer.
     let meta = if block.cancelled {
