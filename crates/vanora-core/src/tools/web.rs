@@ -204,12 +204,17 @@ fn ensure_public_ip(ip: IpAddr) -> Result<()> {
 }
 
 fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // 0.0.0.0/8 ("this network", RFC 1122), e.g. 0.0.0.1 routes to localhost on Linux.
+        || a == 0
+        // 100.64.0.0/10 (Shared Address Space / CGNAT, cloud IMDS, Tailscale).
+        || (a == 100 && (64..=127).contains(&b))
 }
 
 fn is_private_v6(ip: Ipv6Addr) -> bool {
@@ -1546,5 +1551,32 @@ mod tests {
         assert_eq!(available, vec![SearchProvider::Exa]);
         assert!(SearchProvider::Custom.available(&env));
         assert!(!SearchProvider::TinyFish.available(&env));
+    }
+
+    #[test]
+    fn ssrf_validation_blocks_cgnat_and_zero_network() {
+        for blocked in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
+            "100.64.0.0",
+            "100.100.100.200",
+            "100.127.255.255",
+            "::ffff:100.64.0.1",
+            "::ffff:0.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                ensure_public_ip(ip).is_err(),
+                "expected {blocked} to be refused"
+            );
+        }
+        for allowed in ["100.63.255.255", "100.128.0.0", "1.1.1.1"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                ensure_public_ip(ip).is_ok(),
+                "expected {allowed} to be allowed"
+            );
+        }
     }
 }

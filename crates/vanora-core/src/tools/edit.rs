@@ -72,45 +72,76 @@ pub(super) async fn edit_file(
         }
     }
 
-    let initial_matches = normalized_edits
-        .iter()
-        .map(|(old_text, _)| fuzzy_find_text(content, old_text))
-        .collect::<Vec<_>>();
-    let used_fuzzy_match = initial_matches
-        .iter()
-        .any(|matched| matched.found && matched.used_fuzzy_match);
-    let fuzzy_content = used_fuzzy_match.then(|| normalize_for_fuzzy_match(content));
-    let replacement_base = fuzzy_content.as_deref().unwrap_or(content);
-
+    let mut fuzzy_index: Option<FuzzyNormalizedContent> = None;
     let mut replacements = Vec::with_capacity(normalized_edits.len());
     for (edit_index, (old_text, new_text)) in normalized_edits.iter().enumerate() {
-        let matched = fuzzy_find_text(replacement_base, old_text);
-        if !matched.found {
-            if edits.len() == 1 {
+        let exact_index = content.find(old_text);
+        let fuzzy_count = count_fuzzy_occurrences(content, old_text);
+        let (match_index, match_length) = if let Some(index) = exact_index {
+            if fuzzy_count > 1 {
+                if edits.len() == 1 {
+                    bail!(
+                        "Found {fuzzy_count} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
+                    );
+                }
                 bail!(
-                    "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines."
+                    "Found {fuzzy_count} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
                 );
             }
-            bail!(
-                "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
-            );
-        }
-
-        let occurrences = count_fuzzy_occurrences(replacement_base, old_text);
-        if occurrences > 1 {
-            if edits.len() == 1 {
+            (index, old_text.len())
+        } else {
+            let fuzzy = fuzzy_index.get_or_insert_with(|| FuzzyNormalizedContent::new(content));
+            let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
+            let fuzzy_match = (!fuzzy_old_text.is_empty())
+                .then(|| fuzzy.text.find(&fuzzy_old_text))
+                .flatten();
+            let Some(fuzzy_start) = fuzzy_match else {
+                if edits.len() == 1 {
+                    bail!(
+                        "Could not find the exact text in {path_arg}. The old text must match exactly including all whitespace and newlines."
+                    );
+                }
                 bail!(
-                    "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
+                    "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
+                );
+            };
+            let occurrences = fuzzy.text.match_indices(&fuzzy_old_text).count();
+            if occurrences > 1 {
+                if edits.len() == 1 {
+                    bail!(
+                        "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
+                    );
+                }
+                bail!(
+                    "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
                 );
             }
-            bail!(
-                "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
-            );
-        }
+            let fuzzy_end = fuzzy_start + fuzzy_old_text.len();
+            if let Some((orig_start, orig_end)) = fuzzy.map_exact_span(fuzzy_start, fuzzy_end) {
+                (orig_start, orig_end - orig_start)
+            } else {
+                let widened = widen_fuzzy_replacements(
+                    content,
+                    &fuzzy.text,
+                    &[EditReplacement {
+                        match_index: fuzzy_start,
+                        match_length: fuzzy_old_text.len(),
+                        edit_index,
+                        new_text: new_text.clone(),
+                    }],
+                )?;
+                let replacement = widened
+                    .into_iter()
+                    .next()
+                    .context("fuzzy replacement produced no target span")?;
+                replacements.push(replacement);
+                continue;
+            }
+        };
 
         replacements.push(EditReplacement {
-            match_index: matched.index,
-            match_length: matched.match_length,
+            match_index,
+            match_length,
             edit_index,
             new_text: new_text.clone(),
         });
@@ -129,11 +160,7 @@ pub(super) async fn edit_file(
         }
     }
 
-    let base_replacements = if used_fuzzy_match {
-        widen_fuzzy_replacements(content, replacement_base, &replacements)?
-    } else {
-        replacements.clone()
-    };
+    let base_replacements = replacements;
     let new_content = apply_text_replacements(content, &base_replacements);
     if new_content == *content {
         if edits.len() == 1 {
@@ -838,39 +865,73 @@ fn normalize_edit_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-#[derive(Clone, Copy)]
-struct FuzzyMatch {
-    found: bool,
-    index: usize,
-    match_length: usize,
-    used_fuzzy_match: bool,
+struct FuzzyNormalizedContent {
+    text: String,
+    /// For each byte of `text`, the original `(start, end)` byte span in the
+    /// input content that produced it, allowing fuzzy matches to map back to
+    /// only the matched span without normalizing surrounding characters.
+    byte_spans: Vec<(usize, usize)>,
 }
 
-fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatch {
-    if let Some(index) = content.find(old_text) {
-        return FuzzyMatch {
-            found: true,
-            index,
-            match_length: old_text.len(),
-            used_fuzzy_match: false,
-        };
+impl FuzzyNormalizedContent {
+    fn new(content: &str) -> Self {
+        let mut text = String::with_capacity(content.len());
+        let mut byte_spans = Vec::with_capacity(content.len());
+        let mut line_start = 0usize;
+        for segment in content.split_inclusive('\n') {
+            let (orig_line, has_newline) = match segment.strip_suffix('\n') {
+                Some(line) => (line, true),
+                None => (segment, false),
+            };
+            let line_end = line_start + orig_line.len();
+            let whole_line_norm = orig_line
+                .nfkc()
+                .map(normalize_fuzzy_char)
+                .collect::<String>();
+            let mut per_char_norm = String::with_capacity(orig_line.len());
+            let mut per_char_spans = Vec::with_capacity(orig_line.len());
+            for (rel_idx, ch) in orig_line.char_indices() {
+                let abs_start = line_start + rel_idx;
+                let abs_end = abs_start + ch.len_utf8();
+                for nfkc_ch in ch.nfkc() {
+                    let mapped = normalize_fuzzy_char(nfkc_ch);
+                    let mut buf = [0u8; 4];
+                    let encoded = mapped.encode_utf8(&mut buf);
+                    per_char_norm.push_str(encoded);
+                    per_char_spans.extend(std::iter::repeat_n((abs_start, abs_end), encoded.len()));
+                }
+            }
+            if per_char_norm == whole_line_norm {
+                let trimmed = per_char_norm.trim_end_matches(is_javascript_whitespace);
+                text.push_str(trimmed);
+                byte_spans.extend_from_slice(&per_char_spans[..trimmed.len()]);
+            } else {
+                let trimmed = whole_line_norm.trim_end_matches(is_javascript_whitespace);
+                text.push_str(trimmed);
+                byte_spans.extend(std::iter::repeat_n((line_start, line_end), trimmed.len()));
+            }
+            if has_newline {
+                text.push('\n');
+                byte_spans.push((line_end, line_end + 1));
+            }
+            line_start += segment.len();
+        }
+        Self { text, byte_spans }
     }
 
-    let fuzzy_content = normalize_for_fuzzy_match(content);
-    let fuzzy_old_text = normalize_for_fuzzy_match(old_text);
-    match fuzzy_content.find(&fuzzy_old_text) {
-        Some(index) => FuzzyMatch {
-            found: true,
-            index,
-            match_length: fuzzy_old_text.len(),
-            used_fuzzy_match: true,
-        },
-        None => FuzzyMatch {
-            found: false,
-            index: usize::MAX,
-            match_length: 0,
-            used_fuzzy_match: false,
-        },
+    fn map_exact_span(&self, fuzzy_start: usize, fuzzy_end: usize) -> Option<(usize, usize)> {
+        if fuzzy_start >= fuzzy_end || fuzzy_end > self.byte_spans.len() {
+            return None;
+        }
+        let start_span = self.byte_spans[fuzzy_start];
+        let end_span = self.byte_spans[fuzzy_end - 1];
+        if fuzzy_start > 0 && self.byte_spans[fuzzy_start - 1] == start_span {
+            return None;
+        }
+        if fuzzy_end < self.byte_spans.len() && self.byte_spans[fuzzy_end] == end_span {
+            return None;
+        }
+        Some((start_span.0, end_span.1))
     }
 }
 
@@ -1161,4 +1222,39 @@ fn parse_edit_replacements(input: &Value) -> Result<Vec<(String, String)>> {
         bail!("Edit tool input is invalid. edits must contain at least one replacement.");
     }
     Ok(replacements)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fuzzy_edit_scopes_normalization_to_matched_span_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("doc.txt");
+        let initial = "Keep “smart quotes” — and replace “target” here.\nAnother line with “quotes” — untouched.\n";
+        std::fs::write(&file, initial)?;
+        let workspace = ToolWorkspace::local(dir.path())?;
+        let cancellation = CancellationToken::new();
+
+        edit_file(
+            &json!({
+                "path": "doc.txt",
+                "oldText": "replace \"target\"",
+                "newText": "replace \"updated\"",
+            }),
+            "edit-1",
+            &workspace,
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await?;
+
+        let updated = std::fs::read_to_string(&file)?;
+        assert_eq!(
+            updated,
+            "Keep “smart quotes” — and replace \"updated\" here.\nAnother line with “quotes” — untouched.\n"
+        );
+        Ok(())
+    }
 }
