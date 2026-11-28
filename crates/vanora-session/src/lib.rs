@@ -160,33 +160,67 @@ fn branch_metadata(
     SessionMetadata(Value::Object(metadata))
 }
 
-fn remap_context_edit_exclusions(
+fn remap_entry_id_field(
+    object: &mut serde_json::Map<String, Value>,
+    field: &str,
+    entry_ids: &HashMap<EntryId, EntryId>,
+) {
+    let Some(value) = object.get_mut(field) else {
+        return;
+    };
+    let Some(source_id) = value
+        .as_str()
+        .and_then(|value| value.parse::<EntryId>().ok())
+    else {
+        return;
+    };
+    if let Some(branch_id) = entry_ids.get(&source_id) {
+        *value = Value::String(branch_id.to_string());
+    }
+}
+
+fn remap_branched_entry_data(
     kind: &str,
     data: &Value,
     entry_ids: &HashMap<EntryId, EntryId>,
 ) -> Value {
-    if kind != "context_edit" {
-        return data.clone();
-    }
-
-    let mut data = data.clone();
-    if let Some(excluded_ids) = data
-        .get_mut("excludeEntryIds")
-        .and_then(Value::as_array_mut)
-    {
-        for value in excluded_ids {
-            let Some(source_id) = value
-                .as_str()
-                .and_then(|value| value.parse::<EntryId>().ok())
-            else {
-                continue;
-            };
-            if let Some(branch_id) = entry_ids.get(&source_id) {
-                *value = Value::String(branch_id.to_string());
+    match kind {
+        "context_edit" => {
+            let mut data = data.clone();
+            if let Some(excluded_ids) = data
+                .get_mut("excludeEntryIds")
+                .and_then(Value::as_array_mut)
+            {
+                for value in excluded_ids {
+                    let Some(source_id) = value
+                        .as_str()
+                        .and_then(|value| value.parse::<EntryId>().ok())
+                    else {
+                        continue;
+                    };
+                    if let Some(branch_id) = entry_ids.get(&source_id) {
+                        *value = Value::String(branch_id.to_string());
+                    }
+                }
             }
+            data
         }
+        COMPACTION_ENTRY_KIND => {
+            let mut data = data.clone();
+            if let Some(object) = data.as_object_mut() {
+                remap_entry_id_field(object, "firstKeptEntryId", entry_ids);
+            }
+            data
+        }
+        BRANCH_SUMMARY_ENTRY_KIND => {
+            let mut data = data.clone();
+            if let Some(object) = data.as_object_mut() {
+                remap_entry_id_field(object, "fromId", entry_ids);
+            }
+            data
+        }
+        _ => data.clone(),
     }
-    data
 }
 
 /// One immutable node in the session tree.
@@ -978,11 +1012,7 @@ impl SessionStore {
                 parent_id,
                 created_at_ms: source_entry.created_at_ms,
                 kind: source_entry.kind.clone(),
-                data: remap_context_edit_exclusions(
-                    &source_entry.kind,
-                    &source_entry.data,
-                    &entry_ids,
-                ),
+                data: remap_branched_entry_data(&source_entry.kind, &source_entry.data, &entry_ids),
             };
             parent_id = Some(entry.id);
             entries.push(entry);
@@ -3541,5 +3571,77 @@ mod tests {
             snapshot.first_message_preview()
         );
         assert_eq!(summary.last_message_at_ms, snapshot.last_message_at_ms());
+    }
+
+    #[test]
+    fn branch_remaps_compaction_first_kept_and_branch_summary_from_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let first = store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user", "payload": "one"}),
+            )
+            .unwrap();
+        let second = store
+            .append(
+                session.id,
+                "message",
+                json!({"type": "user", "payload": "two"}),
+            )
+            .unwrap();
+        store
+            .append(
+                session.id,
+                COMPACTION_ENTRY_KIND,
+                json!({
+                    "summary": "checkpoint",
+                    "firstKeptEntryId": second.id.to_string(),
+                    "tokensBefore": 100,
+                }),
+            )
+            .unwrap();
+        store
+            .append(
+                session.id,
+                BRANCH_SUMMARY_ENTRY_KIND,
+                json!({
+                    "fromId": first.id.to_string(),
+                    "summary": "branch summary from retained entry",
+                }),
+            )
+            .unwrap();
+        let unmapped = EntryId::new();
+        let leaf = store
+            .append(
+                session.id,
+                BRANCH_SUMMARY_ENTRY_KIND,
+                json!({
+                    "fromId": unmapped.to_string(),
+                    "summary": "branch summary from abandoned branch",
+                }),
+            )
+            .unwrap();
+
+        let branched = store.create_branch(session.id, Some(leaf.id)).unwrap();
+        assert_eq!(branched.entries.len(), 5);
+        let new_first = branched.entries[0].id;
+        let new_second = branched.entries[1].id;
+        assert_ne!(new_first, first.id);
+        assert_ne!(new_second, second.id);
+
+        let compaction = CompactionEntryData::from_entry(&branched.entries[2]).unwrap();
+        assert_eq!(
+            compaction.first_kept_entry_id.as_deref(),
+            Some(new_second.to_string().as_str())
+        );
+
+        let retained_summary = BranchSummaryData::from_entry(&branched.entries[3]).unwrap();
+        assert_eq!(retained_summary.from_id, new_first.to_string());
+
+        let abandoned_summary = BranchSummaryData::from_entry(&branched.entries[4]).unwrap();
+        assert_eq!(abandoned_summary.from_id, unmapped.to_string());
     }
 }
