@@ -432,6 +432,24 @@ impl fmt::Display for TaskRequestConflict {
 
 impl std::error::Error for TaskRequestConflict {}
 
+/// A running task attempted to write a memo after an abort was requested.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskAborting {
+    pub task_id: DurableTaskId,
+}
+
+impl fmt::Display for TaskAborting {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Durable task {} is aborting and cannot change memos",
+            self.task_id
+        )
+    }
+}
+
+impl std::error::Error for TaskAborting {}
+
 /// Scheduling options for a task created by a running Durable task.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TaskOptions {

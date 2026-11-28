@@ -18,8 +18,8 @@ use tokio::sync::watch;
 
 use crate::{
     ConversationId, DurableTaskId, EntryDraft, EntryHead, EntryRecord, JoinPolicy, SubmissionId,
-    SubmissionSettlement, TaskDefinition, TaskFuture, TaskOptions, TaskOutcome, TaskOutcomeError,
-    TaskRecord, TaskRuntime, TaskState,
+    SubmissionSettlement, TaskAborting, TaskDefinition, TaskFuture, TaskOptions, TaskOutcome,
+    TaskOutcomeError, TaskRecord, TaskRuntime, TaskState,
 };
 
 /// Persisted task kind for conversation generation.
@@ -240,8 +240,41 @@ impl TaskDefinition for GenerationTask {
                     cancellation: runtime.cancellation(),
                 };
                 let generated = match self.engine.generate(request).await {
-                    Ok(generated) => generated,
+                    Ok(GenerationStep::Aborted { reason }) => {
+                        // Do not attempt to memoize an aborted generation pass:
+                        // the store rejects memo writes while abort_requested is
+                        // set, which would otherwise fault the task.
+                        return Ok(TaskState::Terminal {
+                            outcome: TaskOutcome::Aborted {
+                                reason: Some(
+                                    reason.unwrap_or_else(|| "generation aborted".to_owned()),
+                                ),
+                                result: None,
+                            },
+                        });
+                    }
+                    Ok(generated) => {
+                        if runtime.is_cancelled() {
+                            return Ok(TaskState::Terminal {
+                                outcome: TaskOutcome::Aborted {
+                                    reason: Some("generation aborted".to_owned()),
+                                    result: None,
+                                },
+                            });
+                        }
+                        generated
+                    }
                     Err(error) => {
+                        if runtime.is_cancelled()
+                            || runtime.task().is_ok_and(|latest| latest.abort_requested)
+                        {
+                            return Ok(TaskState::Terminal {
+                                outcome: TaskOutcome::Aborted {
+                                    reason: Some("generation aborted".to_owned()),
+                                    result: None,
+                                },
+                            });
+                        }
                         let message = format!("generation failed: {error:#}");
                         runtime.settle_submission(
                             submission_id,
@@ -256,10 +289,18 @@ impl TaskDefinition for GenerationTask {
                 let memo = serde_json::to_value(GenerationMemo {
                     step: generated.clone(),
                 })?;
-                serde_json::from_value::<GenerationMemo>(
-                    runtime.memo_or_store(&memo_name, memo).await?,
-                )?
-                .step
+                match runtime.memo_or_store(&memo_name, memo).await {
+                    Ok(stored) => serde_json::from_value::<GenerationMemo>(stored)?.step,
+                    Err(error) if is_task_aborting(&error) => {
+                        return Ok(TaskState::Terminal {
+                            outcome: TaskOutcome::Aborted {
+                                reason: Some("generation aborted".to_owned()),
+                                result: None,
+                            },
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
             };
 
             match generated {
@@ -394,6 +435,14 @@ impl TaskDefinition for ToolTask {
                     runtime.is_cancelled(),
                 )
             } else {
+                if runtime.is_cancelled() {
+                    return Ok(TaskState::Terminal {
+                        outcome: TaskOutcome::Aborted {
+                            reason: Some("tool execution aborted".to_owned()),
+                            result: None,
+                        },
+                    });
+                }
                 let replay_policy = self.executor.replay_policy(&call.name);
                 let context = DurableToolContext {
                     task_id: task.id,
@@ -417,10 +466,11 @@ impl TaskDefinition for ToolTask {
                     (memo, true)
                 } else {
                     let candidate = serde_json::to_value(&memo)?;
-                    let committed = serde_json::from_value::<ToolMemo>(
-                        runtime.memo_or_store("tool.result", candidate).await?,
-                    )?;
-                    (committed, false)
+                    match runtime.memo_or_store("tool.result", candidate).await {
+                        Ok(stored) => (serde_json::from_value::<ToolMemo>(stored)?, false),
+                        Err(error) if is_task_aborting(&error) => (memo, true),
+                        Err(error) => return Err(error),
+                    }
                 }
             };
 
@@ -483,6 +533,16 @@ fn failed_outcome(message: String) -> TaskState {
             result: None,
         },
     }
+}
+
+pub(crate) fn is_task_aborting(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<TaskAborting>().is_some()
+            || cause
+                .to_string()
+                .contains("is aborting and cannot change memos")
+            || cause.to_string().contains("Durable task is aborting")
+    })
 }
 
 /// Convenience factory for the built-in submission task definitions.

@@ -703,3 +703,226 @@ async fn a_missing_definition_blocks_until_it_is_registered() {
     assert!(record.state.is_terminal());
     assert_eq!(record.blocked_reason, None);
 }
+
+/// Generation backend that waits for cancellation and returns `GenerationStep::Aborted`.
+struct AbortAwareEngine {
+    started: mpsc::UnboundedSender<()>,
+}
+
+impl GenerationEngine for AbortAwareEngine {
+    fn generate<'a>(&'a self, mut request: GenerationRequest) -> GenerationFuture<'a> {
+        Box::pin(async move {
+            let _ = self.started.send(());
+            while !*request.cancellation.borrow_and_update() {
+                if request.cancellation.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok(GenerationStep::Aborted {
+                reason: Some("cancelled mid-generation".to_owned()),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn mid_generation_abort_settles_as_aborted_instead_of_faulted() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let engine: Arc<dyn GenerationEngine> = Arc::new(AbortAwareEngine {
+        started: started_tx,
+    });
+    let (tools, _tool_reached) = ScriptedTools::new(None);
+    let harness = open(&path, engine, tools);
+
+    let dispatch = submit(&harness, "mid-gen-abort", json!({ "prompt": "long task" }))
+        .expect("submit mid-generation abort");
+    let task_id = dispatch.task.as_ref().expect("scheduled task").id;
+
+    let scheduler = harness.clone();
+    let running = tokio::spawn(async move { scheduler.run_until_idle(4).await });
+    started_rx.recv().await.expect("generation started");
+    harness.request_abort(task_id).expect("request abort");
+    running
+        .await
+        .expect("scheduler join")
+        .expect("scheduler run");
+
+    let record = task(&harness, task_id);
+    match &record.state {
+        TaskState::Terminal {
+            outcome: TaskOutcome::Aborted { reason, .. },
+        } => {
+            assert_eq!(reason.as_deref(), Some("cancelled mid-generation"));
+        }
+        other => panic!("mid-generation abort must settle as Aborted, got {other:?}"),
+    }
+    let submission = harness
+        .store()
+        .submission(dispatch.submission.id)
+        .expect("read submission")
+        .expect("submission exists");
+    assert_eq!(submission.status, SubmissionStatus::Unanswered);
+    assert_eq!(submission.reason.as_deref(), Some("generation_aborted"));
+}
+
+#[tokio::test]
+async fn mid_generation_abort_when_engine_returns_answer_settles_as_aborted() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (engine, mut reached) = ScriptedEngine::new(vec![answer_step("late answer")], Some(0));
+    let (tools, _tool_reached) = ScriptedTools::new(None);
+    let harness = open(&path, engine.clone(), tools);
+
+    let dispatch = submit(
+        &harness,
+        "mid-gen-late-answer",
+        json!({ "prompt": "abort before answer commits" }),
+    )
+    .expect("submit");
+    let task_id = dispatch.task.as_ref().expect("scheduled task").id;
+
+    let scheduler = harness.clone();
+    let running = tokio::spawn(async move { scheduler.run_until_idle(4).await });
+    reached.recv().await.expect("generation started");
+    harness.request_abort(task_id).expect("request abort");
+    engine.release.notify_one();
+    running
+        .await
+        .expect("scheduler join")
+        .expect("scheduler run");
+
+    let record = task(&harness, task_id);
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "expected Aborted, got {:?}",
+        record.state
+    );
+    assert_eq!(
+        entry_kinds(&harness),
+        vec!["message"],
+        "no assistant answer entry should commit after mid-generation abort"
+    );
+    let submission = harness
+        .store()
+        .submission(dispatch.submission.id)
+        .expect("read submission")
+        .expect("submission exists");
+    assert_eq!(submission.status, SubmissionStatus::Unanswered);
+}
+
+struct MemoAfterAbortTask {
+    started: mpsc::UnboundedSender<()>,
+    release: Arc<Notify>,
+    saw_cancelled_in_abort: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TaskDefinition for MemoAfterAbortTask {
+    fn kind(&self) -> &'static str {
+        "test.memo_after_abort"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn initial_checkpoint(&self, _input: &Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+
+    fn run<'a>(
+        &'a self,
+        _task: &'a TaskRecord,
+        runtime: &'a vanora_durable::TaskRuntime,
+    ) -> vanora_durable::TaskFuture<'a> {
+        Box::pin(async move {
+            let _ = self.started.send(());
+            self.release.notified().await;
+            // Attempt to write a memo after abort_requested has been persisted.
+            runtime
+                .memo_or_store("late.memo", json!({ "ok": true }))
+                .await?;
+            Ok(TaskState::Terminal {
+                outcome: TaskOutcome::Completed {
+                    result: Value::Null,
+                },
+            })
+        })
+    }
+
+    fn abort<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        runtime: &'a vanora_durable::TaskRuntime,
+    ) -> vanora_durable::TaskFuture<'a> {
+        Box::pin(async move {
+            self.saw_cancelled_in_abort
+                .store(runtime.is_cancelled(), Ordering::SeqCst);
+            Ok(TaskState::Terminal {
+                outcome: TaskOutcome::Aborted {
+                    reason: task.abort_reason.clone(),
+                    result: None,
+                },
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn abort_induced_memo_rejection_settles_as_aborted_not_faulted() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("durable.sqlite");
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let saw_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut registry = TaskRegistry::default();
+    registry
+        .register(MemoAfterAbortTask {
+            started: started_tx,
+            release: release.clone(),
+            saw_cancelled_in_abort: saw_cancelled.clone(),
+        })
+        .expect("register custom task");
+    let harness = Harness::open(&path, registry, RESTART_LIMIT).expect("open harness");
+    let created = harness
+        .spawn(
+            ROOT_CONVERSATION_ID,
+            "test.memo_after_abort",
+            Value::Null,
+            false,
+            false,
+        )
+        .expect("spawn task");
+
+    let scheduler = harness.clone();
+    let running = tokio::spawn(async move { scheduler.run_until_idle(2).await });
+    started_rx.recv().await.expect("task started");
+    harness.request_abort(created.id).expect("request abort");
+    release.notify_one();
+    running
+        .await
+        .expect("scheduler join")
+        .expect("scheduler run");
+
+    let record = task(&harness, created.id);
+    assert!(
+        matches!(
+            record.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ),
+        "memo rejection during abort must settle as Aborted, got {:?}",
+        record.state
+    );
+    assert!(
+        saw_cancelled.load(Ordering::SeqCst),
+        "abort phase must observe cancelled token"
+    );
+}

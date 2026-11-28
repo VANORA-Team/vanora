@@ -18,8 +18,9 @@ use crate::types::signal_memo_name;
 use crate::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
     GENERATION_TASK_KIND, SignalDelivery, SignalState, SubmissionCreate, SubmissionDispatch,
-    SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskCreate, TaskOptions,
-    TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict, TaskState, TaskStatus,
+    SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskAborting, TaskCreate,
+    TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict, TaskState,
+    TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -808,17 +809,18 @@ impl Harness {
         self.active
             .lock()
             .map_err(|_| anyhow::anyhow!("Durable active-task map lock was poisoned"))?
-            .insert(task.id, sender);
+            .insert(task.id, sender.clone());
         let _active_guard = ActiveTaskGuard {
             active: self.active.clone(),
             task_id: task.id,
         };
-        self.drive_task(&mut task, receiver).await
+        self.drive_task(&mut task, sender, receiver).await
     }
 
     async fn drive_task(
         &self,
         task: &mut TaskRecord,
+        cancellation_sender: watch::Sender<bool>,
         cancellation: watch::Receiver<bool>,
     ) -> Result<TaskRecord> {
         let Some(definition) = self.registry.get(&task.kind) else {
@@ -843,6 +845,11 @@ impl Harness {
                 .await?
             {
                 *task = latest;
+                // An abort could commit between claim_task and inserting the
+                // active cancellation sender. Propagate it immediately.
+                if task.abort_requested {
+                    cancellation_sender.send_replace(true);
+                }
             }
             if task.state.status() != TaskStatus::Running {
                 return Ok(task.clone());
@@ -873,8 +880,29 @@ impl Harness {
                 definition.run(task, &runtime).await
             };
             let phase_succeeded = phase.is_ok();
+            let effects = runtime.take_effects()?;
+            drop(phase_guard);
             let mut next = match phase {
                 Ok(next) => next,
+                Err(error) if is_abort_memo_rejection(&error) => {
+                    cancellation_sender.send_replace(true);
+                    if !task.abort_requested
+                        && let Some(latest) = self
+                            .store
+                            .blocking(move |store| store.task(task_id))
+                            .await?
+                        && latest.abort_requested
+                    {
+                        *task = latest;
+                        continue;
+                    }
+                    TaskState::Terminal {
+                        outcome: TaskOutcome::Aborted {
+                            reason: task.abort_reason.clone(),
+                            result: None,
+                        },
+                    }
+                }
                 Err(error) => TaskState::Terminal {
                     outcome: TaskOutcome::Faulted {
                         error: TaskOutcomeError {
@@ -884,8 +912,6 @@ impl Harness {
                     },
                 },
             };
-            let effects = runtime.take_effects()?;
-            drop(phase_guard);
             let has_effects = !effects.entries.is_empty()
                 || !effects.children.is_empty()
                 || !effects.submission_settlements.is_empty();
@@ -1001,6 +1027,16 @@ impl Harness {
         *task = updated.clone();
         Ok(updated)
     }
+}
+
+fn is_abort_memo_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<TaskAborting>().is_some()
+            || cause
+                .to_string()
+                .contains("is aborting and cannot change memos")
+            || cause.to_string().contains("Durable task is aborting")
+    })
 }
 
 fn count_worker_result(

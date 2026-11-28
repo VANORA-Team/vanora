@@ -2021,7 +2021,7 @@ fn ensure_task_memo_access(
         bail!("Durable task {id} has no active invocation");
     }
     if writing && abort_requested {
-        bail!("Durable task {id} is aborting and cannot change memos");
+        return Err(crate::TaskAborting { task_id: id }.into());
     }
     Ok(())
 }
