@@ -67,6 +67,7 @@ struct PublishedDiagnostics {
 struct ProgressEntry {
     title: String,
     message: String,
+    blocking: bool,
 }
 
 struct PulledDiagnostics {
@@ -106,7 +107,11 @@ struct PendingRequest<'a> {
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.server.pending.lock().unwrap().remove(&self.id);
+        self.server
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 
@@ -122,7 +127,13 @@ impl Drop for FrameWrite<'_> {
             self.server.alive.store(false, Ordering::SeqCst);
             self.server
                 .fail_pending("LSP connection closed after an incomplete write");
-            if let Some(mut child) = self.server.child.lock().unwrap().take() {
+            if let Some(mut child) = self
+                .server
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
                 let _ = child.start_kill();
             }
         }
@@ -484,14 +495,20 @@ impl ServerHandle {
     }
 
     fn fail_pending(&self, reason: &str) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, sender) in pending.drain() {
             let _ = sender.send(Err(reason.to_owned()));
         }
     }
 
     fn push_stderr(&self, text: &str) {
-        let mut stderr = self.stderr.lock().unwrap();
+        let mut stderr = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = text.trim_end();
         if text.is_empty() {
             return;
@@ -510,7 +527,10 @@ impl ServerHandle {
     }
 
     fn stderr_hint(&self) -> String {
-        let stderr = self.stderr.lock().unwrap();
+        let stderr = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stderr = stderr.trim();
         if stderr.is_empty() {
             String::new()
@@ -662,20 +682,57 @@ impl ServerHandle {
                         let blocking = blocking_progress(&title, &message);
                         self.progress
                             .lock()
-                            .unwrap()
-                            .insert(token, ProgressEntry { title, message });
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                token,
+                                ProgressEntry {
+                                    title,
+                                    message,
+                                    blocking,
+                                },
+                            );
                         if blocking {
                             self.saw_blocking_progress.store(true, Ordering::SeqCst);
                             self.blocking_ready.store(false, Ordering::SeqCst);
                         }
                         self.progress_notify.notify_waiters();
                     }
+                    "report" => {
+                        let reported_message = value
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let mut progress = self
+                            .progress
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let entry = progress.entry(token).or_insert_with(|| ProgressEntry {
+                            title: String::new(),
+                            message: String::new(),
+                            blocking: false,
+                        });
+                        if let Some(message) = reported_message {
+                            entry.message = message;
+                        }
+                        if blocking_progress(&entry.title, &entry.message) {
+                            entry.blocking = true;
+                        }
+                        if entry.blocking {
+                            self.saw_blocking_progress.store(true, Ordering::SeqCst);
+                            self.blocking_ready.store(false, Ordering::SeqCst);
+                        }
+                        drop(progress);
+                        self.progress_notify.notify_waiters();
+                    }
                     "end" => {
-                        let removed = self.progress.lock().unwrap().remove(&token);
-                        if removed
-                            .map(|entry| blocking_progress(&entry.title, &entry.message))
-                            .unwrap_or(false)
-                        {
+                        let mut progress = self
+                            .progress
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let removed = progress.remove(&token);
+                        let still_blocking = progress.values().any(|entry| entry.blocking);
+                        drop(progress);
+                        if removed.is_some_and(|entry| entry.blocking) && !still_blocking {
                             self.blocking_ready.store(true, Ordering::SeqCst);
                         }
                         self.progress_notify.notify_waiters();
@@ -803,9 +860,9 @@ impl ServerHandle {
     fn has_blocking_progress(&self) -> bool {
         self.progress
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .any(|entry| blocking_progress(&entry.title, &entry.message))
+            .any(|entry| entry.blocking)
     }
 
     pub(crate) fn is_warming_up(&self) -> bool {
@@ -1612,6 +1669,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response, 900);
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn concurrent_progress_tokens_stay_blocking_until_all_end() {
+        let root = tempfile::tempdir().unwrap();
+        let (client, server) = duplex();
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut writer = server_write;
+            let Some(message) = read_message(&mut reader).await.unwrap() else {
+                return;
+            };
+            let id = message.get("id").cloned().unwrap();
+            respond_initialize(&mut writer, id, json!({})).await;
+            std::future::pending::<()>().await;
+        });
+        let handle = ServerHandle::connect(
+            server_config(root.path()),
+            root.path(),
+            Box::new(client_write),
+            Box::new(client_read),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        handle.handle_notification(
+            "$/progress",
+            Some(&json!({"token": "t1", "value": {"kind": "begin", "title": "Indexing"}})),
+        );
+        handle.handle_notification(
+            "$/progress",
+            Some(&json!({"token": "t2", "value": {"kind": "begin", "title": "Workspace"}})),
+        );
+        handle.handle_notification(
+            "$/progress",
+            Some(&json!({"token": "t2", "value": {"kind": "report", "message": "Loading crates"}})),
+        );
+        handle.handle_notification(
+            "$/progress",
+            Some(&json!({"token": "t1", "value": {"kind": "end"}})),
+        );
+        assert!(
+            handle.has_blocking_progress(),
+            "t2 must keep server blocking after t1 ends"
+        );
+        assert!(
+            handle.is_warming_up(),
+            "blocking_ready must remain false while t2 is still active"
+        );
+
+        handle.handle_notification(
+            "$/progress",
+            Some(&json!({"token": "t2", "value": {"kind": "end"}})),
+        );
+        assert!(!handle.has_blocking_progress());
+        assert!(!handle.is_warming_up());
         drop(handle);
     }
 }

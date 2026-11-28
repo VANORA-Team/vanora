@@ -75,12 +75,18 @@ impl PositionEncoding {
         for (index, character) in line.chars().enumerate() {
             let next = units + self.units(character);
             if target < next {
-                return Some((position.line + 1, u32::try_from(index).ok()? + 1));
+                return Some((
+                    position.line.saturating_add(1),
+                    u32::try_from(index).ok()?.saturating_add(1),
+                ));
             }
             units = next;
         }
         let characters = u32::try_from(line.chars().count()).ok()?;
-        Some((position.line + 1, characters + 1))
+        Some((
+            position.line.saturating_add(1),
+            characters.saturating_add(1),
+        ))
     }
 }
 

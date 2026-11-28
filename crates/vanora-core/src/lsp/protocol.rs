@@ -34,21 +34,28 @@ where
     let mut content_length = None;
     let mut header_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .context("read LSP header")?;
-        if read == 0 {
-            if header_bytes == 0 {
-                return Ok(None);
+        let mut line_bytes = Vec::new();
+        loop {
+            let available = reader.fill_buf().await.context("read LSP header")?;
+            if available.is_empty() {
+                if header_bytes == 0 && line_bytes.is_empty() {
+                    return Ok(None);
+                }
+                bail!("LSP connection closed in the middle of a header");
             }
-            bail!("LSP connection closed in the middle of a header");
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let chunk_len = newline.map_or(available.len(), |index| index + 1);
+            if header_bytes.saturating_add(chunk_len) > MAX_HEADER_BYTES {
+                bail!("LSP header exceeds {MAX_HEADER_BYTES} bytes");
+            }
+            line_bytes.extend_from_slice(&available[..chunk_len]);
+            reader.consume(chunk_len);
+            header_bytes += chunk_len;
+            if newline.is_some() {
+                break;
+            }
         }
-        header_bytes += read;
-        if header_bytes > MAX_HEADER_BYTES {
-            bail!("LSP header exceeds {MAX_HEADER_BYTES} bytes");
-        }
+        let line = String::from_utf8(line_bytes).context("read LSP header")?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -200,6 +207,14 @@ mod tests {
     async fn truncated_body_is_an_error() {
         let mut reader = BufReader::new(b"Content-Length: 10\r\n\r\n{}".as_slice());
         assert!(read_message(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_header_line_without_newline_is_rejected() {
+        let bytes = vec![b'X'; MAX_HEADER_BYTES + 128];
+        let mut reader = BufReader::new(bytes.as_slice());
+        let error = read_message(&mut reader).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error:#}");
     }
 
     #[test]
