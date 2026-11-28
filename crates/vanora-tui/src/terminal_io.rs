@@ -230,6 +230,17 @@ fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::pr
     }
 }
 
+fn create_external_editor_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("vanora-editor-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 pub(crate) fn run_external_editor(
     app: &mut App,
     terminal: &TerminalSession<ProgramStatusReporter>,
@@ -239,18 +250,16 @@ pub(crate) fn run_external_editor(
         return false;
     }
     let command = external_editor_command();
-    let directory = env::temp_dir().join(format!(
-        "vanora-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos())
-    ));
-    let path = directory.join("prompt.md");
+    let directory = match create_external_editor_dir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            app.status = format!("Could not prepare the external editor: {error}");
+            return false;
+        }
+    };
+    let path = directory.path().join("prompt.md");
     let original = app.expanded_prompt();
-    if let Err(error) =
-        std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&path, &original))
-    {
+    if let Err(error) = std::fs::write(&path, &original) {
         app.status = format!("Could not prepare the external editor: {error}");
         return false;
     }
@@ -282,7 +291,7 @@ pub(crate) fn run_external_editor(
             )),
         }
     };
-    let _ = std::fs::remove_dir_all(&directory);
+    drop(directory);
 
     match result {
         Ok(Some(content)) => {
@@ -428,13 +437,37 @@ pub(crate) fn terminal_supports_hyperlinks() -> bool {
     })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_editor_dir_uses_private_random_tempdir() {
+        let dir = create_external_editor_dir().expect("create external editor tempdir");
+        let path = dir.path().to_path_buf();
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .expect("tempdir name");
+        assert!(name.starts_with("vanora-editor-"), "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("tempdir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 tempdir permissions");
+        }
+        drop(dir);
+        assert!(!path.exists(), "tempdir should be removed on drop");
+    }
 
     /// The editor gets the prompt file as one argument, without quotes in its
     /// name, even when the path has a space; `findstr` exits with 0 only when
     /// it opens the file and finds the text.
+    #[cfg(windows)]
     #[test]
     fn the_external_editor_gets_the_prompt_path_as_one_argument() {
         let directory = tempfile::tempdir().unwrap();
