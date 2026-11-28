@@ -14,14 +14,18 @@
 //! without leaving drops out once its registration goes stale.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 /// How long a registration stays listed without a refresh: a few missed heartbeats.
@@ -459,6 +463,23 @@ pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
     Ok(sessions)
 }
 
+fn lock_inbox(root: &Path, id: &str) -> Result<File> {
+    let directory = inboxes_dir(root);
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("create team inboxes {}", directory.display()))?;
+    let lock_path = directory.join(format!("{id}.lock"));
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open team inbox lock {}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .with_context(|| format!("lock team inbox {}", lock_path.display()))?;
+    Ok(lock)
+}
+
 pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str) -> Result<()> {
     let target = target.trim();
     if target.is_empty() {
@@ -481,10 +502,8 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
     };
     let target = &session.id;
     validate_id(target)?;
-    let directory = inboxes_dir(root);
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("create team inboxes {}", directory.display()))?;
-    let path = directory.join(format!("{target}.jsonl"));
+    let _lock = lock_inbox(root, target)?;
+    let path = inboxes_dir(root).join(format!("{target}.jsonl"));
     let message = TeamMessage {
         from: from.to_owned(),
         text: text.to_owned(),
@@ -497,23 +516,24 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
         .with_context(|| format!("open team inbox {}", path.display()))?;
     writeln!(file, "{}", serde_json::to_string(&message)?)
         .with_context(|| format!("append team inbox {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flush team inbox {}", path.display()))?;
     Ok(())
 }
 
 pub(crate) fn drain(root: &Path, id: &str) -> Result<Vec<TeamMessage>> {
     validate_id(id)?;
+    let _lock = lock_inbox(root, id)?;
     let path = inboxes_dir(root).join(format!("{id}.jsonl"));
-    let claimed = inboxes_dir(root).join(format!("{id}.jsonl.claimed"));
-    match fs::rename(&path, &claimed) {
-        Ok(()) => {}
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(error).with_context(|| format!("claim team inbox {}", path.display()));
+            return Err(error).with_context(|| format!("read team inbox {}", path.display()));
         }
-    }
-    let contents = fs::read_to_string(&claimed)
-        .with_context(|| format!("read team inbox {}", claimed.display()))?;
-    let _ = fs::remove_file(&claimed);
+    };
+    let _ = fs::remove_file(&path);
+    drop(_lock);
     let mut messages = Vec::new();
     for line in contents.lines().filter(|line| !line.trim().is_empty()) {
         if let Ok(message) = serde_json::from_str::<TeamMessage>(line) {
@@ -729,6 +749,65 @@ mod tests {
         assert!(send(directory.path(), "session-a", "missing", "hello", "steer").is_err());
         Ok(())
     }
+
+    #[test]
+    fn stale_task_lock_from_old_timestamp_or_dead_pid_is_recovered() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let lock_path = directory.path().join("tasks.lock");
+        // Write an old timestamp lock file simulating a crashed holder.
+        fs::write(&lock_path, "999999:1\n")?;
+        let task = create_task(directory.path(), "lead", "recovered", "", &[])?;
+        assert_eq!(task.title, "recovered");
+        assert!(!lock_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn async_task_lock_waits_without_blocking_runtime_and_concurrent_mailbox_loses_no_messages()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().to_path_buf();
+
+        // Hold the lock on this task, release it from a spawned task on the same
+        // single-threaded Tokio runtime, and verify `acquire_async` yields cleanly.
+        let held = TaskLock::try_acquire(&root)?.expect("initial lock");
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(held);
+        });
+        let acquired = TaskLock::acquire_async(&root).await?;
+        drop(acquired);
+        releaser.await?;
+
+        // Concurrent send + drain must never lose a message.
+        register(&root, "sender")?;
+        register(&root, "receiver")?;
+        let send_root = root.clone();
+        let sender = std::thread::spawn(move || -> Result<()> {
+            for index in 0..40 {
+                send(
+                    &send_root,
+                    "sender",
+                    "receiver",
+                    &format!("msg-{index}"),
+                    "follow_up",
+                )?;
+            }
+            Ok(())
+        });
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            received.extend(drain(&root, "receiver")?);
+            if received.len() == 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        sender.join().expect("sender thread")?;
+        received.extend(drain(&root, "receiver")?);
+        assert_eq!(received.len(), 40);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -888,28 +967,142 @@ fn tasks_path(root: &Path) -> PathBuf {
     root.join("tasks.json")
 }
 
+/// Age after which an abandoned `tasks.lock` file is considered stale even if
+/// its creator PID cannot be verified.
+const TASK_LOCK_STALE_SECS: u64 = 30;
+const TASK_LOCK_RETRY_MS: u64 = 20;
+const TASK_LOCK_MAX_ATTEMPTS: usize = 100;
+
+static STALE_LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
+
 struct TaskLock {
     path: PathBuf,
 }
 
 impl TaskLock {
-    fn acquire(root: &Path) -> Result<Self> {
+    fn try_acquire(root: &Path) -> Result<Option<Self>> {
         fs::create_dir_all(root)
             .with_context(|| format!("create team directory {}", root.display()))?;
         let path = root.join("tasks.lock");
-        for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("lock team tasks {}", path.display()));
-                }
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}:{}", std::process::id(), now());
+                let _ = file.flush();
+                Ok(Some(Self { path }))
             }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if try_reclaim_stale_task_lock(&path) {
+                    return match OpenOptions::new().write(true).create_new(true).open(&path) {
+                        Ok(mut file) => {
+                            let _ = writeln!(file, "{}:{}", std::process::id(), now());
+                            let _ = file.flush();
+                            Ok(Some(Self { path }))
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                        Err(err) => {
+                            Err(err).with_context(|| format!("lock team tasks {}", path.display()))
+                        }
+                    };
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error).with_context(|| format!("lock team tasks {}", path.display())),
+        }
+    }
+
+    async fn acquire_async(root: &Path) -> Result<Self> {
+        let path = root.join("tasks.lock");
+        for _ in 0..TASK_LOCK_MAX_ATTEMPTS {
+            if let Some(lock) = Self::try_acquire(root)? {
+                return Ok(lock);
+            }
+            tokio::time::sleep(Duration::from_millis(TASK_LOCK_RETRY_MS)).await;
         }
         bail!("timed out locking team tasks at {}", path.display())
+    }
+
+    fn acquire(root: &Path) -> Result<Self> {
+        if let Some(lock) = Self::try_acquire(root)? {
+            return Ok(lock);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| handle.block_on(Self::acquire_async(root)));
+        }
+        let path = root.join("tasks.lock");
+        let deadline = std::time::Instant::now()
+            + Duration::from_millis(TASK_LOCK_RETRY_MS * TASK_LOCK_MAX_ATTEMPTS as u64);
+        while std::time::Instant::now() < deadline {
+            if let Some(lock) = Self::try_acquire(root)? {
+                return Ok(lock);
+            }
+            std::thread::yield_now();
+        }
+        bail!("timed out locking team tasks at {}", path.display())
+    }
+}
+
+fn try_reclaim_stale_task_lock(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let expired_by_mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age >= Duration::from_secs(TASK_LOCK_STALE_SECS));
+    let expired_by_owner = if expired_by_mtime {
+        true
+    } else {
+        fs::read_to_string(path)
+            .ok()
+            .filter(|contents| contents.ends_with('\n'))
+            .is_some_and(|contents| {
+                let mut parts = contents.trim().split(':');
+                let pid = parts.next().and_then(|value| value.parse::<u32>().ok());
+                let created_at = parts.next().and_then(|value| value.parse::<u64>().ok());
+                let old_timestamp =
+                    created_at.is_some_and(|ts| now().saturating_sub(ts) >= TASK_LOCK_STALE_SECS);
+                old_timestamp || pid.is_some_and(process_is_dead)
+            })
+    };
+    if !expired_by_owner {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let seq = STALE_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let reclaimed = parent.join(format!("tasks.lock.stale.{}.{seq}", std::process::id()));
+    match fs::rename(path, &reclaimed) {
+        Ok(()) => {
+            let _ = fs::remove_file(&reclaimed);
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn process_is_dead(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+            return false;
+        };
+        matches!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -929,10 +1122,12 @@ fn read_tasks(root: &Path) -> Result<TaskStore> {
 
 fn write_tasks(root: &Path, store: &TaskStore) -> Result<()> {
     let path = tasks_path(root);
-    let temporary = root.join("tasks.json.tmp");
-    fs::write(&temporary, serde_json::to_vec(store)?)
-        .with_context(|| format!("write team tasks {}", temporary.display()))?;
-    fs::rename(&temporary, &path).context("publish team tasks")
+    let mut temporary = tempfile::NamedTempFile::new_in(root)
+        .with_context(|| format!("create team tasks temp file in {}", root.display()))?;
+    serde_json::to_writer(temporary.as_file_mut(), store)
+        .with_context(|| format!("write team tasks {}", temporary.path().display()))?;
+    temporary.persist(&path).context("publish team tasks")?;
+    Ok(())
 }
 
 pub(crate) fn create_task(
