@@ -649,6 +649,18 @@ impl AgentSession {
         self.invalidate_context_usage();
     }
 
+    /// Apply a saved user role model to subsequent subagent invocations.
+    pub fn set_user_subagent_role_model(&mut self, role: &str, model: Option<&str>) {
+        self.subagent_config
+            .subagent_models
+            .set_user_role_model(role, model);
+        if let Some(settings) = &mut self.settings {
+            Arc::make_mut(settings)
+                .subagents
+                .set_user_role_model(role, model);
+        }
+    }
+
     pub(crate) fn compact_tool_catalog(&self) -> bool {
         self.settings
             .as_ref()

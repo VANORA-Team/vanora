@@ -216,10 +216,10 @@ pub use settings::{
     format_http_idle_timeout, http_idle_timeout_at, image_auto_resize_default_at,
     persist_anthropic_extra_usage_warning_at, persist_enabled_models, persist_enabled_models_at,
     persist_http_idle_timeout_at, persist_install_telemetry_at, persist_model_thinking_level_at,
-    persist_preferred_transport_at, read_anthropic_extra_usage_warning_at,
-    read_install_telemetry_at, read_model_thinking_levels_at, read_preferred_transport_at,
-    read_settings_value_at, set_image_auto_resize_default_at, set_settings_value_at,
-    user_settings_path,
+    persist_preferred_transport_at, persist_subagent_role_model_at,
+    read_anthropic_extra_usage_warning_at, read_install_telemetry_at,
+    read_model_thinking_levels_at, read_preferred_transport_at, read_settings_value_at,
+    set_image_auto_resize_default_at, set_settings_value_at, user_settings_path,
 };
 pub use side_question::{SideAnswer, SideQuestionRecord, SideQuestionSource};
 pub use skills::{Skill, SkillCatalog};

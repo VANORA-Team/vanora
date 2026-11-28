@@ -67,6 +67,31 @@ pub struct ResolvedSubagentModel {
 }
 
 impl SubagentModels {
+    /// Update a user role while retaining an effective project override.
+    pub fn set_user_role_model(&mut self, role: &str, model: Option<&str>) {
+        if self
+            .roles
+            .get(role)
+            .is_some_and(|entry| entry.source == SubagentModelSource::Project)
+        {
+            return;
+        }
+        match model {
+            Some(model) => {
+                self.roles.insert(
+                    role.to_owned(),
+                    SubagentRoleModel {
+                        model: model.to_owned(),
+                        source: SubagentModelSource::User,
+                    },
+                );
+            }
+            None => {
+                self.roles.remove(role);
+            }
+        }
+    }
+
     /// Resolve a definition's model in precedence order: definition, role,
     /// global, then the parent session model. An explicit `inherit` anywhere
     /// stops at the parent model.

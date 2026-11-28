@@ -1062,6 +1062,41 @@ pub fn clear_enabled_models_at(path: &Path) -> Result<()> {
         .with_context(|| format!("clear enabledModels in {}", path.display()))
 }
 
+/// Set or remove a model for one subagent role, preserving its other settings.
+pub fn persist_subagent_role_model_at(path: &Path, role: &str, model: Option<&str>) -> Result<()> {
+    if model.is_none() && !settings_parent(path).try_exists()? {
+        return Ok(());
+    }
+    edit_settings_value_at(path, "subagents", |current| {
+        if let Some(model) = model {
+            let subagents = current
+                .get_or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .context("subagents must contain a JSON object")?;
+            let roles = subagents
+                .entry("roles")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .context("subagents.roles must contain a JSON object")?;
+            roles
+                .entry(role)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .context("subagent role must contain a JSON object")?
+                .insert("model".to_owned(), Value::String(model.to_owned()));
+        } else if let Some(role) = current
+            .as_mut()
+            .and_then(|subagents| subagents.get_mut("roles"))
+            .and_then(|roles| roles.get_mut(role))
+            .and_then(Value::as_object_mut)
+        {
+            role.remove("model");
+        }
+        Ok(())
+    })
+    .with_context(|| format!("save subagent role {role:?} in {}", path.display()))
+}
+
 /// Persist `httpIdleTimeoutMs` in an explicit settings file. `None` removes the
 /// key.
 ///
@@ -3718,6 +3753,35 @@ mod subagent_settings_tests {
         )?;
         let settings = VanoraSettings::load(&workspace, &user);
         assert!(!settings.subagent_notify_parent);
+        Ok(())
+    }
+
+    #[test]
+    fn saving_and_clearing_a_role_model_preserves_other_settings() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write(
+            path.clone(),
+            r#"{"theme":"light","subagents":{"model":"inherit","roles":{
+                "explorer":{"model":"openai/old","extra":true},
+                "worker":{"model":"openai/worker"}
+            }}}"#,
+        )?;
+        persist_subagent_role_model_at(&path, "explorer", Some("openai/new"))?;
+        let settings = VanoraSettings::read_for_user(directory.path());
+        assert_eq!(settings.subagents.roles["explorer"].model, "openai/new");
+        persist_subagent_role_model_at(&path, "explorer", None)?;
+        let stored = read_settings_value_at(&path)?;
+        assert_eq!(stored["theme"], "light");
+        assert_eq!(stored["subagents"]["model"], "inherit");
+        assert_eq!(
+            stored["subagents"]["roles"]["explorer"],
+            serde_json::json!({"extra": true})
+        );
+        assert_eq!(
+            stored["subagents"]["roles"]["worker"]["model"],
+            "openai/worker"
+        );
         Ok(())
     }
 
