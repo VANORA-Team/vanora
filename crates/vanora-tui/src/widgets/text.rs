@@ -10,11 +10,12 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
 use crate::widgets::ansi::SgrState;
-use crate::{
-    grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len, widgets::ansi::link_parts,
-};
 #[cfg(test)]
-use crate::{widgets::ansi::sgr_params, wrap_text};
+use crate::wrap_text;
+use crate::{
+    grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len,
+    widgets::ansi::{link_parts, sgr_params},
+};
 
 /// The row an empty transcript slot paints.
 pub(crate) static EMPTY_LINE: Line<'static> = Line {
@@ -765,18 +766,100 @@ pub(crate) fn clip_text(text: &str, width: usize) -> String {
     clip_graphemes(text, width).0
 }
 
+/// Whether an SGR parameter list resets all active attributes (`\x1b[m` or `\x1b[0m`).
+fn is_sgr_reset(params: &str) -> bool {
+    params.is_empty() || params.split(';').all(|part| part.is_empty() || part == "0")
+}
+
 /// The kept prefix of `text`, the columns it uses, and whether a grapheme had
 /// to be dropped.
+///
+/// Zero-width CSI SGR and OSC 8 hyperlink sequences are passed through without
+/// consuming display columns. When clipping truncates inside an open OSC 8 link
+/// or active SGR sequence, closing sequences are appended so truncated titles
+/// (such as tool card borders) never leak sliced escape bytes or unclosed state.
 fn clip_graphemes(text: &str, width: usize) -> (String, usize, bool) {
     let mut kept = String::new();
     let mut used = 0;
-    for grapheme in text.graphemes(true) {
+    let mut rest = text;
+    let mut in_osc8 = false;
+    let mut in_sgr = false;
+    // Escape sequences seen after the last emitted grapheme wait until another
+    // grapheme fits, so truncation before a link's label never emits an empty link.
+    let mut pending_seq = String::new();
+    let mut pending_osc8 = false;
+    let mut pending_sgr = false;
+
+    while !rest.is_empty() {
+        if let Some(seq_len) = terminal_escape_sequence_len(rest) {
+            let (sequence, tail) = rest.split_at(seq_len);
+            rest = tail;
+            match parse_osc8_sequence(sequence) {
+                Some(Some(_)) => {
+                    pending_seq.push_str(sequence);
+                    pending_osc8 = true;
+                }
+                Some(None) => {
+                    if pending_seq.is_empty() && in_osc8 {
+                        kept.push_str(sequence);
+                        in_osc8 = false;
+                        pending_osc8 = false;
+                    } else {
+                        pending_seq.push_str(sequence);
+                        pending_osc8 = false;
+                    }
+                }
+                None => {
+                    if let Some(params) = sgr_params(sequence) {
+                        if is_sgr_reset(params) {
+                            if pending_seq.is_empty() && in_sgr {
+                                kept.push_str(sequence);
+                                in_sgr = false;
+                                pending_sgr = false;
+                            } else {
+                                pending_seq.push_str(sequence);
+                                pending_sgr = false;
+                            }
+                        } else {
+                            pending_seq.push_str(sequence);
+                            pending_sgr = true;
+                        }
+                    } else if pending_seq.is_empty() {
+                        kept.push_str(sequence);
+                    } else {
+                        pending_seq.push_str(sequence);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some(grapheme) = rest.graphemes(true).next() else {
+            break;
+        };
+        rest = &rest[grapheme.len()..];
         let grapheme_width = crate::grapheme_width(grapheme);
         if used + grapheme_width > width {
+            if in_osc8 {
+                kept.push_str("\x1b]8;;\x1b\\");
+            }
+            if in_sgr {
+                kept.push_str("\x1b[0m");
+            }
             return (kept, used, true);
+        }
+        if !pending_seq.is_empty() {
+            kept.push_str(&pending_seq);
+            pending_seq.clear();
+            in_osc8 = pending_osc8;
+            in_sgr = pending_sgr;
         }
         kept.push_str(grapheme);
         used += grapheme_width;
+    }
+
+    if !pending_seq.is_empty() {
+        kept.push_str(&pending_seq);
     }
     (kept, used, false)
 }
@@ -924,6 +1007,44 @@ mod tests {
 
         assert_eq!(text_of(&clipped), "abcd\u{200b}");
         assert_eq!(line_width(&clipped), 4);
+    }
+
+    #[test]
+    fn clip_closes_long_file_osc8_hyperlink_for_ascii_and_cjk_labels() {
+        init_test_theme();
+        let ascii_link = "\x1b]8;;file:///workspace/crates/vanora-tui/src/widgets/text.rs\x1b\\crates/vanora-tui/src/widgets/text.rs\x1b]8;;\x1b\\";
+        let clipped = clip(line(vec![plain("read "), plain(ascii_link)]), 15);
+        assert_eq!(line_width(&clipped), 15);
+        assert_eq!(
+            text_of(&clipped),
+            "read \x1b]8;;file:///workspace/crates/vanora-tui/src/widgets/text.rs\x1b\\crates/van\x1b]8;;\x1b\\"
+        );
+
+        // BEL-terminated OSC 8 links also close cleanly when truncated.
+        let bel_link =
+            "\x1b]8;;file:///workspace/notes.txt\x07very/long/path/notes.txt\x1b]8;;\x07";
+        assert_eq!(
+            clip_text(bel_link, 9),
+            "\x1b]8;;file:///workspace/notes.txt\x07very/long\x1b]8;;\x1b\\"
+        );
+
+        // Double-width CJK labels drop the overflowing grapheme and still emit a closing OSC 8.
+        let cjk_link = "\x1b]8;;file:///workspace/%E6%97%A5%E6%9C%AC%E8%AA%9E.rs\x1b\\日本語ファイル.rs\x1b]8;;\x1b\\";
+        let clipped_cjk = clip(line(vec![plain("edit "), plain(cjk_link)]), 10);
+        assert_eq!(line_width(&clipped_cjk), 9);
+        assert_eq!(
+            text_of(&clipped_cjk),
+            "edit \x1b]8;;file:///workspace/%E6%97%A5%E6%9C%AC%E8%AA%9E.rs\x1b\\日本\x1b]8;;\x1b\\"
+        );
+
+        // Active SGR + OSC 8 sequences close both when truncated, and drop unopened links when zero
+        // columns remain for the label.
+        let styled_link = "\x1b[36m\x1b]8;;file:///workspace/a.rs\x1b\\abcdef\x1b]8;;\x1b\\\x1b[0m";
+        assert_eq!(
+            clip_text(styled_link, 3),
+            "\x1b[36m\x1b]8;;file:///workspace/a.rs\x1b\\abc\x1b]8;;\x1b\\\x1b[0m"
+        );
+        assert_eq!(clip_text(cjk_link, 1), "");
     }
 
     fn text_of_line(line: &Line<'_>) -> String {

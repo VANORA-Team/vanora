@@ -31,6 +31,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, InteractionKind, ModelSpeed, RunState, ThinkingLevel, ThinkingSelection, display_width,
@@ -249,6 +250,10 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// `text` shortened from the left to `width` columns behind an ellipsis.
+///
+/// Walks grapheme clusters from the right using terminal display width so macOS NFD combining
+/// accents stay attached to their base letters and double-width CJK clusters never overflow
+/// `width`.
 fn truncate_left(text: &str, width: usize) -> String {
     if display_width(text) <= width {
         return text.to_owned();
@@ -257,17 +262,24 @@ fn truncate_left(text: &str, width: usize) -> String {
         return String::new();
     }
     let mut kept = Vec::new();
-    let mut used = 1;
-    for character in text.chars().rev() {
-        let character_width = display_width(&character.to_string());
-        if used + character_width > width {
+    let mut used = display_width("…");
+    for grapheme in UnicodeSegmentation::graphemes(text, true).rev() {
+        let grapheme_width = crate::grapheme_width(grapheme);
+        if used + grapheme_width > width {
             break;
         }
-        used += character_width;
-        kept.push(character);
+        used += grapheme_width;
+        kept.push(grapheme);
     }
     kept.reverse();
-    format!("…{}", kept.into_iter().collect::<String>())
+    let mut out = String::with_capacity(
+        "…".len() + kept.iter().map(|grapheme| grapheme.len()).sum::<usize>(),
+    );
+    out.push('…');
+    for grapheme in kept {
+        out.push_str(grapheme);
+    }
+    out
 }
 
 /// `text` shortened from the right to `width` columns behind an ellipsis.
@@ -1583,5 +1595,40 @@ mod tests {
     fn paths_shorten_from_the_left() {
         assert_eq!(truncate_left("/a/very/long/path", 8), "…ng/path");
         assert_eq!(truncate_left("short", 8), "short");
+        assert_eq!(truncate_left("/a/b/c", 0), "");
+        assert_eq!(truncate_left("/a/b/c", 1), "…");
+    }
+
+    #[test]
+    fn truncate_left_preserves_nfd_combining_marks_and_cjk_column_budgets() {
+        // macOS NFD decomposes `é` into `e` + U+0301; cutting at width 6 must not orphan U+0301
+        // onto the leading ellipsis ("…\u{0301}/repo").
+        let nfd = "/Users/cafe\u{0301}/repo";
+        assert_eq!(truncate_left(nfd, 6), "…/repo");
+        assert_eq!(display_width(&truncate_left(nfd, 6)), 6);
+        assert_eq!(truncate_left(nfd, 7), "…e\u{0301}/repo");
+        assert_eq!(display_width(&truncate_left(nfd, 7)), 7);
+
+        // Double-width CJK graphemes stay whole and never exceed the column budget.
+        let cjk = "/Users/日本語/プロジェクト";
+        assert_eq!(truncate_left(cjk, 8), "…ェクト");
+        assert!(display_width(&truncate_left(cjk, 8)) <= 8);
+        assert_eq!(truncate_left(cjk, 7), "…ェクト");
+        assert_eq!(display_width(&truncate_left(cjk, 7)), 7);
+        assert_eq!(truncate_left(cjk, 6), "…クト");
+        assert_eq!(display_width(&truncate_left(cjk, 6)), 5);
+
+        let mixed = "/Users/cafe\u{0301}/日本語";
+        for width in 0..=display_width(mixed) {
+            let truncated = truncate_left(mixed, width);
+            assert!(
+                display_width(&truncated) <= width,
+                "width {width} overflowed: {truncated:?}"
+            );
+            assert!(
+                !truncated.starts_with("…\u{0301}"),
+                "combining mark leaked onto ellipsis at width {width}: {truncated:?}"
+            );
+        }
     }
 }

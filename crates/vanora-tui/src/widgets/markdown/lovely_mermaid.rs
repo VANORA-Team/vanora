@@ -16,8 +16,13 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use ratatui::{
@@ -75,10 +80,65 @@ static ENGINE: OnceLock<Option<mpsc::Sender<RenderRequest>>> = OnceLock::new();
 /// the Rust frames around it.
 const ENGINE_STACK_BYTES: usize = 4 * 1024 * 1024;
 
-/// One diagram for the engine thread, and where its JSON art goes back to.
+/// Wall-clock deadline for QuickJS to render a single diagram before interrupting and falling back.
+const RENDER_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Extra channel wait slack beyond `RENDER_TIMEOUT` so QuickJS's interrupt handler normally unwinds
+/// first, while still bounding the UI thread even if the worker queue is busy.
+const CHANNEL_SLACK: Duration = Duration::from_millis(250);
+
+/// One-time channel wait slack while the worker thread evaluates the bundled JS on cold start.
+const INIT_SLACK: Duration = Duration::from_secs(5);
+
+/// Maximum wall-clock budget for evaluating the vendored mermaid bundle at engine startup.
+const INIT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Sentinel meaning the interrupt clock is disarmed.
+const NO_DEADLINE: u64 = u64::MAX;
+
+/// Flipped to `true` once the worker thread has finished evaluating the mermaid bundle.
+static ENGINE_READY: AtomicBool = AtomicBool::new(false);
+
+/// One diagram for the engine thread, its timeout budget, and where its JSON art goes back to.
 struct RenderRequest {
     source: String,
+    timeout: Duration,
+    deadline: Instant,
     reply: mpsc::Sender<Option<String>>,
+}
+
+/// Shared wall-clock deadline checked by QuickJS's interrupt handler.
+struct RenderClock {
+    origin: Instant,
+    deadline_ms: Arc<AtomicU64>,
+}
+
+impl RenderClock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            deadline_ms: Arc::new(AtomicU64::new(NO_DEADLINE)),
+        }
+    }
+
+    fn arm(&self, budget: Duration) {
+        let deadline = self
+            .origin
+            .elapsed()
+            .as_millis()
+            .saturating_add(budget.as_millis())
+            .min(u128::from(NO_DEADLINE - 1)) as u64;
+        self.deadline_ms.store(deadline, Ordering::Release);
+    }
+
+    fn disarm(&self) {
+        self.deadline_ms.store(NO_DEADLINE, Ordering::Release);
+    }
+
+    fn expired(&self) -> bool {
+        let deadline = self.deadline_ms.load(Ordering::Acquire);
+        deadline != NO_DEADLINE && self.origin.elapsed().as_millis() >= u128::from(deadline)
+    }
 }
 
 /// Starts the engine thread, which evaluates the bundle right away, so the first diagram does
@@ -100,10 +160,17 @@ fn engine() -> Option<&'static mpsc::Sender<RenderRequest>> {
                 .stack_size(ENGINE_STACK_BYTES)
                 .spawn(move || {
                     let engine = Engine::new();
+                    ENGINE_READY.store(true, Ordering::Release);
                     for request in received {
-                        let art = engine
-                            .as_ref()
-                            .and_then(|engine| engine.render(&request.source));
+                        let remaining = request.deadline.saturating_duration_since(Instant::now());
+                        let art = if remaining.is_zero() {
+                            None
+                        } else {
+                            let budget = request.timeout.min(remaining);
+                            engine
+                                .as_ref()
+                                .and_then(|engine| engine.render(&request.source, budget))
+                        };
                         let _ = request.reply.send(art);
                     }
                 })
@@ -114,6 +181,7 @@ fn engine() -> Option<&'static mpsc::Sender<RenderRequest>> {
 }
 
 struct Engine {
+    clock: RenderClock,
     /// Dropped before `_runtime`, which owns the context it belongs to.
     context: Context,
     _runtime: Runtime,
@@ -124,8 +192,16 @@ impl Engine {
         let runtime = Runtime::new().ok()?;
         runtime.set_memory_limit(64 * 1024 * 1024);
         runtime.set_max_stack_size(1024 * 1024);
+        let clock = RenderClock::new();
+        let origin = clock.origin;
+        let deadline_ms = Arc::clone(&clock.deadline_ms);
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            let deadline = deadline_ms.load(Ordering::Relaxed);
+            deadline != NO_DEADLINE && origin.elapsed().as_millis() >= u128::from(deadline)
+        })));
         let context = Context::full(&runtime).ok()?;
-        context.with(|ctx| {
+        clock.arm(INIT_BUDGET);
+        let initialized = context.with(|ctx| {
             let graphemes = Function::new(ctx.clone(), |text: String| -> Vec<String> {
                 UnicodeSegmentation::graphemes(text.as_str(), true)
                     .map(str::to_owned)
@@ -136,19 +212,33 @@ impl Engine {
             ctx.eval::<(), _>(GRAPHEME_POLYFILL).ok()?;
             ctx.eval::<(), _>(BUNDLE).ok()?;
             ctx.eval::<(), _>(ENTRY_POINT).ok()
-        })?;
+        });
+        let timed_out = clock.expired();
+        clock.disarm();
+        if timed_out {
+            return None;
+        }
+        initialized?;
         Some(Self {
+            clock,
             context,
             _runtime: runtime,
         })
     }
 
-    /// Returns the art as JSON, or `None` when the bundle declined or threw.
-    fn render(&self, source: &str) -> Option<String> {
-        self.context.with(|ctx| {
+    /// Returns the art as JSON, or `None` when the bundle declined, threw, or hit `budget`.
+    fn render(&self, source: &str, budget: Duration) -> Option<String> {
+        if budget.is_zero() {
+            return None;
+        }
+        self.clock.arm(budget);
+        let rendered = self.context.with(|ctx| {
             let render: Function = ctx.globals().get("__vanoraRenderMermaid").ok()?;
             render.call::<_, Option<String>>((source,)).ok().flatten()
-        })
+        });
+        let timed_out = self.clock.expired();
+        self.clock.disarm();
+        if timed_out { None } else { rendered }
     }
 }
 
@@ -193,16 +283,33 @@ fn cached_art(source: &str) -> Option<Arc<Art>> {
     art
 }
 
-/// Asks the engine thread for the art of `source`.
+/// Asks the engine thread for the art of `source`, bounded by [`RENDER_TIMEOUT`].
 fn render_art(source: &str) -> Option<Art> {
+    render_art_with_timeout(source, RENDER_TIMEOUT)
+}
+
+fn render_art_with_timeout(source: &str, timeout: Duration) -> Option<Art> {
     let (reply, answer) = mpsc::channel();
-    engine()?
+    let sender = engine()?;
+    let slack = if ENGINE_READY.load(Ordering::Acquire) {
+        CHANNEL_SLACK
+    } else {
+        INIT_SLACK
+    };
+    let wait_timeout = timeout.saturating_add(slack);
+    sender
         .send(RenderRequest {
             source: source.to_owned(),
+            timeout,
+            deadline: Instant::now() + wait_timeout,
             reply,
         })
         .ok()?;
-    let json = answer.recv().ok().flatten()?;
+    recv_art(&answer, wait_timeout)
+}
+
+fn recv_art(answer: &mpsc::Receiver<Option<String>>, timeout: Duration) -> Option<Art> {
+    let json = answer.recv_timeout(timeout).ok().flatten()?;
     serde_json::from_str::<Art>(&json).ok()
 }
 
@@ -292,5 +399,50 @@ mod tests {
             .collect::<Vec<String>>()
             .join("\n");
         assert!(text.contains('┌') && text.contains('▶'), "{text}");
+    }
+
+    #[test]
+    fn quickjs_interrupt_handler_aborts_runaway_eval_and_engine_recovers() {
+        let engine = Engine::new().expect("engine initializes");
+        let started = Instant::now();
+        engine.clock.arm(Duration::from_millis(50));
+        let loop_result = engine
+            .context
+            .with(|ctx| ctx.eval::<(), _>("while (true) {}"));
+        let expired = engine.clock.expired();
+        engine.clock.disarm();
+
+        assert!(loop_result.is_err(), "runaway loop must be interrupted");
+        assert!(expired, "clock deadline should have triggered");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "interrupt must return well within wall-clock bound: {:?}",
+            started.elapsed()
+        );
+
+        let recovered = engine
+            .render("sequenceDiagram\n  A->>B: hi", RENDER_TIMEOUT)
+            .expect("engine stays usable after an interrupted call");
+        assert!(recovered.contains("hi"), "{recovered}");
+    }
+
+    #[test]
+    fn bounded_channel_wait_and_zero_budget_fall_back_cleanly() {
+        let (_hold_tx, rx) = mpsc::channel::<Option<String>>();
+        let started = Instant::now();
+        assert!(recv_art(&rx, Duration::from_millis(40)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "channel wait must remain bounded: {:?}",
+            started.elapsed()
+        );
+
+        let zero_started = Instant::now();
+        assert!(render_art_with_timeout("sequenceDiagram\n  A->>B: hi", Duration::ZERO).is_none());
+        assert!(
+            zero_started.elapsed() < Duration::from_secs(5),
+            "zero-budget request must fall back promptly: {:?}",
+            zero_started.elapsed()
+        );
     }
 }
