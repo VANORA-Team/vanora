@@ -265,7 +265,7 @@ impl FeishuAdapter {
         }
         let mut delivered = None;
         if !document.markdown.trim().is_empty() || !document.buttons.is_empty() {
-            let card = card::card(document);
+            let card = card::card_for_chat(document, action.chat.thread_id.as_deref());
             let content = card::encode(&card).map_err(|error| invalid(error.to_string()))?;
             let request = card::send_request(&action.chat, content)
                 .with_uuid(card::dedup_key(&action.id, "card"));
@@ -317,7 +317,7 @@ impl FeishuAdapter {
         action: &EditAction,
         deadline: Instant,
     ) -> Result<Option<String>, ActionError> {
-        let card = card::card(&action.document);
+        let card = card::card_for_chat(&action.document, action.chat.thread_id.as_deref());
         let content = card::encode(&card).map_err(|error| invalid(error.to_string()))?;
         within(
             deadline,

@@ -155,42 +155,55 @@ impl Webhook {
     /// The process acknowledges admitted events after committing them to its
     /// journal. Image downloads finish in the background, in order per chat.
     pub async fn receive(&self, headers: &HeaderMap, body: &[u8]) -> (StatusCode, Value) {
-        let payload = match event::decode(body, self.config.encrypt_key.as_deref()) {
+        let encrypt_key = self.config.encrypt_key.as_deref();
+        let timestamp = header_str(headers, &TIMESTAMP_HEADER);
+        let nonce = header_str(headers, &NONCE_HEADER);
+        let signature = header_str(headers, &SIGNATURE_HEADER);
+        let has_any_signature_header =
+            timestamp.is_some() || nonce.is_some() || signature.is_some();
+
+        // Verify the signature and timestamp over the raw request body BEFORE
+        // JSON parsing or AES-256-CBC decryption so padding/JSON oracles cannot
+        // distinguish decryption failures from signature failures.
+        let mut signature_verified = false;
+        if let Some(encrypt_key) = encrypt_key
+            && has_any_signature_header
+        {
+            let (Some(timestamp), Some(nonce), Some(signature)) = (timestamp, nonce, signature)
+            else {
+                eprintln!("feishu: rejected callback: incomplete signature headers");
+                return unauthorized_callback();
+            };
+            if !crypto::verify(encrypt_key, timestamp, nonce, body, signature) {
+                eprintln!("feishu: rejected callback: signature mismatch");
+                return unauthorized_callback();
+            }
+            if !crypto::timestamp_is_fresh(timestamp, crypto::unix_now_secs()) {
+                eprintln!("feishu: rejected callback: stale callback timestamp");
+                return unauthorized_callback();
+            }
+            signature_verified = true;
+        }
+
+        let payload = match event::decode(body, encrypt_key) {
             Ok(payload) => payload,
             Err(error) => {
                 eprintln!("feishu: rejected callback: {error:#}");
-                return invalid_callback();
+                return if encrypt_key.is_some() {
+                    unauthorized_callback()
+                } else {
+                    invalid_callback()
+                };
             }
         };
-        // Feishu sends the url_verification challenge without signature
-        // headers, as its SDKs expect; the verification token (and, for an
-        // encrypted app, the decryption) authenticates it, and answering only
-        // echoes the challenge.
-        if !event::is_url_verification(&payload)
-            && let Some(encrypt_key) = self.config.encrypt_key.as_deref()
-        {
-            let timestamp = header_str(headers, &TIMESTAMP_HEADER);
-            let nonce = header_str(headers, &NONCE_HEADER);
-            let signature = header_str(headers, &SIGNATURE_HEADER);
-            let (Some(timestamp), Some(nonce), Some(signature)) = (timestamp, nonce, signature)
-            else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": "missing Feishu signature headers" }),
-                );
-            };
-            if !crypto::verify(encrypt_key, timestamp, nonce, body, signature) {
-                return (
-                    StatusCode::FORBIDDEN,
-                    json!({ "error": "Feishu signature mismatch" }),
-                );
-            }
-            if !crypto::timestamp_is_fresh(timestamp, crypto::unix_now_secs()) {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    json!({ "error": "stale Feishu callback" }),
-                );
-            }
+
+        // Feishu sends encrypted url_verification challenges without signature
+        // headers; every other encrypted callback requires verified headers.
+        // Return the same status and payload on every auth/decryption error so
+        // callers cannot use unsigned requests as a padding or JSON oracle.
+        if encrypt_key.is_some() && !signature_verified && !event::is_url_verification(&payload) {
+            eprintln!("feishu: rejected callback: missing Feishu signature headers");
+            return unauthorized_callback();
         }
 
         let bot_open_id = self.adapter.bot_open_id();
@@ -213,7 +226,11 @@ impl Webhook {
             }
             Err(error) => {
                 eprintln!("feishu: rejected callback: {error:#}");
-                invalid_callback()
+                if encrypt_key.is_some() {
+                    unauthorized_callback()
+                } else {
+                    invalid_callback()
+                }
             }
         }
     }
@@ -347,6 +364,13 @@ fn invalid_callback() -> (StatusCode, Value) {
     (
         StatusCode::BAD_REQUEST,
         json!({ "error": "invalid Feishu callback" }),
+    )
+}
+
+fn unauthorized_callback() -> (StatusCode, Value) {
+    (
+        StatusCode::UNAUTHORIZED,
+        json!({ "error": "unauthorized Feishu callback" }),
     )
 }
 
@@ -568,13 +592,15 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_callbacks_require_matching_signatures() {
+        let key = encrypt_key();
         let mut config = config();
-        config.encrypt_key = Some(encrypt_key());
+        config.encrypt_key = Some(key.clone());
         let (webhook, mut received) = webhook(config);
 
-        let body = message_body();
+        let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
+        let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
         let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         let timestamp = crypto::unix_now_secs().to_string();
         let mut headers = HeaderMap::new();
@@ -582,10 +608,10 @@ mod tests {
         headers.insert(NONCE_HEADER, "nonce".parse().expect("nonce"));
         headers.insert(SIGNATURE_HEADER, "deadbeef".parse().expect("signature"));
         let (status, _) = webhook.receive(&headers, &body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(received.try_recv().is_err());
 
-        let signature = crypto::signature(&encrypt_key(), &timestamp, "nonce", &body);
+        let signature = crypto::signature(&key, &timestamp, "nonce", &body);
         headers.insert(SIGNATURE_HEADER, signature.parse().expect("signature"));
         let (status, _) = webhook.receive(&headers, &body).await;
         assert_eq!(status, StatusCode::OK);
@@ -595,12 +621,14 @@ mod tests {
 
     #[tokio::test]
     async fn stale_encrypted_callbacks_are_rejected() {
+        let key = encrypt_key();
         let mut config = config();
-        config.encrypt_key = Some(encrypt_key());
+        config.encrypt_key = Some(key.clone());
         let (webhook, _received) = webhook(config);
-        let body = message_body();
+        let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
+        let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
         let timestamp = "1700000000";
-        let signature = crypto::signature(&encrypt_key(), timestamp, "nonce", &body);
+        let signature = crypto::signature(&key, timestamp, "nonce", &body);
         let mut headers = HeaderMap::new();
         headers.insert(TIMESTAMP_HEADER, timestamp.parse().expect("timestamp"));
         headers.insert(NONCE_HEADER, "nonce".parse().expect("nonce"));
@@ -652,11 +680,83 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(payload, json!({ "challenge": "enc-challenge" }));
 
-        // The verification token is still checked.
+        // The verification token is still checked with a uniform auth error.
         let (status, _) = webhook
             .receive(&HeaderMap::new(), &challenge("wrong-token"))
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn plaintext_callbacks_and_challenges_are_rejected_when_encrypt_key_is_set() {
+        let key = encrypt_key();
+        let mut config = config();
+        config.encrypt_key = Some(key.clone());
+        let (webhook, mut received) = webhook(config);
+
+        let plaintext_challenge = serde_json::to_vec(&json!({
+            "type": "url_verification",
+            "challenge": "abc",
+            "token": "verify-token"
+        }))
+        .expect("json");
+        let (status, payload) = webhook
+            .receive(&HeaderMap::new(), &plaintext_challenge)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(payload, json!({ "error": "unauthorized Feishu callback" }));
+
+        // Even with valid signature headers, an unencrypted event is rejected.
+        let plaintext_msg = message_body();
+        let (status, payload) = webhook
+            .receive(&signed_headers(&key, &plaintext_msg), &plaintext_msg)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(payload, json!({ "error": "unauthorized Feishu callback" }));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_and_decryption_failures_return_a_uniform_error_without_oracles() {
+        let key = encrypt_key();
+        let mut config = config();
+        config.encrypt_key = Some(key.clone());
+        let (webhook, _) = webhook(config);
+
+        let expected = (
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized Feishu callback" }),
+        );
+        let mut bad_sig_headers = HeaderMap::new();
+        bad_sig_headers.insert(
+            TIMESTAMP_HEADER,
+            crypto::unix_now_secs().to_string().parse().expect("ts"),
+        );
+        bad_sig_headers.insert(NONCE_HEADER, "nonce".parse().expect("nonce"));
+        bad_sig_headers.insert(SIGNATURE_HEADER, "0000".parse().expect("sig"));
+
+        let valid_envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
+        let valid_body = serde_json::to_vec(&json!({ "encrypt": valid_envelope })).expect("json");
+        let bad_json_envelope = crypto::encrypt(&key, &[5u8; 16], b"not json");
+        let bad_json_body =
+            serde_json::to_vec(&json!({ "encrypt": bad_json_envelope })).expect("json");
+        let bad_padding_body = serde_json::to_vec(&json!({
+            "encrypt": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0u8; 32])
+        }))
+        .expect("json");
+        let malformed_json_body = b"not-json-at-all".to_vec();
+
+        // Signed with wrong signature: invalid JSON, invalid padding, invalid inner JSON,
+        // and valid ciphertext all yield the identical 401 response before decryption.
+        for body in [
+            &malformed_json_body,
+            &bad_padding_body,
+            &bad_json_body,
+            &valid_body,
+        ] {
+            assert_eq!(webhook.receive(&bad_sig_headers, body).await, expected);
+            assert_eq!(webhook.receive(&HeaderMap::new(), body).await, expected);
+        }
     }
 
     #[tokio::test]
@@ -668,8 +768,50 @@ mod tests {
         let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
         let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
         let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn threaded_card_buttons_round_trip_their_thread_id() {
+        let (webhook, mut received) = webhook(config());
+        let card = crate::card::card_for_chat(
+            &vanora_im::channel::Document {
+                markdown: "Approve?".into(),
+                buttons: vec![vec![vanora_im::channel::Button {
+                    text: "Allow".into(),
+                    value: "tok-42".into(),
+                    style: vanora_im::channel::ButtonStyle::Primary,
+                }]],
+                attachments: Vec::new(),
+            },
+            Some("om_root"),
+        );
+        let button_value = card["elements"][1]["actions"][0]["value"].clone();
+        let body = serde_json::to_vec(&json!({
+            "schema": "2.0",
+            "header": {
+                "event_id": "ev_card_thread",
+                "event_type": "card.action.trigger",
+                "create_time": "1700000000",
+                "token": "verify-token"
+            },
+            "event": {
+                "operator": { "open_id": "ou_clicker" },
+                "action": { "value": button_value },
+                "context": { "open_message_id": "om_card", "open_chat_id": "oc_chat" }
+            }
+        }))
+        .expect("json");
+        let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
+        assert_eq!(status, StatusCode::OK);
+        let record = received.recv().await.expect("record");
+        let AdapterRecord::Action(action) = record else {
+            panic!("expected an action record");
+        };
+        assert_eq!(action.value, "tok-42");
+        assert_eq!(action.chat.id, "oc_chat");
+        assert_eq!(action.chat.thread_id.as_deref(), Some("om_root"));
     }
 
     #[tokio::test]

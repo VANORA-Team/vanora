@@ -70,16 +70,25 @@ pub fn parse(
     interpret(&payload, verification_token, bot_open_id)
 }
 
-/// Decode a callback body, decrypting it when Feishu wrapped it.
+/// Decode a callback body, decrypting it when `FEISHU_ENCRYPT_KEY` is set.
+///
+/// When `encrypt_key` is configured, unencrypted plaintext bodies (including
+/// plaintext `url_verification`) are always rejected.
 pub fn decode(body: &[u8], encrypt_key: Option<&str>) -> Result<Value> {
     let payload: Value = serde_json::from_slice(body).context("decode the Feishu callback body")?;
-    let Some(encrypted) = payload.get("encrypt").and_then(Value::as_str) else {
-        return Ok(payload);
-    };
-    let encrypt_key = encrypt_key
-        .context("Feishu sent an encrypted callback but FEISHU_ENCRYPT_KEY is not set")?;
-    let plaintext = crypto::decrypt(encrypt_key, encrypted)?;
-    serde_json::from_slice(&plaintext).context("decode the decrypted Feishu callback body")
+    match (encrypt_key, payload.get("encrypt")) {
+        (Some(encrypt_key), Some(Value::String(encrypted))) => {
+            let plaintext = crypto::decrypt(encrypt_key, encrypted)?;
+            serde_json::from_slice(&plaintext).context("decode the decrypted Feishu callback body")
+        }
+        (Some(_), _) => {
+            bail!("FEISHU_ENCRYPT_KEY is set, so unencrypted Feishu callbacks are rejected")
+        }
+        (None, Some(_)) => {
+            bail!("Feishu sent an encrypted callback but FEISHU_ENCRYPT_KEY is not set")
+        }
+        (None, None) => Ok(payload),
+    }
 }
 
 /// Whether a decoded payload is Feishu's `url_verification` request, which
@@ -287,6 +296,21 @@ pub fn action_value(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// The thread root ID carried inside a card button's action value payload,
+/// if the card was posted inside a reply thread.
+pub fn action_thread_id(value: Option<&Value>) -> Option<String> {
+    let Value::Object(fields) = value? else {
+        return None;
+    };
+    ["thread_id", "root_id"].iter().find_map(|key| {
+        fields
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 fn verify_token(payload: &Value, expected: Option<&str>) -> Result<()> {
     let Some(expected) = expected else {
         return Ok(());
@@ -381,12 +405,15 @@ fn normalize_card_action(event: &Value, event_id: &str, timestamp_ms: i64) -> Re
     let Some(value) = action_value(action.get("value")) else {
         return Ok(Callback::Ignored("Feishu card action carries no value"));
     };
+    let thread_id = action_thread_id(action.get("value"))
+        .or_else(|| optional_str(context, "thread_id"))
+        .or_else(|| optional_str(context, "root_id"));
     Ok(Callback::Action(Box::new(ActionEvent {
         event_id: event_id.to_owned(),
         action_id: value.clone(),
         chat: ChatRef {
             id: chat_id,
-            thread_id: None,
+            thread_id,
             kind: ChatKind::Unknown,
             title: None,
         },
@@ -724,10 +751,45 @@ mod tests {
         assert_eq!(action.action_id, "button-token");
         assert_eq!(action.value, "button-token");
         assert_eq!(action.chat.id, "oc_chat");
+        assert_eq!(action.chat.thread_id, None);
         assert_eq!(action.chat.kind, ChatKind::Unknown);
         assert_eq!(action.sender.id, "ou_clicker");
         assert_eq!(action.message_id.as_deref(), Some("om_card"));
         assert_eq!(action.timestamp_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn card_actions_preserve_encoded_thread_id() {
+        let mut value = card_action_event();
+        value["event"]["action"]["value"] = json!({
+            "value": "button-token",
+            "thread_id": "om_root"
+        });
+        let Callback::Action(action) = parse_value(value).expect("parse") else {
+            panic!("expected an action callback");
+        };
+        assert_eq!(action.value, "button-token");
+        assert_eq!(action.action_id, "button-token");
+        assert_eq!(action.chat.id, "oc_chat");
+        assert_eq!(action.chat.thread_id.as_deref(), Some("om_root"));
+    }
+
+    #[test]
+    fn unencrypted_callbacks_are_rejected_when_encrypt_key_is_set() {
+        let plaintext_challenge = serde_json::to_vec(&json!({
+            "type": "url_verification",
+            "challenge": "plain",
+            "token": "verify-token"
+        }))
+        .expect("json");
+        let error = decode(&plaintext_challenge, Some("app-encrypt-key"))
+            .expect_err("plaintext challenge must be rejected");
+        assert!(error.to_string().contains("unencrypted"), "{error:#}");
+
+        let plaintext_msg = serde_json::to_vec(&message_event()).expect("json");
+        let error = decode(&plaintext_msg, Some("app-encrypt-key"))
+            .expect_err("plaintext message must be rejected");
+        assert!(error.to_string().contains("unencrypted"), "{error:#}");
     }
 
     #[test]

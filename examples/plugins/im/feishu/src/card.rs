@@ -117,6 +117,14 @@ pub fn dedup_key(action_id: &str, part: &str) -> String {
 /// `update_multi` is always enabled so the card can be replaced with
 /// `PATCH /open-apis/im/v1/messages/{message_id}`.
 pub fn card(document: &Document) -> Value {
+    card_for_chat(document, None)
+}
+
+/// Build the interactive card for a document, encoding `thread_id` into button
+/// callback payloads so card action webhooks inside a reply thread route back
+/// to the thread's binding actor.
+pub fn card_for_chat(document: &Document, thread_id: Option<&str>) -> Value {
+    let thread_id = thread_id.filter(|id| !id.is_empty());
     let mut elements = Vec::new();
     if !document.markdown.trim().is_empty() {
         elements.push(json!({
@@ -128,11 +136,16 @@ pub fn card(document: &Document) -> Value {
         let actions = row
             .iter()
             .map(|button| {
+                let mut value = serde_json::Map::new();
+                value.insert("value".to_owned(), Value::String(button.value.clone()));
+                if let Some(thread_id) = thread_id {
+                    value.insert("thread_id".to_owned(), Value::String(thread_id.to_owned()));
+                }
                 json!({
                     "tag": "button",
                     "text": { "tag": "plain_text", "content": button.text },
                     "type": button_type(button.style),
-                    "value": { "value": button.value },
+                    "value": Value::Object(value),
                 })
             })
             .collect::<Vec<_>>();
@@ -308,9 +321,15 @@ mod tests {
     fn threads_reply_to_their_root_message() {
         let mut chat = chat();
         chat.thread_id = Some("om_root".into());
-        let request = send_request(&chat, encode(&card(&document())).expect("size"));
+        let built = card_for_chat(&document(), chat.thread_id.as_deref());
+        let request = send_request(&chat, encode(&built).expect("size"));
         assert_eq!(request.reply_to_message_id.as_deref(), Some("om_root"));
         assert_eq!(request.receive_id_type, "chat_id");
+        let parsed: Value = serde_json::from_str(&request.content).expect("content JSON");
+        assert_eq!(
+            parsed["elements"][1]["actions"][0]["value"],
+            json!({ "value": "token-ship", "thread_id": "om_root" })
+        );
     }
 
     #[test]
