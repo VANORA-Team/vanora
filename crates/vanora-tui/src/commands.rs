@@ -2281,6 +2281,7 @@ pub(crate) enum ClipboardCopySource {
     TranscriptSelection,
     LanPairingCode,
     SessionShare,
+    BugReport,
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
 }

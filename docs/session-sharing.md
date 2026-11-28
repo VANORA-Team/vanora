@@ -22,5 +22,6 @@ include the version, platform, and available model errors. Including the
 conversation adds its redacted messages and text tool output.
 
 Vanora attributes the report to your local Vanora sign-in or personal API key
-when available. Signed-out reports are anonymous. A successful submission
-returns a report ID.
+when available. Signed-out reports are anonymous. After a successful submission,
+Vanora displays the report ID in the transcript and copies it to the clipboard
+when available.

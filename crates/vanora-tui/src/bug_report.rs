@@ -43,9 +43,19 @@ impl BugReportPrompt {
             }
             .await
             .map_err(|error| format!("{error:#}"));
+            let report_id = result.as_ref().ok().cloned();
             let _ = self
                 .events
                 .send((self.tab_id, UiEvent::BugReportFinished { result }));
+            if let Some(id) = report_id {
+                spawn_clipboard_copy(
+                    &self.events,
+                    self.tab_id,
+                    id,
+                    false,
+                    ClipboardCopySource::BugReport,
+                );
+            }
         });
     }
 }

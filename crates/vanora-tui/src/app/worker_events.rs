@@ -358,7 +358,13 @@ impl App {
             UiEvent::BugReportFinished { result } => {
                 self.bug_report_pending = false;
                 self.status = match result {
-                    Ok(id) => format!("Bug report sent · {id}"),
+                    Ok(id) => {
+                        let id = sanitize_single_line(&id);
+                        self.transcript
+                            .push_str(&format!("\n[bug report sent] {id}\n"));
+                        self.follow_stream_output();
+                        format!("Bug report sent · {id}")
+                    }
                     Err(error) => format!(
                         "Could not send bug report: {}",
                         sanitize_terminal_text(&error)
@@ -1340,6 +1346,7 @@ impl App {
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::SessionShare => "session share link",
+                    ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::ImSetup(label) => label,
                 };
                 let (status, copied) =

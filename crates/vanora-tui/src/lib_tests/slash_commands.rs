@@ -244,6 +244,24 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     assert!(event_rx.try_recv().is_err());
 }
 
+#[test]
+fn a_sent_bug_report_shows_the_id_in_selectable_transcript_text() {
+    let mut app = test_app();
+    app.bug_report_pending = true;
+    app.handle_worker_event(UiEvent::BugReportFinished {
+        result: Ok("receipt-123".to_owned()),
+    });
+
+    let (_, rows) = draw_rows(&app, &[], 80, 24);
+    assert!(!app.bug_report_pending);
+    assert!(
+        rows.transcript
+            .rows
+            .iter()
+            .any(|row| row.contains("receipt-123"))
+    );
+}
+
 #[tokio::test]
 async fn registered_slash_arguments_use_the_existing_handlers() {
     let mut tabs = [test_tab(1)];
