@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vanora_core::plugins::discover_tui_plugins;
 use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
 
-use self::script::{Command, Control, Effect, Operation, PanelView, Request, Script};
+use self::script::{
+    Command, Control, Effect, Operation, PanelView, PluginBlockedKind, Request, Script,
+};
 use crate::{
     slash_commands::{CommandAccess, find_command, slash_input},
     *,
@@ -259,6 +261,13 @@ pub(crate) fn is_open(app: &App) -> bool {
     app.tui_plugins.panel.is_some()
 }
 
+/// Terminal program status when an open TUI plugin panel explicitly declares `blockedKind`.
+pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
+    let panel = app.tui_plugins.panel.as_ref()?;
+    let kind = panel.blocked_kind?;
+    Some(ProgramStatus::blocked(kind, Some(&panel.title)))
+}
+
 pub(crate) fn draw(app: &App, frame: &mut Frame<'_>) {
     if let Some(panel) = app.tui_plugins.panel.as_ref() {
         panel.panel.borrow_mut().draw(frame, frame.area());
@@ -331,6 +340,8 @@ fn apply(app: &mut App, mut panel: OpenPanel, event: Value, cancel: bool) {
             }
             if let Some(view) = effect.panel {
                 let focus = view.focus.clone();
+                panel.title = view.title.clone();
+                panel.blocked_kind = view.blocked_kind.map(Into::into);
                 panel.panel.get_mut().replace(panel_widget(view));
                 if let Some(focus) = focus {
                     panel.panel.get_mut().focus(&focus);
@@ -461,6 +472,16 @@ struct Pending {
     task: tokio::task::AbortHandle,
 }
 
+impl From<PluginBlockedKind> for BlockedKind {
+    fn from(kind: PluginBlockedKind) -> Self {
+        match kind {
+            PluginBlockedKind::Permission => Self::Permission,
+            PluginBlockedKind::Question => Self::Question,
+            PluginBlockedKind::Login => Self::Login,
+        }
+    }
+}
+
 struct OpenPanel {
     instance: u64,
     sequence: u64,
@@ -470,6 +491,8 @@ struct OpenPanel {
     client: SessionSource,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     panel: RefCell<Panel>,
+    title: String,
+    blocked_kind: Option<BlockedKind>,
     state: Value,
     pending: HashMap<u64, Pending>,
 }
@@ -485,6 +508,8 @@ impl OpenPanel {
         state: Option<Value>,
     ) -> Self {
         let focus = view.focus.clone();
+        let title = view.title.clone();
+        let blocked_kind = view.blocked_kind.map(Into::into);
         let mut panel = Panel::new(panel_widget(view));
         if let Some(focus) = focus {
             panel.focus(&focus);
@@ -498,6 +523,8 @@ impl OpenPanel {
             client,
             event_tx,
             panel: RefCell::new(panel),
+            title,
+            blocked_kind,
             state: state.unwrap_or(Value::Null),
             pending: HashMap::new(),
         }

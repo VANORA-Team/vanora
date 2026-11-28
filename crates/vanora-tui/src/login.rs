@@ -201,6 +201,48 @@ pub(super) fn open_logout(app: &mut App) {
     load_catalog(app, CatalogAction::Logout);
 }
 
+/// Terminal program status while `/login` or `/logout` waits on user input.
+/// Never includes characters typed into a secret or code prompt.
+pub(crate) fn blocked_status(app: &App) -> Option<crate::ProgramStatus> {
+    let ui = app.login.as_ref()?;
+    match &ui.phase {
+        Phase::AuthType { .. } => Some(crate::ProgramStatus::blocked(
+            crate::BlockedKind::Login,
+            Some("Sign in"),
+        )),
+        Phase::Providers {
+            mode: LoginMode::Login,
+            ..
+        } => Some(crate::ProgramStatus::blocked(
+            crate::BlockedKind::Login,
+            Some("Select a provider to sign in"),
+        )),
+        Phase::Providers {
+            mode: LoginMode::Logout,
+            ..
+        } => Some(crate::ProgramStatus::blocked(
+            crate::BlockedKind::Login,
+            Some("Select a provider to sign out"),
+        )),
+        Phase::Running {
+            prompt: Some(active),
+            ..
+        } => {
+            let message = match &active.prompt {
+                LoginPrompt::Secret { message, .. }
+                | LoginPrompt::Text { message, .. }
+                | LoginPrompt::Select { message, .. }
+                | LoginPrompt::ManualCode { message, .. } => message.as_str(),
+            };
+            Some(crate::ProgramStatus::blocked(
+                crate::BlockedKind::Login,
+                Some(message),
+            ))
+        }
+        Phase::Running { prompt: None, .. } => None,
+    }
+}
+
 fn load_catalog(app: &mut App, action: CatalogAction) {
     if let Some(client) = app
         .remote_provider_auth

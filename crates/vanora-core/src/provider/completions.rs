@@ -321,6 +321,7 @@ impl OpenAiCompletionsProvider {
                             && let Some(signature) = nonempty_thinking_blocks
                                 .first()
                                 .and_then(|block| block.thinking_signature.as_deref())
+                                .filter(|signature| !signature.is_empty())
                         {
                             let signature =
                                 if self.provider == "opencode-go" && signature == "reasoning" {
@@ -328,19 +329,37 @@ impl OpenAiCompletionsProvider {
                                 } else {
                                     signature
                                 };
+                            let thinking_text = nonempty_thinking_blocks
+                                .iter()
+                                .map(|block| block.thinking.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
                             if matches!(
                                 signature,
                                 "reasoning" | "reasoning_content" | "reasoning_text"
                             ) {
-                                assistant[signature] = json!(
-                                    nonempty_thinking_blocks
-                                        .iter()
-                                        .map(|block| block.thinking.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                );
+                                assistant[signature] = json!(thinking_text);
+                            } else {
+                                // Opaque signatures such as GitHub Copilot's `reasoning_opaque`
+                                // are replayed alongside `reasoning_text` so downstream proxies
+                                // can verify the sealed thinking block across turns.
+                                assistant["reasoning_text"] = json!(thinking_text);
+                                assistant["reasoning_opaque"] = json!(signature);
                             }
                         }
+                    } else if preserved_reasoning_details.is_none()
+                        && let Some(signature) = thinking_blocks
+                            .iter()
+                            .find_map(|block| block.thinking_signature.as_deref())
+                            .filter(|signature| {
+                                !signature.is_empty()
+                                    && !matches!(
+                                        *signature,
+                                        "reasoning" | "reasoning_content" | "reasoning_text"
+                                    )
+                            })
+                    {
+                        assistant["reasoning_opaque"] = json!(signature);
                     }
                     if let Some(reasoning_details) = preserved_reasoning_details {
                         assistant["reasoning_details"] = Value::Array(reasoning_details);
@@ -786,6 +805,7 @@ impl OpenAiCompletionsProvider {
         let mut rich_text: Option<String> = None;
         let mut rich_thinking: Option<String> = None;
         let mut thinking_signature = None;
+        let mut reasoning_opaque: Option<String> = None;
         let mut reasoning_details = Vec::<Value>::new();
         // Pi starts every assistant message with a zeroed usage record and
         // replaces it only when the provider emits usage data.
@@ -903,6 +923,25 @@ impl OpenAiCompletionsProvider {
                         delta: fragment.to_owned(),
                     })?;
                     break;
+                }
+
+                if let Some(opaque) = delta
+                    .get("reasoning_opaque")
+                    .and_then(Value::as_str)
+                    .filter(|opaque| !opaque.is_empty())
+                {
+                    if rich_thinking.is_none() {
+                        rich_thinking = Some(String::new());
+                        content_order.push(CompletionBlockOrder::Thinking);
+                        on_stream_event(AssistantStreamEvent::ThinkingStart {
+                            content_index: block_content_index(
+                                &content_order,
+                                &CompletionBlockOrder::Thinking,
+                            )
+                            .expect("thinking block was created before its first delta"),
+                        })?;
+                    }
+                    reasoning_opaque = Some(opaque.to_owned());
                 }
 
                 if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
@@ -1066,7 +1105,7 @@ impl OpenAiCompletionsProvider {
             tool_calls.push(tool_call);
         }
         let thinking_signature = if reasoning_details.is_empty() {
-            thinking_signature
+            reasoning_opaque.or(thinking_signature)
         } else {
             match serde_json::to_string(&reasoning_details) {
                 Ok(signature) => Some(signature),
@@ -1664,7 +1703,8 @@ fn apply_completions_reasoning_options(params: ApplyCompletionsReasoningOptionsP
                     request_body["reasoning_effort"] = json!(effort);
                 }
             }
-            "deepseek" => {
+            // `ant-ling` is a deprecated alias for the `deepseek` thinking format.
+            "deepseek" | "ant-ling" => {
                 if reasoning_level.is_some() {
                     request_body["thinking"] = json!({"type": "enabled"});
                 } else if !thinking_level_map
@@ -1692,13 +1732,6 @@ fn apply_completions_reasoning_options(params: ApplyCompletionsReasoningOptionsP
                         .and_then(Option::as_deref)
                         .unwrap_or("none");
                     request_body["reasoning"] = json!({"effort": off});
-                }
-            }
-            "ant-ling" => {
-                if let Some(level) = reasoning_level
-                    && let Some(Some(effort)) = thinking_level_map.and_then(|map| map.get(level))
-                {
-                    request_body["reasoning"] = json!({"effort": effort});
                 }
             }
             "together" => {
@@ -1909,7 +1942,7 @@ fn detected_thinking_format(provider: &str, base_url: &str) -> &'static str {
     {
         "together"
     } else if provider == "ant-ling" || base_url.contains("api.ant-ling.com") {
-        "ant-ling"
+        "deepseek"
     } else if original_provider == "openrouter" || original_base_url.contains("openrouter.ai") {
         "openrouter"
     } else {
@@ -3432,7 +3465,11 @@ fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage>
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{ProviderResponseBody, ProviderTransport};
 
     #[test]
     fn developer_role_defaults_to_openai_endpoints_only() {
@@ -3466,5 +3503,182 @@ mod tests {
             "https://example.test/v1",
             Some(&serde_json::json!({"supportsDeveloperRole": true}))
         ));
+    }
+
+    #[test]
+    fn ant_ling_thinking_format_aliases_deepseek() {
+        let compat = json!({"thinkingFormat": "ant-ling", "supportsReasoningEffort": false});
+        let mut enabled_body = json!({});
+        apply_completions_reasoning_options(ApplyCompletionsReasoningOptionsParams {
+            request_body: &mut enabled_body,
+            provider: "ant-ling",
+            base_url: "https://api.ant-ling.com/v1",
+            compat: Some(&compat),
+            supports_reasoning: true,
+            thinking_level_map: None,
+            reasoning_level: Some("high"),
+            options: &ProviderRequestOptions::default(),
+            model_max_output_tokens: None,
+        });
+        assert_eq!(enabled_body["thinking"], json!({"type": "enabled"}));
+        assert!(enabled_body.get("reasoning").is_none());
+
+        let mut disabled_body = json!({});
+        apply_completions_reasoning_options(ApplyCompletionsReasoningOptionsParams {
+            request_body: &mut disabled_body,
+            provider: "ant-ling",
+            base_url: "https://api.ant-ling.com/v1",
+            compat: Some(&compat),
+            supports_reasoning: true,
+            thinking_level_map: None,
+            reasoning_level: None,
+            options: &ProviderRequestOptions::default(),
+            model_max_output_tokens: None,
+        });
+        assert_eq!(disabled_body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(
+            detected_thinking_format("ant-ling", "https://api.ant-ling.com/v1"),
+            "deepseek"
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_reasoning_opaque_round_trips_across_turns() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueTransport {
+            responses: Mutex<VecDeque<String>>,
+            bodies: Mutex<Vec<Value>>,
+        }
+        impl ProviderTransport for QueueTransport {
+            fn send<'a>(
+                &'a self,
+                request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                if let Some(body) = request.body.as_deref() {
+                    self.bodies
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(body).unwrap());
+                }
+                let payload = self.responses.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move {
+                    let (tx, body) = ProviderResponseBody::channel(1);
+                    let _ = tx.send(Ok(payload.into_bytes())).await;
+                    drop(tx);
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 200,
+                            status_text: None,
+                            headers: Default::default(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let sse_turn_1 = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_text\":\"step 1\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_opaque\":\"opaque-sig-abc\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let sse_turn_2 = concat!(
+            "data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let transport = Arc::new(QueueTransport {
+            responses: Mutex::new(VecDeque::from([sse_turn_1, sse_turn_2])),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let provider = OpenAiCompletionsProvider {
+            client: Client::new(),
+            provider: "github-copilot".to_owned(),
+            model: "claude-opus-5".to_owned(),
+            base_url: "https://api.individual.githubcopilot.com".to_owned(),
+            api_key: "token".to_owned(),
+            model_headers: HeaderMap::new(),
+            compat: None,
+            model_record: None,
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let first = provider
+            .complete_with_stream_events(
+                &[Message::User("hi".to_owned())],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("first turn");
+        let thinking = first
+            .content
+            .iter()
+            .find_map(|block| match block {
+                PiAssistantContent::Thinking(thinking) => Some(thinking),
+                _ => None,
+            })
+            .expect("thinking block captured");
+        assert_eq!(thinking.thinking, "step 1");
+        assert_eq!(
+            thinking.thinking_signature.as_deref(),
+            Some("opaque-sig-abc")
+        );
+
+        let replay_msg = Message::Assistant {
+            text: first.text.clone(),
+            tool_calls: Vec::new(),
+            usage: first.usage.clone(),
+            stop_reason: first.stop_reason.clone(),
+            response_id: first.response_id.clone(),
+            replay: Some(crate::model::PiAssistantMessage {
+                content: first.content,
+                api: "openai-completions".to_owned(),
+                provider: "github-copilot".to_owned(),
+                model: "claude-opus-5".to_owned(),
+                response_model: None,
+                response_id: first.response_id,
+                provider_thinking_level: None,
+                thinking_level: None,
+                usage: crate::model::PiUsage::default(),
+                stop_reason: crate::model::PiStopReason::Stop,
+                error_message: None,
+                diagnostics: Vec::new(),
+                deferred: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp: 0,
+                duration_ms: None,
+                first_token_ms: None,
+            }),
+        };
+        let _ = provider
+            .complete_with_stream_events(
+                &[
+                    Message::User("hi".to_owned()),
+                    replay_msg,
+                    Message::User("follow up".to_owned()),
+                ],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("second turn");
+        let bodies = transport.bodies.lock().unwrap();
+        let assistant = &bodies[1]["messages"][1];
+        assert_eq!(assistant["reasoning_text"], "step 1");
+        assert_eq!(assistant["reasoning_opaque"], "opaque-sig-abc");
     }
 }

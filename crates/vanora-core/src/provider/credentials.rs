@@ -1627,10 +1627,16 @@ fn lock_is_stale(path: &Path) -> bool {
 }
 
 fn vanora_auth_path() -> Result<PathBuf> {
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Ok(agent_dir.join("auth.json"));
+    }
     Ok(vanora_auth_path_for(&auth_home()?))
 }
 
 fn legacy_vanora_auth_path() -> Result<PathBuf> {
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Ok(agent_dir.join("agent").join("auth.json"));
+    }
     Ok(legacy_vanora_auth_path_for(&auth_home()?))
 }
 
@@ -1809,6 +1815,7 @@ async fn execute_shell_command(
     input: CommandInput,
 ) -> std::io::Result<Option<String>> {
     shell
+        .env_remove(crate::OSC7577_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

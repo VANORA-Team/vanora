@@ -39,6 +39,10 @@ and [example package](../crates/vanora-tui-sdk/plugins/examples/plugin-demo).
 The manifest, registration callbacks, panel controls, and events are documented
 with the pinned SDK revision.
 
+A returned panel object may optionally set `blockedKind` (`"permission"`,
+`"question"`, or `"login"`) so the TUI reports an OSC 7501 `state=blocked`
+terminal status with that kind and the panel title while the panel is open.
+
 Running `/reload` replaces frontend registrations, closes plugin panels, and
 cancels their pending requests. An edit invalidates saved project plugin trust.
 Use `/trust` to approve the new package hash, then run `/reload`.

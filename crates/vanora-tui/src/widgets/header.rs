@@ -138,7 +138,7 @@ pub(crate) fn exit_banner(session_id: Option<&str>, width: usize) -> Vec<Line<'s
             text::span(theme::fg("muted"), "Resume with "),
             text::span(
                 theme::fg("accent").add_modifier(Modifier::BOLD),
-                format!("vanora --resume {session_id}"),
+                crate::terminal_io::format_resume_command(session_id),
             ),
         ],
         None => vec![text::span(

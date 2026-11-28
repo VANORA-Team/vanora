@@ -503,7 +503,10 @@ pub(crate) enum SettingsRow {
     AutocompleteMaxVisible,
     ClearOnShrink,
     HideThinking,
-    ShowCacheMissNotices,
+    NoticeCacheMisses,
+    NoticeCacheWarming,
+    NoticeCompactionCosts,
+    NoticeReasoningDrops,
     ShowTips,
     QuietStartup,
     InstallTelemetry,
@@ -546,7 +549,10 @@ impl SettingsRow {
             Self::AutocompleteMaxVisible => "Autocomplete max items",
             Self::ClearOnShrink => "Clear on shrink",
             Self::HideThinking => "Hide thinking",
-            Self::ShowCacheMissNotices => "Cache miss notices",
+            Self::NoticeCacheMisses => "Cache miss notices",
+            Self::NoticeCacheWarming => "Cache warming notices",
+            Self::NoticeCompactionCosts => "Compaction cost notices",
+            Self::NoticeReasoningDrops => "Dropped reasoning notices",
             Self::ShowTips => "Show tips",
             Self::QuietStartup => "Quiet startup",
             Self::InstallTelemetry => "Install telemetry",
@@ -607,8 +613,17 @@ impl SettingsRow {
             Self::HideThinking => {
                 "Start with thinking blocks hidden; the thinking toggle flips them"
             }
-            Self::ShowCacheMissNotices => {
-                "Show transcript notices for cache costs and withheld provider diagnostics"
+            Self::NoticeCacheMisses => {
+                "Show transcript notices when prompt cache hits drop sharply"
+            }
+            Self::NoticeCacheWarming => {
+                "Show transcript notices when a turn warms the prompt cache"
+            }
+            Self::NoticeCompactionCosts => {
+                "Show transcript notices reporting token usage and cost for compactions"
+            }
+            Self::NoticeReasoningDrops => {
+                "Show transcript notices for withheld or dropped provider reasoning diagnostics"
             }
             Self::ShowTips => {
                 "Show rotating usage tips beneath the working indicator while a turn runs"

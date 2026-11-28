@@ -995,11 +995,7 @@ pub(crate) fn project_trust_decision(
 }
 
 pub(crate) fn user_config_dir() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .map(|home| home.join(".vanora"))
+    vanora_core::resolve_agent_dir()
         .context("cannot locate the home directory for Vanora configuration")
 }
 

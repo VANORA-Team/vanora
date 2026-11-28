@@ -10,6 +10,8 @@
 //! Nothing here draws: the sequences are terminal state, not frame content, so
 //! they can be written next to a ratatui frame without touching its buffer.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 /// Program name reported as the `app` pair.
@@ -69,6 +71,7 @@ impl ProgramState {
 pub(crate) enum BlockedKind {
     Permission,
     Question,
+    Login,
 }
 
 impl BlockedKind {
@@ -76,6 +79,7 @@ impl BlockedKind {
         match self {
             Self::Permission => "permission",
             Self::Question => "question",
+            Self::Login => "login",
         }
     }
 }
@@ -173,8 +177,8 @@ impl ProgramOutcome {
     }
 }
 
-/// Writes the program status, title, and progress indicator to a terminal, each
-/// only when it changes.
+/// Writes the program status, title, progress indicator, and signed OSC 7577
+/// resume command to a terminal, each only when it changes.
 #[derive(Debug, Default)]
 pub(crate) struct ProgramStatusReporter {
     /// The status the terminal was told about last.
@@ -183,9 +187,29 @@ pub(crate) struct ProgramStatusReporter {
     title: Option<String>,
     /// Whether the terminal was last told that a run is active.
     progress: Option<bool>,
+    /// Per-terminal secret from `OSC7577_TOKEN`, captured at startup.
+    resume_token: Option<String>,
+    /// The resume `argv` last reported via OSC 7577.
+    resume_argv: Option<Vec<String>>,
 }
 
 impl ProgramStatusReporter {
+    /// Construct a reporter that reads `OSC7577_TOKEN` from the process
+    /// environment when present and non-empty.
+    pub(crate) fn from_env() -> Self {
+        let token = std::env::var(vanora_core::OSC7577_TOKEN_ENV)
+            .ok()
+            .filter(|token| !token.is_empty());
+        Self::with_resume_token(token)
+    }
+
+    pub(crate) fn with_resume_token(resume_token: Option<String>) -> Self {
+        Self {
+            resume_token: resume_token.filter(|token| !token.is_empty()),
+            ..Self::default()
+        }
+    }
+
     /// Sequences that move the terminal to `status` and the window title.
     ///
     /// `session_name` labels the title; a tab without one keeps the title it has.
@@ -226,6 +250,32 @@ impl ProgramStatusReporter {
         self.progress = Some(active);
         vec![progress_sequence(active).to_owned()]
     }
+
+    /// Sequences that report or clear the OSC 7577 resume `argv`. Only changes
+    /// are emitted, and nothing is written when `OSC7577_TOKEN` is unset.
+    pub(crate) fn update_resume(&mut self, argv: Option<Vec<String>>) -> Vec<String> {
+        let Some(token) = self.resume_token.as_deref() else {
+            return Vec::new();
+        };
+        let normalized = argv.filter(|args| !args.is_empty());
+        if self.resume_argv == normalized {
+            return Vec::new();
+        }
+        let pid = std::process::id();
+        let unix_secs = unix_timestamp_secs();
+        match normalized {
+            Some(args) => {
+                let sequence = osc7577_report_sequence(pid, unix_secs, &args, token);
+                self.resume_argv = Some(args);
+                vec![sequence]
+            }
+            None => {
+                self.resume_argv = None;
+                vec![osc7577_clear_sequence(pid, unix_secs, token)]
+            }
+        }
+    }
+
     #[cfg(test)]
     fn replay(&self) -> Vec<String> {
         let mut sequences = Vec::new();
@@ -237,6 +287,16 @@ impl ProgramStatusReporter {
         }
         if let Some(active) = self.progress {
             sequences.push(progress_sequence(active).to_owned());
+        }
+        if let (Some(token), Some(args)) =
+            (self.resume_token.as_deref(), self.resume_argv.as_deref())
+        {
+            sequences.push(osc7577_report_sequence(
+                std::process::id(),
+                unix_timestamp_secs(),
+                args,
+                token,
+            ));
         }
         sequences
     }
@@ -255,8 +315,44 @@ impl vanora_tui_sdk::TerminalEffects for ProgramStatusReporter {
         if self.progress.take().is_some() {
             sequences.push(PROGRESS_CLEAR_SEQUENCE.to_owned());
         }
+        if self.resume_argv.take().is_some()
+            && let Some(token) = self.resume_token.as_deref()
+        {
+            sequences.push(osc7577_clear_sequence(
+                std::process::id(),
+                unix_timestamp_secs(),
+                token,
+            ));
+        }
         sequences
     }
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn osc7577_sign(body: &str, token: &str) -> String {
+    let payload = format!("{body}:{token}");
+    let mac = vanora_core::sha256_hex(payload.as_bytes());
+    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
+}
+
+fn osc7577_report_sequence(pid: u32, unix_secs: u64, argv: &[String], token: &str) -> String {
+    let encoded_args = argv
+        .iter()
+        .map(|arg| STANDARD.encode(arg.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!("pid={pid}:time={unix_secs}:argv={encoded_args}");
+    osc7577_sign(&body, token)
+}
+
+fn osc7577_clear_sequence(pid: u32, unix_secs: u64, token: &str) -> String {
+    let body = format!("pid={pid}:time={unix_secs}:clear=1");
+    osc7577_sign(&body, token)
 }
 
 /// The window title for a session: the program name and the session name.
@@ -591,5 +687,86 @@ mod tests {
             ProgramOutcome::error("No model").error_message(),
             Some("No model")
         );
+    }
+
+    #[test]
+    fn blocked_login_serializes_kind_login() {
+        let mut reporter = ProgramStatusReporter::default();
+        assert_eq!(
+            reporter.update(
+                ProgramStatus::blocked(BlockedKind::Login, Some("Sign in")),
+                None
+            ),
+            vec![format!(
+                "\x1b]7501;state=blocked:app=vanora:kind=login:msg={}\x1b\\",
+                STANDARD.encode("Sign in")
+            )]
+        );
+    }
+
+    #[test]
+    fn osc7577_signs_deduplicates_and_clears_resume_argv() {
+        let mut disabled = ProgramStatusReporter::with_resume_token(None);
+        assert!(
+            disabled
+                .update_resume(Some(vec![
+                    "vanora".to_owned(),
+                    "--resume".to_owned(),
+                    "abc".to_owned()
+                ]))
+                .is_empty()
+        );
+        assert!(disabled.clear().is_empty());
+
+        let exact = osc7577_report_sequence(
+            1234,
+            1_700_000_000,
+            &[
+                "vanora".to_owned(),
+                "--resume".to_owned(),
+                "sess-1".to_owned(),
+            ],
+            "secret-token",
+        );
+        let expected_body = format!(
+            "pid=1234:time=1700000000:argv={},{},{}",
+            STANDARD.encode("vanora"),
+            STANDARD.encode("--resume"),
+            STANDARD.encode("sess-1"),
+        );
+        let expected_mac =
+            vanora_core::sha256_hex(format!("{expected_body}:secret-token").as_bytes());
+        assert_eq!(
+            exact,
+            format!("\x1b]7577;{expected_body}:mac={expected_mac}\x1b\\")
+        );
+
+        let mut reporter =
+            ProgramStatusReporter::with_resume_token(Some("secret-token".to_owned()));
+        let argv1 = vec![
+            "vanora".to_owned(),
+            "--resume".to_owned(),
+            "sess-1".to_owned(),
+        ];
+        let first = reporter.update_resume(Some(argv1.clone()));
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with("\x1b]7577;pid="));
+        assert!(first[0].ends_with("\x1b\\"));
+        // Same argv on the next frame emits nothing.
+        assert!(reporter.update_resume(Some(argv1)).is_empty());
+        // Session change re-emits.
+        let argv2 = vec![
+            "vanora".to_owned(),
+            "--resume".to_owned(),
+            "sess-2".to_owned(),
+        ];
+        let second = reporter.update_resume(Some(argv2));
+        assert_eq!(second.len(), 1);
+        assert_ne!(first[0], second[0]);
+        // Clearing emits a signed clear=1 sequence once.
+        let cleared = reporter.clear();
+        assert_eq!(cleared.len(), 1);
+        assert!(cleared[0].contains(":clear=1:mac="));
+        assert!(reporter.clear().is_empty());
     }
 }

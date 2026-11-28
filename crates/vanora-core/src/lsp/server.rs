@@ -145,6 +145,7 @@ impl ServerHandle {
     ) -> Result<Arc<Self>> {
         let mut command = Command::new(&config.command);
         command
+            .env_remove(crate::OSC7577_TOKEN_ENV)
             .args(&config.args)
             .current_dir(root)
             .stdin(Stdio::piped())

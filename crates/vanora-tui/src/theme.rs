@@ -387,12 +387,8 @@ pub(crate) fn initialize_with_palette(
     let appearance = palette.map_or_else(Appearance::from_color_fgbg, |palette| {
         Appearance::from_background(palette.background)
     });
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    let config_dir = vanora_core::resolve_agent_dir()
         .context("cannot locate the home directory for Vanora themes")?;
-    let config_dir = home.join(".vanora");
     let settings_path: PathBuf = config_dir.join("settings.json");
     let custom_dir: PathBuf = config_dir.join("themes");
     let persisted_setting = load_saved_setting(&settings_path).unwrap_or_else(|error| {

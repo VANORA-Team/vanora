@@ -234,7 +234,7 @@ impl App {
             })
         });
         if is_new_loss
-            && self.show_cache_miss_notices
+            && self.notice_reasoning_drops
             && let Some(dropped) = dropped.as_ref()
         {
             self.finish_assistant_markdown();
@@ -245,6 +245,48 @@ impl App {
             self.follow_stream_output();
         }
         self.last_dropped_reasoning = dropped;
+    }
+
+    pub(crate) fn maybe_emit_compaction_cost_notice(
+        &mut self,
+        tokens_before: u64,
+        estimated_tokens_after: u64,
+        usage: Option<&vanora_core::ProviderUsage>,
+    ) {
+        self.last_turn_cache_read_tokens = None;
+        if !self.notice_compaction_costs {
+            return;
+        }
+        let Some(usage) = usage else {
+            return;
+        };
+        let total_tokens = if usage.total_tokens > 0 {
+            usage.total_tokens
+        } else {
+            usage
+                .input_tokens
+                .saturating_add(usage.output_tokens)
+                .saturating_add(usage.cache_read_tokens)
+                .saturating_add(usage.cache_write_tokens)
+        };
+        let cost_suffix = usage
+            .cost
+            .as_ref()
+            .filter(|cost| cost.total > 0.0)
+            .map(|cost| format!(" · ${:.4}", cost.total))
+            .unwrap_or_default();
+        let notice = format!(
+            "Compaction cost: {} tokens ({} → {} context){}",
+            format_token_count(total_tokens),
+            format_token_count(tokens_before),
+            format_token_count(estimated_tokens_after),
+            cost_suffix
+        );
+        self.finish_assistant_markdown();
+        self.transcript.push_str("\n");
+        self.transcript.push_theme_style("warning", None, &notice);
+        self.transcript.push_str("\n");
+        self.follow_stream_output();
     }
 
     #[allow(unreachable_patterns)]
@@ -499,6 +541,16 @@ impl App {
                 self.goal_state = goal;
                 self.todo_state = todos;
             }
+            AgentEvent::CompactionEnd {
+                result: Some(result),
+                ..
+            } => {
+                self.maybe_emit_compaction_cost_notice(
+                    result.tokens_before,
+                    result.estimated_tokens_after,
+                    result.usage.as_ref(),
+                );
+            }
             AgentEvent::TurnEnd {
                 turn,
                 tool_calls,
@@ -524,13 +576,44 @@ impl App {
                 self.finish_assistant_markdown();
                 // A turn that failed before the provider counted anything reports no usage; the
                 // rate of the last request that did stays on the band instead of vanishing.
-                if let Some(rate) = usage.as_ref().and_then(|usage| {
+                if let Some(usage) = usage.as_ref() {
                     let prompt_tokens =
                         usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
-                    (prompt_tokens > 0)
-                        .then(|| usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0)
-                }) {
-                    self.last_cache_hit_rate = Some(rate);
+                    if prompt_tokens > 0 {
+                        self.last_cache_hit_rate =
+                            Some(usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0);
+                        if self.notice_cache_misses
+                            && let Some(previous) = self.last_turn_cache_read_tokens
+                            && previous >= 1024
+                            && usage.cache_read_tokens.saturating_mul(2) < previous
+                        {
+                            let notice = format!(
+                                "Prompt cache miss: cached tokens dropped from {} to {}",
+                                format_token_count(previous),
+                                format_token_count(usage.cache_read_tokens)
+                            );
+                            self.transcript.push_str("\n");
+                            self.transcript.push_theme_style("warning", None, &notice);
+                            self.transcript.push_str("\n");
+                            self.follow_stream_output();
+                        } else if self.notice_cache_warming
+                            && self
+                                .last_turn_cache_read_tokens
+                                .is_none_or(|previous| previous == 0)
+                            && usage.cache_read_tokens == 0
+                            && usage.cache_write_tokens >= 1024
+                        {
+                            let notice = format!(
+                                "Prompt cache warming: wrote {} cache tokens",
+                                format_token_count(usage.cache_write_tokens)
+                            );
+                            self.transcript.push_str("\n");
+                            self.transcript.push_theme_style("dim", None, &notice);
+                            self.transcript.push_str("\n");
+                            self.follow_stream_output();
+                        }
+                        self.last_turn_cache_read_tokens = Some(usage.cache_read_tokens);
+                    }
                 }
                 if let Some(message) = error_message {
                     let label = if stop_reason.as_deref() == Some("aborted") {

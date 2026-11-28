@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -848,10 +848,9 @@ impl SessionStore {
         Self::from_data_dir(project_root.as_ref().join(".vanora"))
     }
 
-    /// Use `~/.vanora/sessions/` for user-wide sessions.
+    /// Use `~/.vanora/sessions/` (or the active `--agent-dir` / env override) for user-wide sessions.
     pub fn user() -> Result<Self, SessionError> {
-        let home = home_dir().ok_or(SessionError::HomeDirectoryUnavailable)?;
-        Ok(Self::from_data_dir(home.join(".vanora")))
+        Ok(Self::from_data_dir(resolve_agent_dir()?))
     }
 
     /// Use an explicitly supplied `.vanora` data directory.
@@ -2379,6 +2378,67 @@ impl SessionError {
     fn io(path: PathBuf, source: std::io::Error) -> Self {
         Self::Io { path, source }
     }
+}
+
+static AGENT_DIR_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn agent_dir_override_lock() -> &'static RwLock<Option<PathBuf>> {
+    AGENT_DIR_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+fn expand_tilde_path(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if text == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+        return path;
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    path
+}
+
+/// Set or clear the process-wide `--agent-dir` override.
+pub fn set_agent_dir_override(dir: Option<PathBuf>) {
+    let normalized = dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(expand_tilde_path);
+    *agent_dir_override_lock()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = normalized;
+}
+
+/// Return the active agent directory when explicitly configured via `--agent-dir`,
+/// `VANORA_AGENT_DIR`, or `PI_CODING_AGENT_DIR`.
+pub fn explicit_agent_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = agent_dir_override_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Some(override_dir);
+    }
+    std::env::var_os("VANORA_AGENT_DIR")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .map(expand_tilde_path)
+}
+
+/// Resolve the user's Vanora agent data directory (`--agent-dir`, `VANORA_AGENT_DIR`,
+/// `PI_CODING_AGENT_DIR`, or `~/.vanora`).
+pub fn resolve_agent_dir() -> Result<PathBuf, SessionError> {
+    if let Some(dir) = explicit_agent_dir() {
+        return Ok(dir);
+    }
+    let home = home_dir().ok_or(SessionError::HomeDirectoryUnavailable)?;
+    Ok(home.join(".vanora"))
 }
 
 fn home_dir() -> Option<PathBuf> {

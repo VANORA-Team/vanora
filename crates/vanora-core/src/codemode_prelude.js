@@ -170,7 +170,10 @@ const models = Object.freeze({
     getAvailableOfType: async (type, provider) => __model("getAvailableOfType", [type, provider]),
     getModelOfType: async (type, provider, id) => __model("getModelOfType", [type, provider, id]),
     classify: async (model, context) => __model("classify", [model, context]),
-    generateImages: async (model, context) => __model("generateImages", [model, context]),
+    generateImages: async (model, context, options) => __model(
+        "generateImages",
+        options === undefined ? [model, context] : [model, context, options],
+    ),
 });
 const __output = [];
 const __consoleOutput = [];

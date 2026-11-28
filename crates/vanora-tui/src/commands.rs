@@ -2437,6 +2437,7 @@ fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(tool.program)
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .args(tool.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -3812,7 +3813,10 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::AutocompleteMaxVisible,
         SettingsRow::ClearOnShrink,
         SettingsRow::HideThinking,
-        SettingsRow::ShowCacheMissNotices,
+        SettingsRow::NoticeCacheMisses,
+        SettingsRow::NoticeCacheWarming,
+        SettingsRow::NoticeCompactionCosts,
+        SettingsRow::NoticeReasoningDrops,
         SettingsRow::ShowTips,
         SettingsRow::QuietStartup,
         SettingsRow::InstallTelemetry,
@@ -3888,7 +3892,10 @@ pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         clear_on_shrink: current.clear_on_shrink,
         task_completion_notification_mode: app.task_completion_notification_mode,
         hide_thinking_block: !app.show_thinking_blocks,
-        show_cache_miss_notices: app.show_cache_miss_notices,
+        notice_cache_misses: app.notice_cache_misses,
+        notice_cache_warming: app.notice_cache_warming,
+        notice_compaction_costs: app.notice_compaction_costs,
+        notice_reasoning_drops: app.notice_reasoning_drops,
         show_tips: app.show_tips,
         quiet_startup: app.quiet_startup,
         double_escape_action: app.double_escape_action,
@@ -3935,7 +3942,10 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::AutocompleteMaxVisible => app.autocomplete_max_visible.to_string(),
         SettingsRow::ClearOnShrink => bool_value(preferences::current().clear_on_shrink).to_owned(),
         SettingsRow::HideThinking => bool_value(!app.show_thinking_blocks).to_owned(),
-        SettingsRow::ShowCacheMissNotices => bool_value(app.show_cache_miss_notices).to_owned(),
+        SettingsRow::NoticeCacheMisses => bool_value(app.notice_cache_misses).to_owned(),
+        SettingsRow::NoticeCacheWarming => bool_value(app.notice_cache_warming).to_owned(),
+        SettingsRow::NoticeCompactionCosts => bool_value(app.notice_compaction_costs).to_owned(),
+        SettingsRow::NoticeReasoningDrops => bool_value(app.notice_reasoning_drops).to_owned(),
         SettingsRow::ShowTips => bool_value(app.show_tips).to_owned(),
         SettingsRow::QuietStartup => bool_value(app.quiet_startup).to_owned(),
         SettingsRow::InstallTelemetry => bool_value(app.install_telemetry).to_owned(),

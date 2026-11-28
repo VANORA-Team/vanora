@@ -11,6 +11,30 @@ pub(crate) use vanora_tui_sdk::{
     TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal,
 };
 
+/// Quote a path argument for display in a copy-pasteable shell resume command.
+fn shell_quote_arg(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'/' | b'\\' | b'.' | b'_' | b'-' | b':' | b'~')
+        })
+    {
+        return value.to_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Format the local CLI resume command, preserving `--agent-dir` when an
+/// explicit agent directory override or environment variable is active.
+pub(crate) fn format_resume_command(session_id: &str) -> String {
+    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+        let dir = shell_quote_arg(&agent_dir.to_string_lossy());
+        format!("vanora --agent-dir {dir} --resume {session_id}")
+    } else {
+        format!("vanora --resume {session_id}")
+    }
+}
+
 /// The text a fullscreen exit prints after leaving the alternate screen. `rendered` is the
 /// transcript or the banner, already rendered, for the outputs that print one.
 pub(crate) fn fullscreen_exit_output_text(
@@ -22,8 +46,14 @@ pub(crate) fn fullscreen_exit_output_text(
         preferences::FullscreenExitOutput::Banner
         | preferences::FullscreenExitOutput::Transcript => rendered.unwrap_or_default().to_owned(),
         preferences::FullscreenExitOutput::ResumeHint => match session_id {
-            Some(session_id) => format!("To resume this session: vanora --resume {session_id}"),
-            None => "To resume a session: vanora --resume <session-id>".to_owned(),
+            Some(session_id) => format!(
+                "To resume this session: {}",
+                format_resume_command(session_id)
+            ),
+            None => format!(
+                "To resume a session: {}",
+                format_resume_command("<session-id>")
+            ),
         },
     }
 }
@@ -113,7 +143,12 @@ pub(crate) fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
 
 /// pi's shutdown line: the exact local command that resumes the active session.
 pub(crate) fn exit_resume_hint(session_id: Option<&str>) -> Option<String> {
-    session_id.map(|session_id| format!("To resume this session: vanora --resume {session_id}"))
+    session_id.map(|session_id| {
+        format!(
+            "To resume this session: {}",
+            format_resume_command(session_id)
+        )
+    })
 }
 
 pub(crate) fn print_resume_hint(session_id: Option<&str>) {
@@ -179,6 +214,7 @@ fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::pr
         // file name and split a path with a space in two.
         let shell = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
         std::process::Command::new(shell)
+            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
             .raw_arg(format!("/d /s /c \"{command} \"{}\"\"", path.display()))
             .status()
     }
@@ -187,6 +223,7 @@ fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::pr
         let mut parts = command.split_whitespace();
         let program = parts.next().unwrap_or(command);
         std::process::Command::new(program)
+            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
             .args(parts)
             .arg(path)
             .status()
@@ -279,6 +316,7 @@ fn probe_tmux_hyperlinks() -> bool {
     use std::process::{Command, Stdio};
 
     let mut child = match Command::new("tmux")
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .args(["display-message", "-p", "#{client_termfeatures}"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

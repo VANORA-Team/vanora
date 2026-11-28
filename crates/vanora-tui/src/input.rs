@@ -1849,6 +1849,11 @@ pub(crate) fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Op
         return None;
     }
     let keymap = app.keymap.current();
+    // Keep Alt+Enter (follow-up submit) from queuing half-typed text while
+    // the autocomplete dropdown is open.
+    if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
+        return Some(Action::None);
+    }
     let tab = keymap.matches(&key, keymap::INPUT_TAB);
     let key = remap_selection_key(&keymap, &key);
     let key = if key.code == KeyCode::Tab {

@@ -1022,6 +1022,9 @@ fn resolve_install_telemetry(setting: bool, telemetry_env: Option<&str>) -> bool
 ///
 /// The location matches the reader: `HOME`, falling back to `USERPROFILE`.
 pub fn user_settings_path() -> Result<PathBuf> {
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Ok(agent_dir.join("settings.json"));
+    }
     user_settings_path_from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")))
 }
 

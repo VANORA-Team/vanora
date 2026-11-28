@@ -128,6 +128,10 @@ pub struct ImagesOptions {
     pub max_retries: Option<u32>,
     /// Maximum provider-requested retry delay. Defaults to 60 seconds; zero disables the limit.
     pub max_retry_delay: Option<Duration>,
+    /// Optional target aspect ratio forwarded as `image_config.aspect_ratio`.
+    pub aspect_ratio: Option<String>,
+    /// Optional target resolution/size forwarded as `image_config.image_size`.
+    pub size: Option<String>,
     /// Cancels an active request or retry delay.
     pub cancellation: Option<CancellationToken>,
     /// Request payload hook, called after the default body is built.
@@ -181,6 +185,8 @@ impl std::fmt::Debug for ImagesOptions {
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("max_retry_delay", &self.max_retry_delay)
+            .field("aspect_ratio", &self.aspect_ratio)
+            .field("size", &self.size)
             .field("cancellation", &self.cancellation)
             .field("on_payload", &self.on_payload.as_ref().map(|_| "[hook]"))
             .field("on_response", &self.on_response.as_ref().map(|_| "[hook]"))
@@ -359,6 +365,20 @@ pub async fn generate_images(
         "stream": false,
         "modalities": modalities,
     });
+    let mut image_config = serde_json::Map::new();
+    if let Some(aspect_ratio) = options
+        .aspect_ratio
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        image_config.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
+    }
+    if let Some(size) = options.size.as_deref().filter(|value| !value.is_empty()) {
+        image_config.insert("image_size".to_owned(), json!(size));
+    }
+    if !image_config.is_empty() {
+        body["image_config"] = Value::Object(image_config);
+    }
     if let Some(on_payload) = &options.on_payload {
         match on_payload(&mut body, model.clone()).await {
             Ok(Some(next_body)) => body = next_body,
@@ -1987,5 +2007,28 @@ mod tests {
             Some("Cannot read properties of null (reading 'content')")
         );
         assert_eq!(server.requests().len(), bodies.len());
+    }
+
+    #[tokio::test]
+    async fn forwards_aspect_ratio_and_size_as_image_config() {
+        let server = TestHttpServer::start(vec![TestResponse::json(&json!({
+            "id": "img-1",
+            "choices": [{"message": {"content": "ok"}}]
+        }))])
+        .await;
+        let opts = ImagesOptions {
+            aspect_ratio: Some("16:9".to_owned()),
+            size: Some("2K".to_owned()),
+            ..options()
+        };
+        let result = generate_images(&model(&server.url), &context(), &opts).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("json body");
+        assert_eq!(
+            body["image_config"],
+            json!({"aspect_ratio": "16:9", "image_size": "2K"})
+        );
     }
 }

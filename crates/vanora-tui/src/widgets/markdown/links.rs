@@ -179,13 +179,39 @@ pub(super) fn parse_markdown_bare_autolink(
 }
 
 fn trim_autolink_suffix(raw: &str) -> &str {
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    let mut open_brace = 0usize;
+    let mut close_brace = 0usize;
+    for byte in raw.bytes() {
+        match byte {
+            b'(' => open_paren += 1,
+            b')' => close_paren += 1,
+            b'[' => open_bracket += 1,
+            b']' => close_bracket += 1,
+            b'{' => open_brace += 1,
+            b'}' => close_brace += 1,
+            _ => {}
+        }
+    }
     let mut end = raw.len();
     while let Some(character) = raw[..end].chars().next_back() {
         let trim = match character {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => raw[..end].matches(')').count() > raw[..end].matches('(').count(),
-            ']' => raw[..end].matches(']').count() > raw[..end].matches('[').count(),
-            '}' => raw[..end].matches('}').count() > raw[..end].matches('{').count(),
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
+            }
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
+            }
+            '}' if close_brace > open_brace => {
+                close_brace -= 1;
+                true
+            }
             _ => false,
         };
         if !trim {

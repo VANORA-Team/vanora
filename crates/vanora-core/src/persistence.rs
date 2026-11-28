@@ -453,6 +453,15 @@ pub(crate) fn decode_persisted_session(
     for entry in snapshot.active_branch()? {
         match entry.kind.as_str() {
             "message" => {
+                if entry
+                    .data
+                    .get(RPC_BASH_DATA_FIELD)
+                    .and_then(|bash| bash.get("excludeFromContext"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    excluded_entry_ids.insert(entry.id);
+                }
                 messages.push(serde_json::from_value(entry.data.clone()).with_context(|| {
                     format!("decode persisted conversation entry {}", entry.id)
                 })?);

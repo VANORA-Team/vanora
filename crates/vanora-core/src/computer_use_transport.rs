@@ -120,6 +120,7 @@ impl Transport {
             .parent()
             .context("desktop helper must be a file")?;
         let mut helper = Command::new(&executable);
+        helper.env_remove(crate::OSC7577_TOKEN_ENV);
         if let Some(DesktopLaunch::X11 {
             display,
             xauthority,

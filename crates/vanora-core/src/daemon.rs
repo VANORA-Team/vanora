@@ -32,6 +32,9 @@ pub fn daemon_file_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(DAEMON_FILE_ENV).filter(|path| !path.is_empty()) {
         return Ok(PathBuf::from(path));
     }
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Ok(agent_dir.join("daemon.json"));
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())

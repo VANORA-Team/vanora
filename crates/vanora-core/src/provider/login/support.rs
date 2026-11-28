@@ -202,6 +202,7 @@ pub(super) fn open_browser(url: &str) {
         command
     };
     let _ = command
+        .env_remove(crate::OSC7577_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

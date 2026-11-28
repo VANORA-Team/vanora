@@ -6,7 +6,11 @@ use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
-use crate::model_catalog::{ModelCapabilities, ModelCost, ModelRecord};
+use crate::{
+    classifier::ClassifierModel,
+    images::ImagesModel,
+    model_catalog::{ModelCapabilities, ModelCost, ModelRecord},
+};
 
 const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
 const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
@@ -17,6 +21,8 @@ const MAX_ERROR_BODY_CHARS: usize = 512;
 pub struct RadiusGatewayConfig {
     pub base_url: String,
     pub models: Vec<RadiusGatewayModel>,
+    pub images: Vec<ImagesModel>,
+    pub classifiers: Vec<ClassifierModel>,
 }
 
 /// A model exposed by a Radius gateway account.
@@ -113,9 +119,57 @@ pub fn radius_gateway_models(provider_id: &str, config: &RadiusGatewayConfig) ->
         .collect()
 }
 
+/// Convert account-specific Radius image models to provider-scoped records.
+pub fn radius_gateway_image_models(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<ImagesModel> {
+    config
+        .images
+        .iter()
+        .cloned()
+        .map(|mut model| {
+            model.provider = provider_id.to_owned();
+            if model.base_url.is_empty() {
+                model.base_url = config.base_url.clone();
+            }
+            model
+        })
+        .collect()
+}
+
+/// Convert account-specific Radius classifier models to provider-scoped records.
+pub fn radius_gateway_classifier_models(
+    provider_id: &str,
+    config: &RadiusGatewayConfig,
+) -> Vec<ClassifierModel> {
+    config
+        .classifiers
+        .iter()
+        .cloned()
+        .map(|mut model| {
+            model.provider = provider_id.to_owned();
+            if model.base_url.is_empty() {
+                model.base_url = config.base_url.clone();
+            }
+            model
+        })
+        .collect()
+}
+
 /// Serialize Radius models in Pi's `ModelsStore` entry shape.
 pub fn radius_models_store_entry(models: &[ModelRecord], checked_at: u64) -> Value {
-    let models = models
+    radius_typed_models_store_entry(models, &[], &[], checked_at)
+}
+
+/// Serialize chat, image, and classifier Radius models in Pi's `ModelsStore` entry shape.
+pub fn radius_typed_models_store_entry(
+    models: &[ModelRecord],
+    images: &[ImagesModel],
+    classifiers: &[ClassifierModel],
+    checked_at: u64,
+) -> Value {
+    let mut entries = models
         .iter()
         .map(|model| {
             let mut entry = json!({
@@ -137,7 +191,23 @@ pub fn radius_models_store_entry(models: &[ModelRecord], checked_at: u64) -> Val
             entry
         })
         .collect::<Vec<_>>();
-    json!({ "models": models, "checkedAt": checked_at })
+    for image in images {
+        if let Ok(mut entry) = serde_json::to_value(image) {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("type".to_owned(), json!("image"));
+            }
+            entries.push(entry);
+        }
+    }
+    for classifier in classifiers {
+        if let Ok(mut entry) = serde_json::to_value(classifier) {
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("type".to_owned(), json!("classifier"));
+            }
+            entries.push(entry);
+        }
+    }
+    json!({ "models": entries, "checkedAt": checked_at })
 }
 
 pub(crate) fn parse_radius_gateway_config(value: Value) -> Result<RadiusGatewayConfig> {
@@ -153,8 +223,57 @@ pub(crate) fn parse_radius_gateway_config(value: Value) -> Result<RadiusGatewayC
         .get("models")
         .and_then(Value::as_array)
         .context("Radius config has no models array")?;
-    let models = entries.iter().filter_map(parse_radius_model).collect();
-    Ok(RadiusGatewayConfig { base_url, models })
+    let mut models = Vec::new();
+    let mut images = Vec::new();
+    let mut classifiers = Vec::new();
+    for entry in entries {
+        let model_type = entry.get("type").and_then(Value::as_str).unwrap_or("chat");
+        match model_type {
+            "chat" => {
+                if let Some(model) = parse_radius_model(entry) {
+                    models.push(model);
+                }
+            }
+            "image" => {
+                if let Some(image) = parse_radius_typed_model::<ImagesModel>(entry, &base_url) {
+                    images.push(image);
+                }
+            }
+            "classifier" => {
+                if let Some(classifier) =
+                    parse_radius_typed_model::<ClassifierModel>(entry, &base_url)
+                {
+                    classifiers.push(classifier);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(RadiusGatewayConfig {
+        base_url,
+        models,
+        images,
+        classifiers,
+    })
+}
+
+fn parse_radius_typed_model<T: serde::de::DeserializeOwned>(
+    value: &Value,
+    default_base_url: &str,
+) -> Option<T> {
+    let mut normalized = value.clone();
+    let object = normalized.as_object_mut()?;
+    object
+        .entry("provider".to_owned())
+        .or_insert_with(|| json!("radius"));
+    if object
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        object.insert("baseUrl".to_owned(), json!(default_base_url));
+    }
+    serde_json::from_value(normalized).ok()
 }
 
 fn parse_radius_model(value: &Value) -> Option<RadiusGatewayModel> {
@@ -228,4 +347,66 @@ fn truncate_error_body(body: &str) -> String {
         truncated.push(character);
     }
     truncated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chat_image_and_classifier_models_from_radius_config() {
+        let config = parse_radius_gateway_config(json!({
+            "baseUrl": "https://radius.example.test/v1",
+            "models": [
+                {
+                    "type": "chat",
+                    "id": "balanced",
+                    "name": "Balanced",
+                    "reasoning": true,
+                    "input": ["text"],
+                    "cost": {"input": 1.0, "output": 2.0, "cacheRead": 0.1, "cacheWrite": 0.2},
+                    "contextWindow": 200000,
+                    "maxTokens": 16384
+                },
+                {
+                    "type": "image",
+                    "id": "radius-img",
+                    "name": "Radius Image",
+                    "api": "openrouter-images",
+                    "input": ["text"],
+                    "output": ["image"],
+                    "cost": {"input": 0.5, "output": 1.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+                    "contextWindow": 32768
+                },
+                {
+                    "type": "classifier",
+                    "id": "radius-cls",
+                    "name": "Radius Classifier",
+                    "api": "openai-decisions",
+                    "input": ["text", "image"],
+                    "cost": {"input": 0.1, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
+                    "contextWindow": 65536
+                }
+            ]
+        }))
+        .expect("typed radius config");
+
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.images.len(), 1);
+        assert_eq!(config.classifiers.len(), 1);
+        let images = radius_gateway_image_models("radius", &config);
+        assert_eq!(images[0].provider, "radius");
+        assert_eq!(images[0].base_url, "https://radius.example.test/v1");
+        let classifiers = radius_gateway_classifier_models("radius", &config);
+        assert_eq!(classifiers[0].provider, "radius");
+        assert_eq!(classifiers[0].base_url, "https://radius.example.test/v1");
+
+        let chat = radius_gateway_models("radius", &config);
+        let entry = radius_typed_models_store_entry(&chat, &images, &classifiers, 42);
+        let cache =
+            crate::model_catalog::parse_remote_model_catalog_cache("radius", entry).expect("cache");
+        assert_eq!(cache.models.len(), 1);
+        assert_eq!(cache.images.len(), 1);
+        assert_eq!(cache.classifiers.len(), 1);
+    }
 }

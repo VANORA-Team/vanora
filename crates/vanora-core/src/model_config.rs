@@ -26,7 +26,8 @@ use crate::{
         replace_dynamic_provider_image_models, replace_dynamic_provider_models,
     },
     provider::{ProviderApi, provider_spec},
-    radius_gateway_models, radius_models_store_entry,
+    radius_gateway_classifier_models, radius_gateway_image_models, radius_gateway_models,
+    radius_typed_models_store_entry,
 };
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -298,10 +299,9 @@ impl ModelConfig {
         env::var_os("VANORA_MODELS_PATH")
             .map(PathBuf::from)
             .or_else(|| {
-                env::var_os("HOME")
-                    .or_else(|| env::var_os("USERPROFILE"))
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".vanora").join("models.json"))
+                crate::resolve_agent_dir()
+                    .ok()
+                    .map(|dir| dir.join("models.json"))
             })
     }
 
@@ -1348,14 +1348,13 @@ async fn refresh_provider_model_catalog_inner(
         return;
     }
 
-    let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) else {
+    let Ok(data_dir) = crate::resolve_agent_dir() else {
         eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
         replace_dynamic_provider_models(provider_id, Vec::new());
         replace_dynamic_provider_image_models(provider_id, Vec::new());
         replace_dynamic_provider_classifier_models(provider_id, Vec::new());
         return;
     };
-    let data_dir = PathBuf::from(home).join(".vanora");
     let store_path = data_dir.join("models-store.json");
     let (mut store, can_persist) = load_model_catalog_store_shared(&store_path);
     let stored = store.get(provider_id).cloned().and_then(|value| {
@@ -1454,13 +1453,10 @@ async fn refresh_provider_model_catalog_inner(
 
 async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: Option<&str>) {
     let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
-    let store_paths = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(|home| {
-            let data_dir = PathBuf::from(home).join(".vanora");
-            let store_path = data_dir.join("models-store.json");
-            (data_dir, store_path)
-        });
+    let store_paths = crate::resolve_agent_dir().ok().map(|data_dir| {
+        let store_path = data_dir.join("models-store.json");
+        (data_dir, store_path)
+    });
     let (mut store, can_persist) = match &store_paths {
         Some((_, store_path)) => load_model_catalog_store_shared(store_path),
         None => {
@@ -1487,19 +1483,29 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
 
     // A stored entry, including an empty one, is authoritative. Only import
     // gatewayConfig from auth.json when no ModelsStore entry exists.
-    let (models, authoritative) = if let Some(stored) = &stored {
-        (stored.models.clone(), true)
+    let (models, images, classifiers, authoritative) = if let Some(stored) = &stored {
+        (
+            stored.models.clone(),
+            stored.images.clone(),
+            stored.classifiers.clone(),
+            true,
+        )
     } else {
         match load_legacy_radius_gateway_config() {
             Ok(Some(config)) => {
                 let models = radius_gateway_models("radius", &config);
-                let authoritative = !models.is_empty() || !use_bundled_catalog;
-                (models, authoritative)
+                let images = radius_gateway_image_models("radius", &config);
+                let classifiers = radius_gateway_classifier_models("radius", &config);
+                let authoritative = !models.is_empty()
+                    || !images.is_empty()
+                    || !classifiers.is_empty()
+                    || !use_bundled_catalog;
+                (models, images, classifiers, authoritative)
             }
-            Ok(None) => (Vec::new(), !use_bundled_catalog),
+            Ok(None) => (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog),
             Err(error) => {
                 eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
-                (Vec::new(), !use_bundled_catalog)
+                (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog)
             }
         }
     };
@@ -1508,13 +1514,15 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
     } else {
         replace_dynamic_provider_models("radius", models.clone());
     }
+    replace_dynamic_provider_image_models("radius", images.clone());
+    replace_dynamic_provider_classifier_models("radius", classifiers.clone());
 
     let imported_legacy = stored.is_none() && authoritative;
     if imported_legacy {
         let checked_at = radius_catalog_checked_at();
         Arc::make_mut(&mut store).insert(
             "radius".to_owned(),
-            radius_models_store_entry(&models, checked_at),
+            radius_typed_models_store_entry(&models, &images, &classifiers, checked_at),
         );
         persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
     }
@@ -1526,10 +1534,19 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
     match fetch_radius_gateway_config(gateway, credential).await {
         Ok(config) => {
             let models = radius_gateway_models("radius", &config);
+            let images = radius_gateway_image_models("radius", &config);
+            let classifiers = radius_gateway_classifier_models("radius", &config);
             replace_authoritative_dynamic_provider_models("radius", models.clone());
+            replace_dynamic_provider_image_models("radius", images.clone());
+            replace_dynamic_provider_classifier_models("radius", classifiers.clone());
             Arc::make_mut(&mut store).insert(
                 "radius".to_owned(),
-                radius_models_store_entry(&models, radius_catalog_checked_at()),
+                radius_typed_models_store_entry(
+                    &models,
+                    &images,
+                    &classifiers,
+                    radius_catalog_checked_at(),
+                ),
             );
             persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
         }

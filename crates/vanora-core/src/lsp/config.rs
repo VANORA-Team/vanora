@@ -325,6 +325,9 @@ struct ServerEntry {
 }
 
 fn user_config_path() -> Option<PathBuf> {
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Some(agent_dir.join("lsp.json"));
+    }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|home| PathBuf::from(home).join(".vanora").join("lsp.json"))

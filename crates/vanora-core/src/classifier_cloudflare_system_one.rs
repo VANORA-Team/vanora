@@ -41,8 +41,9 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
         Box::pin(async move {
             let mut result = empty_result(model, timestamp);
             match classify_request(model, context, options).await {
-                Ok((answers, usage)) => {
+                Ok((answers, response_id, usage)) => {
                     result.answers = answers;
+                    result.response_id = response_id;
                     result.usage = usage;
                 }
                 Err(error) => {
@@ -53,12 +54,14 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
                     {
                         let mut aborted = aborted_result_at(model, timestamp);
                         aborted.error_message = Some(error.message);
-                        aborted.usage = error.usage;
+                        aborted.response_id = error.response_id;
+                        aborted.usage = error.usage.map(|usage| *usage);
                         return aborted;
                     }
                     result.stop_reason = ClassifierStopReason::Error;
                     result.error_message = Some(error.message);
-                    result.usage = error.usage;
+                    result.response_id = error.response_id;
+                    result.usage = error.usage.map(|usage| *usage);
                 }
             }
             result
@@ -68,21 +71,28 @@ impl ClassifierProvider for CloudflareWorkersAiSystemOneClassifier {
 
 struct ClassifierError {
     message: String,
-    usage: Option<ClassifierUsage>,
+    response_id: Option<String>,
+    usage: Option<Box<ClassifierUsage>>,
 }
 
 impl ClassifierError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            response_id: None,
             usage: None,
         }
     }
 
-    fn with_usage(message: impl Into<String>, usage: Option<ClassifierUsage>) -> Self {
+    fn with_metadata(
+        message: impl Into<String>,
+        response_id: Option<String>,
+        usage: Option<ClassifierUsage>,
+    ) -> Self {
         Self {
             message: message.into(),
-            usage,
+            response_id,
+            usage: usage.map(Box::new),
         }
     }
 }
@@ -91,7 +101,14 @@ async fn classify_request(
     model: &ClassifierModel,
     context: &ClassifierContext,
     options: &ClassifierOptions,
-) -> Result<(IndexMap<String, ClassifierAnswer>, Option<ClassifierUsage>), ClassifierError> {
+) -> Result<
+    (
+        IndexMap<String, ClassifierAnswer>,
+        Option<String>,
+        Option<ClassifierUsage>,
+    ),
+    ClassifierError,
+> {
     if model.api != ClassifierApi::CloudflareWorkersAiSystemOne {
         return Err(ClassifierError::new(format!(
             "Unsupported classifier API: {}",
@@ -187,19 +204,26 @@ async fn classify_request(
     };
 
     let inner = unwrap_cloudflare_response(&response_body)?;
+    let response_id = inner
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
     let usage = parse_usage(inner.get("usage"), model);
     let answers = inner
         .get("answers")
         .and_then(Value::as_object)
         .ok_or_else(|| {
-            ClassifierError::with_usage(
+            ClassifierError::with_metadata(
                 format!("{LABEL} returned an unexpected response"),
+                response_id.clone(),
                 usage.clone(),
             )
         })?;
-    let answers = parse_answers(answers, context)
-        .map_err(|message| ClassifierError::with_usage(message, usage.clone()))?;
-    Ok((answers, usage))
+    let answers = parse_answers(answers, context).map_err(|message| {
+        ClassifierError::with_metadata(message, response_id.clone(), usage.clone())
+    })?;
+    Ok((answers, response_id, usage))
 }
 
 fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
@@ -208,6 +232,7 @@ fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: IndexMap::new(),
+        response_id: None,
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,

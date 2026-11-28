@@ -11,7 +11,7 @@ use crate::images::ImagesModel;
 use serde_json::Value;
 
 const STATIC_CATALOG_JSON: &str = include_str!(
-    "model_catalog/pi-catalog-sha256-48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5.json"
+    "model_catalog/pi-catalog-sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31.json"
 );
 
 /// Pi coding-agent's default chat model for providers that define one.
@@ -21,7 +21,7 @@ const STATIC_CATALOG_JSON: &str = include_str!(
 /// global preference order used when selecting an initial authenticated model.
 pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-    ("ant-ling", "Ring-2.6-1T"),
+    ("ant-ling", "Ling-3.1-flash"),
     ("anthropic", "claude-opus-5-5"),
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
@@ -52,11 +52,8 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),
-    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
-    (
-        "cloudflare-ai-gateway",
-        "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-    ),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
     ("qwen-token-plan", "qwen3.8-max"),
     ("qwen-token-plan-cn", "qwen3.8-max"),
     ("qwen-token-plan-individual", "qwen3.8-max"),
@@ -71,7 +68,7 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
 ///
 /// pi.dev selects a catalog revision from the Pi version in the request's
 /// `User-Agent` header.
-pub const PI_CATALOG_COMPAT_VERSION: &str = "1.6.0";
+pub const PI_CATALOG_COMPAT_VERSION: &str = "1.7.0";
 
 mod discovery;
 mod openrouter;

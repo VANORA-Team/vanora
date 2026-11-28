@@ -61,6 +61,7 @@ impl ImageProtocol {
     /// | `VANORA_IMAGE_PROTOCOL` | `iterm`, `iterm2` | [`ImageProtocol::Iterm2`] |
     /// | `VANORA_IMAGE_PROTOCOL` | `off`, empty, or anything else | [`ImageProtocol::Off`] |
     /// | `KITTY_WINDOW_ID` | non-empty | [`ImageProtocol::Kitty`] |
+    /// | `KONSOLE_VERSION` | non-empty | [`ImageProtocol::Kitty`] |
     /// | `TERM_PROGRAM` | `iTerm.app` | [`ImageProtocol::Iterm2`] |
     /// | `LC_TERMINAL` | `iTerm2` | [`ImageProtocol::Iterm2`] |
     /// | `TERM` | contains `kitty` | [`ImageProtocol::Kitty`] |
@@ -84,7 +85,9 @@ impl ImageProtocol {
                 _ => Self::Off,
             };
         }
-        if !value("KITTY_WINDOW_ID").trim().is_empty() {
+        if !value("KITTY_WINDOW_ID").trim().is_empty()
+            || !value("KONSOLE_VERSION").trim().is_empty()
+        {
             return Self::Kitty;
         }
         let term_program = value("TERM_PROGRAM");
@@ -338,7 +341,7 @@ fn kitty_sequence(image_id: u32, area: Rect, png: &[u8]) -> Vec<u8> {
         let more = usize::from(index + 1 < chunk_count);
         let header = if index == 0 {
             format!(
-                "f=100,a=T,q=2,i={image_id},c={},r={},m={more}",
+                "f=100,a=T,C=1,q=2,i={image_id},c={},r={},m={more}",
                 area.width.max(1),
                 area.height.max(1)
             )
@@ -450,6 +453,11 @@ mod tests {
                 ImageProtocol::Kitty,
             ),
             (
+                "Konsole supports the Kitty graphics protocol",
+                vec![("KONSOLE_VERSION", "240802")],
+                ImageProtocol::Kitty,
+            ),
+            (
                 "TERM names the kitty protocol",
                 vec![("TERM", "xterm-kitty")],
                 ImageProtocol::Kitty,
@@ -541,7 +549,7 @@ mod tests {
         assert_eq!(
             sequence,
             format!(
-                "\x1b7\x1b[6;4H\x1b_Gf=100,a=T,q=2,i=7,c=6,r=3,m=0;{}\x1b\\\x1b8",
+                "\x1b7\x1b[6;4H\x1b_Gf=100,a=T,C=1,q=2,i=7,c=6,r=3,m=0;{}\x1b\\\x1b8",
                 STANDARD.encode(PREVIEW_PNG)
             )
         );
@@ -571,7 +579,7 @@ mod tests {
 
         let expected = format!(
             "\x1b7\x1b[1;1H\
-             \x1b_Gf=100,a=T,q=2,i=1,c=4,r=2,m=1;{}\x1b\\\
+             \x1b_Gf=100,a=T,C=1,q=2,i=1,c=4,r=2,m=1;{}\x1b\\\
              \x1b_Gm=1;{}\x1b\\\
              \x1b_Gm=0;{}\x1b\\\
              \x1b8",

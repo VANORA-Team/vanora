@@ -1,33 +1,33 @@
 {
-  "source": "https://pi.dev/api/models/revisions/sha256-48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5?types=chat%2Cimage%2Cclassifier",
-  "revision": "sha256-48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5",
-  "sha256": "48c17cd79668cd3c3ff43626fddbc1318f5473ebf9a8bf250c5dc8d9cfbc22f5",
+  "source": "https://pi.dev/api/models/revisions/sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31?types=chat%2Cimage%2Cclassifier",
+  "revision": "sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31",
+  "sha256": "b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31",
   "lastModified": "Fri, 20 Nov 2026 10:06:28 GMT",
   "retrievedOn": "2026-11-20",
-  "payloadBytes": 1008662,
+  "payloadBytes": 1007092,
   "providerCount": 43,
-  "totalModelCount": 1853,
+  "totalModelCount": 1848,
   "modelCounts": {
-    "chat": 1698,
-    "classifier": 81,
+    "chat": 1692,
+    "classifier": 82,
     "image": 74
   },
   "apiCounts": {
     "chat": {
       "anthropic-messages": 417,
-      "azure-openai-responses": 47,
+      "azure-openai-responses": 46,
       "bedrock-converse-stream": 208,
       "google-generative-ai": 36,
       "google-vertex": 17,
-      "mistral-conversations": 34,
+      "mistral-conversations": 33,
       "openai-codex-responses": 10,
-      "openai-completions": 748,
-      "openai-responses": 142,
+      "openai-completions": 745,
+      "openai-responses": 141,
       "pi-messages": 39
     },
     "classifier": {
       "cloudflare-workers-ai-system-one": 5,
-      "openai-decisions": 1,
+      "openai-decisions": 2,
       "typesafe-system-one": 75
     },
     "image": {
@@ -45,7 +45,7 @@
       "chat": 18
     },
     "azure": {
-      "chat": 48
+      "chat": 47
     },
     "baseten": {
       "chat": 15
@@ -68,7 +68,7 @@
     },
     "github-copilot": {
       "chat": 35,
-      "classifier": 1
+      "classifier": 2
     },
     "google": {
       "chat": 26
@@ -77,7 +77,7 @@
       "chat": 17
     },
     "groq": {
-      "chat": 7
+      "chat": 4
     },
     "huggingface": {
       "chat": 87
@@ -95,7 +95,7 @@
       "chat": 4
     },
     "mistral": {
-      "chat": 34
+      "chat": 33
     },
     "moonshotai": {
       "chat": 6
@@ -107,7 +107,7 @@
       "chat": 12
     },
     "openai": {
-      "chat": 47,
+      "chat": 46,
       "classifier": 1
     },
     "openai-codex": {
@@ -122,8 +122,8 @@
     },
     "openrouter": {
       "chat": 417,
-      "image": 74,
-      "classifier": 44
+      "classifier": 44,
+      "image": 74
     },
     "qwen-token-plan": {
       "chat": 20

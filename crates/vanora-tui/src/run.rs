@@ -22,7 +22,7 @@ impl StartupTerminal {
         let signal = TerminationSignal::new()?;
         let session = TerminalSession::enter_with_keyboard_support(
             options,
-            ProgramStatusReporter::default(),
+            ProgramStatusReporter::from_env(),
             keyboard,
         )?;
         let io = session.terminal_io();
@@ -542,6 +542,7 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
     // failure, so this needs no second wait loop.
     let executable = env::current_exe().context("locate the vanora executable")?;
     let output = std::process::Command::new(executable)
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .arg("daemon")
         .arg("start")
         .output()
@@ -579,6 +580,9 @@ async fn run_with_args(
     start_lan_host: hosts::StartLanHost,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
+    if let Some(agent_dir) = args.agent_dir.clone() {
+        vanora_core::set_agent_dir_override(Some(agent_dir));
+    }
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }
@@ -722,14 +726,20 @@ async fn run_with_args(
         let tab = remote.open_tab(1, &session_id, event_tx.clone()).await?;
         (SessionMode::Remote(Box::new(remote)), tab, None, Vec::new())
     } else {
-        if args.server_token.is_some()
-            || args.session.is_some()
-            || args.new_session
-            || args.remote_workspace.is_some()
-        {
-            bail!(
-                "--server-token, --session, --new-session, and --workspace require --server or --host"
-            );
+        if args.server_token.is_some() || args.new_session || args.remote_workspace.is_some() {
+            bail!("--server-token, --new-session, and --workspace require --server or --host");
+        }
+        if let Some(raw_session) = args.session.take() {
+            if args.resume.is_some() {
+                bail!("--session cannot be combined with --resume");
+            }
+            let session_id = raw_session
+                .trim()
+                .parse::<vanora_core::SessionId>()
+                .with_context(|| {
+                    format!("invalid local --session ID {raw_session:?}; pass a session UUID")
+                })?;
+            args.resume = Some(session_id);
         }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
@@ -2852,22 +2862,75 @@ async fn run_with_args(
                                         ),
                                     };
                                 }
-                                SettingsRow::ShowCacheMissNotices => {
+                                SettingsRow::NoticeCacheMisses => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
-                                        .next_show_cache_miss_notices();
+                                        .next_notice_cache_misses();
                                     let app = &mut tabs[active_tab].app;
-                                    app.show_cache_miss_notices = value;
+                                    app.notice_cache_misses = value;
+                                    app.status = match preferences::set_notice_cache_misses(value) {
+                                        Ok(()) => {
+                                            format!("Cache miss notices: {}", bool_value(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Cache miss notices: {} · could not save: {}",
+                                            bool_value(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::NoticeCacheWarming => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_notice_cache_warming();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.notice_cache_warming = value;
+                                    app.status = match preferences::set_notice_cache_warming(value)
+                                    {
+                                        Ok(()) => {
+                                            format!("Cache warming notices: {}", bool_value(value))
+                                        }
+                                        Err(error) => format!(
+                                            "Cache warming notices: {} · could not save: {}",
+                                            bool_value(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
+                                }
+                                SettingsRow::NoticeCompactionCosts => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_notice_compaction_costs();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.notice_compaction_costs = value;
                                     app.status =
-                                        match preferences::set_show_cache_miss_notices(value) {
-                                            Ok(()) => {
-                                                format!("Cache miss notices: {}", bool_value(value))
-                                            }
+                                        match preferences::set_notice_compaction_costs(value) {
+                                            Ok(()) => format!(
+                                                "Compaction cost notices: {}",
+                                                bool_value(value)
+                                            ),
                                             Err(error) => format!(
-                                                "Cache miss notices: {} · could not save: {}",
+                                                "Compaction cost notices: {} · could not save: {}",
                                                 bool_value(value),
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
+                                }
+                                SettingsRow::NoticeReasoningDrops => {
+                                    let value = app_tui_preferences(&tabs[active_tab].app)
+                                        .next_notice_reasoning_drops();
+                                    let app = &mut tabs[active_tab].app;
+                                    app.notice_reasoning_drops = value;
+                                    app.status = match preferences::set_notice_reasoning_drops(
+                                        value,
+                                    ) {
+                                        Ok(()) => format!(
+                                            "Dropped reasoning notices: {}",
+                                            bool_value(value)
+                                        ),
+                                        Err(error) => format!(
+                                            "Dropped reasoning notices: {} · could not save: {}",
+                                            bool_value(value),
+                                            sanitize_terminal_text(&format!("{error:#}"))
+                                        ),
+                                    };
                                 }
                                 SettingsRow::ShowTips => {
                                     let value =
@@ -3833,7 +3896,9 @@ async fn run_with_args(
                 terminal_io.set_clear_on_shrink(preferences::current().clear_on_shrink);
                 image_painter.forget();
             }
-            let app = &tabs[active_tab].app;
+            let active = &tabs[active_tab];
+            let app = &active.app;
+            let resume_argv = resume_argv_for_tab(&args, active);
             if let Some(frame_rows) = terminal.draw(
                 &terminal_io,
                 (width, height),
@@ -3844,6 +3909,7 @@ async fn run_with_args(
                         app.terminal_progress_active(),
                         app.show_terminal_progress,
                     ));
+                    sequences.extend(reporter.update_resume(resume_argv.clone()));
                     sequences
                 },
                 |frame| {
@@ -4045,4 +4111,89 @@ async fn run_with_args(
     // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and
     // dropping it would keep the process alive until that command finishes.
     std::process::exit(0);
+}
+
+/// Build a secret-free `argv` suitable for OSC 7577 terminal-managed resume.
+fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
+    let mut argv = vec!["vanora".to_owned()];
+    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+        argv.push("--agent-dir".to_owned());
+        argv.push(agent_dir.to_string_lossy().into_owned());
+    }
+    if let Some(theme) = args.use_theme.as_deref() {
+        argv.push("--use-theme".to_owned());
+        argv.push(theme.to_owned());
+    }
+    if let Some(keybindings) = args.keybindings.as_deref() {
+        argv.push("--keybindings".to_owned());
+        argv.push(keybindings.to_string_lossy().into_owned());
+    }
+    if let Some(remote_id) = tab.remote_session_id.as_deref() {
+        if args.daemon {
+            argv.push("--daemon".to_owned());
+        } else if let Some(host) = tab.host.as_deref().or(args.host.as_deref()) {
+            argv.push("--host".to_owned());
+            argv.push(host.to_owned());
+        } else {
+            let server = args.server.as_deref()?;
+            argv.push("--server".to_owned());
+            argv.push(server.to_owned());
+        }
+        argv.push("--session".to_owned());
+        argv.push(remote_id.to_owned());
+        return Some(argv);
+    }
+
+    let session_id = tab.session_id?;
+    if let Some(tool_dir) = args
+        .tool_dir
+        .as_deref()
+        .or_else(|| tab.local_resources.as_ref().map(|r| r.directory.as_path()))
+    {
+        argv.push("--tool-dir".to_owned());
+        argv.push(tool_dir.to_string_lossy().into_owned());
+    }
+    match args.permission_mode {
+        PermissionModeArg::Ask => {}
+        PermissionModeArg::Allow => {
+            argv.push("--permission-mode".to_owned());
+            argv.push("allow".to_owned());
+        }
+        PermissionModeArg::ReadOnly => {
+            argv.push("--permission-mode".to_owned());
+            argv.push("read-only".to_owned());
+        }
+    }
+    if let Some(preset) = args.permission_preset.as_deref() {
+        argv.push("--permission-preset".to_owned());
+        argv.push(preset.to_owned());
+    }
+    if let Some(sandbox_mode) = args.sandbox_mode.as_deref() {
+        argv.push("--sandbox-mode".to_owned());
+        argv.push(sandbox_mode.to_owned());
+    }
+    if let Some(approval_policy) = args.approval_policy {
+        argv.push("--approval-policy".to_owned());
+        argv.push(approval_policy.to_string());
+    }
+    if args.auto_review {
+        argv.push("--auto-review".to_owned());
+    }
+    for models in &args.models {
+        argv.push("--models".to_owned());
+        argv.push(models.clone());
+    }
+    for plugin in &args.plugins {
+        argv.push("--plugin".to_owned());
+        argv.push(plugin.to_string_lossy().into_owned());
+    }
+    if args.trust_project {
+        argv.push("--trust-project".to_owned());
+    }
+    if args.no_plugins {
+        argv.push("--no-plugins".to_owned());
+    }
+    argv.push("--resume".to_owned());
+    argv.push(session_id.to_string());
+    Some(argv)
 }

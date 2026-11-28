@@ -1195,6 +1195,9 @@ fn read_rules_file(path: &Path) -> Result<PermissionRules> {
 
 /// User rule file path, matching where the other Vanora configs live.
 pub fn user_rules_path() -> Option<PathBuf> {
+    if let Some(agent_dir) = crate::explicit_agent_dir() {
+        return Some(agent_dir.join("permissions.json"));
+    }
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())

@@ -184,6 +184,7 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
 
     let mut command = Command::new(&args.adapter);
     command
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .args([
             "serve",
             "-sidecar",
@@ -228,7 +229,7 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
     let mut input = child.stdin.take().context("open desktop adapter input")?;
     let mut events =
         AsyncReader::new(child.stdout.take().context("open desktop adapter output")?).lines();
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
 
     let startup = async {
@@ -547,6 +548,35 @@ impl RelaySession {
 }
 
 pub(super) type SessionOptions<'a> = (&'a RelaySession, HashSet<String>);
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = sigterm.recv() => Ok(()),
+            _ = sighup.recv() => Ok(()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close};
+        let mut ctrl_break_sig = ctrl_break()?;
+        let mut ctrl_close_sig = ctrl_close()?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = ctrl_break_sig.recv() => Ok(()),
+            _ = ctrl_close_sig.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        tokio::signal::ctrl_c().await
+    }
+}
 
 #[cfg(test)]
 mod tests {

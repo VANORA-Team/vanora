@@ -33,6 +33,11 @@ const NOTIFICATIONS: &str = "notifications";
 const TASK_COMPLETION: &str = "taskCompletion";
 const HIDE_THINKING_BLOCK: &str = "hideThinkingBlock";
 const SHOW_CACHE_MISS_NOTICES: &str = "showCacheMissNotices";
+const NOTICES: &str = "notices";
+const CACHE_MISSES: &str = "cacheMisses";
+const CACHE_WARMING: &str = "cacheWarming";
+const COMPACTION_COSTS: &str = "compactionCosts";
+const REASONING_DROPS: &str = "reasoningDrops";
 const SHOW_TIPS: &str = "showTips";
 const QUIET_STARTUP: &str = "quietStartup";
 const DOUBLE_ESCAPE_ACTION: &str = "doubleEscapeAction";
@@ -298,8 +303,14 @@ pub(crate) struct TuiPreferences {
     pub(crate) autocomplete_max_visible: usize,
     pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
     pub(crate) hide_thinking_block: bool,
-    /// `showCacheMissNotices`: report cache costs and withheld provider diagnostics.
-    pub(crate) show_cache_miss_notices: bool,
+    /// `notices.cacheMisses`: report unexpected prompt cache drops.
+    pub(crate) notice_cache_misses: bool,
+    /// `notices.cacheWarming`: report prompt cache warming writes.
+    pub(crate) notice_cache_warming: bool,
+    /// `notices.compactionCosts`: report compaction token and cost summaries.
+    pub(crate) notice_compaction_costs: bool,
+    /// `notices.reasoningDrops`: report withheld or dropped provider reasoning diagnostics.
+    pub(crate) notice_reasoning_drops: bool,
     /// `showTips`: render rotating contextual tips beneath the working indicator.
     pub(crate) show_tips: bool,
     pub(crate) quiet_startup: bool,
@@ -343,7 +354,10 @@ impl Default for TuiPreferences {
             autocomplete_max_visible: 5,
             task_completion_notification_mode: TaskCompletionNotificationMode::Background,
             hide_thinking_block: false,
-            show_cache_miss_notices: false,
+            notice_cache_misses: false,
+            notice_cache_warming: false,
+            notice_compaction_costs: false,
+            notice_reasoning_drops: false,
             show_tips: true,
             quiet_startup: false,
             double_escape_action: DoubleEscapeAction::Tree,
@@ -392,9 +406,23 @@ impl TuiPreferences {
             .unwrap_or(defaults.task_completion_notification_mode);
         let hide_thinking_block =
             bool_setting(value.get(HIDE_THINKING_BLOCK), defaults.hide_thinking_block);
-        let show_cache_miss_notices = bool_setting(
-            value.get(SHOW_CACHE_MISS_NOTICES),
-            defaults.show_cache_miss_notices,
+        let legacy_notices = bool_setting(value.get(SHOW_CACHE_MISS_NOTICES), false);
+        let notices = value.get(NOTICES).and_then(Value::as_object);
+        let notice_cache_misses = bool_setting(
+            notices.and_then(|section| section.get(CACHE_MISSES)),
+            legacy_notices,
+        );
+        let notice_cache_warming = bool_setting(
+            notices.and_then(|section| section.get(CACHE_WARMING)),
+            legacy_notices,
+        );
+        let notice_compaction_costs = bool_setting(
+            notices.and_then(|section| section.get(COMPACTION_COSTS)),
+            legacy_notices,
+        );
+        let notice_reasoning_drops = bool_setting(
+            notices.and_then(|section| section.get(REASONING_DROPS)),
+            legacy_notices,
         );
         let show_tips = bool_setting(value.get(SHOW_TIPS), defaults.show_tips);
         let quiet_startup = bool_setting(value.get(QUIET_STARTUP), defaults.quiet_startup);
@@ -494,7 +522,10 @@ impl TuiPreferences {
             autocomplete_max_visible,
             task_completion_notification_mode,
             hide_thinking_block,
-            show_cache_miss_notices,
+            notice_cache_misses,
+            notice_cache_warming,
+            notice_compaction_costs,
+            notice_reasoning_drops,
             show_tips,
             quiet_startup,
             double_escape_action,
@@ -558,8 +589,20 @@ impl TuiPreferences {
         !self.hide_thinking_block
     }
 
-    pub(crate) fn next_show_cache_miss_notices(&self) -> bool {
-        !self.show_cache_miss_notices
+    pub(crate) fn next_notice_cache_misses(&self) -> bool {
+        !self.notice_cache_misses
+    }
+
+    pub(crate) fn next_notice_cache_warming(&self) -> bool {
+        !self.notice_cache_warming
+    }
+
+    pub(crate) fn next_notice_compaction_costs(&self) -> bool {
+        !self.notice_compaction_costs
+    }
+
+    pub(crate) fn next_notice_reasoning_drops(&self) -> bool {
+        !self.notice_reasoning_drops
     }
 
     pub(crate) fn next_show_tips(&self) -> bool {
@@ -858,9 +901,27 @@ pub(crate) fn set_hide_thinking_block(value: bool) -> Result<()> {
     })
 }
 
-pub(crate) fn set_show_cache_miss_notices(value: bool) -> Result<()> {
-    persist(SHOW_CACHE_MISS_NOTICES, json!(value), |preferences| {
-        preferences.show_cache_miss_notices = value;
+pub(crate) fn set_notice_cache_misses(value: bool) -> Result<()> {
+    persist_nested(&[NOTICES, CACHE_MISSES], json!(value), |preferences| {
+        preferences.notice_cache_misses = value;
+    })
+}
+
+pub(crate) fn set_notice_cache_warming(value: bool) -> Result<()> {
+    persist_nested(&[NOTICES, CACHE_WARMING], json!(value), |preferences| {
+        preferences.notice_cache_warming = value;
+    })
+}
+
+pub(crate) fn set_notice_compaction_costs(value: bool) -> Result<()> {
+    persist_nested(&[NOTICES, COMPACTION_COSTS], json!(value), |preferences| {
+        preferences.notice_compaction_costs = value;
+    })
+}
+
+pub(crate) fn set_notice_reasoning_drops(value: bool) -> Result<()> {
+    persist_nested(&[NOTICES, REASONING_DROPS], json!(value), |preferences| {
+        preferences.notice_reasoning_drops = value;
     })
 }
 
@@ -1071,7 +1132,10 @@ mod tests {
             TaskCompletionNotificationMode::Background
         );
         assert!(!defaults.hide_thinking_block);
-        assert!(!defaults.show_cache_miss_notices);
+        assert!(!defaults.notice_cache_misses);
+        assert!(!defaults.notice_cache_warming);
+        assert!(!defaults.notice_compaction_costs);
+        assert!(!defaults.notice_reasoning_drops);
         assert!(defaults.show_tips);
         assert!(!defaults.quiet_startup);
         assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
@@ -1135,7 +1199,10 @@ mod tests {
             TaskCompletionNotificationMode::Always
         );
         assert!(clamped.hide_thinking_block);
-        assert!(clamped.show_cache_miss_notices);
+        assert!(clamped.notice_cache_misses);
+        assert!(clamped.notice_cache_warming);
+        assert!(clamped.notice_compaction_costs);
+        assert!(clamped.notice_reasoning_drops);
         assert!(!clamped.show_tips);
         assert!(clamped.quiet_startup);
         assert_eq!(clamped.double_escape_action, DoubleEscapeAction::Fork);
@@ -1185,8 +1252,23 @@ mod tests {
             "markdown": {"mermaid": "maybe", "codeBlockIndent": "abcdefghijk"}
         }));
         assert!(!invalid.hide_thinking_block);
-        assert!(!invalid.show_cache_miss_notices);
+        assert!(!invalid.notice_cache_misses);
+        assert!(!invalid.notice_cache_warming);
+        assert!(!invalid.notice_compaction_costs);
+        assert!(!invalid.notice_reasoning_drops);
         assert!(invalid.show_tips);
+
+        let migrated_with_override = TuiPreferences::from_json(&json!({
+            "showCacheMissNotices": true,
+            "notices": {
+                "cacheWarming": false,
+                "reasoningDrops": true
+            }
+        }));
+        assert!(migrated_with_override.notice_cache_misses);
+        assert!(!migrated_with_override.notice_cache_warming);
+        assert!(migrated_with_override.notice_compaction_costs);
+        assert!(migrated_with_override.notice_reasoning_drops);
         assert!(!invalid.quiet_startup);
         assert_eq!(invalid.double_escape_action, DoubleEscapeAction::Tree);
         assert_eq!(invalid.tree_filter_mode, SessionTreeFilter::Default);

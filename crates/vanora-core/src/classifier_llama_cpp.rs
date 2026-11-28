@@ -147,6 +147,7 @@ fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: IndexMap::new(),
+        response_id: None,
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,

@@ -130,6 +130,11 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) tool_dir: Option<PathBuf>,
 
+    /// Directory for Vanora configuration, auth, settings, and sessions.
+    /// Overrides VANORA_AGENT_DIR, PI_CODING_AGENT_DIR, and ~/.vanora.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) agent_dir: Option<PathBuf>,
+
     /// Load a plugin directory. May be repeated.
     #[arg(long = "plugin", value_name = "PATH")]
     pub(crate) plugins: Vec<PathBuf>,

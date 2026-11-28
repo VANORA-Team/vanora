@@ -186,9 +186,11 @@ pub use provider::{
     ToolChoice, UserAgentMode, all_providers, apply_configured_model_auth, configured_chat_models,
     configured_chat_models_for_provider, configured_chat_models_with_config,
     configured_chat_models_with_diagnostics, fetch_radius_gateway_config,
-    load_legacy_radius_gateway_config, radius_gateway_models, radius_models_store_entry,
-    resolve_pi_credential_auth_for_gateway, resolve_pi_credential_token,
-    resolve_pi_credential_token_for_gateway, resolve_provider_auth, select_configured_chat_model,
+    load_legacy_radius_gateway_config, radius_gateway_classifier_models,
+    radius_gateway_image_models, radius_gateway_models, radius_models_store_entry,
+    radius_typed_models_store_entry, resolve_pi_credential_auth_for_gateway,
+    resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
+    select_configured_chat_model,
 };
 pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
 pub use queue::{AgentQueueHandle, BackgroundInput};
@@ -260,7 +262,25 @@ pub use vanora_session::{
     AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
     CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,
     SessionImport, SessionMetadata, SessionSnapshot, SessionStore, SessionSummary,
+    explicit_agent_dir, resolve_agent_dir, set_agent_dir_override,
 };
+
+/// Environment variable holding the per-terminal secret for OSC 7577 resume
+/// reporting. Child processes must never inherit it.
+pub const OSC7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
+
+/// Lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// Parse bounded Pi-style RPC image content while retaining the original
 /// source bytes until the active model's image limits are available.

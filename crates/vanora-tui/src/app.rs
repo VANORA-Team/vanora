@@ -152,11 +152,16 @@ pub(crate) struct App {
     pub(crate) prompt: String,
     pub(crate) keymap: keymap::KeymapCell,
     pub(crate) show_thinking_blocks: bool,
-    pub(crate) show_cache_miss_notices: bool,
+    pub(crate) notice_cache_misses: bool,
+    pub(crate) notice_cache_warming: bool,
+    pub(crate) notice_compaction_costs: bool,
+    pub(crate) notice_reasoning_drops: bool,
     pub(crate) show_tips: bool,
     pub(crate) tip_seed: usize,
     /// Diagnostics of the previous assistant reply, for Pi's new-loss comparison.
     pub(crate) last_dropped_reasoning: Option<DroppedReasoning>,
+    /// Prompt cache read tokens from the previous turn in this session.
+    pub(crate) last_turn_cache_read_tokens: Option<u64>,
     pub(crate) editor_padding_x: usize,
     pub(crate) output_pad: usize,
     pub(crate) autocomplete_max_visible: usize,
@@ -615,10 +620,14 @@ impl App {
             queue_input_uncertain: false,
             keymap,
             show_thinking_blocks: !tui_preferences.hide_thinking_block,
-            show_cache_miss_notices: tui_preferences.show_cache_miss_notices,
+            notice_cache_misses: tui_preferences.notice_cache_misses,
+            notice_cache_warming: tui_preferences.notice_cache_warming,
+            notice_compaction_costs: tui_preferences.notice_compaction_costs,
+            notice_reasoning_drops: tui_preferences.notice_reasoning_drops,
             show_tips: tui_preferences.show_tips,
             tip_seed: next_tip_seed(),
             last_dropped_reasoning: None,
+            last_turn_cache_read_tokens: None,
             editor_padding_x: tui_preferences.editor_padding_x,
             output_pad: tui_preferences.output_pad,
             autocomplete_max_visible: tui_preferences.autocomplete_max_visible,
@@ -1159,6 +1168,12 @@ impl App {
                     ProgramStatus::blocked(BlockedKind::Permission, Some("Review the Host task"))
                 }
             };
+        }
+        if let Some(status) = crate::login::blocked_status(self) {
+            return status;
+        }
+        if let Some(status) = crate::tui_plugins::blocked_status(self) {
+            return status;
         }
         if self.manual_compaction_pending {
             return ProgramStatus::working(Some("Compacting context"));

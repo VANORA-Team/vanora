@@ -274,6 +274,7 @@ impl McpStdioClient {
             .unwrap_or_else(|| working_directory.to_path_buf());
         let mut process = Command::new(command);
         process
+            .env_remove(crate::OSC7577_TOKEN_ENV)
             .args(&config.args)
             .current_dir(&cwd)
             .stdin(Stdio::piped())

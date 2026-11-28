@@ -1066,8 +1066,8 @@ impl App {
                         format_token_count(result.estimated_tokens_after),
                         result.retained_messages
                     );
-                    if let Some(summary) = result.summary.filter(|summary| !summary.is_empty()) {
-                        let summary = sanitize_terminal_text(&summary);
+                    if let Some(summary) = result.summary.as_deref().filter(|s| !s.is_empty()) {
+                        let summary = sanitize_terminal_text(summary);
                         self.finish_assistant_markdown();
                         self.transcript.push_str("\n[manual compaction summary]\n");
                         self.transcript.begin_markdown();
@@ -1076,6 +1076,14 @@ impl App {
                         self.transcript.push('\n');
                         self.follow_stream_output();
                     }
+                    let compaction_usage = result.usage.as_ref().and_then(|value| {
+                        serde_json::from_value::<vanora_core::ProviderUsage>(value.clone()).ok()
+                    });
+                    self.maybe_emit_compaction_cost_notice(
+                        result.tokens_before,
+                        result.estimated_tokens_after,
+                        compaction_usage.as_ref(),
+                    );
                     if self.prompt_matches(&command) {
                         self.clear_prompt_text();
                         self.cursor = 0;

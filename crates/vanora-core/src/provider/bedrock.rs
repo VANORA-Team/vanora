@@ -2149,20 +2149,52 @@ fn additional_model_request_fields(
     options: &ProviderRequestOptions,
     thinking_adjustment: Option<&ClaudeThinkingAdjustment>,
 ) -> Result<Option<Document>> {
-    let Some(reasoning) = options.reasoning else {
-        return Ok(None);
-    };
-
     let model_name = model.map(|record| record.name.as_str()).unwrap_or(model_id);
+    let model_id_lower = model_id.to_ascii_lowercase();
     let is_claude = is_anthropic_claude_model(model_id, model);
     let is_gpt_oss = model_matches(model_id, model_name, "gpt-oss");
     let is_gpt = model_matches(model_id, model_name, "gpt-");
+    let is_kimi_thinking_fixed = model_matches(model_id, model_name, "kimi-k2-thinking");
+    let is_kimi = !is_kimi_thinking_fixed
+        && (model_matches(model_id, model_name, "kimi-")
+            || model_id_lower.contains("moonshotai.kimi"));
+    let is_kimi_effort = is_kimi
+        && (model_matches(model_id, model_name, "kimi-k3") || model_id_lower.contains("kimi-k3"));
+    let is_glm = model_matches(model_id, model_name, "glm-") || model_id_lower.contains("zai.glm");
+    let is_glm_effort = is_glm && model_matches(model_id, model_name, "glm-5-3");
     let supports_reasoning = model
         .map(|record| record.capabilities.reasoning)
-        .unwrap_or(is_claude || is_gpt_oss || is_gpt);
+        .unwrap_or(is_claude || is_gpt_oss || is_gpt || is_kimi || is_glm);
     if !supports_reasoning {
         return Ok(None);
     }
+
+    if is_kimi || is_glm {
+        let Some(reasoning) = options.reasoning else {
+            let omit_when_off = model
+                .and_then(|record| record.thinking_level_map.as_ref())
+                .and_then(|mapping| mapping.get("off"))
+                .is_some_and(Option::is_none);
+            if omit_when_off {
+                return Ok(None);
+            }
+            return Ok(Some(value_to_document(
+                json!({"thinking": {"type": "disabled"}}),
+            )));
+        };
+
+        let mut fields = json!({"thinking": {"type": "enabled"}});
+        if is_kimi_effort {
+            fields["reasoning_effort"] = json!(map_bedrock_kimi_effort(model, reasoning));
+        } else if is_glm_effort {
+            fields["reasoning_effort"] = json!(map_bedrock_glm_effort(model, reasoning));
+        }
+        return Ok(Some(value_to_document(fields)));
+    }
+
+    let Some(reasoning) = options.reasoning else {
+        return Ok(None);
+    };
 
     let fields = if is_claude {
         let is_govcloud = is_govcloud_target(model_id, options);
@@ -2330,6 +2362,36 @@ fn map_gpt_oss_effort(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high",
+    }
+}
+
+fn map_bedrock_kimi_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> String {
+    if let Some(mapped) = model
+        .and_then(|record| record.thinking_level_map.as_ref())
+        .and_then(|mapping| mapping.get(thinking_level_name(level)))
+        .and_then(Option::as_deref)
+    {
+        return mapped.to_owned();
+    }
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
+        ThinkingLevel::Medium => "medium".to_owned(),
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => "high".to_owned(),
+    }
+}
+
+fn map_bedrock_glm_effort(model: Option<&ModelRecord>, level: ThinkingLevel) -> String {
+    if let Some(mapped) = model
+        .and_then(|record| record.thinking_level_map.as_ref())
+        .and_then(|mapping| mapping.get(thinking_level_name(level)))
+        .and_then(Option::as_deref)
+    {
+        return mapped.to_owned();
+    }
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => "low".to_owned(),
+        ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Xhigh => "high".to_owned(),
+        ThinkingLevel::Max => "max".to_owned(),
     }
 }
 
@@ -2954,5 +3016,119 @@ mod tests {
             bedrock_stream_event_value(&delta),
             json!({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}})
         );
+    }
+
+    #[test]
+    fn kimi_k3_and_glm_5_3_additional_request_fields_configure_thinking_and_effort() {
+        let kimi = additional_model_request_fields(
+            "us.moonshotai.kimi-k3.1",
+            None,
+            &ProviderRequestOptions {
+                reasoning: Some(ThinkingLevel::Medium),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("kimi-k3.1 medium");
+        assert_eq!(
+            document_to_value(&kimi.expect("kimi fields")),
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "medium"})
+        );
+
+        let kimi_off = additional_model_request_fields(
+            "us.moonshotai.kimi-k3",
+            None,
+            &ProviderRequestOptions::default(),
+            None,
+        )
+        .expect("kimi-k3 off");
+        assert_eq!(
+            document_to_value(&kimi_off.expect("kimi off fields")),
+            json!({"thinking": {"type": "disabled"}})
+        );
+
+        let glm = additional_model_request_fields(
+            "us.zai.glm-5.3",
+            None,
+            &ProviderRequestOptions {
+                reasoning: Some(ThinkingLevel::Max),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("glm-5.3 max");
+        assert_eq!(
+            document_to_value(&glm.expect("glm fields")),
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "max"})
+        );
+
+        let glm_off = additional_model_request_fields(
+            "us.zai.glm-5.3",
+            None,
+            &ProviderRequestOptions::default(),
+            None,
+        )
+        .expect("glm-5.3 off");
+        assert_eq!(
+            document_to_value(&glm_off.expect("glm off fields")),
+            json!({"thinking": {"type": "disabled"}})
+        );
+    }
+
+    #[test]
+    fn switching_between_bedrock_glm_and_kimi_drops_foreign_thinking() {
+        let messages = vec![
+            Message::User("first".to_owned()),
+            Message::Assistant {
+                text: "answer".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+                stop_reason: Some("stop".to_owned()),
+                response_id: None,
+                replay: Some(crate::model::PiAssistantMessage {
+                    content: vec![
+                        PiAssistantContent::Thinking(crate::model::PiThinkingContent {
+                            thinking: "secret glm chain of thought".to_owned(),
+                            thinking_signature: None,
+                            redacted: None,
+                        }),
+                        PiAssistantContent::Text(PiTextContent {
+                            text: "answer".to_owned(),
+                            text_signature: None,
+                        }),
+                    ],
+                    api: "bedrock-converse-stream".to_owned(),
+                    provider: "amazon-bedrock".to_owned(),
+                    model: "us.zai.glm-5.3".to_owned(),
+                    response_model: None,
+                    response_id: None,
+                    provider_thinking_level: None,
+                    thinking_level: None,
+                    usage: crate::model::PiUsage::default(),
+                    stop_reason: crate::model::PiStopReason::Stop,
+                    error_message: None,
+                    diagnostics: Vec::new(),
+                    deferred: None,
+                    raw_stop_reason: None,
+                    end_turn: None,
+                    timestamp: 0,
+                    duration_ms: None,
+                    first_token_ms: None,
+                }),
+            },
+            Message::User("second".to_owned()),
+        ];
+
+        let built = bedrock_messages(
+            &messages,
+            false,
+            false,
+            false,
+            "us.moonshotai.kimi-k3.1",
+            false,
+        )
+        .expect("bedrock messages");
+        let assistant_value = bedrock_message_value(&built[1]).expect("assistant value");
+        assert_eq!(assistant_value["content"], json!([{"text": "answer"}]));
     }
 }

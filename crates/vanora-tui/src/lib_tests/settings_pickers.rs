@@ -198,9 +198,18 @@ fn remote_image_auto_resize_renders_the_connected_core_value() {
 fn settings_rows_use_pis_labels() {
     assert_eq!(SettingsRow::AutoCompaction.label(), "Auto-compact");
     assert_eq!(SettingsRow::HideThinking.label(), "Hide thinking");
+    assert_eq!(SettingsRow::NoticeCacheMisses.label(), "Cache miss notices");
     assert_eq!(
-        SettingsRow::ShowCacheMissNotices.label(),
-        "Cache miss notices"
+        SettingsRow::NoticeCacheWarming.label(),
+        "Cache warming notices"
+    );
+    assert_eq!(
+        SettingsRow::NoticeCompactionCosts.label(),
+        "Compaction cost notices"
+    );
+    assert_eq!(
+        SettingsRow::NoticeReasoningDrops.label(),
+        "Dropped reasoning notices"
     );
     assert_eq!(SettingsRow::DoubleEscape.label(), "Double-escape action");
     assert_eq!(SettingsRow::TreeFilter.label(), "Tree filter mode");
@@ -232,7 +241,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::AutocompleteMaxVisible,
             SettingsRow::ClearOnShrink,
             SettingsRow::HideThinking,
-            SettingsRow::ShowCacheMissNotices,
+            SettingsRow::NoticeCacheMisses,
+            SettingsRow::NoticeCacheWarming,
+            SettingsRow::NoticeCompactionCosts,
+            SettingsRow::NoticeReasoningDrops,
             SettingsRow::ShowTips,
             SettingsRow::QuietStartup,
             SettingsRow::InstallTelemetry,
@@ -289,7 +301,19 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     );
     assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "false");
     assert_eq!(
-        settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
+        settings_row_value(&app, SettingsRow::NoticeCacheMisses),
+        "false"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeCacheWarming),
+        "false"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeCompactionCosts),
+        "false"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeReasoningDrops),
         "false"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::ShowTips), "true");
@@ -337,7 +361,10 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     assert_eq!(settings_row_value(&app, SettingsRow::ModelThinking), "none");
     assert_eq!(settings_row_value(&app, SettingsRow::CodeIndent), "\"  \"");
     app.show_thinking_blocks = false;
-    app.show_cache_miss_notices = true;
+    app.notice_cache_misses = true;
+    app.notice_cache_warming = true;
+    app.notice_compaction_costs = true;
+    app.notice_reasoning_drops = true;
     app.show_tips = false;
     app.quiet_startup = true;
     app.install_telemetry = false;
@@ -355,7 +382,19 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
     app.wheel_scroll_lines = Some(5);
     assert_eq!(settings_row_value(&app, SettingsRow::HideThinking), "true");
     assert_eq!(
-        settings_row_value(&app, SettingsRow::ShowCacheMissNotices),
+        settings_row_value(&app, SettingsRow::NoticeCacheMisses),
+        "true"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeCacheWarming),
+        "true"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeCompactionCosts),
+        "true"
+    );
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::NoticeReasoningDrops),
         "true"
     );
     assert_eq!(settings_row_value(&app, SettingsRow::ShowTips), "false");

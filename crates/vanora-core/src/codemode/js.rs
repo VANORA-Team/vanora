@@ -836,7 +836,12 @@ impl CodeModeModelRuntime {
         serde_json::to_value(result).map_err(|error| error.to_string())
     }
 
-    async fn generate_images_model(&self, model: &Value, context: &Value) -> Result<Value, String> {
+    async fn generate_images_model(
+        &self,
+        model: &Value,
+        context: &Value,
+        options: Option<&Value>,
+    ) -> Result<Value, String> {
         let (provider, id) = Self::model_ref(model)?;
         let model = image_models(Some(provider))
             .into_iter()
@@ -881,6 +886,7 @@ impl CodeModeModelRuntime {
             return Err(format!("Provider is not configured: {provider}"));
         }
         Self::validate_images_context(context)?;
+        let (aspect_ratio, size) = Self::parse_generate_images_options(options)?;
         let context: ImagesContext = serde_json::from_value(context.clone())
             .map_err(|error| format!("models.generateImages() invalid context: {error}"))?;
         let options = ImagesOptions {
@@ -893,6 +899,8 @@ impl CodeModeModelRuntime {
                 .request_options
                 .max_retry_delay_ms
                 .map(Duration::from_millis),
+            aspect_ratio,
+            size,
             cancellation: Some(self.cancellation.clone()),
             ..ImagesOptions::default()
         };
@@ -904,6 +912,27 @@ impl CodeModeModelRuntime {
         let result =
             crate::images::generate_images_with_pi_credentials(&model, &context, &options).await;
         serde_json::to_value(result).map_err(|error| error.to_string())
+    }
+
+    fn parse_generate_images_options(
+        options: Option<&Value>,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let Some(options) = options.filter(|value| !value.is_null()) else {
+            return Ok((None, None));
+        };
+        let object = options.as_object().ok_or_else(|| {
+            "models.generateImages() options must be an object when provided".to_owned()
+        })?;
+        let parse_string = |key: &str| -> Result<Option<String>, String> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
+                Some(_) => Err(format!(
+                    "models.generateImages() options.{key} must be a non-empty string"
+                )),
+            }
+        };
+        Ok((parse_string("aspectRatio")?, parse_string("size")?))
     }
 
     pub(super) async fn handle(
@@ -968,8 +997,9 @@ impl CodeModeModelRuntime {
                 let context = arguments
                     .get(1)
                     .ok_or_else(|| "models.generateImages() expects a context".to_owned())?;
+                let options = arguments.get(2);
                 Ok(ModelCallOutcome::model_result(
-                    self.generate_images_model(model, context).await?,
+                    self.generate_images_model(model, context, options).await?,
                 ))
             }
             _ => Err(format!("unknown model operation {operation:?}")),

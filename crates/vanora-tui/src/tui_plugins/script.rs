@@ -57,11 +57,21 @@ fn present_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Val
     Value::deserialize(deserializer).map(Some)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum PluginBlockedKind {
+    Permission,
+    Question,
+    Login,
+}
+
 #[derive(Deserialize)]
 pub(super) struct PanelView {
     pub title: String,
     pub controls: Vec<Control>,
     pub focus: Option<String>,
+    #[serde(default, rename = "blockedKind")]
+    pub blocked_kind: Option<PluginBlockedKind>,
 }
 
 #[derive(Deserialize)]
@@ -487,5 +497,29 @@ mod tests {
             panic!("expected a permission error");
         };
         assert!(error.to_string().contains("permissions.session"));
+    }
+
+    #[test]
+    fn panel_view_parses_optional_blocked_kind() {
+        let script = load(
+            r#"
+            module.exports = (api) => api.registerCommand("approve", {
+              handler() {
+                return {
+                  panel: {
+                    title: "Approve deploy",
+                    blockedKind: "permission",
+                    controls: [{ kind: "text", text: "Continue?" }]
+                  }
+                };
+              }
+            });
+            "#,
+            SessionAccess::None,
+        );
+        let effect = script.execute("approve", "", &Value::Null).unwrap();
+        let panel = effect.panel.expect("panel");
+        assert_eq!(panel.title, "Approve deploy");
+        assert_eq!(panel.blocked_kind, Some(PluginBlockedKind::Permission));
     }
 }

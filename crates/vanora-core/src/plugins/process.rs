@@ -72,6 +72,7 @@ impl ProcessHost {
         };
         let mut process = Command::new(&program);
         process
+            .env_remove(crate::OSC7577_TOKEN_ENV)
             .args(&command[1..])
             .current_dir(root)
             .stdin(Stdio::piped())

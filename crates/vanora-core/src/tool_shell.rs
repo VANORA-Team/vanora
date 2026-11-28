@@ -86,6 +86,7 @@ struct ShellInvocation {
 pub(crate) fn windows_bash_command(program: &Path, command: &str) -> Command {
     let mut process = Command::new(program);
     process
+        .env_remove(crate::OSC7577_TOKEN_ENV)
         .args(["-c", WINDOWS_BASH_SCRIPT])
         .env(WINDOWS_BASH_COMMAND_VARIABLE, command);
     process
@@ -211,6 +212,7 @@ impl ToolShell {
     pub(crate) fn command(&self, command: &str) -> Command {
         let invocation = self.invocation(command);
         let mut process = Command::new(&self.program);
+        process.env_remove(crate::OSC7577_TOKEN_ENV);
         process.args(invocation.args);
         if let Some((name, value)) = invocation.environment {
             process.env(name, value);
@@ -234,6 +236,7 @@ impl ToolShell {
     pub(crate) fn pty_command(&self, command: &str) -> CommandBuilder {
         let invocation = self.invocation(command);
         let mut builder = CommandBuilder::new(&self.program);
+        builder.env_remove(crate::OSC7577_TOKEN_ENV);
         builder.args(invocation.args);
         if let Some((name, value)) = invocation.environment {
             builder.env(name, value);
@@ -830,5 +833,19 @@ mod tests {
                 assert!(shell.program().is_file(), "{:?}", shell.program());
             }
         }
+    }
+
+    #[test]
+    fn shell_commands_strip_osc7577_token() {
+        let shell = tool_shell();
+        let command = shell.command("echo ok");
+        let removed = command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == crate::OSC7577_TOKEN_ENV && value.is_none());
+        assert!(
+            removed,
+            "tool shell commands must explicitly remove OSC7577_TOKEN"
+        );
     }
 }

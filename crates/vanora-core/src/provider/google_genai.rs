@@ -74,7 +74,8 @@ impl GoogleGenAiProvider {
         {
             bail!("Google Generative AI request was aborted");
         }
-        let model_record = find_model("google-generative-ai", &self.model);
+        let model_record = find_model(&self.provider, &self.model)
+            .or_else(|| find_model("google-generative-ai", &self.model));
         let supports_images = model_record.as_ref().is_none_or(|model| {
             model
                 .capabilities
@@ -109,7 +110,12 @@ impl GoogleGenAiProvider {
             config.insert("thinkingConfig".to_owned(), thinking_config);
         }
         if !tools.is_empty() {
-            let supports_strict_sampling = supports_google_strict_tool_sampling(&self.model);
+            let supports_strict_sampling = model_record
+                .as_ref()
+                .and_then(|record| record.compat.as_ref())
+                .and_then(|compat| compat.get("supportsStrictMode"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| supports_google_strict_tool_sampling(&self.model));
             let mut uses_strict_sampling = false;
             let function_declarations = tools
                 .iter()
@@ -2479,7 +2485,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::{CacheRetention, ProviderResponseBody, ProviderTransport};
+    use crate::{
+        CacheRetention, ConstrainedSampling, ProviderResponseBody, ProviderTransport,
+        StrictSampling,
+    };
 
     #[derive(Default)]
     struct CaptureTransport {
@@ -2733,5 +2742,77 @@ mod tests {
         // does not add fields to a Google request.
         assert!(body.get("cacheRetention").is_none());
         assert!(body.get("cachedContent").is_none());
+    }
+
+    #[tokio::test]
+    async fn compat_supports_strict_mode_overrides_model_name_heuristic() {
+        let model_id = "custom-unversioned-gemini-strict";
+        crate::model_catalog::replace_dynamic_provider_models(
+            "google",
+            vec![crate::ModelRecord {
+                provider: "google".to_owned(),
+                id: model_id.to_owned(),
+                name: "Custom Strict Gemini".to_owned(),
+                api: "google-generative-ai".to_owned(),
+                base_url: Some("https://example.test/v1beta".to_owned()),
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+                capabilities: crate::ModelCapabilities {
+                    input_modalities: vec!["text".to_owned()],
+                    output_modalities: vec!["text".to_owned()],
+                    reasoning: false,
+                    tools: Some(true),
+                    structured_output: Some(true),
+                },
+                cost: crate::ModelCost::default(),
+                thinking_level_map: None,
+                prompt_cache: None,
+                input_limits: None,
+                headers: Default::default(),
+                compat: Some(json!({"supportsStrictMode": true})),
+                extra: Default::default(),
+            }],
+        );
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+            200,
+            stream_body("STOP"),
+        )]));
+        let tool = ToolSpec {
+            name: "lookup".to_owned(),
+            description: "Look up a record".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"]
+            }),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema {
+                strict: StrictSampling::Require,
+            }),
+            execution_mode: None,
+        };
+        let mut p = provider();
+        p.model = model_id.to_owned();
+        let completion = p
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "system",
+                &[tool],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport.clone()),
+                    ..Default::default()
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("compat.supportsStrictMode=true enables strict tool sampling");
+        assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
+        let requests = transport.requests.lock().unwrap();
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body["toolConfig"]["functionCallingConfig"]["mode"],
+            "VALIDATED"
+        );
+        crate::model_catalog::replace_dynamic_provider_models("google", Vec::new());
     }
 }

@@ -99,6 +99,30 @@ fn context_estimate_uses_usage_from_the_latest_visible_attempt() {
 }
 
 #[test]
+fn excluded_bash_message_does_not_inflate_context_estimate_or_projection() {
+    let huge_bash = Message::User(format!(
+        "Ran `cat big.log`\n```\n{}\n```",
+        "x".repeat(200_000)
+    ));
+    let messages = [
+        Message::User("Hello".to_owned()),
+        assistant_response("Hi", "stop", Some(50)),
+        huge_bash,
+        Message::User("Next".to_owned()),
+    ];
+    let excluded = HashSet::from([2]);
+    let view = ContextView::new(&messages, LOCAL_IDENTITY, &excluded);
+
+    assert_eq!(
+        view.estimated_tokens(&messages, &excluded),
+        50 + estimate_message_tokens(&messages[3]),
+        "excluded !! bash output must not inflate context token estimates"
+    );
+    let projected = view.request_messages(&messages);
+    assert_messages(&projected, &[&messages[0], &messages[1], &messages[3]]);
+}
+
+#[test]
 fn context_estimate_without_usage_counts_the_codex_compacted_state() {
     let checkpoint = CodexServerCompactionCheckpoint {
         version: 1,

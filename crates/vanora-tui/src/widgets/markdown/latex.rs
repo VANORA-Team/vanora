@@ -1624,6 +1624,14 @@ pub(super) fn parse_latex_span(text: &str, start: usize) -> Option<LatexSpan<'_>
         search = position + closing.len();
     }
     let Some(closing_start) = closing_start else {
+        if opening == "$"
+            && text[content_start..]
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+        {
+            return None;
+        }
         if opening.starts_with('\\') || latex_looks_like_pending_math(&text[content_start..]) {
             return Some(LatexSpan::Literal { end: text.len() });
         }

@@ -1041,3 +1041,32 @@ fn markdown_images_render_as_plain_text_without_network_access() {
         "image syntax must not become a hyperlink"
     );
 }
+
+#[test]
+fn unclosed_dollar_before_number_does_not_swallow_markdown_formatting() {
+    init_test_theme();
+    let rendered = render_markdown_text("+$50 and **bold** (20% off)\n", 80);
+    let plain = plain_lines(&rendered).join("");
+    assert!(plain.contains("+$50 and bold (20% off)"), "{plain}");
+    assert!(
+        !plain.contains("**bold**"),
+        "bold delimiter should be parsed rather than swallowed by pending math: {plain}"
+    );
+}
+
+#[test]
+fn huge_bare_url_renders_quickly_without_osc8_hyperlinks() {
+    init_test_theme();
+    let url = format!("https://example.com/{})", "a".repeat(256 * 1024));
+    let started = std::time::Instant::now();
+    let rendered = render_markdown_text(&url, 80);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "256 KiB bare URL took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !rendered.contains("\x1b]8;;"),
+        "oversized bare URL must not emit OSC 8 hyperlink sequences"
+    );
+}

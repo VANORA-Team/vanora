@@ -343,6 +343,8 @@ pub struct ClassifierResult {
     pub model: String,
     #[serde(with = "js_ordered_indexmap_serde")]
     pub answers: ClassifierOrderedMap<ClassifierAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
     /// Provider-reported token counts with cost estimated from the model catalog, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ClassifierUsage>,
@@ -396,6 +398,7 @@ pub(crate) fn unsupported_classifier_input_result(
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: IndexMap::new(),
+        response_id: None,
         usage: None,
         stop_reason: if aborted {
             ClassifierStopReason::Aborted
@@ -685,6 +688,7 @@ pub(crate) fn aborted_result(model: &ClassifierModel) -> ClassifierResult {
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: IndexMap::new(),
+        response_id: None,
         usage: None,
         stop_reason: ClassifierStopReason::Aborted,
         error_message: None,

@@ -89,8 +89,9 @@ pub use default_model::{
 };
 pub(crate) use pi_messages::pi_tool_definition;
 pub use radius_config::{
-    RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config, radius_gateway_models,
-    radius_models_store_entry,
+    RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config,
+    radius_gateway_classifier_models, radius_gateway_image_models, radius_gateway_models,
+    radius_models_store_entry, radius_typed_models_store_entry,
 };
 pub use request::{
     AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,

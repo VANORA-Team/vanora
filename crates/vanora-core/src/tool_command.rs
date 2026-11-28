@@ -1798,6 +1798,7 @@ fn terminate_process_tree(process_id: u32) -> bool {
         .join("taskkill.exe");
     let process_id = process_id.to_string();
     std::process::Command::new(executable)
+        .env_remove(crate::OSC7577_TOKEN_ENV)
         .args(["/F", "/T", "/PID", &process_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

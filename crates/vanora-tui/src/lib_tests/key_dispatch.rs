@@ -1320,3 +1320,31 @@ fn windows_keys_dispatch_through_the_keymap() {
         Action::Dequeue
     ));
 }
+
+#[test]
+fn alt_enter_follow_up_is_ignored_while_prompt_autocomplete_is_open() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.set_prompt("/he".to_owned());
+    app.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
+        items: vec![PromptAutocompleteItem {
+            label: "/help".to_owned(),
+            description: "Show help".to_owned(),
+            value: "/help".to_owned(),
+            is_directory: false,
+        }],
+        selected: 0,
+    });
+
+    let action = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        80,
+    );
+    assert!(
+        matches!(action, Action::None),
+        "Alt+Enter must not queue half-typed text while autocomplete is open"
+    );
+    assert_eq!(app.prompt, "/he");
+    assert!(app.prompt_autocomplete_menu.is_some());
+}

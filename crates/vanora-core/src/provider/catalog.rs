@@ -234,7 +234,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         base_url: Some("https://api.individual.githubcopilot.com"),
         chat_apis: COPILOT,
         api_key_env: &["COPILOT_GITHUB_TOKEN"],
-        classifier_apis: TYPE_SAFE,
+        classifier_apis: &["typesafe-system-one", "openai-decisions"],
         image_apis: &[],
     },
     ProviderSpec {
@@ -441,8 +441,8 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         base_url: None,
         chat_apis: P,
         api_key_env: &["RADIUS_API_KEY"],
-        classifier_apis: &[],
-        image_apis: &[],
+        classifier_apis: &["typesafe-system-one", "openai-decisions"],
+        image_apis: &["openrouter-images"],
     },
     ProviderSpec {
         id: "together",

@@ -172,6 +172,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 
 fn spawn_silent(program: &str, args: &[String]) -> bool {
     Command::new(program)
+        .env_remove(crate::OSC7577_TOKEN_ENV)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

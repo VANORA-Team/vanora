@@ -113,13 +113,13 @@ fn message_end_shows_only_new_dropped_reasoning_losses_when_enabled() {
     };
 
     let mut app = test_app();
-    app.show_cache_miss_notices = false;
+    app.notice_reasoning_drops = false;
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: message(2),
     });
     assert!(!app.transcript.text.contains("OpenAI dropped"));
 
-    app.show_cache_miss_notices = true;
+    app.notice_reasoning_drops = true;
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: message(2),
     });
@@ -139,6 +139,112 @@ fn message_end_shows_only_new_dropped_reasoning_losses_when_enabled() {
         message: message(3),
     });
     assert_eq!(app.transcript.text.matches("OpenAI dropped").count(), 1);
+}
+
+#[test]
+fn granular_cache_and_compaction_notices_respect_individual_flags() {
+    let mut app = test_app();
+    app.notice_cache_warming = true;
+    app.notice_cache_misses = true;
+    app.notice_compaction_costs = true;
+
+    app.handle_agent_event(AgentEvent::TurnEnd {
+        turn: 1,
+        tool_calls: 0,
+        usage: Some(vanora_core::ProviderUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            total_tokens: 2120,
+            cache_read_tokens: 0,
+            cache_write_tokens: 2000,
+            ..Default::default()
+        }),
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    });
+    assert!(
+        app.transcript.text.contains("Prompt cache warming"),
+        "{}",
+        app.transcript.text
+    );
+
+    app.handle_agent_event(AgentEvent::TurnEnd {
+        turn: 2,
+        tool_calls: 0,
+        usage: Some(vanora_core::ProviderUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            total_tokens: 4120,
+            cache_read_tokens: 4000,
+            cache_write_tokens: 0,
+            ..Default::default()
+        }),
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    });
+    app.handle_agent_event(AgentEvent::TurnEnd {
+        turn: 3,
+        tool_calls: 0,
+        usage: Some(vanora_core::ProviderUsage {
+            input_tokens: 3900,
+            output_tokens: 20,
+            total_tokens: 4120,
+            cache_read_tokens: 200,
+            cache_write_tokens: 0,
+            ..Default::default()
+        }),
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    });
+    assert!(
+        app.transcript.text.contains("Prompt cache miss"),
+        "{}",
+        app.transcript.text
+    );
+
+    app.handle_agent_event(AgentEvent::CompactionEnd {
+        reason: vanora_core::CompactionReason::Threshold,
+        result: Some(vanora_core::ManualCompactionResult {
+            summary: Some("short".to_owned()),
+            tokens_before: 50_000,
+            estimated_tokens_after: 5_000,
+            first_kept_entry_id: None,
+            retained_messages: 2,
+            usage: Some(vanora_core::ProviderUsage {
+                input_tokens: 3000,
+                output_tokens: 500,
+                total_tokens: 3500,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost: Some(vanora_core::ProviderUsageCost {
+                    input: 0.01,
+                    output: 0.02,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                    total: 0.03,
+                    total_from_provider: None,
+                }),
+                ..Default::default()
+            }),
+        }),
+        aborted: false,
+        will_retry: false,
+        error_message: None,
+    });
+    assert!(
+        app.transcript.text.contains("Compaction cost:"),
+        "{}",
+        app.transcript.text
+    );
 }
 
 #[test]
@@ -597,6 +703,16 @@ fn a_finished_prompt_reports_its_outcome_until_the_next_run() {
     app.state = RunState::Running;
     app.handle_worker_event(UiEvent::Interrupted);
     assert_eq!(app.program_status(), ProgramStatus::idle());
+}
+
+#[test]
+fn program_status_reports_login_overlay_as_blocked_login() {
+    let mut app = test_app();
+    login::open(&mut app);
+    assert_eq!(
+        app.program_status(),
+        ProgramStatus::blocked(BlockedKind::Login, Some("Sign in"))
+    );
 }
 
 #[test]

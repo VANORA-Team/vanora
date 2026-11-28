@@ -158,6 +158,11 @@ struct RuntimeArgs {
     #[arg(long)]
     tool_dir: Option<PathBuf>,
 
+    /// Directory for Vanora configuration, auth, settings, and sessions.
+    /// Overrides VANORA_AGENT_DIR, PI_CODING_AGENT_DIR, and ~/.vanora.
+    #[arg(long, value_name = "DIR")]
+    agent_dir: Option<PathBuf>,
+
     /// Disable AGENTS.md and CLAUDE.md instruction discovery.
     #[arg(long)]
     no_context_files: bool,
@@ -273,6 +278,10 @@ struct SearchArgs {
     /// Working directory to search. Defaults to the current directory.
     #[arg(long, value_name = "PATH")]
     tool_dir: Option<PathBuf>,
+
+    /// Directory for Vanora configuration and sessions.
+    #[arg(long, value_name = "DIR")]
+    agent_dir: Option<PathBuf>,
 
     /// Literal text to find. Results are written as JSONL. Omit to open the history browser.
     #[arg(value_name = "QUERY")]
@@ -690,6 +699,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let args = ChannelArgs::parse_from(argv.into_iter().skip(1));
         let program = vanora_im::config::adapter_program(&args.adapter)?;
         let status = tokio::process::Command::new(&program)
+            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
             .kill_on_drop(true)
             .status()
             .await
@@ -703,6 +713,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     if argv.get(1).is_some_and(|argument| argument == "serve") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ServeArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        vanora_core::set_agent_dir_override(args.runtime.agent_dir.clone());
         run_server(args).await?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -765,6 +776,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     let args = Args::parse_from(argv);
+    vanora_core::set_agent_dir_override(args.runtime.agent_dir.clone());
     if args.mode == Some(RunMode::Acp) {
         return Box::pin(acp::run(args)).await;
     }
@@ -815,6 +827,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
 }
 
 async fn run_search(args: SearchArgs) -> Result<ExitCode> {
+    vanora_core::set_agent_dir_override(args.agent_dir.clone());
     let browse = args.query.is_empty();
     ensure!(
         !browse || (io::stdin().is_terminal() && io::stdout().is_terminal()),
@@ -1424,6 +1437,7 @@ async fn start_daemon(path: &Path, args: &[OsString], expected: Option<&str>) ->
     let executable = env::current_exe().context("locate the vanora executable")?;
     let mut command = Command::new(executable);
     command
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .arg("serve")
         .args(args)
         .arg("--daemon-file")
@@ -2241,10 +2255,8 @@ fn resolve_prompt_input(input: &str, description: &str) -> String {
 }
 
 fn user_config_dir() -> Result<PathBuf> {
-    let home = env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .context("cannot locate the home directory for Vanora configuration")?;
-    Ok(PathBuf::from(home).join(".vanora"))
+    vanora_core::resolve_agent_dir()
+        .context("cannot locate the home directory for Vanora configuration")
 }
 
 fn load_workspace_settings(

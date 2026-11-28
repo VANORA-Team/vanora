@@ -182,6 +182,7 @@ pub(crate) fn open_export_url(url: &str) -> Result<(), String> {
 fn launch_url(url: &str) -> Result<(), String> {
     let command = open_command(current_platform(), url);
     Command::new(command.program)
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

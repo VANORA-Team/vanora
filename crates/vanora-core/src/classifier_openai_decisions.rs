@@ -43,6 +43,11 @@ impl ClassifierProvider for OpenAiDecisionsClassifier {
             match classify_request(model, context, options).await {
                 Ok(body) => {
                     if let Some(object) = body.as_object() {
+                        result.response_id = object
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned);
                         // Keep provider usage even when a later answer validation fails.
                         result.usage = parse_usage(object.get("usage"), model);
                         match parse_answers(object.get("answers"), context) {
@@ -89,11 +94,12 @@ async fn classify_request(
             model.api.as_str()
         ));
     }
-    let endpoint = endpoint(&model.base_url)?;
+    let request_model = copilot_decisions_model(model);
+    let endpoint = endpoint(&request_model.base_url)?;
     let input = wire_input(context)?;
     let questions = wire_questions(&context.questions);
     let payload = json!({
-        "model": model.id,
+        "model": request_model.id,
         "input": input,
         "questions": questions,
     });
@@ -105,10 +111,15 @@ async fn classify_request(
         .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
     // Pi runs onPayload before constructing Fetch's request headers. Keep malformed headers
     // from preventing the hook from observing the logical request.
-    let payload = prepare_classifier_payload(model, options, payload)
+    let payload = prepare_classifier_payload(&request_model, options, payload)
         .await
         .map_err(|error| error.message)?;
-    let headers = request_headers(model, options, &api_key)?;
+    let headers = request_headers(
+        &request_model,
+        options,
+        &api_key,
+        !context.images.is_empty(),
+    )?;
     // Share the runtime's default client so repeated classifications reuse
     // warm connections instead of paying a TLS handshake each time.
     let client = crate::provider::http_client::shared_default_client()
@@ -122,7 +133,7 @@ async fn classify_request(
             LABEL,
             endpoint.as_str(),
             &headers,
-            model,
+            &request_model,
             options,
             &payload,
         )
@@ -191,11 +202,23 @@ fn empty_result(model: &ClassifierModel, timestamp: u64) -> ClassifierResult {
         provider: model.provider.clone(),
         model: model.id.clone(),
         answers: IndexMap::new(),
+        response_id: None,
         usage: None,
         stop_reason: ClassifierStopReason::Stop,
         error_message: None,
         timestamp,
     }
+}
+
+fn copilot_decisions_model(model: &ClassifierModel) -> ClassifierModel {
+    let mut resolved = model.clone();
+    if resolved.provider == "github-copilot" {
+        let trimmed = resolved.base_url.trim_end_matches('/');
+        if !trimmed.ends_with("/v1") {
+            resolved.base_url = format!("{trimmed}/v1");
+        }
+    }
+    resolved
 }
 
 fn now_ms() -> u64 {
@@ -220,6 +243,7 @@ fn request_headers(
     model: &ClassifierModel,
     options: &ClassifierOptions,
     api_key: &str,
+    has_images: bool,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
     let mut identity = identity_headers(model, options.identity.as_ref());
@@ -243,6 +267,9 @@ fn request_headers(
     insert_header(&mut headers, "content-type", "application/json")?;
     for (name, value) in &model.headers {
         insert_header(&mut headers, name, value)?;
+    }
+    if model.provider == "github-copilot" && has_images {
+        insert_header(&mut headers, "Copilot-Vision-Request", "true")?;
     }
     for (name, value) in &options.headers {
         if let Some(value) = value {
@@ -1136,5 +1163,46 @@ mod tests {
         let result = task.await.expect("classification task completes");
         assert_eq!(result.stop_reason, ClassifierStopReason::Aborted);
         assert_eq!(result.error_message.as_deref(), Some("Request aborted"));
+    }
+
+    #[tokio::test]
+    async fn captures_response_id_and_copilot_v1_vision_header() {
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "id": "dec-resp-42",
+            "answers": [{"type": "predicate", "name": "has_logo", "probability": 0.9}]
+        }))]);
+        let copilot_model = ClassifierModel {
+            provider: "github-copilot".to_owned(),
+            id: "gpt-6-luna-decisions".to_owned(),
+            base_url: "https://api.individual.githubcopilot.com".to_owned(),
+            input: vec![
+                crate::classifier::ClassifierInputModality::Text,
+                crate::classifier::ClassifierInputModality::Image,
+            ],
+            ..model()
+        };
+        let mut context = test_context(vec![("has_logo", bool_question("Logo?", "", ""))]);
+        context.images.push(crate::classifier::ClassifierImage {
+            data: "AA==".to_owned(),
+            mime_type: "image/png".to_owned(),
+        });
+        let result = OpenAiDecisionsClassifier
+            .classify(&copilot_model, &context, &options(transport.clone()))
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+        assert_eq!(result.response_id.as_deref(), Some("dec-resp-42"));
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url,
+            "https://api.individual.githubcopilot.com/v1/decisions"
+        );
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("copilot-vision-request")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }

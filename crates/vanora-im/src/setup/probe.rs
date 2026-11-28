@@ -115,6 +115,7 @@ async fn drive(
 ) -> Result<()> {
     let mut command = Command::new(&program);
     command
+        .env_remove("OSC7577_TOKEN")
         .args(&arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

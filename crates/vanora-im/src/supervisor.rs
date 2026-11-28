@@ -498,7 +498,7 @@ const BASE_ENV: &[&str] = &[
 fn build_command(runtime: &ChannelRuntime) -> Result<Command> {
     let (program, arguments) = runtime.config.program()?;
     let mut command = Command::new(program);
-    command.args(arguments);
+    command.env_remove("OSC7577_TOKEN").args(arguments);
     if !runtime.config.inherit_env {
         command.env_clear();
         for key in BASE_ENV {
