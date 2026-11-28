@@ -57,6 +57,8 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
     let mut result = Vec::with_capacity(messages.len());
     let mut pending_tool_calls = Vec::<&ToolCall>::new();
     let mut existing_tool_result_ids = BTreeSet::<&str>::new();
+    let mut dropped_tool_call_ids = BTreeSet::<&str>::new();
+    let mut after_dropped_assistant = false;
 
     for message in messages {
         match message {
@@ -71,8 +73,13 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
                     &mut existing_tool_result_ids,
                 );
                 if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.as_str());
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
                 if !tool_calls.is_empty() {
                     pending_tool_calls.clear();
                     pending_tool_calls.extend(tool_calls.iter());
@@ -100,9 +107,15 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 result.push(Cow::Borrowed(message));
             }
             Message::ToolResult { id, .. } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 existing_tool_result_ids.insert(id.as_str());
                 result.push(Cow::Borrowed(message));
             }
@@ -479,6 +492,26 @@ mod tests {
         assert!(matches!(&*prepared[0], Message::User(text) if text == "go"));
         assert!(matches!(&*prepared[1], Message::Assistant { .. }));
         assert!(matches!(&*prepared[2], Message::ToolResult { id, .. } if id == "call_b"));
+    }
+
+    #[test]
+    fn prepared_messages_drop_orphaned_tool_results_after_failed_or_aborted_assistant() {
+        let messages = vec![
+            Message::User("go".to_owned()),
+            assistant(&["call_aborted"], Some("aborted")),
+            tool_result("call_aborted"),
+            assistant(&["call_err"], Some("error")),
+            tool_result("call_err"),
+            Message::User("retry".to_owned()),
+            assistant(&["call_ok"], Some("toolUse")),
+            tool_result("call_ok"),
+        ];
+        let prepared = prepare_responses_messages(&messages);
+        assert_eq!(prepared.len(), 4);
+        assert!(matches!(&*prepared[0], Message::User(text) if text == "go"));
+        assert!(matches!(&*prepared[1], Message::User(text) if text == "retry"));
+        assert!(matches!(&*prepared[2], Message::Assistant { .. }));
+        assert!(matches!(&*prepared[3], Message::ToolResult { id, .. } if id == "call_ok"));
     }
 
     #[test]

@@ -116,9 +116,15 @@ impl Drop for CodexWebSocketStateRetention {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum CodexProviderAnchor {
+    Heap(usize),
+    Instance(usize),
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct CodexWebSocketCacheKey {
-    provider_key: usize,
+    provider_id: u64,
     credential_fingerprint: [u8; 32],
     account_id: String,
     session_id: Option<String>,
@@ -147,6 +153,8 @@ struct WebSocketFailure {
 static CODEX_SESSION_STATES: OnceLock<
     StdMutex<HashMap<CodexWebSocketCacheKey, Arc<Mutex<CodexWebSocketState>>>>,
 > = OnceLock::new();
+static CODEX_PROVIDER_IDS: OnceLock<StdMutex<HashMap<CodexProviderAnchor, u64>>> = OnceLock::new();
+static NEXT_CODEX_PROVIDER_ID: AtomicU64 = AtomicU64::new(1);
 static CODEX_SSE_FALLBACK_SESSIONS: OnceLock<StdMutex<BTreeSet<String>>> = OnceLock::new();
 static NEXT_CODEX_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1549,6 +1557,28 @@ impl OpenAiCodexResponsesProvider {
         bail!("OpenAI Codex SSE request exhausted retries")
     }
 
+    fn instance_anchor(&self) -> CodexProviderAnchor {
+        // Prefer an owned heap buffer whose address stays stable across moves
+        // and never aliases empty-string dangling pointers.
+        if self.model.capacity() > 0 {
+            CodexProviderAnchor::Heap(self.model.as_ptr() as usize)
+        } else if self.api_key.capacity() > 0 {
+            CodexProviderAnchor::Heap(self.api_key.as_ptr() as usize)
+        } else if let Some(base_url) = self.base_url.as_ref().filter(|url| url.capacity() > 0) {
+            CodexProviderAnchor::Heap(base_url.as_ptr() as usize)
+        } else {
+            CodexProviderAnchor::Instance(std::ptr::from_ref(self) as usize)
+        }
+    }
+
+    fn provider_instance_id(&self) -> u64 {
+        let anchor = self.instance_anchor();
+        let ids = CODEX_PROVIDER_IDS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut ids = ids.lock().unwrap_or_else(|poison| poison.into_inner());
+        *ids.entry(anchor)
+            .or_insert_with(|| NEXT_CODEX_PROVIDER_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn shared_websocket_state(
         &self,
         api_key: &str,
@@ -1567,7 +1597,7 @@ impl OpenAiCodexResponsesProvider {
         }
 
         let key = CodexWebSocketCacheKey {
-            provider_key: self.api_key.as_ptr() as usize,
+            provider_id: self.provider_instance_id(),
             credential_fingerprint: Sha256::digest(api_key.as_bytes()).into(),
             account_id: account_id.to_owned(),
             session_id: session_id.map(str::to_owned),
@@ -2305,12 +2335,17 @@ async fn codex_retry_sleep(
 
 impl Drop for OpenAiCodexResponsesProvider {
     fn drop(&mut self) {
-        let provider_key = self.api_key.as_ptr() as usize;
-        if let Some(states) = CODEX_SESSION_STATES.get() {
+        let anchor = self.instance_anchor();
+        let provider_id = CODEX_PROVIDER_IDS.get().and_then(|ids| {
+            ids.lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&anchor)
+        });
+        if let (Some(provider_id), Some(states)) = (provider_id, CODEX_SESSION_STATES.get()) {
             states
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .retain(|key, _| key.provider_key != provider_key);
+                .retain(|key, _| key.provider_id != provider_id);
         }
     }
 }
@@ -4486,5 +4521,31 @@ mod tests {
             .expect("Codex stream error completion");
         assert_eq!(completion.stop_reason.as_deref(), Some("error"));
         assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[test]
+    fn empty_api_key_providers_do_not_collide_in_websocket_cache() {
+        let make_provider = |model: &str| OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: model.to_owned(),
+            base_url: None,
+            api_key: String::new(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: false,
+            thinking_level_map: None,
+            model_record: None,
+        };
+        let first = make_provider("gpt-5-codex");
+        let second = make_provider("gpt-5-codex");
+        let state_a = first.shared_websocket_state("tok", "acct", Some("sess-1"));
+        let state_b = second.shared_websocket_state("tok", "acct", Some("sess-1"));
+        assert!(
+            !Arc::ptr_eq(&state_a, &state_b),
+            "distinct provider instances with empty api_key must not share websocket state"
+        );
+        // Dropping the first provider must not evict the second provider's entry.
+        drop(first);
+        let state_b_again = second.shared_websocket_state("tok", "acct", Some("sess-1"));
+        assert!(Arc::ptr_eq(&state_b, &state_b_again));
     }
 }
