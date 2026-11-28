@@ -96,27 +96,47 @@ pub(crate) fn paint_jump_to_latest(
     })
 }
 
-/// The rows the dock gives the status band and the working row above it at `height`.
+/// The rows the dock gives the composer's top border (status band), its bottom border, and the
+/// working row above it at `height`.
 ///
-/// The band is the editor's top row and stays while the terminal has three rows; the working row
-/// is the first to go on a short terminal, below seven rows.
-pub(crate) fn status_rows_for_height(height: u16) -> (usize, usize) {
+/// The top border stays while the terminal has three rows, the bottom border closes the rounded
+/// frame from five rows up, and the working row is the first to go on a short terminal, below
+/// seven rows.
+pub(crate) fn status_rows_for_height(height: u16) -> (usize, usize, usize) {
     let band = usize::from(height >= 3);
+    let bottom = usize::from(height >= 5);
     let working = usize::from(height >= 7);
-    (band, working)
+    (band, bottom, working)
 }
 
-/// The columns the prompt wraps to in an editor `width` columns wide: the width less the gutter
-/// that hangs off the status band and the editor padding on either side. The frame and the key
-/// handler share it, so moving the cursor between wrapped rows follows the rows on screen.
-pub(crate) fn prompt_input_width(app: &App, width: usize) -> usize {
-    let editor_padding = app.editor_padding_x.min(3);
-    // Without padding the last column stays free for the cursor at the end of a full row, the way
-    // pi leaves it.
-    let reserved = usize::from(editor_padding == 0);
+/// The outer horizontal margin on either side of the composer's rounded frame, lining it up with
+/// the transcript's tool cards and interaction panels.
+pub(crate) fn composer_box_margin(app: &App, width: usize) -> usize {
+    if width >= 8 { app.output_pad.min(1) } else { 0 }
+}
+
+/// The outer width of the composer's rounded frame (`╭─ ... ─╮`) inside an editor column `width`
+/// columns wide.
+pub(crate) fn composer_box_width(app: &App, width: usize) -> usize {
     width
-        .saturating_sub(widgets::composer::GUTTER_WIDTH + editor_padding * 2 + reserved)
+        .saturating_sub(composer_box_margin(app, width) * 2)
         .max(1)
+}
+
+/// The inner columns between the composer's side rails and editor padding.
+pub(crate) fn composer_text_slot(app: &App, width: usize) -> usize {
+    let editor_padding = app.editor_padding_x.min(3);
+    composer_box_width(app, width)
+        .saturating_sub(widgets::text::FRAME_COLUMNS + editor_padding * 2)
+        .max(1)
+}
+
+/// The columns the prompt wraps to in an editor `width` columns wide: the inner width of the
+/// rounded frame less one column kept free for the block cursor at the end of a full row, so the
+/// right border rail never shifts. The frame and the key handler share it, so moving the cursor
+/// between wrapped rows follows the rows on screen.
+pub(crate) fn prompt_input_width(app: &App, width: usize) -> usize {
+    composer_text_slot(app, width).saturating_sub(1).max(1)
 }
 
 /// The width the editor gets in a terminal `width` columns wide: the main column, which the
@@ -941,14 +961,16 @@ pub(crate) fn draw(
     let output_padding = app.output_pad.min(1);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
-    // The editor's rows start behind the gutter that hangs off the status band.
+    // The editor's rows sit inside the rounded frame (`│ ... │`) aligned with the transcript's
+    // cards.
     let editor_padding = app.editor_padding_x.min(3);
-    let editor_left = widgets::composer::GUTTER_WIDTH + editor_padding;
+    let box_margin = composer_box_margin(app, safe_width);
+    let box_width = composer_box_width(app, safe_width);
+    let text_slot = composer_text_slot(app, safe_width);
+    let editor_left = box_margin + widgets::composer::FRAME_LEFT_WIDTH + editor_padding;
     let prompt_input_width = prompt_input_width(app, safe_width);
     let interaction_label_width = display_width("? ");
-    let interaction_input_width = safe_width
-        .saturating_sub(interaction_label_width + editor_left + editor_padding)
-        .max(1);
+    let interaction_input_width = text_slot.saturating_sub(interaction_label_width + 1).max(1);
     let prompt_layout =
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
@@ -978,7 +1000,7 @@ pub(crate) fn draw(
             interaction_input_width,
         )
     });
-    let (band_rows, working_rows) = status_rows_for_height(safe_height);
+    let (band_rows, bottom_border_rows, working_rows) = status_rows_for_height(safe_height);
     // The queued-message area sits above the working row, so its rows come out of the dock
     // the same way the input and autocomplete rows do.
     let pending_lines = tabs
@@ -1004,14 +1026,13 @@ pub(crate) fn draw(
             },
         );
     let pending_rows = pending_lines.len();
-    // Nothing sits below the editor but its autocomplete menu: the status band above the input
-    // took over the footer's rows.
+    // Nothing sits below the composer's bottom border but its autocomplete menu.
     let footer_start_row = usize::from(safe_height);
-    // The dock's fixed rows: the pinned tab strip, the working row, the status band and the queued
-    // messages. The transcript keeps at least one row above them, so the input and the
-    // autocomplete menu grow out of what is left.
+    // The dock's fixed rows: the pinned tab strip, the working row, the composer's top and bottom
+    // borders, and the queued messages. The transcript keeps at least one row above them, so the
+    // input and the autocomplete menu grow out of what is left.
     let max_editor_content = usize::from(safe_height)
-        .saturating_sub(1 + band_rows + working_rows + pending_rows + 1)
+        .saturating_sub(1 + band_rows + bottom_border_rows + working_rows + pending_rows + 1)
         .max(1);
     let max_input_rows = (usize::from(safe_height) * 3 / 10).max(5);
     let requested_input_rows = prompt_layout
@@ -1021,17 +1042,11 @@ pub(crate) fn draw(
     let input_rows = requested_input_rows
         .min(max_input_rows)
         .min(max_editor_content);
-    let (prompt_scroll, _hidden_above, hidden_below) =
-        prompt_layout.as_ref().map_or((0, 0, 0), |layout| {
-            let scroll = layout
-                .cursor_row
-                .saturating_sub(input_rows.saturating_sub(1));
-            (
-                scroll,
-                scroll,
-                layout.lines.len().saturating_sub(scroll + input_rows),
-            )
-        });
+    let prompt_scroll = prompt_layout.as_ref().map_or(0, |layout| {
+        layout
+            .cursor_row
+            .saturating_sub(input_rows.saturating_sub(1))
+    });
     let requested_autocomplete_rows = if editing_prompt {
         widgets::composer::autocomplete_height(app)
     } else {
@@ -1046,7 +1061,7 @@ pub(crate) fn draw(
     let (attachment_previews, mut image_placements) = if has_attachments {
         widgets::composer::attachment_previews(
             app,
-            prompt_input_width,
+            text_slot,
             spare_editor_rows - attachment_label_rows - autocomplete_rows,
         )
     } else {
@@ -1055,10 +1070,11 @@ pub(crate) fn draw(
         }
         (Vec::new(), Vec::new())
     };
-    // The autocomplete menu grows below the input rows, the way Pi draws it under the editor. The
-    // dock still owns those rows, so the editor and the menu move up together.
+    // The autocomplete menu grows below the composer's bottom border. The dock still owns those
+    // rows, so the framed editor and the menu move up together.
     let autocomplete_start_row = footer_start_row.saturating_sub(autocomplete_rows);
-    let editor_content_start = autocomplete_start_row.saturating_sub(input_rows);
+    let bottom_border_row = autocomplete_start_row.saturating_sub(bottom_border_rows);
+    let editor_content_start = bottom_border_row.saturating_sub(input_rows);
     let attachment_labels_row = editor_content_start.saturating_sub(attachment_label_rows);
     let attachment_preview_start = attachment_labels_row.saturating_sub(attachment_previews.len());
     let band_row = attachment_preview_start.saturating_sub(band_rows);
@@ -1364,7 +1380,7 @@ pub(crate) fn draw(
     let mut band_hits = None;
     if band_rows > 0 {
         let tab = tabs.get(active_tab);
-        let band = widgets::status_line::status_band_layout(
+        let mut band = widgets::status_line::status_band_layout(
             app,
             &widgets::status_line::BandContext {
                 root: tab.and_then(|tab| tab.autocomplete_root.as_deref()),
@@ -1372,15 +1388,36 @@ pub(crate) fn draw(
                 sidebar_visible,
                 working_row: working_rows > 0,
             },
-            safe_width,
+            box_width,
         );
+        if box_margin > 0 {
+            band.line
+                .spans
+                .insert(0, text::plain(" ".repeat(box_margin)));
+            let shift = u16::try_from(box_margin).unwrap_or(u16::MAX);
+            for hit in &mut band.hits {
+                hit.start = hit.start.saturating_add(shift);
+                hit.end = hit.end.saturating_add(shift);
+            }
+        }
         let row = band_row.min(usize::from(u16::MAX)) as u16;
         band_hits = Some((row, band.hits));
         paint_line(frame, band_row, band.line);
     }
 
     for (offset, line) in attachment_previews.iter().enumerate() {
-        paint_line_at(frame, attachment_preview_start + offset, editor_left, line);
+        paint_line(
+            frame,
+            attachment_preview_start + offset,
+            widgets::composer::frame_body_line(
+                app,
+                line.clone(),
+                box_margin,
+                box_width,
+                editor_padding,
+                false,
+            ),
+        );
     }
     if image_protocol.is_enabled() {
         for placement in &mut image_placements {
@@ -1393,71 +1430,59 @@ pub(crate) fn draw(
         conversation.images.extend(image_placements);
     }
     if attachment_label_rows != 0 {
-        paint_line_at(
-            frame,
-            attachment_labels_row,
-            editor_left,
-            &widgets::composer::attachment_labels(app, prompt_input_width, false),
-        );
-    }
-    for row in 0..input_rows {
         paint_line(
             frame,
-            editor_content_start.saturating_add(row),
-            widgets::text::EMPTY_LINE.clone(),
+            attachment_labels_row,
+            widgets::composer::frame_body_line(
+                app,
+                widgets::composer::attachment_labels(app, text_slot, false),
+                box_margin,
+                box_width,
+                editor_padding,
+                false,
+            ),
         );
     }
     let input_rows_painted = if let Some(hint) = widgets::composer::hint_row(app) {
-        Some((vec![hint], 0, 0, 0))
+        Some((vec![hint], None, 0))
     } else {
         match app.state {
             RunState::Editing | RunState::Running => prompt_layout.as_ref().map(|layout| {
                 let rows = if app.prompt.is_empty() && app.prompt_selection.is_none() {
                     if has_attachments {
-                        vec![widgets::composer::attachment_labels(
-                            app,
-                            prompt_input_width,
-                            true,
-                        )]
+                        vec![widgets::composer::attachment_labels(app, text_slot, true)]
                     } else {
-                        vec![widgets::composer::placeholder_row(app, prompt_input_width)]
+                        vec![widgets::composer::placeholder_row(app, text_slot)]
                     }
                 } else {
                     let selection = app
                         .prompt_selection
                         .as_ref()
                         .map(|selection| (app.prompt.as_str(), selection));
-                    widgets::composer::prompt_rows(
-                        layout,
-                        input_rows,
-                        prompt_input_width,
-                        selection,
-                    )
+                    widgets::composer::prompt_rows(layout, input_rows, text_slot, selection)
                 };
-                (rows, prompt_scroll, hidden_below, editor_padding)
+                (
+                    rows,
+                    Some((prompt_scroll, input_rows, layout.lines.len())),
+                    editor_padding,
+                )
             }),
             RunState::AwaitingInteraction => interaction_layout.as_ref().map(|layout| {
                 let scroll = layout
                     .cursor_row
                     .saturating_sub(input_rows.saturating_sub(1));
-                let below = layout.lines.len().saturating_sub(scroll + input_rows);
                 (
-                    widgets::composer::interaction_rows(
-                        layout,
-                        input_rows,
-                        interaction_input_width,
-                    ),
-                    scroll,
-                    below,
+                    widgets::composer::interaction_rows(layout, input_rows, text_slot),
+                    Some((scroll, input_rows, layout.lines.len())),
                     editor_padding,
                 )
             }),
             _ => None,
         }
     };
-    // The cell the block cursor covers: the gutter and padding, the question's `? ` label, then the
-    // cursor's column, on the row of the cursor's line within the scrolled input rows. A hint in
-    // place of the input takes no typing and has no caret.
+    // The cell the block cursor covers: the frame rail and padding, the question's `? ` label,
+    // then the cursor's column, on the row of the cursor's line within the scrolled input rows. A
+    // hint in place of the input takes no typing and has no caret.
     let caret = input_rows_painted
         .as_ref()
         .filter(|_| widgets::composer::hint_row(app).is_none())
@@ -1487,11 +1512,28 @@ pub(crate) fn draw(
                 u16::try_from(editor_content_start + row).ok()?,
             ))
         });
-    if let Some((rows, first_line, below, padding)) = input_rows_painted {
-        let rows = widgets::composer::gutter_rows(app, rows, first_line, below, padding);
-        for (offset, line) in rows.into_iter().enumerate() {
-            paint_line(frame, editor_content_start.saturating_add(offset), line);
-        }
+    let (mut body_rows, composer_scroll, body_padding) = input_rows_painted
+        .unwrap_or_else(|| (vec![widgets::text::EMPTY_LINE.clone(); input_rows], None, 0));
+    if body_rows.len() < input_rows {
+        body_rows.resize(input_rows, widgets::text::EMPTY_LINE.clone());
+    }
+    let framed_rows = widgets::composer::frame_rows(
+        app,
+        body_rows,
+        box_margin,
+        box_width,
+        body_padding,
+        composer_scroll,
+    );
+    for (offset, line) in framed_rows.into_iter().enumerate() {
+        paint_line(frame, editor_content_start.saturating_add(offset), line);
+    }
+    if bottom_border_rows > 0 {
+        paint_line(
+            frame,
+            bottom_border_row,
+            widgets::composer::bottom_border(app, box_margin, box_width, composer_scroll),
+        );
     }
     for (offset, line) in widgets::composer::autocomplete_rows(app, autocomplete_rows, safe_width)
         .into_iter()

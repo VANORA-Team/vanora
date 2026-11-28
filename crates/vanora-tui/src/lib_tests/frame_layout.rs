@@ -564,16 +564,24 @@ fn picker_row(rows: &[String], marker: &str) -> usize {
         .unwrap_or_else(|| panic!("the row {marker:?} is painted: {rows:?}"))
 }
 
-/// The rows the editor's dock opens and closes on: the working row above the status band, and
-/// the editor's first input row below it.
+/// The rows the editor's dock opens and closes on: the working row above the top border, and the
+/// composer's bottom border (or its last input row when a short terminal drops the bottom border).
 fn editor_box_rows(rows: &[String]) -> (usize, usize) {
     let band = rows
         .iter()
-        .position(|row| row.starts_with("╰─ "))
-        .map(|input| input - 1)
-        .or_else(|| rows.iter().rposition(|row| row.contains("test-model")))
+        .rposition(|row| row.contains("test-model"))
         .expect("the dock paints the status band");
-    (band - 1, band + 1)
+    let bottom = rows
+        .iter()
+        .enumerate()
+        .skip(band + 1)
+        .find(|(_, row)| {
+            let trimmed = row.trim();
+            trimmed.starts_with('╰') && trimmed.ends_with('╯')
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(band + 1);
+    (band - 1, bottom)
 }
 
 #[test]
@@ -949,15 +957,14 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
         "the picker keeps its hint row: {rows:?}"
     );
 
-    // 12 rows hold seven dock rows: the top border, the title, the scope warning, the filter and
-    // the first three items, clipped from the bottom above the working row.
+    // 12 rows hold six dock rows above the working row and the three-row framed composer.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 12);
     assert_eq!(drawn.painted_rows, 1, "the history keeps one row");
     assert_eq!(picker_row(&rows, "Select model"), 3);
     assert_eq!(
         editor_box_rows(&rows).0,
-        9,
-        "the working row above the band: {rows:?}"
+        8,
+        "the working row above the framed composer: {rows:?}"
     );
     assert!(
         band(&rows).is_some(),
@@ -968,7 +975,7 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
         "the clipped rows never reach the hint or the footer: {rows:?}"
     );
 
-    // 8 rows hold the top border, the title and the scope warning.
+    // 8 rows hold the picker's top border and title above the four-row dock.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
     assert_eq!(drawn.painted_rows, 1);
     assert_eq!(
@@ -983,8 +990,8 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
     );
     assert_eq!(
         band(&rows),
-        Some(6),
-        "the band sits above the input: {rows:?}"
+        Some(5),
+        "the band sits above the input and its bottom border: {rows:?}"
     );
 }
 
@@ -1843,14 +1850,24 @@ fn the_status_band_stays_while_the_terminal_has_three_rows() {
     for height in [24u16, 12, 7] {
         let (rows, drawn) = draw_rows(&app, &tabs, 80, height);
         let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
-        assert_eq!(input, usize::from(height) - 1, "the input is the last row");
-        assert!(
-            rows[input - 1].contains("test-model"),
-            "a {height}-row terminal keeps the band above the input: {rows:?}"
+        assert_eq!(
+            input,
+            usize::from(height) - 2,
+            "the input sits inside the closed rounded frame above the bottom border"
         );
         assert!(
-            rows[input].starts_with("╰─ "),
-            "the input hangs off the band: {rows:?}"
+            rows[input - 1].trim().starts_with("╭─ ")
+                && rows[input - 1].trim().ends_with('╮')
+                && rows[input - 1].contains("test-model"),
+            "a {height}-row terminal frames the band as the top border: {rows:?}"
+        );
+        assert!(
+            rows[input].trim().starts_with("│ ") && rows[input].trim().ends_with(" │"),
+            "the input sits between the side rails: {rows:?}"
+        );
+        assert!(
+            rows[input + 1].trim().starts_with('╰') && rows[input + 1].trim().ends_with('╯'),
+            "the bottom border closes the rounded frame: {rows:?}"
         );
         assert!(
             rows[input - 2].trim_end().ends_with("named session"),
@@ -1862,9 +1879,21 @@ fn the_status_band_stays_while_the_terminal_has_three_rows() {
     let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
     assert!(rows[input - 1].contains("test-model"), "{rows:?}");
     assert!(
+        rows[input + 1].trim().starts_with('╰') && rows[input + 1].trim().ends_with('╯'),
+        "a 5-row terminal keeps the closed rounded frame: {rows:?}"
+    );
+    assert!(
         !rows.iter().any(|row| row.contains("named session")),
         "a short terminal drops the working row first: {rows:?}"
     );
+
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 3);
+    let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
+    assert_eq!(
+        input, 2,
+        "a 3-row terminal drops the bottom border: {rows:?}"
+    );
+    assert!(rows[input - 1].contains("test-model"), "{rows:?}");
 }
 
 #[test]
@@ -2478,10 +2507,12 @@ fn the_frame_reports_the_editor_caret_on_the_cell_its_block_cursor_covers() {
     let (column, row) = caret.expect("the editor takes typing");
     assert!(buffer[(column, row)].modifier.contains(Modifier::REVERSED));
     let rows = frame_rows(&buffer, 80, 24);
-    assert_eq!(usize::from(row), rows.len() - 1, "{rows:#?}");
+    assert_eq!(usize::from(row), rows.len() - 2, "{rows:#?}");
     assert_eq!(buffer[(column - 1, row)].symbol(), "l", "{rows:#?}");
     assert!(
-        rows[usize::from(row) - 2].starts_with("╰─ word"),
+        rows[usize::from(row) - 2]
+            .trim_start()
+            .starts_with("│ word"),
         "{rows:#?}"
     );
 

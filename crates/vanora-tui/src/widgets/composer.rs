@@ -17,7 +17,7 @@ use crate::{
     AccessConfirmation, AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout,
     PromptSelection, RemoteAccess, RemoteGrantPermission, RunState, display_width,
     highlight_selection_columns, keymap, prompt_selection_columns, sanitize_single_line, theme,
-    thinking_theme_token, widgets::text,
+    widgets::text,
 };
 
 /// Attachment labels are part of the editor presentation, independent of
@@ -96,52 +96,256 @@ pub(crate) fn attachment_previews(
     (rows.into_iter().map(text::line).collect(), placements)
 }
 
-/// The gutter in front of the first prompt row: it hangs off the status band above the editor.
-const GUTTER_FIRST: &str = "╰─ ";
-/// The gutter in front of every other prompt row.
-const GUTTER_CONTINUATION: &str = "   ";
-/// The gutter of the top visible row while rows are scrolled off above it.
-const GUTTER_MORE_ABOVE: &str = " ↑ ";
-/// The gutter of the bottom visible row while rows are scrolled off below it.
-const GUTTER_MORE_BELOW: &str = " ↓ ";
-/// The columns the gutter takes in front of every input row.
-pub(crate) const GUTTER_WIDTH: usize = 3;
+/// The columns the composer's left border rail (`│ `) takes in front of every body row.
+pub(crate) const FRAME_LEFT_WIDTH: usize = 2;
 /// What an empty editor invites the reader to type.
 pub(crate) const PLACEHOLDER: &str = "Ask Vanora anything…";
 
-/// Puts the editor gutter, and `padding` blank columns after it, in front of each input row.
-///
-/// `first_line` is the prompt line the first row shows, `hidden_below` the lines scrolled off
-/// below the last row. The first prompt line hangs off the status band with `╰─`; a scrolled
-/// editor marks the edge that has more lines with an arrow instead.
-pub(crate) fn gutter_rows(
-    app: &App,
-    mut rows: Vec<Line<'static>>,
-    first_line: usize,
-    hidden_below: usize,
-    padding: usize,
-) -> Vec<Line<'static>> {
-    let count = rows.len();
-    for (offset, row) in rows.iter_mut().enumerate() {
-        let line_index = first_line + offset;
-        let (gutter, style) = if line_index == 0 {
-            (GUTTER_FIRST, border_style(app))
-        } else if offset == 0 && first_line > 0 {
-            (GUTTER_MORE_ABOVE, theme::fg("dim"))
-        } else if offset + 1 == count && hidden_below > 0 {
-            (GUTTER_MORE_BELOW, theme::fg("dim"))
-        } else {
-            (GUTTER_CONTINUATION, Style::default())
-        };
-        let mut prefix = gutter.to_owned();
-        prefix.push_str(&" ".repeat(padding));
-        row.spans.insert(0, text::span(style, prefix));
-    }
-    rows
+/// Whether an overlay, full-screen panel, view-only session, or the agents sidebar owns keyboard
+/// focus instead of the composer.
+fn composer_unfocused(app: &App) -> bool {
+    app.access_panel.is_some()
+        || app.login.is_some()
+        || app.model_picker.is_some()
+        || app.role_model_picker.is_some()
+        || app.theme_picker.is_some()
+        || app.session_picker.is_some()
+        || app.settings_picker.is_some()
+        || app.trust_picker.is_some()
+        || app.undo_dialog.is_some()
+        || app.branch_picker.is_some()
+        || app.scoped_models_editor.is_some()
+        || app.durable_panel.is_some()
+        || app.show_todos
+        || app.show_info_page
+        || app.show_goal
+        || app.sidebar_focused
+        || app.is_view_only()
 }
 
-/// The input row of an empty editor: the cursor, the placeholder, and the thinking-level key on
-/// the right edge while the row has the room for it.
+/// The border style of the composer's rounded frame.
+///
+/// The frame normally shares the calm `borderMuted` hairline of finished tool cards so the
+/// context gauge's rule runs across the top edge without a seam. When typing addresses a subagent
+/// run or answers an agent question, the frame shifts to `accent` to mark the mode.
+pub(crate) fn frame_border_style(app: &App) -> Style {
+    if !composer_unfocused(app) {
+        if app.subagent_steer.is_some()
+            && matches!(app.state, RunState::Editing | RunState::Running)
+        {
+            return theme::fg("accent");
+        }
+        if app.state == RunState::AwaitingInteraction
+            && app
+                .current_interaction()
+                .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. }))
+        {
+            return theme::fg("accent");
+        }
+    }
+    theme::fg("borderMuted")
+}
+
+/// The right-rail scrollbar thumb range `(start_row, thumb_rows)` when a multi-line prompt
+/// overflows its visible window, matching the formula scrolled tool cards use.
+fn scrollbar_thumb(first_line: usize, visible: usize, total: usize) -> Option<(usize, usize)> {
+    if total <= visible || visible == 0 {
+        return None;
+    }
+    let max = total - visible;
+    let start_line = first_line.min(max);
+    let rows = (visible * visible / total).clamp(1, visible);
+    let start = (start_line * (visible - rows) + max / 2)
+        .checked_div(max)
+        .unwrap_or(0);
+    Some((start, rows))
+}
+
+/// Wraps one content row in the composer's rounded side rails (`│ ... │`), with `margin` outer
+/// spaces on the left and `padding` inner blank columns inside each rail.
+///
+/// `thumb` paints the right rail as a scrollbar thumb (`┃`), matching scrolled tool cards.
+pub(crate) fn frame_body_line(
+    app: &App,
+    row: Line<'static>,
+    margin: usize,
+    box_width: usize,
+    padding: usize,
+    thumb: bool,
+) -> Line<'static> {
+    if box_width < text::FRAME_COLUMNS {
+        let mut spans = Vec::new();
+        if margin > 0 {
+            spans.push(text::plain(" ".repeat(margin)));
+        }
+        let clipped = text::clip(row, u16::try_from(box_width).unwrap_or(u16::MAX));
+        spans.extend(clipped.spans);
+        return text::line(spans);
+    }
+    let inner = box_width - text::FRAME_COLUMNS;
+    let content_room = inner.saturating_sub(padding * 2);
+    let clipped = text::clip(row, u16::try_from(content_room).unwrap_or(u16::MAX));
+    let used = text::line_width(&clipped);
+    let fill = content_room.saturating_sub(used);
+    let border = frame_border_style(app);
+    let (right_glyph, right_style) = if thumb {
+        let style = if border == theme::fg("accent") {
+            theme::fg("accent").add_modifier(Modifier::BOLD)
+        } else {
+            theme::fg("muted")
+        };
+        (" ┃", style)
+    } else {
+        (" │", border)
+    };
+    let mut spans = Vec::with_capacity(clipped.spans.len() + 5);
+    if margin > 0 {
+        spans.push(text::plain(" ".repeat(margin)));
+    }
+    spans.push(text::span(border, "│ "));
+    if padding > 0 {
+        spans.push(text::plain(" ".repeat(padding)));
+    }
+    spans.extend(clipped.spans);
+    if fill + padding > 0 {
+        spans.push(text::plain(" ".repeat(fill + padding)));
+    }
+    spans.push(text::span(right_style, right_glyph));
+    text::line(spans)
+}
+
+/// Wraps every visible editor row in the composer's rounded side rails (`│ ... │`).
+///
+/// When `scroll` reports `(first_line, visible_rows, total_lines)` with more lines than fit, the
+/// right rail doubles as a scrollbar thumb (`┃`) over the visible rows.
+pub(crate) fn frame_rows(
+    app: &App,
+    rows: Vec<Line<'static>>,
+    margin: usize,
+    box_width: usize,
+    padding: usize,
+    scroll: Option<(usize, usize, usize)>,
+) -> Vec<Line<'static>> {
+    let thumb = scroll.and_then(|(first, visible, total)| scrollbar_thumb(first, visible, total));
+    rows.into_iter()
+        .enumerate()
+        .map(|(offset, row)| {
+            let on_thumb =
+                thumb.is_some_and(|(start, len)| offset >= start && offset < start + len);
+            frame_body_line(app, row, margin, box_width, padding, on_thumb)
+        })
+        .collect()
+}
+
+/// The key hint shown in the composer's bottom border when the editor owns focus.
+fn bottom_border_hint(app: &App) -> Vec<Span<'static>> {
+    if composer_unfocused(app) || hint_row(app).is_some() {
+        return Vec::new();
+    }
+    if !matches!(app.state, RunState::Editing | RunState::Running) {
+        return Vec::new();
+    }
+    if app.subagent_steer.is_some() {
+        return vec![
+            text::span(theme::fg("accent"), "esc"),
+            text::span(theme::fg("dim").add_modifier(Modifier::ITALIC), " cancel"),
+        ];
+    }
+    let keys = app.keymap.current();
+    let Some(key) = keys
+        .action_keys(keymap::THINKING_CYCLE)
+        .first()
+        .map(|key| key.to_lowercase())
+    else {
+        return Vec::new();
+    };
+    vec![
+        text::span(theme::fg("accent"), key),
+        text::span(
+            theme::fg("dim").add_modifier(Modifier::ITALIC),
+            " to change thinking",
+        ),
+    ]
+}
+
+/// The bottom border of the composer's rounded frame (`╰─── ... ─╯`), carrying the visible line
+/// range while a multi-line prompt is scrolled and the contextual key hint on its right side.
+pub(crate) fn bottom_border(
+    app: &App,
+    margin: usize,
+    box_width: usize,
+    scroll: Option<(usize, usize, usize)>,
+) -> Line<'static> {
+    let border = frame_border_style(app);
+    let mut spans = Vec::new();
+    if margin > 0 {
+        spans.push(text::plain(" ".repeat(margin)));
+    }
+    if box_width < 2 {
+        spans.push(text::span(border, "─".repeat(box_width)));
+        return text::line(spans);
+    }
+    let scroll_span = scroll
+        .filter(|(_, visible, total)| *total > *visible && *visible > 0)
+        .map(|(first, visible, total)| {
+            let end = (first + visible).min(total);
+            text::span(theme::fg("dim"), format!("{}–{end} of {total}", first + 1))
+        });
+    let hint_spans = bottom_border_hint(app);
+    let span_width = |items: &[Span<'static>]| -> usize {
+        items
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum()
+    };
+    // Prefer both scroll range and key hint, then the scroll range alone, then the hint alone.
+    let meta: Vec<Span<'static>> = match (scroll_span, hint_spans.is_empty()) {
+        (Some(range), false) => {
+            let mut both = vec![range.clone(), text::span(theme::fg("dim"), " · ")];
+            both.extend(hint_spans.iter().cloned());
+            if span_width(&both) + 6 <= box_width {
+                both
+            } else if display_width(range.content.as_ref()) + 6 <= box_width {
+                vec![range]
+            } else {
+                Vec::new()
+            }
+        }
+        (Some(range), true) => {
+            if display_width(range.content.as_ref()) + 6 <= box_width {
+                vec![range]
+            } else {
+                Vec::new()
+            }
+        }
+        (None, false) => {
+            if span_width(&hint_spans) + 6 <= box_width {
+                hint_spans
+            } else {
+                Vec::new()
+            }
+        }
+        (None, true) => Vec::new(),
+    };
+    let meta_width = span_width(&meta);
+    if !meta.is_empty() && meta_width + 6 <= box_width {
+        spans.push(text::span(
+            border,
+            format!("╰{} ", "─".repeat(box_width - 5 - meta_width)),
+        ));
+        spans.extend(meta);
+        spans.push(text::span(border, " ─╯"));
+    } else {
+        spans.push(text::span(
+            border,
+            format!("╰{}╯", "─".repeat(box_width - 2)),
+        ));
+    }
+    text::line(spans)
+}
+
+/// The input row of an empty editor: the cursor and either the subagent steer target or the
+/// placeholder text.
 pub(crate) fn placeholder_row(app: &App, width: usize) -> Line<'static> {
     let cursor = text::span(theme::fg("text").add_modifier(Modifier::REVERSED), " ");
     let mut spans = vec![cursor];
@@ -167,26 +371,6 @@ pub(crate) fn placeholder_row(app: &App, width: usize) -> Line<'static> {
             theme::fg("dim").add_modifier(Modifier::ITALIC),
             PLACEHOLDER,
         ));
-    }
-    let used = text::line_width(&text::line(spans.clone()));
-    let keys = app.keymap.current();
-    let hint_key = keys
-        .action_keys(keymap::THINKING_CYCLE)
-        .first()
-        .cloned()
-        .map(|key| key.to_lowercase());
-    if let Some(key) = hint_key {
-        let label = " to change thinking";
-        let hint_width = display_width(&key) + display_width(label);
-        if used + 4 + hint_width <= width {
-            spans.push(text::plain(" ".repeat(width - used - hint_width - 1)));
-            spans.push(text::span(theme::fg("accent"), key));
-            spans.push(text::span(
-                theme::fg("dim").add_modifier(Modifier::ITALIC),
-                label,
-            ));
-            spans.push(text::plain(" "));
-        }
     }
     text::line(spans)
 }
@@ -1111,11 +1295,6 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
             ..
         } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
     }
-}
-
-/// The thinking-coloured style of the editor gutter.
-fn border_style(app: &App) -> Style {
-    theme::fg(thinking_theme_token(app.thinking_selection))
 }
 
 /// The rows of `layout` from the cursor row down, each labelled, cursor-marked and padded to `width`.

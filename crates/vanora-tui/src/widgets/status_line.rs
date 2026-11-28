@@ -1,23 +1,22 @@
-//! The status band and the working row: the two rows that sit on top of the editor.
+//! The composer's top border (status band) and the working row above it.
 //!
-//! The band is one powerline-style run that replaces the old two-row footer. The left group names
-//! the activity, the model and its thinking level, the working directory and the git branch; the
-//! right group carries the cache hit rate, how fast the model writes, and the session spend; the
-//! token counts behind them are on the `/session` page. The gap between them is a context gauge:
-//! a rule whose filled part is the share of the context window the session uses, with the
-//! percentage riding on the boundary and the window size at its end.
+//! The band forms the top edge of the composer's rounded frame (`╭─ left ─ gauge ─ right ─╮`),
+//! matching the framed cards used for tool calls and interaction panels. The left group names the
+//! activity, the model and its thinking level, the working directory and the git branch; the right
+//! group carries the cache hit rate, how fast the model writes, and the plan quota or session
+//! spend; the token counts behind them are on the `/session` page. The border rule between them
+//! doubles as a context gauge: its filled part is the share of the context window the session
+//! uses, with the percentage riding on the boundary and the window size and compaction icon at its
+//! end.
 //!
-//! The band's surface is the theme's `toolPendingBg` panel, so every pi theme (and the generated
-//! `system` theme) dresses it without new color tokens. A theme that leaves that panel unset gets a
-//! flat band: the segments and separators keep their colors and the caps are left out.
-//!
-//! The working row sits above the band. It shows the spinner, the working label, the elapsed time
+//! The working row sits above the frame. It shows the spinner, the working label, the elapsed time
 //! and the interrupt key while a turn runs, and the session name on its right edge at all times.
 //!
-//! The band draws with plain Unicode by default. A terminal font with powerline glyphs gets the
-//! real thing (solid and rounded caps, thin arrows, the branch glyph): `VANORA_SYMBOLS=powerline`
-//! asks for it, `VANORA_SYMBOLS=unicode` refuses it, and without either the band follows Oh My
-//! Posh, whose prompt already needs those glyphs, when the shell it was started from runs it.
+//! The band draws with plain Unicode by default. A terminal font with powerline glyphs gets thin
+//! powerline separators and the branch glyph (and rounded tab pills on the tab strip):
+//! `VANORA_SYMBOLS=powerline` asks for it, `VANORA_SYMBOLS=unicode` refuses it, and without either
+//! the band follows Oh My Posh, whose prompt already needs those glyphs, when the shell it was
+//! started from runs it.
 
 use std::{
     env,
@@ -29,7 +28,7 @@ use std::{
 use std::sync::OnceLock;
 
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -55,8 +54,8 @@ const RUNS_ICON: &str = "⧉";
 const SPEED_ICON: &str = "↯";
 /// The mark after a plan quota with more windows than the band shows: a click cycles them.
 const QUOTA_CYCLE_ICON: &str = "⇄";
-/// The narrowest gauge the band draws; a smaller gap shows the bare percentage instead.
-const MIN_GAUGE_WIDTH: usize = 14;
+/// The narrowest gauge the top border draws; a smaller gap shows the compact ratio or plain rule.
+const MIN_GAUGE_WIDTH: usize = 16;
 /// The narrowest a shortened path gets before the band drops it.
 const MIN_PATH_WIDTH: usize = 10;
 
@@ -67,13 +66,9 @@ pub(crate) struct Symbols {
     pub(crate) left_separator: &'static str,
     /// The separator between two segments of the right group.
     pub(crate) right_separator: &'static str,
-    /// The solid cap that closes the left group.
-    pub(crate) left_cap: &'static str,
-    /// The solid cap that opens the right group.
-    pub(crate) right_cap: &'static str,
-    /// The rounded cap that opens a run, when the font has one.
+    /// The rounded cap that opens a tab pill, when the font has one.
     pub(crate) round_open: Option<&'static str>,
-    /// The rounded cap that closes a run, when the font has one.
+    /// The rounded cap that closes a tab pill, when the font has one.
     pub(crate) round_close: Option<&'static str>,
     /// The git branch icon.
     pub(crate) branch: &'static str,
@@ -83,8 +78,6 @@ pub(crate) struct Symbols {
 pub(crate) const UNICODE_SYMBOLS: Symbols = Symbols {
     left_separator: "›",
     right_separator: "·",
-    left_cap: "▶",
-    right_cap: "◀",
     round_open: None,
     round_close: None,
     branch: "⑂",
@@ -94,8 +87,6 @@ pub(crate) const UNICODE_SYMBOLS: Symbols = Symbols {
 pub(crate) const POWERLINE_SYMBOLS: Symbols = Symbols {
     left_separator: "\u{e0b1}",
     right_separator: "\u{e0b3}",
-    left_cap: "\u{e0b0}",
-    right_cap: "\u{e0b2}",
     round_open: Some("\u{e0b6}"),
     round_close: Some("\u{e0b4}"),
     branch: "\u{e0a0}",
@@ -171,11 +162,6 @@ fn thinking_short_label(selection: ThinkingSelection) -> Option<&'static str> {
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some("xhigh"),
         ThinkingSelection::Level(ThinkingLevel::Max) => Some("max"),
     }
-}
-
-/// The surface the band's segments sit on, or `None` when the theme leaves the panel unset.
-fn band_surface() -> Option<Color> {
-    theme::color("toolPendingBg").filter(|color| *color != Color::Reset)
 }
 
 /// One segment of a group: its spans and the width they paint.
@@ -543,20 +529,20 @@ pub(crate) struct BandContext<'a> {
     pub(crate) working_row: bool,
 }
 
-/// Lays out one group: ` seg › seg › seg ` on the surface. `separator` joins the segments.
-fn group_spans(segments: &[Segment], separator: &str, surface: Style) -> Vec<Span<'static>> {
-    let separator_style = surface.patch(theme::fg("dim"));
-    let mut spans = vec![text::span(surface, " ")];
+/// Lays out one group: `seg › seg › seg` without outer padding, because the rounded top border
+/// supplies the spacing around each group. `separator` joins the segments.
+fn group_spans(segments: &[Segment], separator: &str) -> Vec<Span<'static>> {
+    let separator_style = theme::fg("dim");
+    let mut spans = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         if index > 0 && segments[index - 1].kind == SegmentKind::Mark {
             // The activity mark leads the model the way an icon leads its label.
-            spans.push(text::span(surface, " "));
+            spans.push(text::plain(" "));
         } else if index > 0 {
             spans.push(text::span(separator_style, format!(" {separator} ")));
         }
         spans.extend(segment.spans.iter().cloned());
     }
-    spans.push(text::span(surface, " "));
     spans
 }
 
@@ -574,7 +560,7 @@ fn group_width(segments: &[Segment], separator: &str) -> usize {
             }
         })
         .sum::<usize>();
-    2 + separators + segments.iter().map(Segment::width).sum::<usize>()
+    separators + segments.iter().map(Segment::width).sum::<usize>()
 }
 
 /// The compaction icon after the window size: in the accent while automatic compaction is on, dim
@@ -588,9 +574,12 @@ fn compact_icon(app: &App) -> Span<'static> {
     text::span(theme::fg(token), format!(" {AUTO_ICON}"))
 }
 
-/// The context gauge for a gap of `width` columns, and the column of its compaction icon from the
-/// gauge's start, when it has room for one.
-fn gauge_spans(app: &App, width: usize) -> (Vec<Span<'static>>, Option<usize>) {
+/// The context gauge embedded in the top border's `width`-column middle span, and the column of
+/// its compaction icon from the gauge's start, when it has room for one.
+///
+/// The span always closes on a border dash (`─`) so the top rule runs continuously into the right
+/// group or corner without leaving a blank hole in the frame.
+fn gauge_spans(app: &App, width: usize, border: Style) -> (Vec<Span<'static>>, Option<usize>) {
     if width == 0 {
         return (Vec::new(), None);
     }
@@ -599,9 +588,9 @@ fn gauge_spans(app: &App, width: usize) -> (Vec<Span<'static>>, Option<usize>) {
     let icon = compact_icon(app);
     let icon_width = display_width(&icon.content);
     let percent = app.context_percent;
-    let percent_label = match percent {
-        Some(percent) => format!(" {percent:.0}% "),
-        None => " ? ".to_owned(),
+    let percent_text = match percent {
+        Some(percent) => format!("{percent:.0}%"),
+        None => "?".to_owned(),
     };
     let fill_token = match percent {
         Some(percent) if percent > 90.0 => "error",
@@ -609,58 +598,80 @@ fn gauge_spans(app: &App, width: usize) -> (Vec<Span<'static>>, Option<usize>) {
         _ => "borderAccent",
     };
     let fill = theme::fg(fill_token);
-    let free = theme::fg("borderMuted");
     let label_style = theme::fg(match percent {
         Some(percent) if percent > 70.0 => fill_token,
         _ => "muted",
     });
-    let fixed = display_width(&percent_label) + display_width(&window_label) + icon_width;
+    // Trail `" ─"` (2 cols) connects the gauge back into the top border rail.
+    const TRAIL: &str = " ─";
+    const TRAIL_WIDTH: usize = 2;
+    let fixed =
+        display_width(&percent_text) + 2 + display_width(&window_label) + icon_width + TRAIL_WIDTH;
     if width < MIN_GAUGE_WIDTH || width < fixed + 4 {
-        // Too narrow for a rule: the bare numbers, right-aligned in the gap, the icon after them
-        // while it fits.
-        let compact = match percent {
-            Some(percent) => format!("{percent:.0}%/{}", format_token_count(window)),
-            None => format!("?/{}", format_token_count(window)),
-        };
+        // Too narrow for a rule: right-align the compact ratio inside the top border dashes.
+        let compact = format!("{percent_text}/{}", format_token_count(window));
         let compact_width = display_width(&compact);
-        if compact_width + icon_width < width {
+        if compact_width + icon_width + 4 <= width {
+            let lead = width - compact_width - icon_width - 3;
             return (
                 vec![
-                    text::plain(" ".repeat(width - compact_width - icon_width - 1)),
+                    text::span(border, GAUGE_FREE.repeat(lead)),
+                    text::plain(" "),
                     text::span(label_style, compact),
                     icon,
-                    text::plain(" "),
+                    text::span(border, TRAIL),
                 ],
-                Some(width - 2),
+                Some(width - 1 - TRAIL_WIDTH),
             );
         }
-        if compact_width + 1 > width {
-            return (vec![text::plain(" ".repeat(width))], None);
+        if compact_width + 4 <= width {
+            let lead = width - compact_width - 3;
+            return (
+                vec![
+                    text::span(border, GAUGE_FREE.repeat(lead)),
+                    text::plain(" "),
+                    text::span(label_style, compact),
+                    text::span(border, TRAIL),
+                ],
+                None,
+            );
         }
-        return (
-            vec![
-                text::plain(" ".repeat(width - compact_width - 1)),
-                text::span(label_style, compact),
-                text::plain(" "),
-            ],
-            None,
-        );
+        return (vec![text::span(border, GAUGE_FREE.repeat(width))], None);
     }
     let rule = width - fixed;
     let used = percent.map_or(0, |percent| {
         ((rule as f64) * (percent / 100.0).clamp(0.0, 1.0)).round() as usize
     });
     let used = used.min(rule);
-    (
+    let spans = if used == 0 {
+        // Keep one leading border dash at 0% so the top rule begins immediately after the left group.
         vec![
-            text::span(fill, GAUGE_USED.repeat(used)),
-            text::span(label_style, percent_label),
-            text::span(free, GAUGE_FREE.repeat(rule - used)),
+            text::span(border, GAUGE_FREE),
+            text::span(label_style, format!(" {percent_text} ")),
+            text::span(border, GAUGE_FREE.repeat(rule - 1)),
             text::span(theme::fg("dim"), window_label),
             icon,
-        ],
-        Some(width - 1),
-    )
+            text::span(border, TRAIL),
+        ]
+    } else if used == rule {
+        vec![
+            text::span(fill, GAUGE_USED.repeat(rule + 1)),
+            text::span(label_style, format!(" {percent_text}")),
+            text::span(theme::fg("dim"), window_label),
+            icon,
+            text::span(border, TRAIL),
+        ]
+    } else {
+        vec![
+            text::span(fill, GAUGE_USED.repeat(used)),
+            text::span(label_style, format!(" {percent_text} ")),
+            text::span(border, GAUGE_FREE.repeat(rule - used)),
+            text::span(theme::fg("dim"), window_label),
+            icon,
+            text::span(border, TRAIL),
+        ]
+    };
+    (spans, Some(width - 1 - TRAIL_WIDTH))
 }
 
 /// What a click on the status band can land on.
@@ -707,8 +718,7 @@ fn band_target(kind: SegmentKind) -> Option<BandTarget> {
 /// column `group_start`.
 fn segment_hits(segments: &[Segment], separator: &str, group_start: usize) -> Vec<BandHit> {
     let column = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-    // The group opens with a space.
-    let mut start = group_start + 1;
+    let mut start = group_start;
     let mut hits = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         if index > 0 {
@@ -776,27 +786,34 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
             hits: Vec::new(),
         };
     }
+    let border = crate::widgets::composer::frame_border_style(app);
+    if width < 6 {
+        let line = match width {
+            1 => text::line(vec![text::span(border, "─")]),
+            _ => text::line(vec![text::span(
+                border,
+                format!("╭{}╮", "─".repeat(width - 2)),
+            )]),
+        };
+        return StatusBand {
+            line,
+            hits: Vec::new(),
+        };
+    }
     let symbols = symbols();
-    let surface_color = band_surface();
-    let surface = surface_color.map_or_else(Style::default, |color| Style::new().bg(color));
-    let cap_style = surface_color.map(|color| Style::new().fg(color));
-    let caps = usize::from(cap_style.is_some());
-    // The rounded caps that open the left group and close the right one, when the font has them.
-    let round_open = cap_style.and(symbols.round_open);
-    let round_close = cap_style.and(symbols.round_close);
+    let surface = Style::default();
 
     let mut path = display_path(context.root);
     // A selected path is highlighted the way a transcript selection is, until it is copied or
     // another press drops it.
     let path_style = if app.band_path_selection.is_some() {
-        surface.patch(theme::selection_style())
+        theme::selection_style()
     } else {
-        surface.patch(theme::fg("text"))
+        theme::fg("text")
     };
     let mut left = vec![mark_segment(app, surface, context.working_row)];
     let model_index = left.len();
     left.push(model_segment(app, surface, true, width));
-    let path_index = left.len();
     left.push(Segment::new(
         SegmentKind::Path,
         vec![text::span(path_style, path.clone())],
@@ -805,9 +822,9 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
         left.push(Segment::new(
             SegmentKind::Git,
             vec![
-                text::span(surface.patch(theme::fg("success")), symbols.branch),
+                text::span(theme::fg("success"), symbols.branch),
                 text::span(
-                    surface.patch(theme::fg("success")),
+                    theme::fg("success"),
                     format!(" {}", sanitize_single_line(branch)),
                 ),
             ],
@@ -818,16 +835,19 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     }
     let mut right = usage_segments(app, surface);
 
+    // `╭─ ` + left + ` ` + middle + (` ` + right + ` ─╮` | `╮`).
     let total = |left: &[Segment], right: &[Segment]| {
-        group_width(left, symbols.left_separator)
-            + group_width(right, symbols.right_separator)
-            + caps * (1 + usize::from(!right.is_empty()))
-            + usize::from(round_open.is_some())
-            + usize::from(round_close.is_some() && !right.is_empty())
+        let left_part = 3 + group_width(left, symbols.left_separator) + 1;
+        let right_part = if right.is_empty() {
+            1
+        } else {
+            1 + group_width(right, symbols.right_separator) + 3
+        };
+        left_part + right_part
     };
-    // The gauge wants its minimum width plus a margin on each side; the segments give way to it
+    // The gauge wants its minimum width (including its trailing ` ─`); the segments give way to it
     // in drop order, and the path shortens before it is dropped.
-    let budget = width.saturating_sub(MIN_GAUGE_WIDTH + 2);
+    let budget = width.saturating_sub(MIN_GAUGE_WIDTH);
     // The path's head goes first: its tail names the folder, and every segment of the right group
     // says more than the directories above it.
     let mut shorten_path = |left: &mut Vec<Segment>, over: usize| -> bool {
@@ -865,34 +885,40 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
         left.retain(|segment| segment.kind != kind);
         right.retain(|segment| segment.kind != kind);
     }
-    // Still too wide: the model shortens to what is left.
-    if total(&left, &right) > width {
-        let over = total(&left, &right) - width;
+    // Still too wide: the model shortens to leave room for the right corner (and at least one
+    // closing dash).
+    let max_used = width.saturating_sub(1);
+    if total(&left, &right) > max_used {
+        let over = total(&left, &right) - max_used;
         let model_width = left[model_index].width();
         left[model_index] =
-            model_segment(app, surface, false, model_width.saturating_sub(over).max(6));
+            model_segment(app, surface, false, model_width.saturating_sub(over).max(4));
     }
-    let _ = path_index;
 
-    let mut spans = Vec::new();
-    if let (Some(open), Some(cap)) = (round_open, cap_style) {
-        spans.push(text::span(cap, open));
-    }
-    let mut hits = segment_hits(
-        &left,
-        symbols.left_separator,
-        text::line_width(&text::line(spans.clone())),
+    let mut spans = vec![text::span(border, "╭─ ")];
+    let left_start = 3;
+    let mut hits = segment_hits(&left, symbols.left_separator, left_start);
+    let left_spans = group_spans(&left, symbols.left_separator);
+    let right_reserved = if right.is_empty() {
+        1
+    } else {
+        1 + group_width(&right, symbols.right_separator) + 3
+    };
+    let left_room = width.saturating_sub(left_start + 1 + right_reserved);
+    let left_line = text::clip(
+        text::line(left_spans),
+        u16::try_from(left_room).unwrap_or(u16::MAX),
     );
-    spans.extend(group_spans(&left, symbols.left_separator, surface));
-    if let Some(cap) = cap_style {
-        spans.push(text::span(cap, symbols.left_cap));
-    }
-    let used = total(&left, &right);
-    let gap = width.saturating_sub(used);
-    if gap >= 2 {
-        spans.push(text::plain(" "));
-        let gauge_start = text::line_width(&text::line(spans.clone()));
-        let (gauge, icon) = gauge_spans(app, gap - 2);
+    let left_drawn = text::line_width(&left_line);
+    // Drop any left-group hit that clipping trimmed off.
+    hits.retain(|hit| usize::from(hit.end) < left_start + left_drawn);
+    spans.extend(left_line.spans);
+    spans.push(text::plain(" "));
+
+    let gauge_start = left_start + left_drawn + 1;
+    let gap = width.saturating_sub(gauge_start + right_reserved);
+    if gap > 0 {
+        let (gauge, icon) = gauge_spans(app, gap, border);
         spans.extend(gauge);
         if let Some(offset) = icon {
             let column = u16::try_from(gauge_start + offset).unwrap_or(u16::MAX);
@@ -902,23 +928,18 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
                 end: column,
             });
         }
-        spans.push(text::plain(" "));
+    }
+    if right.is_empty() {
+        spans.push(text::span(border, "╮"));
     } else {
-        spans.push(text::plain(" ".repeat(gap)));
+        spans.push(text::plain(" "));
+        let right_start = gauge_start + gap + 1;
+        hits.extend(segment_hits(&right, symbols.right_separator, right_start));
+        spans.extend(group_spans(&right, symbols.right_separator));
+        spans.push(text::span(border, " ─╮"));
     }
-    if !right.is_empty() {
-        if let Some(cap) = cap_style {
-            spans.push(text::span(cap, symbols.right_cap));
-        }
-        let group_start = text::line_width(&text::line(spans.clone()));
-        hits.extend(segment_hits(&right, symbols.right_separator, group_start));
-        spans.extend(group_spans(&right, symbols.right_separator, surface));
-        if let (Some(close), Some(cap)) = (round_close, cap_style) {
-            spans.push(text::span(cap, close));
-        }
-    }
-    // A target the clip cut off is no target.
-    hits.retain(|hit| usize::from(hit.end) < width);
+    // A target clipped past the left content or past the border is no target.
+    hits.retain(|hit| usize::from(hit.end) < width.saturating_sub(1));
     StatusBand {
         line: text::clip(text::line(spans), u16::try_from(width).unwrap_or(u16::MAX)),
         hits,
@@ -1516,7 +1537,7 @@ mod tests {
     }
 
     #[test]
-    fn the_powerline_band_rounds_its_ends_and_keeps_the_width() {
+    fn the_powerline_band_frames_its_ends_and_keeps_the_width() {
         init_test_theme();
         TEST_SYMBOLS.with(|symbols| symbols.set(POWERLINE_SYMBOLS));
         let app = usage_app();
@@ -1533,11 +1554,11 @@ mod tests {
         TEST_SYMBOLS.with(|symbols| symbols.set(UNICODE_SYMBOLS));
         let text = crate::line_text(&line);
         assert_eq!(text::line_width(&line), 120, "{text:?}");
-        assert!(text.starts_with('\u{e0b6}'), "{text:?}");
-        assert!(text.trim_end().ends_with('\u{e0b4}'), "{text:?}");
+        assert!(text.starts_with("╭─ "), "{text:?}");
+        assert!(text.ends_with(" ─╮"), "{text:?}");
         assert!(text.contains("\u{e0a0} main"), "{text:?}");
         assert!(
-            text.contains('\u{e0b0}') && text.contains('\u{e0b2}'),
+            text.contains('\u{e0b1}') && text.contains('\u{e0b3}'),
             "{text:?}"
         );
     }
