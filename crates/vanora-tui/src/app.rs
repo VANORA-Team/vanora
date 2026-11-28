@@ -458,10 +458,7 @@ pub(crate) struct App {
     pub(crate) branch_summary_skip_prompt: bool,
     pub(crate) subagent_runs: Vec<BackgroundSubagentSnapshot>,
     pub(crate) workflow_cells: Vec<WorkflowCellSnapshot>,
-    pub(crate) show_workflows: bool,
-    pub(crate) workflows_scroll_from_bottom: usize,
     pub(crate) unread_subagent_runs: HashSet<String>,
-    pub(crate) show_tasks: bool,
     pub(crate) sidebar_dismissed: bool,
     /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
     pub(crate) sidebar_forced: bool,
@@ -498,7 +495,6 @@ pub(crate) struct App {
     pub(crate) team_stale: bool,
     /// What the tab has read of each team session's conversation, by session ID.
     pub(crate) team_histories: HashMap<String, TeamHistoryRead>,
-    pub(crate) tasks_scroll_from_bottom: usize,
     /// The agents whose conversation the sidebar shows inline under them, by run and index.
     pub(crate) sidebar_previews: HashSet<(String, usize)>,
     /// The team the session joined; `None` while it is in none, when the sidebar shows no team.
@@ -811,10 +807,7 @@ impl App {
             branch_summary_skip_prompt: false,
             subagent_runs: Vec::new(),
             workflow_cells: Vec::new(),
-            show_workflows: false,
-            workflows_scroll_from_bottom: 0,
             unread_subagent_runs: HashSet::new(),
-            show_tasks: false,
             sidebar_dismissed: false,
             sidebar_forced: false,
             sidebar_focused: false,
@@ -833,7 +826,6 @@ impl App {
             team_stale: false,
             team_histories: HashMap::new(),
             sidebar_preview_scroll_from_bottom: 0,
-            tasks_scroll_from_bottom: 0,
             sidebar_previews: HashSet::new(),
             team_name: None,
             team_member: None,
