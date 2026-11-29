@@ -243,6 +243,7 @@ async fn editor_can_create_prompt_reload_resume_and_delete_a_session() {
     let mut plain = Command::new(env!("CARGO_BIN_EXE_vanora"));
     plain
         .kill_on_drop(true)
+        .stdin(Stdio::null())
         .env_clear()
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
