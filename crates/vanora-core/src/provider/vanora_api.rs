@@ -478,6 +478,8 @@ struct SubscriptionItem {
     #[serde(default)]
     vanora_client_only: Option<bool>,
     #[serde(default)]
+    usable_in_current_client: Option<bool>,
+    #[serde(default)]
     quota_reset_period: Option<String>,
     #[serde(default)]
     quota_reset_custom_seconds: Option<u64>,
@@ -489,7 +491,11 @@ struct SubscriptionRecord {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    start_time: Option<i64>,
+    #[serde(default)]
     end_time: Option<i64>,
+    #[serde(default)]
+    last_reset_time: Option<i64>,
     #[serde(default)]
     next_reset_time: Option<i64>,
     #[serde(default)]
@@ -498,6 +504,8 @@ struct SubscriptionRecord {
     amount_used_display: Option<f64>,
     #[serde(default)]
     amount_total_display: Option<f64>,
+    #[serde(default)]
+    amount_remaining_display: Option<f64>,
     #[serde(default)]
     remaining_display: Option<f64>,
     #[serde(default)]
@@ -540,6 +548,9 @@ fn parse_plan_quota(payload: &Value, is_api_key: bool, now_secs: i64) -> Option<
         {
             continue;
         }
+        if item.usable_in_current_client == Some(false) {
+            continue;
+        }
         let client_only = item
             .vanora_client_only
             .or(sub.vanora_client_only)
@@ -566,6 +577,15 @@ fn parse_plan_quota(payload: &Value, is_api_key: bool, now_secs: i64) -> Option<
             Some(period) if period.eq_ignore_ascii_case("weekly") => Some(10_080),
             Some(period) if period.eq_ignore_ascii_case("monthly") => Some(43_200),
             Some(period) if period.eq_ignore_ascii_case("custom") => custom_seconds
+                .filter(|seconds| *seconds > 0)
+                .or_else(|| {
+                    let next = sub.next_reset_time.filter(|ts| *ts > 0)?;
+                    let anchor = sub
+                        .last_reset_time
+                        .filter(|ts| *ts > 0)
+                        .or_else(|| sub.start_time.filter(|ts| *ts > 0))?;
+                    u64::try_from(next.checked_sub(anchor)?).ok()
+                })
                 .filter(|seconds| *seconds > 0)
                 .map(|seconds| seconds.div_ceil(60)),
             _ => None,
@@ -600,7 +620,11 @@ fn subscription_used_percent(sub: &SubscriptionRecord) -> Option<f64> {
         if let Some(used) = sub.amount_used_display.filter(|value| value.is_finite()) {
             return Some((used / total * 100.0).clamp(0.0, 100.0));
         }
-        if let Some(remaining) = sub.remaining_display.filter(|value| value.is_finite()) {
+        if let Some(remaining) = sub
+            .amount_remaining_display
+            .or(sub.remaining_display)
+            .filter(|value| value.is_finite())
+        {
             return Some(((total - remaining) / total * 100.0).clamp(0.0, 100.0));
         }
         return None;
@@ -1026,23 +1050,45 @@ mod tests {
                 "subscriptions": [
                     {
                         "plan_title": "Pro",
+                        "usable_in_current_client": true,
                         "subscription": {
                             "status": "active",
-                            "end_time": now + 3_600,
+                            "start_time": now,
+                            "end_time": now + 86_400,
+                            "next_reset_time": now + 18_000,
                             "amount_total_display": 50.0,
-                            "remaining_display": 10.0,
-                            "quota_reset_period": "custom",
-                            "quota_reset_custom_seconds": 18_000
+                            "amount_remaining_display": 10.0,
+                            "quota_reset_period": "custom"
                         }
                     }
                 ]
             }
         });
-        let quota = parse_plan_quota(&remaining_only, false, now).expect("remaining_display");
+        let quota =
+            parse_plan_quota(&remaining_only, false, now).expect("amount_remaining_display");
         assert_eq!(quota.plan.as_deref(), Some("Pro"));
         assert_eq!(quota.windows[0].label(), "5h");
         assert!((quota.windows[0].used_percent - 80.0).abs() < 1e-9);
-        assert_eq!(quota.windows[0].resets_at, Some(now + 3_600));
+        assert_eq!(quota.windows[0].resets_at, Some(now + 18_000));
+
+        let unusable = json!({
+            "data": {
+                "subscriptions": [
+                    {
+                        "plan_title": "Client Only",
+                        "usable_in_current_client": false,
+                        "quota_reset_period": "never",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 3_600,
+                            "amount_used_display": 1.0,
+                            "amount_total_display": 20.0
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(parse_plan_quota(&unusable, false, now).is_none());
 
         let legacy = json!({
             "data": {
