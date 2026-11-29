@@ -962,15 +962,20 @@ fn team_members_show_who_they_are_whether_they_work_and_on_what() {
     let row = at("● Code reviewer");
     assert_eq!(rows[row].key, Some(reviewer.clone()));
     assert!(texts[row].trim_end().ends_with("working"), "{texts:#?}");
-    assert!(texts[row + 1].contains("↳ team-4 Review the parser change"));
+    assert!(
+        texts[row + 1].contains("↳ Review the parser change"),
+        "{texts:#?}"
+    );
     // A session without a name goes by the start of its first message, idle, and where it works
     // when that is another workspace.
     let other = at("○ Fix the flaky retry test");
     assert!(texts[other].trim_end().ends_with("idle"), "{texts:#?}");
     assert!(texts[other + 1].contains("↳ in vanora-retry"), "{texts:#?}");
     assert!(
-        !texts.iter().any(|row| row.contains("2a7d0b31")),
-        "no raw session IDs: {texts:#?}"
+        !texts
+            .iter()
+            .any(|row| row.contains("2a7d0b31") || row.contains("team-")),
+        "no raw session or task IDs: {texts:#?}"
     );
 
     // The board counts its tasks, wrapping the counts on a narrow panel, and lists what is open,
@@ -980,13 +985,25 @@ fn team_members_show_who_they_are_whether_they_work_and_on_what() {
         assert!(counts.contains(count), "{count:?} in {texts:#?}");
     }
     let board = texts[at(" board ")..].to_vec();
-    let place = |needle: &str| board.iter().position(|row| row.contains(needle)).unwrap();
-    assert!(place("team-4 Review") < place("team-5 Write"));
-    assert!(board[place("team-8 Plan")].trim_end().ends_with("you"));
-    assert!(board[place("team-6 Ship")].contains("after team-5"));
-    assert!(board[place("team-7 Fix")].trim_end().ends_with("blocked"));
+    let place = |needle: &str| {
+        board
+            .iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} in {board:#?}"))
+    };
+    assert!(place("Review the parser") < place("Write the changelog"));
+    assert!(board[place("Plan the release")].trim_end().ends_with("you"));
     assert!(
-        !board.iter().any(|row| row.contains("team-3")),
+        board[place("Ship the release")].contains("after Write the"),
+        "{board:#?}"
+    );
+    assert!(
+        board[place("Fix the CI cache")]
+            .trim_end()
+            .ends_with("blocked")
+    );
+    assert!(
+        !board.iter().any(|row| row.contains("Bump the version")),
         "done tasks only count"
     );
 
@@ -1267,12 +1284,16 @@ fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
     let text = page_text(&app, &reviewer, 90);
     assert!(text.contains("● Code reviewer"), "{text}");
     assert!(
-        text.contains("working · team vanora · 12 messages · id 1f0c9a2e"),
+        text.contains("working · team vanora · 12 messages"),
         "{text}"
+    );
+    assert!(
+        !text.contains("1f0c9a2e") && !text.contains("team-4"),
+        "the team page hides raw session and task IDs: {text}"
     );
     assert!(text.contains("in /work/vanora"), "{text}");
     assert!(
-        text.contains("▸ Review the parser change · in progress · team-4"),
+        text.contains("▸ Review the parser change · in progress"),
         "{text}"
     );
     assert!(text.contains("… earlier messages are left out"), "{text}");
@@ -1522,4 +1543,78 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
         NOW,
     );
     assert_eq!(crate::run_title(&empty_run), "batch");
+}
+
+#[test]
+fn team_labels_and_panel_hide_internal_ids() {
+    let mut app = team_app();
+    // Unnamed sessions fall back to workspace directory name or "Unnamed session", never UUIDs.
+    app.team_sessions.push(vanora_core::TeamSession {
+        id: "9c8b7a6d-1234-4567-89ab-cdef01234567".to_owned(),
+        name: None,
+        title: None,
+        workspace: Some("/work/vanora-docs".to_owned()),
+        status: vanora_core::TeamSessionStatus::Idle,
+        updated_at: NOW / 1_000,
+    });
+    app.team_sessions.push(vanora_core::TeamSession {
+        id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
+        name: None,
+        title: None,
+        workspace: None,
+        status: vanora_core::TeamSessionStatus::Idle,
+        updated_at: NOW / 1_000,
+    });
+    app.team_tasks.push(team_task(
+        "team-99",
+        "Audit permissions",
+        "in_progress",
+        Some("11111111-2222-4333-8444-555555555555"),
+    ));
+
+    let sidebar = texts(&crate::widgets::agents::sidebar_rows(&app, 48, NOW));
+    let joined = sidebar.join("\n");
+    assert!(joined.contains("○ vanora-docs"), "{joined}");
+    assert!(
+        !joined.contains("↳ in vanora-docs"),
+        "do not repeat the directory already used as the session label: {joined}"
+    );
+    assert!(joined.contains("○ Unnamed session"), "{joined}");
+    assert!(joined.contains("teammate"), "{joined}");
+    for leaked in ["9c8b7a6d", "aaaaaaaa", "11111111", "team-99", "team-4"] {
+        assert!(
+            !joined.contains(leaked),
+            "sidebar leaked internal team ID {leaked:?}: {joined}"
+        );
+    }
+
+    let team_panel = crate::render_team_panel(&app)
+        .iter()
+        .map(crate::line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        team_panel.contains("Code reviewer · working"),
+        "{team_panel}"
+    );
+    assert!(
+        team_panel.contains("Unnamed session · idle"),
+        "{team_panel}"
+    );
+    assert!(
+        team_panel.contains("Audit permissions · teammate"),
+        "{team_panel}"
+    );
+    assert!(
+        team_panel.contains("after Write the changelog"),
+        "{team_panel}"
+    );
+    for leaked in [
+        "1f0c9a2e", "9c8b7a6d", "11111111", "team-4", "team-5", "team-99",
+    ] {
+        assert!(
+            !team_panel.contains(leaked),
+            "team panel leaked internal ID {leaked:?}: {team_panel}"
+        );
+    }
 }

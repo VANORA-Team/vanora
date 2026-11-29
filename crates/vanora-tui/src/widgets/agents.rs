@@ -401,25 +401,24 @@ fn push_team_rows(
             toggle: None,
         });
         // What a member works on is the board task it took; failing that, where it works when
-        // that is somewhere else than this session.
+        // that is somewhere else than this session (and not already used as the session's label).
         let owns = |owner: &str| owner == session.id || Some(owner) == session.name.as_deref();
         let detail = app
             .team_tasks
             .iter()
             .find(|task| task.status == "in_progress" && task.owner.as_deref().is_some_and(owns))
-            .map(|task| format!("{} {}", task.id, task.title))
+            .map(|task| task.title.clone())
             .or_else(|| {
-                session
-                    .workspace
-                    .as_deref()
-                    .filter(|workspace| Some(*workspace) != own_workspace.as_deref())
-                    .map(|workspace| {
-                        let name = std::path::Path::new(workspace).file_name().map_or_else(
-                            || workspace.to_owned(),
-                            |name| name.to_string_lossy().into_owned(),
-                        );
-                        format!("in {name}")
+                crate::team_session_has_name_or_title(session)
+                    .then(|| {
+                        session
+                            .workspace
+                            .as_deref()
+                            .filter(|workspace| Some(*workspace) != own_workspace.as_deref())
+                            .and_then(crate::workspace_dir_name)
+                            .map(|name| format!("in {name}"))
                     })
+                    .flatten()
             });
         if let Some(detail) = detail {
             push_detail_row(rows, "   ", &detail, width, &key);
@@ -498,31 +497,34 @@ fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
         .filter(|task| task.status != "completed")
         .collect::<Vec<_>>();
     open.sort_by_key(|task| rank(task));
+    let right_cap = (width / 2).max(12);
     for task in open.iter().take(BOARD_ROWS) {
         let (glyph, color, right) = match rank(task) {
             0 => (
                 "●",
                 "accent",
-                task.owner.as_deref().map(|owner| owner_label(app, owner)),
+                task.owner
+                    .as_deref()
+                    .map(|owner| crate::team_task_owner_label(app, owner)),
             ),
             1 => ("○", "text", None),
             2 => (
                 "◌",
                 "dim",
-                Some(format!("after {}", task.depends_on.join(","))),
+                Some(clip(
+                    &crate::team_task_dependency_label(tasks, &task.depends_on),
+                    right_cap,
+                )),
             ),
             _ => ("!", "warning", Some("blocked".to_owned())),
         };
         rows.push(SidebarRow {
             line: spread(
                 text::span(theme::fg(color), format!("   {glyph} ")),
-                vec![
-                    text::span(theme::fg("dim"), format!("{} ", task.id)),
-                    text::span(
-                        theme::fg(if rank(task) == 0 { "text" } else { "muted" }),
-                        sanitize_single_line(&task.title),
-                    ),
-                ],
+                vec![text::span(
+                    theme::fg(if rank(task) == 0 { "text" } else { "muted" }),
+                    sanitize_single_line(&task.title),
+                )],
                 right.map(|right| text::span(theme::fg("dim"), sanitize_single_line(&right))),
                 width,
                 false,
@@ -537,20 +539,6 @@ fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
             "dim",
         ));
     }
-}
-
-/// Who owns a board task, as the reader knows them: a member's label, or this session.
-fn owner_label(app: &App, owner: &str) -> String {
-    if app.team_member.as_deref() == Some(owner) {
-        return "you".to_owned();
-    }
-    app.team_sessions
-        .iter()
-        .find(|session| session.id == owner || session.name.as_deref() == Some(owner))
-        .map_or_else(
-            || owner.chars().take(8).collect(),
-            crate::team_session_label,
-        )
 }
 
 /// The last `phase()` a workflow cell reported, from its output.

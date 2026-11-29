@@ -891,7 +891,7 @@ fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
         &crate::team_session_label(session),
     ));
     let read = app.team_histories.get(&session.id);
-    // Whether it works now, where, and the ID `/team message` reaches it by.
+    // Whether it works now, which team it belongs to, and how many messages it has saved.
     let mut facts = vec![if working { "working" } else { "idle" }.to_owned()];
     if let Some(team) = &app.team_name {
         facts.push(format!("team {team}"));
@@ -899,7 +899,6 @@ fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
     if let Some(read) = read.filter(|read| read.history.loaded) {
         facts.push(plural(read.messages as u64, "message"));
     }
-    facts.push(format!("id {}", session.id));
     page.line(muted_line(facts.join(" · ")));
     if let Some(workspace) = &session.workspace {
         page.line(muted_line(format!("in {workspace}")));
@@ -926,11 +925,7 @@ fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
                 text::span(theme::fg("text"), sanitize_single_line(&task.title)),
                 text::span(
                     theme::fg("muted"),
-                    format!(
-                        " · {} · {}",
-                        task.status.replace('_', " "),
-                        sanitize_single_line(&task.id)
-                    ),
+                    format!(" · {}", task.status.replace('_', " ")),
                 ),
             ]));
         }

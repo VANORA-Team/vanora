@@ -416,10 +416,98 @@ pub(crate) fn agent_keys(app: &App) -> Vec<AgentKey> {
     keys
 }
 
-/// A team session's name: the one it has, else the start of its first message, else the start
-/// of its ID.
+/// The directory name of `workspace`, for labeling a session or its location.
+pub(crate) fn workspace_dir_name(workspace: &str) -> Option<String> {
+    let trimmed = workspace.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| trimmed.to_owned());
+    Some(name)
+}
+
+/// Whether `session` carries an explicit human name or first-message title.
+pub(crate) fn team_session_has_name_or_title(session: &vanora_core::TeamSession) -> bool {
+    session
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty())
+        || session
+            .title
+            .as_deref()
+            .is_some_and(|title| !title.trim().is_empty())
+}
+
+/// A team session's human-readable name: its name, else the start of its first message, else its
+/// workspace directory name, else a generic label (never a raw session UUID).
 pub(crate) fn team_session_label(session: &vanora_core::TeamSession) -> String {
-    session.label()
+    session
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            session
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+        })
+        .map(str::to_owned)
+        .or_else(|| session.workspace.as_deref().and_then(workspace_dir_name))
+        .unwrap_or_else(|| "Unnamed session".to_owned())
+}
+
+/// Who owns a board task, as a person reads it: `you` for this session, a teammate's readable
+/// label, or a generic fallback when only a raw UUID is recorded.
+pub(crate) fn team_task_owner_label(app: &App, owner: &str) -> String {
+    if app.team_member.as_deref() == Some(owner) {
+        return "you".to_owned();
+    }
+    if let Some(session) = app
+        .team_sessions
+        .iter()
+        .find(|session| session.id == owner || session.name.as_deref() == Some(owner))
+    {
+        return team_session_label(session);
+    }
+    if uuid::Uuid::parse_str(owner).is_ok() {
+        return "teammate".to_owned();
+    }
+    sanitize_single_line(owner)
+}
+
+/// What a waiting board task waits on, using the dependency task's title instead of its ID.
+pub(crate) fn team_task_dependency_label(
+    tasks: &[vanora_core::TeamTask],
+    depends_on: &[String],
+) -> String {
+    let blocking = depends_on
+        .iter()
+        .filter(|id| {
+            !tasks
+                .iter()
+                .any(|task| &task.id == *id && task.status == "completed")
+        })
+        .collect::<Vec<_>>();
+    let targets = if blocking.is_empty() {
+        depends_on.iter().collect::<Vec<_>>()
+    } else {
+        blocking
+    };
+    match targets.as_slice() {
+        [] => "waiting".to_owned(),
+        [only] => tasks
+            .iter()
+            .find(|task| &task.id == *only)
+            .map(|task| format!("after {}", sanitize_single_line(&task.title)))
+            .unwrap_or_else(|| "waiting".to_owned()),
+        many => format!("waiting on {} tasks", many.len()),
+    }
 }
 
 /// How often the agent page reads an open team session again; it saves its conversation as it

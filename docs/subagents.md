@@ -282,13 +282,13 @@ in sections, each under a header that counts it:
 │                                      │
 │ TEAM · vanora ──────────────────── 2 │
 │ ● Code reviewer               working│
-│   ↳ team-4 Review the status band c… │
+│   ↳ Review the status band change    │
 │ ○ Fix the flaky retry test       idle│
 │   ↳ in vanora-retry                  │
 │ board 1 active · 1 open · 1 blocked  │
-│   ● team-4 Review the st… Code revie…│
-│   ○ team-5 Write the changelog       │
-│   ! team-7 Fix the CI cache   blocked│
+│   ● Review the status… Code reviewer │
+│   ○ Write the changelog              │
+│   ! Fix the CI cache          blocked│
 │                                      │
 │ FINISHED ───────────────────────── 1 │
 │ ▸ ✓ docs: Update the change… • 1m 00s│
@@ -409,7 +409,7 @@ from the live run. What it shows depends on the entry:
   shows its history; `Esc` comes back to the overview on that agent.
 - **A workflow cell**: the runs its script started, then its output with each
   `phase()` marked. Opening a run shows its page; `Esc` comes back.
-- **A team session**: whether it is working or idle, its ID and workspace,
+- **A team session**: whether it is working or idle, its workspace,
   the shared tasks it owns, then what it did, read from
   the conversation it saved and shown like an agent's history: its messages,
   each assistant message as a turn with its reasoning, text and tool calls,

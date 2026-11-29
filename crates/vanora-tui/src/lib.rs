@@ -244,10 +244,28 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         ]));
     }
     for session in &app.team_sessions {
-        lines.push(text::line(vec![
+        let state = if session.status == vanora_core::TeamSessionStatus::Working {
+            "working"
+        } else {
+            "idle"
+        };
+        let mut spans = vec![
             text::plain("  "),
-            text::plain(session.id.clone()),
-        ]));
+            text::span(
+                theme::fg("text"),
+                sanitize_single_line(&team_session_label(session)),
+            ),
+            text::span(theme::fg("muted"), format!(" · {state}")),
+        ];
+        if team_session_has_name_or_title(session)
+            && let Some(dir) = session.workspace.as_deref().and_then(workspace_dir_name)
+        {
+            spans.push(text::span(
+                theme::fg("dim"),
+                format!(" · in {}", sanitize_single_line(&dir)),
+            ));
+        }
+        lines.push(text::line(spans));
     }
     lines.push(text::line(vec![text::span(theme::fg("accent"), "Tasks")]));
     if app.team_tasks.is_empty() {
@@ -257,22 +275,24 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         ]));
     }
     for task in &app.team_tasks {
-        lines.push(text::line(vec![
+        let mut spans = vec![
             text::plain("  "),
-            text::span(theme::fg("text"), task.status.clone()),
-            text::plain(format!(
-                "  {}  {}  owner={}",
-                task.id,
-                task.title,
-                task.owner.as_deref().unwrap_or("-")
-            )),
-        ]));
+            text::span(theme::fg("text"), task.status.replace('_', " ")),
+            text::plain(format!("  {}", sanitize_single_line(&task.title))),
+        ];
+        if let Some(owner) = task.owner.as_deref() {
+            spans.push(text::span(
+                theme::fg("muted"),
+                format!(" · {}", team_task_owner_label(app, owner)),
+            ));
+        }
+        lines.push(text::line(spans));
         if !task.depends_on.is_empty() {
             lines.push(text::line(vec![
                 text::plain("    "),
                 text::span(
                     theme::fg("dim"),
-                    format!("depends: {}", task.depends_on.join(", ")),
+                    team_task_dependency_label(&app.team_tasks, &task.depends_on),
                 ),
             ]));
         }
