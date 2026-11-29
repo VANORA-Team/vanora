@@ -14,6 +14,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn request_refresh(identity_token: &str) -> Result<RefreshedToken> {
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi Meta API-key mint")?;

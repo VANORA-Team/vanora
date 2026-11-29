@@ -15,7 +15,10 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
     // Pi's refresh callback passes through the caller's abort signal and does
     // not impose its own request timeout. Keep the timeout policy at the
     // credential resolver boundary rather than adding a second xAI timeout.
-    let client = Client::new();
+    let client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .context("create HTTP client for Pi xAI token refresh")?;
     let response = client
         .post(TOKEN_URL)
         .header(reqwest::header::ACCEPT, "application/json")

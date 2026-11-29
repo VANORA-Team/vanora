@@ -17,6 +17,7 @@ const REFRESH_MAX_RETRIES: usize = 3;
 pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
     let host = oauth_host();
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi Kimi Code token refresh")?;

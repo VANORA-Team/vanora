@@ -745,6 +745,7 @@ fn append_federation_body(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
 
 pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
     let client = crate::provider::http_client_builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi Anthropic token refresh")?;

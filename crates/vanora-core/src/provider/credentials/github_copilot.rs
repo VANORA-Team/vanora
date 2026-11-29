@@ -38,6 +38,7 @@ pub(super) async fn request_refresh(
     let domain = enterprise_domain.as_deref().unwrap_or("github.com");
     let token_url = format!("https://api.{domain}/copilot_internal/v2/token");
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .build()
         .context("create HTTP client for Pi GitHub Copilot token refresh")?;
     let token_response = client

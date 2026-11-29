@@ -25,6 +25,7 @@ pub(super) async fn request_refresh(
         .join("/v1/oauth/token")
         .context("construct Radius OAuth token URL")?;
     let client = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .context("create HTTP client for Pi Radius token refresh")?;
     let response = client

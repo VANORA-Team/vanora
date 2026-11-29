@@ -101,6 +101,54 @@ enum PiCredentialAuthResolution {
     StoredCredentialBlocksAmbient,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AuthResolutionMode {
+    Resolve,
+    CheckOnly,
+}
+
+/// Pre-loaded snapshot of `auth.json` and the legacy fallback `agent/auth.json`
+/// so multi-provider model discovery reads and parses credential files once.
+#[derive(Clone, Default)]
+pub(crate) struct StoredAuthSnapshot {
+    sources: Vec<(PathBuf, Value)>,
+}
+
+impl StoredAuthSnapshot {
+    pub(crate) fn load() -> Result<Self> {
+        Self::from_paths(&vanora_auth_path()?, &legacy_vanora_auth_path()?)
+    }
+
+    pub(crate) fn from_paths(current_path: &Path, legacy_path: &Path) -> Result<Self> {
+        let mut sources = Vec::new();
+        for path in [current_path, legacy_path] {
+            let Some(data) = read_auth_data(path)? else {
+                continue;
+            };
+            if !data.is_object() {
+                bail!("credentials at {} must be a JSON object", path.display());
+            }
+            sources.push((path.to_path_buf(), data));
+        }
+        Ok(Self { sources })
+    }
+
+    fn location_for(&self, provider_id: &str) -> Option<LocatedAuth> {
+        for (path, data) in &self.sources {
+            if data
+                .as_object()
+                .is_some_and(|credentials| credentials.contains_key(provider_id))
+            {
+                return Some(LocatedAuth {
+                    path: path.clone(),
+                    data: data.clone(),
+                });
+            }
+        }
+        None
+    }
+}
+
 /// Resolve request auth using the same sources as the CLI and TUI.
 ///
 /// `allow_generic_api_key` must only be true when the provider is already
@@ -113,11 +161,66 @@ pub async fn resolve_provider_auth(
     allow_generic_api_key: bool,
 ) -> Result<ResolvedProviderAuth> {
     let is_vanora = provider.id() == super::vanora_api::ID;
-    let mut auth =
-        resolve_provider_auth_sources(provider, explicit_api_key, gateway, allow_generic_api_key)
-            .await?;
+    let mut auth = resolve_provider_auth_sources(
+        provider,
+        explicit_api_key,
+        gateway,
+        allow_generic_api_key,
+        AuthResolutionMode::Resolve,
+        None,
+    )
+    .await?;
     if is_vanora && auth.configured {
-        super::vanora_api::refresh_catalog(&auth.api_key).await?;
+        if super::vanora_api::catalog_for_credential(&auth.api_key).is_none() {
+            super::vanora_api::refresh_catalog(&auth.api_key).await?;
+        }
+        // Session metadata treats the OAuth credential marker as a subscription.
+        auth.credential_type = auth.credential_type.filter(|kind| kind != "oauth");
+    }
+    Ok(auth)
+}
+
+/// Check provider auth locally without refreshing expired OAuth tokens or
+/// fetching remote model catalogs over the network.
+///
+/// Matches Pi's `Models.checkAuth`: stored OAuth credentials report their
+/// retained access token and model filters immediately, while `ProviderClient`
+/// refreshes expired tokens lazily on the first real request.
+pub async fn check_provider_auth(
+    provider: ProviderKind,
+    explicit_api_key: Option<String>,
+    gateway: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<ResolvedProviderAuth> {
+    let snapshot = StoredAuthSnapshot::load()?;
+    check_provider_auth_with_snapshot(
+        provider,
+        explicit_api_key,
+        gateway,
+        allow_generic_api_key,
+        &snapshot,
+    )
+    .await
+}
+
+pub(crate) async fn check_provider_auth_with_snapshot(
+    provider: ProviderKind,
+    explicit_api_key: Option<String>,
+    gateway: Option<&str>,
+    allow_generic_api_key: bool,
+    snapshot: &StoredAuthSnapshot,
+) -> Result<ResolvedProviderAuth> {
+    let is_vanora = provider.id() == super::vanora_api::ID;
+    let mut auth = resolve_provider_auth_sources(
+        provider,
+        explicit_api_key,
+        gateway,
+        allow_generic_api_key,
+        AuthResolutionMode::CheckOnly,
+        Some(snapshot),
+    )
+    .await?;
+    if is_vanora && auth.configured {
         // Session metadata treats the OAuth credential marker as a subscription.
         auth.credential_type = auth.credential_type.filter(|kind| kind != "oauth");
     }
@@ -129,6 +232,8 @@ async fn resolve_provider_auth_sources(
     explicit_api_key: Option<String>,
     gateway: Option<&str>,
     allow_generic_api_key: bool,
+    mode: AuthResolutionMode,
+    snapshot: Option<&StoredAuthSnapshot>,
 ) -> Result<ResolvedProviderAuth> {
     let configured = provider.configured_runtime().cloned();
     let gateway = gateway.or_else(|| {
@@ -142,6 +247,8 @@ async fn resolve_provider_auth_sources(
             Some(api_key),
             gateway,
             allow_generic_api_key,
+            mode,
+            snapshot,
         )
         .await?;
         return apply_model_config_auth(provider.id(), configured.as_ref(), resolved).await;
@@ -150,7 +257,9 @@ async fn resolve_provider_auth_sources(
     if let Some(config) = configured.as_ref()
         && let Some(raw_api_key) = config.api_key.as_deref()
     {
-        if let Some(auth) = resolve_pi_stored_credential_auth(provider.id(), gateway).await? {
+        if let Some(auth) =
+            resolve_pi_stored_credential_auth(provider.id(), gateway, mode, snapshot).await?
+        {
             if auth.api_key.as_deref().is_none_or(str::is_empty)
                 && auth.base_url.is_none()
                 && auth.env.is_empty()
@@ -180,6 +289,8 @@ async fn resolve_provider_auth_sources(
         None,
         gateway,
         allow_generic_api_key,
+        mode,
+        snapshot,
     )
     .await?;
     apply_model_config_auth(provider.id(), configured.as_ref(), resolved).await
@@ -226,6 +337,8 @@ async fn resolve_provider_auth_without_model_config(
     explicit_api_key: Option<String>,
     gateway: Option<&str>,
     allow_generic_api_key: bool,
+    mode: AuthResolutionMode,
+    snapshot: Option<&StoredAuthSnapshot>,
 ) -> Result<ResolvedProviderAuth> {
     if let Some(api_key) = explicit_api_key
         && provider_supports_credential_type(provider.id(), "api_key")?
@@ -255,21 +368,11 @@ async fn resolve_provider_auth_without_model_config(
     }
 
     let mut request_options = ProviderRequestOptions::default();
-    match resolve_pi_credential_auth_resolution(provider.id(), gateway).await? {
+    match resolve_pi_credential_auth_resolution_with_options(provider.id(), gateway, mode, snapshot)
+        .await?
+    {
         PiCredentialAuthResolution::Resolved(auth) => {
-            if !auth.env.is_empty() {
-                request_options.env = Some(auth.env);
-            }
-            if !auth.headers.is_empty() {
-                request_options.headers = Some(auth.headers);
-            }
-            return Ok(ResolvedProviderAuth {
-                api_key: auth.api_key.unwrap_or_default(),
-                base_url: auth.base_url,
-                request_options,
-                configured: true,
-                ..ResolvedProviderAuth::default()
-            });
+            return Ok(resolved_auth_from_pi_credential(auth));
         }
         PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
             return Ok(ResolvedProviderAuth {
@@ -481,12 +584,25 @@ fn auth_location_for_paths(
 async fn resolve_pi_stored_credential_auth(
     provider_id: &str,
     gateway: Option<&str>,
+    mode: AuthResolutionMode,
+    snapshot: Option<&StoredAuthSnapshot>,
 ) -> Result<Option<PiCredentialAuth>> {
-    if auth_location_for(provider_id)?.is_none() {
+    let found = match snapshot {
+        Some(snapshot) => snapshot.location_for(provider_id).is_some(),
+        None => auth_location_for(provider_id)?.is_some(),
+    };
+    if !found {
         return Ok(None);
     }
     Ok(Some(
-        match resolve_pi_credential_auth_resolution(provider_id, gateway).await? {
+        match resolve_pi_credential_auth_resolution_with_options(
+            provider_id,
+            gateway,
+            mode,
+            snapshot,
+        )
+        .await?
+        {
             PiCredentialAuthResolution::Resolved(auth) => auth,
             PiCredentialAuthResolution::Unconfigured
             | PiCredentialAuthResolution::StoredCredentialBlocksAmbient => {
@@ -556,7 +672,26 @@ async fn resolve_pi_credential_auth_resolution(
     provider_id: &str,
     gateway: Option<&str>,
 ) -> Result<PiCredentialAuthResolution> {
-    let Some(location) = auth_location_for(provider_id)? else {
+    resolve_pi_credential_auth_resolution_with_options(
+        provider_id,
+        gateway,
+        AuthResolutionMode::Resolve,
+        None,
+    )
+    .await
+}
+
+async fn resolve_pi_credential_auth_resolution_with_options(
+    provider_id: &str,
+    gateway: Option<&str>,
+    mode: AuthResolutionMode,
+    snapshot: Option<&StoredAuthSnapshot>,
+) -> Result<PiCredentialAuthResolution> {
+    let location = match snapshot {
+        Some(snapshot) => snapshot.location_for(provider_id),
+        None => auth_location_for(provider_id)?,
+    };
+    let Some(location) = location else {
         return Ok(resolve_ambient_custom_auth(provider_id, None)
             .await?
             .map(PiCredentialAuthResolution::Resolved)
@@ -620,9 +755,24 @@ async fn resolve_pi_credential_auth_resolution(
                 .unwrap_or(PiCredentialAuthResolution::Unconfigured))
         }
         "oauth" => {
-            let token =
-                resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None)
-                    .await?;
+            let token = match mode {
+                AuthResolutionMode::CheckOnly => {
+                    let access = credential
+                        .get("access")
+                        .and_then(Value::as_str)
+                        .filter(|access| !access.is_empty())
+                        .with_context(|| {
+                            format!(
+                                "OAuth credential for provider {provider_id:?} has no access token"
+                            )
+                        })?;
+                    Some(access.to_owned())
+                }
+                AuthResolutionMode::Resolve => {
+                    resolve_pi_credential_token_for_gateway_with_env(provider_id, gateway, None)
+                        .await?
+                }
+            };
             Ok(match token {
                 Some(api_key) => {
                     let base_url = (provider_id == "github-copilot")
@@ -1499,6 +1649,7 @@ impl RefreshedToken {
 
 async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedToken> {
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Codex token refresh")?;
@@ -2118,6 +2269,63 @@ mod tests {
         assert_eq!(
             stored_credential_type_in(&current, &legacy, "gamma").unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn check_provider_auth_accepts_expired_oauth_without_network_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("auth.json");
+        let legacy = directory.path().join("agent").join("auth.json");
+        let copilot_catalog = crate::model_catalog::chat_models("github-copilot");
+        let expected_copilot_model = copilot_catalog[0].id.clone();
+        write(
+            &current,
+            json!({
+                "anthropic": {
+                    "type": "oauth",
+                    "access": "sk-ant-oat01-expired",
+                    "refresh": "ant-refresh-1",
+                    "expires": 1
+                },
+                "github-copilot": {
+                    "type": "oauth",
+                    "access": "tid=1;proxy-ep=proxy.business.githubcopilot.com",
+                    "refresh": "ghu-refresh-1",
+                    "expires": 1,
+                    "availableModelIds": [expected_copilot_model]
+                }
+            }),
+        );
+
+        let snapshot = StoredAuthSnapshot::from_paths(&current, &legacy).unwrap();
+        let anthropic = "anthropic".parse::<ProviderKind>().unwrap();
+        let anthropic_auth =
+            check_provider_auth_with_snapshot(anthropic, None, None, false, &snapshot)
+                .await
+                .expect("expired Anthropic OAuth checks locally without network refresh");
+        assert!(anthropic_auth.configured);
+        assert_eq!(anthropic_auth.api_key, "sk-ant-oat01-expired");
+        assert_eq!(anthropic_auth.credential_type.as_deref(), Some("oauth"));
+
+        let copilot = "github-copilot".parse::<ProviderKind>().unwrap();
+        let copilot_auth =
+            check_provider_auth_with_snapshot(copilot.clone(), None, None, false, &snapshot)
+                .await
+                .expect("expired Copilot OAuth checks locally without network refresh");
+        assert!(copilot_auth.configured);
+        assert_eq!(
+            copilot_auth.base_url.as_deref(),
+            Some("https://api.business.githubcopilot.com")
+        );
+        let copilot_models =
+            super::super::configured_chat_models_for_provider(&copilot, &copilot_auth, None);
+        assert!(
+            !copilot_models.is_empty()
+                && copilot_models
+                    .iter()
+                    .all(|model| model.id == expected_copilot_model),
+            "availableModelIds filtering should be preserved during local check: {copilot_models:?}"
         );
     }
 }

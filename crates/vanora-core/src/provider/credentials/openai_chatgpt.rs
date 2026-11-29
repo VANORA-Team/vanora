@@ -24,6 +24,7 @@ pub(super) async fn request_refresh(
     client_id: &str,
 ) -> Result<RefreshedCredential> {
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi ChatGPT token refresh")?;

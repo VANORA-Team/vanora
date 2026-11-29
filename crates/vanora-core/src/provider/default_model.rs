@@ -1,12 +1,15 @@
 //! Initial chat model selection from authenticated provider catalogs.
 
 use anyhow::Result;
+use futures_util::future::join_all;
 
 use crate::ModelConfig;
 use crate::model_catalog::{ModelRecord, chat_models, select_initial_chat_model};
 
 use super::{
-    ProviderApi, ProviderKind, ResolvedProviderAuth, all_providers, resolve_provider_auth,
+    ProviderApi, ProviderKind, ResolvedProviderAuth, all_providers,
+    credentials::{StoredAuthSnapshot, check_provider_auth_with_snapshot},
+    resolve_provider_auth,
 };
 
 /// One provider's models that are available with the currently configured auth.
@@ -114,29 +117,56 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
             }
         }
     }
-    for provider in providers {
-        let provider_apis = provider.chat_apis();
-        if provider_apis.is_empty() || api_filter.is_some_and(|api| !provider_apis.contains(&api)) {
-            continue;
-        }
+    let candidate_providers = providers
+        .into_iter()
+        .filter(|provider| {
+            let provider_apis = provider.chat_apis();
+            !provider_apis.is_empty()
+                && !api_filter.is_some_and(|api| !provider_apis.contains(&api))
+        })
+        .collect::<Vec<_>>();
+    let snapshot = StoredAuthSnapshot::load()?;
+    // Check all providers concurrently against the single credential snapshot
+    // without triggering network OAuth refreshes or remote catalog fetches.
+    let checked = join_all(candidate_providers.into_iter().map(|provider| {
         let key = if has_provider_filter {
             explicit_api_key.clone()
         } else {
             None
         };
-        let auth =
-            match resolve_provider_auth(provider.clone(), key, base_url, allow_generic_api_key)
-                .await
-            {
-                Ok(auth) => auth,
-                Err(error) if provider.id() == super::vanora_api::ID && !has_provider_filter => {
-                    report_warning(format!("cannot resolve Vanora API credentials: {error:#}"));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+        let snapshot = &snapshot;
+        async move {
+            let auth = check_provider_auth_with_snapshot(
+                provider.clone(),
+                key,
+                base_url,
+                allow_generic_api_key,
+                snapshot,
+            )
+            .await;
+            (provider, auth)
+        }
+    }))
+    .await;
+
+    let mut cold_vanora: Option<(usize, ProviderKind)> = None;
+    for (provider, auth) in checked {
+        let auth = match auth {
+            Ok(auth) => auth,
+            Err(error) if provider.id() == super::vanora_api::ID && !has_provider_filter => {
+                report_warning(format!("cannot resolve Vanora API credentials: {error:#}"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let models = configured_chat_models_for_provider(&provider, &auth, api_filter);
         if models.is_empty() {
+            if provider.id() == super::vanora_api::ID
+                && auth.configured
+                && super::vanora_api::catalog_for_credential(&auth.api_key).is_none()
+            {
+                cold_vanora = Some((available.len(), provider));
+            }
             continue;
         }
         available.push(ConfiguredProviderModels {
@@ -144,6 +174,37 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
             models,
             auth,
         });
+    }
+
+    // Only hit the Vanora gateway synchronously on a cold cache when Vanora was
+    // explicitly requested or no other configured provider is available.
+    if let Some((insert_at, provider)) = cold_vanora
+        && (has_provider_filter || available.is_empty())
+    {
+        let key = if has_provider_filter {
+            explicit_api_key.clone()
+        } else {
+            None
+        };
+        match resolve_provider_auth(provider.clone(), key, base_url, allow_generic_api_key).await {
+            Ok(auth) => {
+                let models = configured_chat_models_for_provider(&provider, &auth, api_filter);
+                if !models.is_empty() {
+                    available.insert(
+                        insert_at.min(available.len()),
+                        ConfiguredProviderModels {
+                            provider,
+                            models,
+                            auth,
+                        },
+                    );
+                }
+            }
+            Err(error) if !has_provider_filter => {
+                report_warning(format!("cannot resolve Vanora API credentials: {error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(available)
 }
