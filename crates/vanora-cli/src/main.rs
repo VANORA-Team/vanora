@@ -412,9 +412,8 @@ struct ChannelArgs {
     about = "Inspect and manage the OS sandbox that confines shell commands",
     long_about = "Inspect and manage the OS sandbox that confines shell commands. \
                   On Windows, commands run as a separate, locked-down account that a broker \
-                  service manages; `install` provisions both through one UAC prompt, with the \
-                  sandbox programs that ship next to vanora.exe. \
-                  On Linux the runner ships next to vanora and needs no installation. \
+                  service manages; `install` explicitly provisions both through one UAC prompt \
+                  using the embedded sandbox runtime. On Linux the embedded runtime needs no installation. \
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
@@ -430,7 +429,7 @@ enum SandboxCommand {
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
-    /// Install the Windows sandbox service with the programs next to vanora (one UAC prompt).
+    /// Install the Windows sandbox service from the embedded runtime (one UAC prompt).
     Install {
         /// The workspace to provision. Defaults to the current folder.
         #[arg(long, value_name = "DIR")]
@@ -442,9 +441,9 @@ enum SandboxCommand {
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
-    /// Move the installed service to the programs next to vanora, keeping its account and policy.
+    /// Upgrade the Windows sandbox service from the embedded runtime, keeping its account and policy.
     Upgrade {
-        /// The workspace the installation belongs to. Defaults to the current folder.
+        /// Kept for compatibility. Upgrading does not open a workspace.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },

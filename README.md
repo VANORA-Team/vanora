@@ -30,7 +30,9 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`. For source builds on Linux and Windows, also build the platform sandbox runtime from the Sandbox submodule ([sandbox build commands](docs/sandbox.md#building-from-source)); on Windows, run `vanora sandbox install` once to initialize it.
+The command above builds the Agent without embedding a sandbox runtime. For a self-contained Linux or Windows build, follow the [sandbox build commands](docs/sandbox.md#building-from-source). Published Linux and Windows builds already embed it. The current Windows service backend is provisioned explicitly with `vanora sandbox install`.
+
+Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
 
 ```sh
 vanora                                      # Interactive TUI

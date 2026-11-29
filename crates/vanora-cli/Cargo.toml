@@ -14,6 +14,7 @@ default = ["bedrock", "vertex"]
 # and Google SDKs for a much faster dev build.
 bedrock = ["vanora-core/bedrock"]
 vertex = ["vanora-core/vertex"]
+embedded-sandbox-runtime = ["vanora-core/embedded-sandbox-runtime"]
 
 [dependencies]
 agent-client-protocol.workspace = true

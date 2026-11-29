@@ -4,10 +4,10 @@
 //! facade. The selected platform backend is an implementation detail of that
 //! upstream crate; this module never names Linux or Windows types.
 //!
-//! The executor is deliberately separate from
-//! [`crate::tool_command::LocalToolCommandExecutor`]: when the sandbox is
-//! disabled or configured for `danger-full-access` it refuses to run instead
-//! of silently falling back to an unsandboxed process.
+//! The session selects [`crate::tool_command::LocalToolCommandExecutor`] for
+//! an explicitly disabled sandbox or `danger-full-access`. If a requested
+//! sandbox cannot start, the session refuses shell commands instead of
+//! silently running them without confinement.
 
 pub mod admin;
 mod pool;
@@ -126,8 +126,7 @@ impl Default for SandboxSettings {
 struct SandboxPaths {
     config_file: PathBuf,
     legacy_config_file: PathBuf,
-    /// Vanora's agent folder, which holds the downloaded runtime and the
-    /// install and tool-root records.
+    /// Vanora's agent folder, which holds settings and tool-root records.
     agent_dir: PathBuf,
     home: PathBuf,
 }
@@ -190,6 +189,27 @@ impl SandboxSettings {
         Ok(())
     }
 
+    /// On Linux, only a trusted global settings file can opt out of confinement.
+    /// An enabled sandbox checks the authority file against its bind policy.
+    pub(crate) fn validate_settings_location(
+        &self,
+        settings_file: &Path,
+        workspace: &Path,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.enabled {
+            validate_linux_opt_out(settings_file, workspace).with_context(|| {
+                format!(
+                    "cannot trust the sandbox opt-out in {}",
+                    settings_file.display()
+                )
+            })?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (settings_file, workspace);
+        Ok(())
+    }
+
     /// Loads the primary settings file, then the legacy agent-directory one.
     /// A missing file yields defaults; the returned path is the file the
     /// sandbox backend should read for `toolRoots`.
@@ -223,6 +243,93 @@ impl SandboxSettings {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn validate_linux_opt_out(settings_file: &Path, workspace: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::fs::File;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    anyhow::ensure!(
+        settings_file.is_absolute()
+            && settings_file.ends_with(SETTINGS_FILE_NAME)
+            && !settings_file
+                .components()
+                .any(|part| part == Component::ParentDir),
+        "settings must have an absolute {SETTINGS_FILE_NAME} path without `..`"
+    );
+    let workspace = std::path::absolute(workspace).context("resolve sandbox workspace path")?;
+    let resolved_workspace = workspace
+        .canonicalize()
+        .context("resolve sandbox workspace")?;
+    anyhow::ensure!(
+        !settings_file.starts_with(&workspace) && !settings_file.starts_with(&resolved_workspace),
+        "settings must be outside the workspace"
+    );
+
+    let uid = rustix::process::geteuid().as_raw();
+    let trusted_owner = |metadata: &std::fs::Metadata| metadata.uid() == 0 || metadata.uid() == uid;
+    let check_dir = |dir: &File, path: &Path| -> Result<()> {
+        let metadata = dir.metadata()?;
+        // In a trusted sticky directory (e.g. /tmp), untrusted users cannot
+        // replace the next component once its ownership has been checked.
+        anyhow::ensure!(
+            trusted_owner(&metadata)
+                && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0),
+            "settings directory {} is not trusted",
+            path.display()
+        );
+        Ok(())
+    };
+    // Refuse links at every component, including aliases whose final target
+    // is outside the workspace but which travel through a workspace entry.
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut path = PathBuf::from("/");
+    let mut dir = File::from(open(&path, flags, Mode::empty())?);
+    check_dir(&dir, &path)?;
+    for name in settings_file
+        .parent()
+        .expect("absolute settings path has a parent")
+        .iter()
+        .skip(1)
+    {
+        path.push(name);
+        dir = File::from(openat(&dir, name, flags, Mode::empty()).with_context(|| {
+            format!(
+                "cannot open settings directory {} without following links",
+                path.display()
+            )
+        })?);
+        check_dir(&dir, &path)?;
+    }
+    let file = File::from(
+        openat(
+            &dir,
+            SETTINGS_FILE_NAME,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("cannot open settings file without following links")?,
+    );
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.nlink() == 1
+            && trusted_owner(&metadata)
+            && metadata.mode() & 0o022 == 0,
+        "settings must be a trusted regular file without other hard links or group/other write access"
+    );
+    // Confirm the opt-out using the checked inode, not bytes read before the
+    // path was verified. It may have been replaced in the meantime.
+    let settings: SandboxSettings =
+        serde_json::from_reader(file).context("invalid sandbox settings")?;
+    anyhow::ensure!(
+        !settings.enabled,
+        "verified settings do not disable the sandbox"
+    );
+    settings.validate_network_configuration()
+}
+
 /// Everything the executor needs to build a sandbox host for one workspace.
 ///
 /// The executor keeps this value immutable; `isolated_for` clones it with a
@@ -231,6 +338,8 @@ impl SandboxSettings {
 pub struct SandboxExecutorConfig {
     pub workspace_root: PathBuf,
     pub settings: SandboxSettings,
+    /// The global settings file selected by Vanora, or its primary path when absent.
+    pub settings_file: PathBuf,
     pub runner: Option<PathBuf>,
     /// Repositories sandboxed Git may use although it does not run as their
     /// owner (git's `safe.directory`), as the sandbox expects them: absolute,
@@ -240,10 +349,11 @@ pub struct SandboxExecutorConfig {
 
 impl SandboxExecutorConfig {
     pub fn from_environment(workspace_root: impl Into<PathBuf>) -> Result<Self> {
-        let (settings, _) = SandboxSettings::load()?;
+        let (settings, settings_file) = SandboxSettings::load()?;
         Ok(Self::from_settings(
             workspace_root.into(),
             settings,
+            settings_file,
             &Overrides::from_environment(),
         ))
     }
@@ -251,9 +361,16 @@ impl SandboxExecutorConfig {
     fn from_settings(
         workspace_root: PathBuf,
         mut settings: SandboxSettings,
+        settings_file: PathBuf,
         overrides: &Overrides,
     ) -> Self {
-        let runner = overrides.runner_override(&settings);
+        // A packaged Agent always uses its own embedded runtime. Source
+        // builds may explicitly select a trusted development runner.
+        let runner = if agent_sandbox::runtime::is_embedded() {
+            None
+        } else {
+            overrides.runner_override(&settings)
+        };
         settings.pipe_name = overrides.pipe_override(&settings);
         let git_safe_directories = if cfg!(windows) {
             trusted_git_safe_directories(&workspace_root, &settings.git_trusted_folders)
@@ -263,6 +380,7 @@ impl SandboxExecutorConfig {
         Self {
             workspace_root,
             settings,
+            settings_file,
             runner,
             git_safe_directories,
         }
@@ -286,10 +404,13 @@ impl SandboxExecutorConfig {
             );
         }
         let mut config = SandboxConfig::new(sandbox_path(&self.workspace_root))
-            .read_only(mode == SandboxMode::ReadOnly);
-        if let Some(runner) = &self.runner {
-            config = config.runner(runner);
-        }
+            .read_only(mode == SandboxMode::ReadOnly)
+            .settings_file(&self.settings_file);
+        config = if let Some(runner) = &self.runner {
+            config.runner(runner)
+        } else {
+            config.managed_runtime()
+        };
         if let Some(pipe) = &self.settings.pipe_name {
             config = config.broker_pipe(pipe);
         }
@@ -305,20 +426,42 @@ impl SandboxExecutorConfig {
     }
 }
 
-/// Refuses shell execution instead of broadening a failed network policy.
+/// Refuses shell execution when the requested sandbox cannot be used.
 pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCommandExecutor> {
     Arc::new(RefusedCommandExecutor {
         reason: format!("Sandbox unavailable; refusing unconfined commands: {error:#}"),
+        open_error_stage: error
+            .downcast_ref::<SandboxOpenError>()
+            .map(|error| error.0.stage),
         notice_taken: AtomicBool::new(false),
     })
 }
 
 struct RefusedCommandExecutor {
     reason: String,
+    open_error_stage: Option<HostErrorStage>,
     notice_taken: AtomicBool,
 }
 
+impl RefusedCommandExecutor {
+    fn delegated(&self) -> Arc<dyn ToolCommandExecutor> {
+        Arc::new(Self {
+            reason: self.reason.clone(),
+            open_error_stage: self.open_error_stage,
+            notice_taken: AtomicBool::new(false),
+        })
+    }
+}
+
 impl ToolCommandExecutor for RefusedCommandExecutor {
+    fn isolated_for(&self, _: &Path, _: &Path) -> Result<Arc<dyn ToolCommandExecutor>> {
+        Ok(self.delegated())
+    }
+
+    fn for_workflow_step(&self, _: &Path, _: SandboxMode) -> Result<Arc<dyn ToolCommandExecutor>> {
+        Ok(self.delegated())
+    }
+
     fn sandbox_refusal(&self) -> Option<&str> {
         Some(&self.reason)
     }
@@ -328,7 +471,8 @@ impl ToolCommandExecutor for RefusedCommandExecutor {
     }
 
     fn take_sandbox_notice(&self) -> Option<String> {
-        (!self.notice_taken.swap(true, Ordering::Relaxed)).then(|| self.reason.clone())
+        (!self.notice_taken.swap(true, Ordering::Relaxed))
+            .then(|| sandbox_refusal_notice(&self.reason, self.open_error_stage))
     }
 
     fn execute(&self, _request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
@@ -364,12 +508,10 @@ impl SandboxCommandExecutor {
         Self::build(config, true)
     }
 
-    /// An executor for `config`. Opening the sandbox here makes a missing
-    /// runner or an unavailable sandbox fall back to the local executor at
-    /// session construction. With `prepare`, the opened sandbox's session is
-    /// built in the background so the first command finds it ready; without,
-    /// as for a workflow step or a subagent that may never run a command, the
-    /// sandbox waits in the pool and the first command builds the session.
+    /// Opens the sandbox so startup failures surface before the executor is
+    /// used. With `prepare`, the opened sandbox's session is built in the
+    /// background so the first command finds it ready; otherwise, the sandbox
+    /// waits in the pool and the first command builds the session.
     fn build(config: SandboxExecutorConfig, prepare: bool) -> Result<Self> {
         let mode = config.settings.mode;
         let sandbox = build_sandbox(&config, mode)?;
@@ -858,7 +1000,7 @@ fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sa
 }
 
 /// Why the sandbox did not open. Reads like any other sandbox error, and
-/// keeps the stage for [`unavailable_notice`], which names the fix.
+/// keeps the stage so the startup notice can suggest the appropriate fix.
 #[derive(Debug)]
 struct SandboxOpenError(HostError);
 
@@ -995,36 +1137,22 @@ fn sandbox_command(
     command
 }
 
-/// What to tell the user when the sandbox could not start for a session
-/// because of `error`, or `None` on platforms without a sandbox backend,
-/// which would otherwise warn at every session.
-pub(crate) fn unavailable_notice(error: &anyhow::Error) -> Option<String> {
-    if !cfg!(any(windows, target_os = "linux")) {
-        return None;
-    }
-    let stage = error
-        .downcast_ref::<SandboxOpenError>()
-        .map(|error| error.0.stage);
-    Some(unavailable_notice_text(&format!("{error:#}"), stage))
-}
-
-/// The notice for a sandbox that did not open at `stage` with the error
-/// text `reason`. On Windows a service that cannot be reached is most often
-/// one that was never installed, so that case names the command for it.
-fn unavailable_notice_text(reason: &str, stage: Option<HostErrorStage>) -> String {
-    let service_unreachable = cfg!(windows)
+/// Adds a repair hint to the startup refusal. A Windows broker connection
+/// failure can mean the service has not been installed.
+fn sandbox_refusal_notice(reason: &str, open_error_stage: Option<HostErrorStage>) -> String {
+    let status = "Check `vanora sandbox status` (or `/sandbox`).";
+    if cfg!(windows)
         && matches!(
-            stage,
+            open_error_stage,
             Some(HostErrorStage::Transport | HostErrorStage::BrokerUnavailable)
-        );
-    let fix = if service_unreachable {
-        "The sandbox service is not installed or not running: `vanora sandbox install` (or `/sandbox install` in the TUI) sets it up, and `vanora sandbox status` says what is wrong"
+        )
+    {
+        format!(
+            "{reason}. {status} If the sandbox service is missing, run `vanora sandbox install` (or `/sandbox install`)."
+        )
     } else {
-        "`vanora sandbox status` (or `/sandbox` in the TUI) says what is wrong"
-    };
-    format!(
-        "The OS sandbox is unavailable, so shell commands run unconfined under the approval policy: {reason}. {fix}. Set \"enabled\": false in sandbox.json to turn the sandbox off."
-    )
+        format!("{reason}. {status}")
+    }
 }
 
 /// The shell tool the sandbox registers for Git Bash on Windows.
@@ -2101,49 +2229,40 @@ mod tests {
     }
 
     #[test]
-    fn the_unavailable_notice_names_the_reason_and_what_fixes_it() {
-        let unreachable = unavailable_notice_text(
-            "cannot open the OS sandbox: Transport: cannot connect to the named pipe",
-            Some(HostErrorStage::Transport),
-        );
-        assert!(
-            unreachable.contains("cannot connect to the named pipe"),
-            "{unreachable}"
-        );
-        assert!(unreachable.contains("run unconfined"), "{unreachable}");
-        assert!(unreachable.contains("\"enabled\": false"), "{unreachable}");
-        assert_eq!(
-            unreachable.contains("vanora sandbox install"),
-            cfg!(windows),
-            "only a Windows service is installed: {unreachable}"
-        );
-        // A folder the service refuses is not fixed by installing anything.
-        let refused = unavailable_notice_text(
-            "cannot open the OS sandbox: Authorization: it is a whole user profile",
-            Some(HostErrorStage::Authorization),
-        );
-        assert!(!refused.contains("sandbox install"), "{refused}");
-        assert!(refused.contains("vanora sandbox status"), "{refused}");
+    fn sandbox_refusal_reports_the_reason_and_repair_hint_once() {
+        for (stage, detail, broker_unreachable) in [
+            (
+                HostErrorStage::Transport,
+                "cannot connect to the broker",
+                true,
+            ),
+            (HostErrorStage::BrokerUnavailable, "no broker", true),
+            (
+                HostErrorStage::Authorization,
+                "it is a whole user profile",
+                false,
+            ),
+        ] {
+            let error = anyhow::Error::new(SandboxOpenError(HostError::new(stage, detail)));
+            let executor = refuse_unconfined_commands(error);
+            let refusal = executor.sandbox_refusal().expect("blocked executor");
+            assert!(
+                refusal.contains("refusing unconfined commands"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("cannot open the OS sandbox"), "{refusal}");
+            assert!(refusal.contains(detail), "{refusal}");
 
-        // The error a failed open produces keeps its text and its stage.
-        let error = anyhow::Error::new(SandboxOpenError(HostError::new(
-            HostErrorStage::BrokerUnavailable,
-            "no broker",
-        )));
-        assert!(
-            error
-                .to_string()
-                .starts_with("cannot open the OS sandbox: "),
-            "{error}"
-        );
-        let notice = unavailable_notice(&error);
-        assert_eq!(
-            notice.is_some(),
-            cfg!(any(windows, target_os = "linux")),
-            "platforms without a backend do not warn"
-        );
-        if cfg!(windows) {
-            assert!(notice.unwrap().contains("vanora sandbox install"));
+            let notice = executor.take_sandbox_notice().expect("startup diagnostic");
+            assert!(notice.starts_with(refusal), "{notice}");
+            assert!(notice.contains("vanora sandbox status"), "{notice}");
+            assert_eq!(
+                notice.contains("vanora sandbox install"),
+                cfg!(windows) && broker_unreachable,
+                "{notice}"
+            );
+            assert!(executor.take_sandbox_notice().is_none());
+            assert_eq!(executor.sandbox_refusal(), Some(refusal));
         }
     }
 
@@ -2193,6 +2312,7 @@ mod tests {
         let config = SandboxExecutorConfig {
             workspace_root: dir.path().to_path_buf(),
             settings: SandboxSettings::default(),
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(dir.path().join("missing-linux-sandbox-runner")),
             git_safe_directories: Vec::new(),
         };
@@ -2214,6 +2334,7 @@ mod tests {
                 enabled: false,
                 ..SandboxSettings::default()
             },
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(runner),
             git_safe_directories: Vec::new(),
         };
@@ -2235,6 +2356,7 @@ mod tests {
                 mode: SandboxMode::DangerFullAccess,
                 ..SandboxSettings::default()
             },
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(runner),
             git_safe_directories: Vec::new(),
         };
@@ -2259,6 +2381,7 @@ mod tests {
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(runner),
             git_safe_directories: Vec::new(),
         })?;
@@ -2312,6 +2435,7 @@ mod tests {
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(runner),
             git_safe_directories: Vec::new(),
         })?;
@@ -2342,13 +2466,14 @@ mod tests {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
         let workspace = base.join(format!("sandbox-pool-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&workspace)?;
-        let (settings, _) = SandboxSettings::load()?;
+        let (settings, settings_file) = SandboxSettings::load()?;
         let config = SandboxExecutorConfig::from_settings(
             workspace.clone(),
             SandboxSettings {
                 mode: SandboxMode::WorkspaceWrite,
                 ..settings
             },
+            settings_file,
             &Overrides::from_environment(),
         );
         let executor = SandboxCommandExecutor::with_config(config)?;
@@ -2428,6 +2553,7 @@ mod tests {
         let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
             workspace_root: workspace.clone(),
             settings: SandboxSettings::default(),
+            settings_file: dir.path().join(SETTINGS_FILE_NAME),
             runner: Some(runner),
             git_safe_directories: Vec::new(),
         })?;
@@ -2515,6 +2641,7 @@ mod tests {
             config: Arc::new(SandboxExecutorConfig {
                 workspace_root: dir.path().to_path_buf(),
                 settings: SandboxSettings::default(),
+                settings_file: dir.path().join(SETTINGS_FILE_NAME),
                 runner: None,
                 git_safe_directories: Vec::new(),
             }),

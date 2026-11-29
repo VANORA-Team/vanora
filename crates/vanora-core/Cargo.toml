@@ -10,6 +10,7 @@ default = ["bedrock", "vertex"]
 # in the tree. Without them the providers still exist but report that this build left them out.
 bedrock = ["dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
 vertex = ["dep:google-cloud-auth"]
+embedded-sandbox-runtime = ["agent-sandbox/require-embedded-runtime"]
 
 [dependencies]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }

@@ -30,7 +30,9 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。在 Linux / Windows 从源码构建时，另需从 Sandbox 子模块编译对应平台的沙箱运行组件（[沙箱构建命令](docs/sandbox.md#building-from-source)）；Windows 首次启用沙箱运行一次 `vanora sandbox install`。
+上面的命令只构建 Agent，不内嵌沙箱运行时。要从源码得到完整的 Linux / Windows 单文件，请使用[沙箱构建命令](docs/sandbox.md#building-from-source)；发行版已经内嵌。Windows 目前仍使用服务后端，需要显式运行 `vanora sandbox install` 配置。
+
+在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 
 ```sh
 vanora                                      # 交互式 TUI

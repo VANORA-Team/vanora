@@ -253,10 +253,9 @@ pub trait ToolCommandExecutor: Send + Sync {
         None
     }
 
-    /// Why the OS sandbox does not confine this executor's commands although
-    /// the session asked for it, reported once: the first call returns the
-    /// reason and later calls return `None`, so the frontend tells the user
-    /// once per executor.
+    /// User-facing diagnostic for a sandbox that could not start. The first
+    /// call returns the diagnostic and later calls return `None`, so the
+    /// frontend reports the details once per executor.
     fn take_sandbox_notice(&self) -> Option<String> {
         None
     }
@@ -423,53 +422,15 @@ pub trait ToolCommandExecutor: Send + Sync {
     }
 }
 
-/// Local shell executor used by the CLI and as the default for headless
-/// sessions.
+/// Local shell executor for commands that are explicitly allowed to run
+/// without an OS sandbox.
 #[derive(Default)]
 pub struct LocalToolCommandExecutor {
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     next_session_id: AtomicU64,
-    /// Why this executor stands in for an OS sandbox that could not start,
-    /// until it is reported.
-    sandbox_notice: StdMutex<Option<String>>,
-    /// Whether the session wanted an OS sandbox and got this executor
-    /// because the sandbox could not start.
-    stands_in_for_sandbox: bool,
-}
-
-impl LocalToolCommandExecutor {
-    /// A local executor used because the OS sandbox could not start, for the
-    /// reason `notice` gives.
-    pub fn instead_of_sandbox(notice: String) -> Self {
-        Self::sandbox_fallback(Some(notice))
-    }
-
-    pub(crate) fn sandbox_fallback(notice: Option<String>) -> Self {
-        let mut executor = Self::default();
-        executor.sandbox_notice = StdMutex::new(notice);
-        executor.stands_in_for_sandbox = true;
-        executor
-    }
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
-    fn take_sandbox_notice(&self) -> Option<String> {
-        self.sandbox_notice
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
-    fn awaits_sandbox(&self) -> bool {
-        self.stands_in_for_sandbox
-            && !self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .any(|session| session_is_live(session))
-    }
-
     fn for_workflow_step(
         &self,
         _root: &Path,
@@ -2142,24 +2103,6 @@ fn configure_process_group(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_stand_in_for_the_sandbox_reports_its_reason_once_and_awaits_the_sandbox() {
-        let plain = LocalToolCommandExecutor::default();
-        assert_eq!(plain.take_sandbox_notice(), None);
-        assert!(!plain.awaits_sandbox());
-
-        let stand_in = LocalToolCommandExecutor::instead_of_sandbox("no service".to_owned());
-        assert_eq!(stand_in.confinement(), CommandConfinement::Unconfined);
-        // No command session runs, so the sandbox may take over.
-        assert!(stand_in.awaits_sandbox());
-        assert_eq!(
-            stand_in.take_sandbox_notice().as_deref(),
-            Some("no service")
-        );
-        assert_eq!(stand_in.take_sandbox_notice(), None);
-        assert!(stand_in.awaits_sandbox());
-    }
 
     #[test]
     fn x11_accessibility_bus_requires_a_single_local_endpoint() {

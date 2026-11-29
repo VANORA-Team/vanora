@@ -422,6 +422,10 @@ impl GuardedToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for GuardedToolCommandExecutor {
+    fn sandbox_refusal(&self) -> Option<&str> {
+        self.inner.sandbox_refusal()
+    }
+
     fn isolated_for(
         &self,
         local_root: &Path,
@@ -2742,6 +2746,7 @@ mod tests {
                 crate::sandbox::SandboxExecutorConfig {
                     workspace_root: repo.clone(),
                     settings: crate::sandbox::SandboxSettings::default(),
+                    settings_file: scratch.0.join("sandbox.json"),
                     runner: Some(runner),
                     git_safe_directories: Vec::new(),
                 },
@@ -3292,6 +3297,14 @@ mod command_guard_tests {
             worktree_root: PathBuf::from("/work/tree"),
             forbidden_roots: vec![PathBuf::from("/parent/repo")],
         }
+    }
+
+    #[test]
+    fn reports_the_inner_command_refusal() {
+        let mut guard = guard();
+        guard.inner = crate::sandbox::refuse_unconfined_commands(anyhow::anyhow!("not ready"));
+        assert!(guard.sandbox_refusal().unwrap().contains("not ready"));
+        assert_eq!(guard.sandbox_refusal(), guard.inner.sandbox_refusal());
     }
 
     #[test]

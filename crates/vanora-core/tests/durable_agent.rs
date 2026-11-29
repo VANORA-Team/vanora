@@ -457,9 +457,12 @@ async fn ask_permission_runs_a_confined_write_but_refuses_an_unconfined_call() {
         .as_str()
         .expect("tool result text");
     assert!(
-        content.contains("requires permission") || content.contains("no interaction frontend"),
+        content.contains("requires permission")
+            || content.contains("no interaction frontend")
+            || content.contains("refusing unconfined commands"),
         "{content}"
     );
+    assert!(!tool_dir.join("escaped.txt").exists());
 }
 
 #[tokio::test]

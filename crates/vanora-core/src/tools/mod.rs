@@ -3024,6 +3024,7 @@ fn child_session_permissions(
         permission.rules.clone(),
         command_executor.confinement().is_sandboxed(),
     );
+    child.sandbox_refusal = command_executor.sandbox_refusal().map(str::to_owned);
     child.approval_lifetime = permission.approval_lifetime.clone();
     child.web_search = permission.web_search.child();
     child
@@ -6255,6 +6256,24 @@ mod tool_alignment_tests {
         assert_eq!(child.axes, axes);
         assert!(child.sandbox_active, "the executor decides confinement");
         assert_eq!(child.effective_sandbox_mode(), SandboxMode::WorkspaceWrite);
+
+        let unavailable = crate::sandbox::refuse_unconfined_commands(anyhow::anyhow!("no runtime"));
+        let child = child_session_permissions(&parent, unavailable.as_ref());
+        let refusal = decide(
+            &PermissionCall::new("bash", &make),
+            &child.context(Boundary::OutsideSandbox),
+        );
+        assert_eq!(refusal.action, DecisionAction::Deny);
+        assert_eq!(Some(refusal.reason.as_str()), unavailable.sandbox_refusal());
+        let write = json!({"path": "result.txt", "content": "file-only step"});
+        assert_eq!(
+            decide(
+                &PermissionCall::new("write", &write),
+                &child.context(Boundary::InsideSandbox)
+            )
+            .action,
+            DecisionAction::Allow
+        );
     }
 
     #[tokio::test]

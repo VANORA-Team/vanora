@@ -344,7 +344,7 @@ impl AgentSession {
             .as_ref()
             .map(Persistence::acquire_writer)
             .transpose()?;
-        // Retrying can adopt a repaired sandbox or block an obsolete fallback.
+        // Retry after a startup failure so a repaired sandbox can take over.
         self.adopt_available_sandbox().await;
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
@@ -560,10 +560,6 @@ impl AgentSession {
             } else if command_executor.sandbox_refusal().is_some() {
                 tracked_sink(AgentEvent::Warning {
                     message: "Shell commands are still blocked. Check `vanora sandbox status` (or `/sandbox`).".to_owned(),
-                })?;
-            } else if command_executor.awaits_sandbox() && permission.effective_axes().auto_review {
-                tracked_sink(AgentEvent::Warning {
-                    message: "The OS sandbox is still unavailable. Shell commands may be reviewed to run unconfined. Check `vanora sandbox status` (or `/sandbox`).".to_owned(),
                 })?;
             }
             let persistence = persistence.as_ref();
