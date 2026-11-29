@@ -474,8 +474,18 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
         } else {
             "success"
         };
+        let label = if window.window_minutes.is_some() {
+            window.label()
+        } else {
+            app.plan_quota
+                .as_ref()
+                .and_then(|quota| quota.plan.as_deref())
+                .map(sanitize_single_line)
+                .filter(|plan| !plan.is_empty())
+                .unwrap_or_else(|| window.label())
+        };
         let mut spans = vec![
-            text::span(muted, format!("{} ", window.label())),
+            text::span(muted, format!("{label} ")),
             text::span(surface.patch(theme::fg(token)), format!("{left:.0}% left")),
         ];
         if app

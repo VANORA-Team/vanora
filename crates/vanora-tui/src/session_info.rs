@@ -237,11 +237,22 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
                     ),
                 ));
             }
-            lines.push(row(
-                index == 0,
-                &format!("{} window", window.label()),
-                spans,
-            ));
+            let label = if window.window_minutes.is_some() {
+                format!("{} window", window.label())
+            } else {
+                let name = quota
+                    .plan
+                    .as_deref()
+                    .map(sanitize_single_line)
+                    .filter(|plan| !plan.is_empty())
+                    .unwrap_or_else(|| "Plan".to_owned());
+                if display_width(&name) >= LABEL_WIDTH {
+                    format!("{name} ")
+                } else {
+                    name
+                }
+            };
+            lines.push(row(index == 0, &label, spans));
         }
     }
 
