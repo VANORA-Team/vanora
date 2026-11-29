@@ -359,7 +359,7 @@ fn collapsed_title(
 }
 
 /// The collapsed card and whether it leaves out content its viewport can scroll to: earlier or
-/// later output rows, or a written file's body.
+/// later output rows, or a read or written file's body.
 fn collapsed(
     detail: &ToolCallDetails,
     focused: bool,
@@ -384,6 +384,7 @@ fn collapsed(
             .collect::<Vec<_>>()
     };
     let is_todo_list = detail.name == "todo";
+    let mut read_hides_content = false;
     let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
         collapsed_todo_list_preview(&detail.input, output_style).map_or_else(
             || {
@@ -407,14 +408,9 @@ fn collapsed(
             collapsed_bash_preview(output_preview, width, tool_details_key, output_style);
         (notice, preview, None)
     } else if detail.name == "read" {
-        let path = detail.input.get("path").and_then(Value::as_str);
-        let (preview, notice) = collapsed_read_preview(
-            output_preview,
-            path,
-            detail.is_error,
-            tool_details_key,
-            output_style,
-        );
+        let (preview, notice, hides) =
+            collapsed_read_preview_state(detail, tool_details_key, output_style);
+        read_hides_content = hides;
         (None, preview, notice)
     } else if detail.name == "find" {
         let (preview, notice) =
@@ -448,6 +444,7 @@ fn collapsed(
     let hides_content = !is_todo_list
         && (preview_start_notice.is_some()
             || (more_notice.is_some() && !preview_lines.is_empty())
+            || read_hides_content
             || (detail.name == "write"
                 && !detail.is_error
                 && write_content_lines(detail).is_some()));
@@ -961,24 +958,39 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
     }
 }
 
-/// The expanded read body: every output row, highlighted like the collapsed error preview.
+/// The expanded read body: every output row, highlighted like the collapsed error preview, with
+/// any trailing read continuation notice kept muted instead of syntax-highlighted.
 fn expanded_read_lines(output: &str, path: Option<&str>, style: Style) -> Vec<Line<'static>> {
     let language = path.and_then(read_preview_language);
     let mut in_block_comment = false;
-    output
-        .lines()
-        .map(|line| {
-            let sanitized = sanitize_terminal_text(line);
-            match &language {
-                Some(language) => text::line(markdown::highlight_tool_line(
-                    language,
-                    &sanitized,
-                    &mut in_block_comment,
-                )),
-                None => styled_row(style, sanitized),
-            }
-        })
-        .collect()
+    let (body, notice) = split_read_continuation_notice(output);
+    let mut highlight_row = |line: &str| {
+        let sanitized = sanitize_terminal_text(line);
+        match &language {
+            Some(language) => text::line(markdown::highlight_tool_line(
+                language,
+                &sanitized,
+                &mut in_block_comment,
+            )),
+            None => styled_row(style, sanitized),
+        }
+    };
+    let mut lines: Vec<Line<'static>> = if notice.is_some() {
+        if body.is_empty() {
+            Vec::new()
+        } else {
+            body.split('\n').map(&mut highlight_row).collect()
+        }
+    } else {
+        body.lines().map(&mut highlight_row).collect()
+    };
+    if let Some(notice) = notice {
+        if !lines.is_empty() {
+            lines.push(text::line(Vec::new()));
+        }
+        lines.push(muted_row(sanitize_terminal_text(notice)));
+    }
+    lines
 }
 
 /// Whether a tool-details value carries an edit diff the card paints.
@@ -1303,21 +1315,121 @@ fn read_preview_language(path: &str) -> Option<String> {
         .then_some(extension)
 }
 
-/// pi's collapsed read body: the file text is an expanded-only view, so a successful call prints
-/// none of it and only an error shows output.
-pub(crate) fn collapsed_read_preview(
-    output: &str,
-    path: Option<&str>,
-    is_error: bool,
+/// Splits off the trailing continuation notice `read` appends after a line-limited or truncated
+/// slice, so collapsed summaries count only the file text itself and expanded views keep the
+/// notice unhighlighted.
+fn split_read_continuation_notice(output: &str) -> (&str, Option<&str>) {
+    let Some((body, notice)) = output.rsplit_once("\n\n") else {
+        return (output, None);
+    };
+    let is_read_notice = !notice.contains('\n')
+        && notice.starts_with('[')
+        && notice.ends_with(" to continue.]")
+        && (notice.starts_with("[Showing lines ")
+            || notice.contains(" more lines in file. Use offset="));
+    if is_read_notice {
+        (body, Some(notice))
+    } else {
+        (output, None)
+    }
+}
+
+/// The summary line `read` emits when it loaded an image (`Read image file [image/...]`).
+fn read_image_header(output: &str) -> Option<&str> {
+    let first = output.lines().next()?;
+    let mime = first
+        .strip_prefix("Read image file [")
+        .and_then(|rest| rest.strip_suffix(']'))?;
+    mime.starts_with("image/").then_some(first)
+}
+
+/// Whether the tool's result details report a truncated output.
+fn result_is_truncated(detail: &ToolCallDetails) -> bool {
+    detail
+        .result_details
+        .as_ref()
+        .and_then(|details| details.get("truncation"))
+        .and_then(|truncation| truncation.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The collapsed summary row for a successful `read` call and whether the card hides content a
+/// viewport can scroll to.
+fn collapsed_read_summary(
+    detail: &ToolCallDetails,
+    tool_details_key: &str,
+) -> Option<(Line<'static>, bool)> {
+    let output = detail.output.as_deref()?;
+    if output.is_empty() && detail.image_previews.is_empty() {
+        // Wait for the call to finish before calling an empty buffer an empty file.
+        return detail
+            .finished
+            .then(|| (styled_row(theme::fg("muted"), "0 lines · 0B"), false));
+    }
+    let view_hint = || {
+        text::span(
+            theme::fg("dim"),
+            format!(" · {} to view", tool_details_key.to_lowercase()),
+        )
+    };
+    if let Some(header) = read_image_header(output) {
+        let viewable = !detail.image_previews.is_empty()
+            || output.contains('\n')
+            || detail.result_details.is_some();
+        let mut spans = vec![text::span(theme::fg("muted"), sanitize_single_line(header))];
+        if viewable {
+            spans.push(view_hint());
+        }
+        return Some((text::line(spans), viewable));
+    }
+    let (body, notice) = split_read_continuation_notice(output);
+    let total_lines = if body.is_empty() {
+        0
+    } else if notice.is_some() {
+        // A limited or truncated slice joins the exact selected lines without an EOF sentinel.
+        body.split('\n').count()
+    } else {
+        body.lines().count()
+    };
+    let noun = if total_lines == 1 { "line" } else { "lines" };
+    let truncated = result_is_truncated(detail)
+        || notice.is_some_and(|notice| notice.starts_with("[Showing lines "));
+    let mut spans = vec![text::span(
+        theme::fg("muted"),
+        format!("{total_lines} {noun} · {}", format_size(body.len() as u64)),
+    )];
+    if truncated {
+        spans.push(text::span(theme::fg("muted"), " · "));
+        spans.push(text::span(theme::fg("warning"), "truncated"));
+    }
+    spans.push(view_hint());
+    Some((text::line(spans), true))
+}
+
+/// The collapsed read card's body and whether it leaves out content its viewport can scroll to.
+fn collapsed_read_preview_state(
+    detail: &ToolCallDetails,
     tool_details_key: &str,
     style: Style,
-) -> (Vec<Line<'static>>, Option<String>) {
+) -> (Vec<Line<'static>>, Option<String>, bool) {
     const MAX_ERROR_LINES: usize = 10;
 
-    if !is_error || output.is_empty() {
-        return (Vec::new(), None);
+    if !detail.is_error {
+        return match collapsed_read_summary(detail, tool_details_key) {
+            Some((summary, hides)) => (vec![summary], None, hides),
+            None => (Vec::new(), None, false),
+        };
     }
-    let language = path.and_then(read_preview_language);
+    let output = detail.output.as_deref().unwrap_or_default();
+    if output.is_empty() {
+        return (Vec::new(), None, false);
+    }
+    let language = detail
+        .input
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(read_preview_language);
     let mut in_block_comment = false;
     let output_lines = output.lines().collect::<Vec<_>>();
     let preview = output_lines
@@ -1337,6 +1449,19 @@ pub(crate) fn collapsed_read_preview(
         .collect::<Vec<_>>();
     let omitted_lines = output_lines.len().saturating_sub(MAX_ERROR_LINES);
     let notice = (omitted_lines > 0).then(|| more_lines_hint(omitted_lines, tool_details_key));
+    (preview, notice, false)
+}
+
+/// The collapsed read card's body: on success, one row naming how many lines and bytes the call
+/// read (or the loaded image summary) and the key that opens it; on error, up to ten lines of
+/// output highlighted when the path names a known language.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn collapsed_read_preview(
+    detail: &ToolCallDetails,
+    tool_details_key: &str,
+    style: Style,
+) -> (Vec<Line<'static>>, Option<String>) {
+    let (preview, notice, _) = collapsed_read_preview_state(detail, tool_details_key, style);
     (preview, notice)
 }
 
@@ -1714,30 +1839,159 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_read_preview_hides_success_output() {
+    fn collapsed_read_preview_summarises_instead_of_printing_the_body() {
         init_test_theme();
-        let (preview, notice) = collapsed_read_preview(
-            "line 1\nline 2",
-            Some("src/lib.rs"),
-            false,
-            "Ctrl+O",
-            theme::fg("toolOutput"),
-        );
-
-        assert!(preview.is_empty(), "success prints no file body");
-        assert!(notice.is_none());
-    }
-
-    #[test]
-    fn collapsed_read_card_shows_only_its_call_on_success() {
-        init_test_theme();
-        let read = with_output(
+        let detail = with_output(
             tool_detail("read", json!({"path": "src/lib.rs"})),
             "line 1\nline 2",
         );
+        let (preview, notice) = collapsed_read_preview(&detail, "Ctrl+O", theme::fg("toolOutput"));
+
+        assert_eq!(texts(&preview), ["2 lines · 13B · ctrl+o to view"]);
+        assert!(notice.is_none());
+
+        let one = with_output(tool_detail("read", json!({"path": "a.txt"})), "x");
         assert_eq!(
-            card_texts(&render(&read, false, false, 80, None, "Ctrl+O")),
-            ["read src/lib.rs", ""]
+            texts(&collapsed_read_preview(&one, "Ctrl+O", theme::fg("toolOutput")).0),
+            ["1 line · 1B · ctrl+o to view"]
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_strips_continuation_notice_and_marks_truncation() {
+        init_test_theme();
+        let sliced = with_output(
+            tool_detail(
+                "read",
+                json!({"path": "src/session.rs", "offset": 10, "limit": 3}),
+            ),
+            "line 10\nline 11\n\n\n[42 more lines in file. Use offset=13 to continue.]",
+        );
+        let (preview, notice) = collapsed_read_preview(&sliced, "Ctrl+O", theme::fg("toolOutput"));
+        assert!(notice.is_none());
+        assert_eq!(
+            texts(&preview),
+            ["3 lines · 16B · ctrl+o to view"],
+            "a trailing blank line inside a limited slice still counts as a line"
+        );
+
+        let mut truncated = with_output(
+            tool_detail("read", json!({"path": "src/session.rs"})),
+            "line 1\nline 2\n\n[Showing lines 1-2 of 5000. Use offset=3 to continue.]",
+        );
+        truncated.result_details = Some(json!({
+            "truncation": { "truncated": true, "omittedLines": 4998 }
+        }));
+        let (preview, _) = collapsed_read_preview(&truncated, "Ctrl+O", theme::fg("toolOutput"));
+        assert_eq!(
+            texts(&preview),
+            ["2 lines · 13B · truncated · ctrl+o to view"]
+        );
+        assert!(
+            preview[0]
+                .spans
+                .iter()
+                .any(|span| span.content == "truncated" && span.style == theme::fg("warning")),
+            "the truncation marker paints in the warning color: {:?}",
+            preview[0].spans
+        );
+    }
+
+    #[test]
+    fn collapsed_read_preview_handles_empty_running_and_image_reads() {
+        init_test_theme();
+        let running_read = running(tool_detail("read", json!({"path": "src/lib.rs"})));
+        let card = render_card(&running_read, CardView::default(), 80, None, "Ctrl+O");
+        assert_eq!(card_texts(&card.lines), ["read src/lib.rs", ""]);
+        assert!(!card.scrollable);
+
+        let empty_file = with_output(tool_detail("read", json!({"path": "empty.txt"})), "");
+        let card = render_card(&empty_file, CardView::default(), 80, None, "Ctrl+O");
+        assert_eq!(
+            card_texts(&card.lines),
+            ["read empty.txt", "0 lines · 0B", ""]
+        );
+        assert!(!card.scrollable);
+
+        let plain_image = with_output(
+            tool_detail("read", json!({"path": "shot.png"})),
+            "Read image file [image/png]",
+        );
+        let card = render_card(&plain_image, CardView::default(), 80, None, "Ctrl+O");
+        assert_eq!(
+            card_texts(&card.lines),
+            ["read shot.png", "Read image file [image/png]", ""]
+        );
+        assert!(!card.scrollable);
+
+        let mut preview_image = plain_image;
+        preview_image
+            .image_previews
+            .push(vec![text::line(vec![text::plain("▀")])]);
+        let card = render_card(&preview_image, CardView::default(), 80, None, "Ctrl+O");
+        assert_eq!(
+            card_texts(&card.lines),
+            [
+                "read shot.png",
+                "Read image file [image/png] · ctrl+o to view",
+                ""
+            ]
+        );
+        assert!(card.scrollable);
+    }
+
+    #[test]
+    fn collapsed_read_card_summarises_success_and_opens_a_highlighted_viewport() {
+        init_test_theme();
+        let read = with_output(
+            tool_detail("read", json!({"path": "src/lib.rs"})),
+            "fn main() {\n    let x = 1;\n}",
+        );
+        let collapsed = render_card(&read, CardView::default(), 80, None, "Ctrl+O");
+        assert_eq!(
+            card_texts(&collapsed.lines),
+            ["read src/lib.rs", "3 lines · 28B · ctrl+o to view", ""]
+        );
+        assert!(
+            collapsed.scrollable,
+            "a successful read opens into a viewport"
+        );
+
+        let opened = render_card(
+            &read,
+            CardView {
+                show_details: false,
+                focused: false,
+                viewport: Some(None),
+                viewport_focused: true,
+            },
+            80,
+            None,
+            "Ctrl+O",
+        );
+        assert!(opened.viewport.is_some());
+        let rows = card_texts(&opened.lines);
+        assert_eq!(rows[0], "read src/lib.rs");
+        assert_eq!(
+            rows[1].trim_end_matches(['│', '┃']).trim_end(),
+            "fn main() {"
+        );
+        assert_eq!(
+            rows[2].trim_end_matches(['│', '┃']).trim_end(),
+            "    let x = 1;"
+        );
+        assert_eq!(rows[3].trim_end_matches(['│', '┃']).trim_end(), "}");
+        assert!(
+            rows[1].ends_with('┃'),
+            "the viewport paints its scrollbar: {rows:?}"
+        );
+        assert!(
+            opened.lines[1]
+                .spans
+                .iter()
+                .any(|span| span.content == "fn" && span.style.fg == theme::fg("syntaxKeyword").fg),
+            "the viewport keeps the read syntax highlighting: {:?}",
+            opened.lines[1].spans
         );
 
         let failed_read = failed(with_output(
@@ -1851,13 +2105,11 @@ mod tests {
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let (preview, notice) = collapsed_read_preview(
+        let detail = failed(with_output(
+            tool_detail("read", json!({"path": "notes.md"})),
             &output,
-            Some("notes.md"),
-            true,
-            "Ctrl+O",
-            theme::fg("error"),
-        );
+        ));
+        let (preview, notice) = collapsed_read_preview(&detail, "Ctrl+O", theme::fg("error"));
 
         assert_eq!(
             texts(&preview),
@@ -1872,13 +2124,11 @@ mod tests {
     #[test]
     fn collapsed_read_preview_highlights_a_known_extension() {
         init_test_theme();
-        let (preview, notice) = collapsed_read_preview(
+        let detail = failed(with_output(
+            tool_detail("read", json!({"path": "src/main.rs"})),
             "fn main() {\n    let answer = 42;\n}",
-            Some("src/main.rs"),
-            true,
-            "Ctrl+O",
-            theme::fg("error"),
-        );
+        ));
+        let (preview, notice) = collapsed_read_preview(&detail, "Ctrl+O", theme::fg("error"));
 
         assert!(notice.is_none());
         assert_eq!(
@@ -1898,13 +2148,11 @@ mod tests {
     #[test]
     fn collapsed_read_preview_keeps_plain_rows_for_unknown_extensions() {
         init_test_theme();
-        let (preview, _) = collapsed_read_preview(
+        let detail = failed(with_output(
+            tool_detail("read", json!({"path": "notes.md"})),
             "fn main() {\n}",
-            Some("notes.md"),
-            true,
-            "Ctrl+O",
-            theme::fg("error"),
-        );
+        ));
+        let (preview, _) = collapsed_read_preview(&detail, "Ctrl+O", theme::fg("error"));
 
         assert_eq!(texts(&preview), ["fn main() {", "}"]);
         assert!(
@@ -2385,6 +2633,36 @@ mod tests {
                 .any(|span| span.content == "fn" && span.style.fg == theme::fg("syntaxKeyword").fg),
             "the expanded body keeps the read highlighting"
         );
+    }
+
+    #[test]
+    fn expanded_read_card_keeps_continuation_notice_muted() {
+        init_test_theme();
+        let detail = with_output(
+            tool_detail(
+                "read",
+                json!({"path": "src/main.rs", "offset": 1, "limit": 1}),
+            ),
+            "fn main() {}\n\n[40 more lines in file. Use offset=2 to continue.]",
+        );
+        let lines = render(&detail, true, false, 80, None, "Ctrl+O");
+        let rows = card_texts(&lines);
+        assert_eq!(
+            rows,
+            [
+                "read · − Hide details",
+                "fn main() {}",
+                "",
+                "[40 more lines in file. Use offset=2 to continue.]",
+                "",
+            ]
+        );
+        let notice_span = lines[3]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("40 more lines"))
+            .expect("the continuation notice row");
+        assert_eq!(notice_span.style.fg, theme::fg("muted").fg);
     }
 
     #[test]

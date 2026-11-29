@@ -2087,6 +2087,87 @@ fn a_focused_card_scrolls_its_body_in_a_framed_viewport() {
     );
 }
 
+#[test]
+fn a_collapsed_read_card_opens_from_the_top_in_a_scrollable_viewport() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.transcript.record_tool_start(
+        "read-1".to_owned(),
+        "read".to_owned(),
+        json!({"path": "src/session.rs", "offset": 10, "limit": 20}),
+    );
+    let body = (10..=29)
+        .map(|line| format!("let line_{line} = {line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.transcript.record_tool_end(
+        "read-1",
+        format!("{body}\n\n[50 more lines in file. Use offset=30 to continue.]"),
+        false,
+        None,
+        None,
+    );
+
+    let (rows, drawn) = draw_card_frame(&mut app, &tabs);
+    let hit = *drawn
+        .tool_cards
+        .iter()
+        .find(|hit| hit.id == 1)
+        .expect("the read card is on screen");
+    assert!(
+        hit.scrollable,
+        "the collapsed read card opens into a viewport"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("20 lines ·")),
+        "the collapsed read card summarises its lines and size: {rows:?}"
+    );
+
+    // Clicking the body row opens the viewport starting at the top of the file slice.
+    let body_row = hit.first_row + 1;
+    let press = mouse_event(MouseEventKind::Down(MouseButton::Left), body_row, 4);
+    assert!(matches!(
+        crate::conversation::press(&mut app, &drawn, press, Instant::now()),
+        crate::conversation::PressOutcome::Redraw
+    ));
+
+    let (rows, drawn) = draw_card_frame(&mut app, &tabs);
+    let hit = *drawn
+        .tool_cards
+        .iter()
+        .find(|hit| hit.id == 1)
+        .expect("the opened read card is on screen");
+    let card = &rows[usize::from(hit.first_row)..=usize::from(hit.last_row)];
+    assert!(
+        card[0].contains("╭❯ ✓ read src/session.rs:10-29"),
+        "{card:?}"
+    );
+    assert!(
+        card.iter().any(|row| row.contains("let line_10 = 10;")),
+        "the viewport opens at the top of the read slice: {card:?}"
+    );
+    assert!(
+        card.last().is_some_and(|row| row.contains("1–8 of 22")),
+        "the bottom border names the range: {card:?}"
+    );
+
+    assert!(
+        app.scroll_card_viewport(1),
+        "the wheel scrolls down the file"
+    );
+    let (rows, _) = draw_card_frame(&mut app, &tabs);
+    assert!(
+        rows.iter().any(|row| row.contains("let line_18 = 18;")),
+        "scrolling down reveals later lines: {rows:?}"
+    );
+}
+
 /// Draws `app` in an 80×40 window the way the frame loop does: the cards the frame painted are
 /// the ones the next mouse event and scroll act on.
 fn draw_card_frame(app: &mut App, tabs: &[Tab]) -> (Vec<String>, DrawnRows) {
