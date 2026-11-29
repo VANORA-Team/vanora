@@ -255,6 +255,158 @@ fn allow_fields(object: &Map<String, Value>, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Normalize a repository-relative `owns` path into path segments.
+///
+/// Returns `Some(vec![])` for repository-root paths like `.` or `./`, `Some(segments)` for
+/// normal paths, and `None` when the input is blank.
+pub(crate) fn normalize_owns_segments(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut segments = Vec::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| last != "..") {
+                    segments.pop();
+                } else {
+                    segments.push("..".to_owned());
+                }
+            }
+            segment => segments.push(segment.to_owned()),
+        }
+    }
+    Some(segments)
+}
+
+/// Whether two repository-relative `owns` paths overlap on path segment boundaries
+/// (either equal or one is an ancestor of the other).
+pub(crate) fn owns_paths_overlap(left: &str, right: &str) -> bool {
+    let (Some(left), Some(right)) = (
+        normalize_owns_segments(left),
+        normalize_owns_segments(right),
+    ) else {
+        return false;
+    };
+    let shared = left.len().min(right.len());
+    left[..shared] == right[..shared]
+}
+
+/// Build a non-blocking warning when `invocation`'s declared `owns` paths overlap between
+/// parallel lanes or against other currently `Running` subagent tasks in the session.
+///
+/// Sequential `chain` steps share one branch and do not warn against each other internally.
+pub(crate) fn invocation_owns_overlap_warning(
+    invocation: &SubagentInvocation,
+    running_runs: &[crate::subagent_runtime::BackgroundSubagentSnapshot],
+    exclude_task_id: Option<&str>,
+) -> Option<String> {
+    let mut conflicts = Vec::new();
+    let mut push_unique = |conflict: String| {
+        if !conflicts.contains(&conflict) {
+            conflicts.push(conflict);
+        }
+    };
+
+    if let SubagentInvocation::Parallel(tasks) = invocation {
+        for i in 0..tasks.len() {
+            for j in (i + 1)..tasks.len() {
+                for left in &tasks[i].owns {
+                    for right in &tasks[j].owns {
+                        if owns_paths_overlap(left, right) {
+                            push_unique(format!(
+                                "tasks[{i}] ({left:?}) and tasks[{j}] ({right:?})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let current_lanes: Vec<(String, &[String])> = match invocation {
+        SubagentInvocation::Single(task) => vec![("task".to_owned(), task.owns.as_slice())],
+        SubagentInvocation::Parallel(tasks) => tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (format!("tasks[{index}]"), task.owns.as_slice()))
+            .collect(),
+        SubagentInvocation::Chain(tasks) => tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (format!("chain[{index}]"), task.owns.as_slice()))
+            .collect(),
+    };
+
+    for run in running_runs {
+        if run.status != crate::subagent_runtime::BackgroundSubagentStatus::Running
+            || exclude_task_id == Some(run.task_id.as_str())
+        {
+            continue;
+        }
+        for step in &run.steps {
+            for other_path in &step.owns {
+                for (lane_label, owns) in &current_lanes {
+                    for path in *owns {
+                        if owns_paths_overlap(path, other_path) {
+                            push_unique(format!(
+                                "{lane_label} ({path:?}) and running task {} ({other_path:?})",
+                                run.task_id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if conflicts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Warning: overlapping owns paths: {}.",
+            conflicts.join("; ")
+        ))
+    }
+}
+
+/// Format the `<owned_paths>` advisory section injected into a child's system prompt.
+pub(crate) fn format_owned_paths_prompt(owns: &[String]) -> Option<String> {
+    if owns.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "<owned_paths>\nRepository-relative paths you are expected to own for edits:\n",
+    );
+    for path in owns {
+        block.push_str("- ");
+        block.push_str(path);
+        block.push('\n');
+    }
+    block.push_str(
+        "Keep your edits within these paths when practical. If a minimal cross-file adjustment outside them is needed to keep interfaces or builds consistent, make only the necessary change and note it in your final summary.\n</owned_paths>",
+    );
+    Some(block)
+}
+
+/// Collect unique owned paths declared across a run's steps in declaration order.
+pub(crate) fn collect_step_owns(
+    steps: &[crate::subagent_runtime::SubagentStepSnapshot],
+) -> Vec<&str> {
+    let mut unique = Vec::new();
+    for step in steps {
+        for path in &step.owns {
+            if !unique.contains(&path.as_str()) {
+                unique.push(path.as_str());
+            }
+        }
+    }
+    unique
+}
+
 /// Validate a child's final text against the subset of JSON Schema used by
 /// the `schema` task option.
 pub(crate) fn validate_structured_output(text: &str, schema: &Value) -> Result<()> {
@@ -410,5 +562,117 @@ mod tests {
         }))
         .expect_err("owns must be strings");
         assert!(error.to_string().contains("owns"));
+    }
+
+    #[test]
+    fn owns_overlap_uses_normalized_path_segment_boundaries() {
+        assert!(owns_paths_overlap("crates/a", "crates/a/src/lib.rs"));
+        assert!(owns_paths_overlap("./crates/a/", "crates\\a\\src\\mod.rs"));
+        assert!(owns_paths_overlap(".", "crates/a/src/lib.rs"));
+        assert!(!owns_paths_overlap("src/foo", "src/foobar"));
+        assert!(!owns_paths_overlap("crates/a", "crates/b"));
+    }
+
+    #[test]
+    fn invocation_overlap_warns_for_parallel_and_running_tasks_but_not_chain_or_resume_self() {
+        use crate::subagent_runtime::{
+            BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
+            SubagentStepSnapshot, SubagentStepStatus,
+        };
+
+        let make_task = |owns: &[&str]| SubagentTask {
+            agent: "worker".to_owned(),
+            task: "edit".to_owned(),
+            cwd: None,
+            isolation: None,
+            owns: owns.iter().map(|path| (*path).to_owned()).collect(),
+            context: SubagentContext::Fresh,
+            schema: None,
+        };
+        let make_run = |task_id: &str, status: BackgroundSubagentStatus, owns: &[&str]| {
+            BackgroundSubagentSnapshot {
+                task_id: task_id.to_owned(),
+                parent_session_id: None,
+                kind: BackgroundSubagentKind::Single,
+                status,
+                steps: vec![SubagentStepSnapshot {
+                    id: "step-1".to_owned(),
+                    agent: "worker".to_owned(),
+                    prompt: "edit".to_owned(),
+                    cwd: None,
+                    owns: owns.iter().map(|path| (*path).to_owned()).collect(),
+                    status: SubagentStepStatus::Running,
+                    model: None,
+                    model_source: None,
+                    branch: None,
+                    output: None,
+                    value: None,
+                    error: None,
+                    started_at_ms: Some(1),
+                    ended_at_ms: None,
+                    activity: None,
+                    last_progress_at_ms: None,
+                    log: Vec::new(),
+                    turns: 0,
+                    tool_calls: 0,
+                    tokens: 0,
+                    history_revision: 0,
+                }],
+                output: None,
+                error: None,
+                started_at_ms: 1,
+                ended_at_ms: None,
+                origin: None,
+            }
+        };
+
+        // Parallel lanes overlapping on a path segment boundary trigger a warning.
+        let parallel = SubagentInvocation::Parallel(vec![
+            make_task(&["crates/a"]),
+            make_task(&["crates/a/src/lib.rs"]),
+        ]);
+        let warning = invocation_owns_overlap_warning(&parallel, &[], None).unwrap();
+        assert!(
+            warning.starts_with("Warning: overlapping owns paths:"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("tasks[0]") && warning.contains("tasks[1]"),
+            "{warning}"
+        );
+
+        // Sequential chain steps share a branch and must not warn against each other.
+        let chain = SubagentInvocation::Chain(vec![
+            make_task(&["crates/a"]),
+            make_task(&["crates/a/src/lib.rs"]),
+        ]);
+        assert!(invocation_owns_overlap_warning(&chain, &[], None).is_none());
+
+        // Overlap against another Running run warns, while Completed runs and self resume do not.
+        let running = make_run(
+            "subagent-active",
+            BackgroundSubagentStatus::Running,
+            &["crates/a"],
+        );
+        let completed = make_run(
+            "subagent-done",
+            BackgroundSubagentStatus::Completed,
+            &["crates/b"],
+        );
+        let single_a = SubagentInvocation::Single(make_task(&["crates/a/src/lib.rs"]));
+        let warning =
+            invocation_owns_overlap_warning(&single_a, &[running.clone(), completed.clone()], None)
+                .unwrap();
+        assert!(warning.contains("subagent-active"), "{warning}");
+        assert!(
+            invocation_owns_overlap_warning(
+                &single_a,
+                &[running, completed.clone()],
+                Some("subagent-active")
+            )
+            .is_none()
+        );
+        let single_b = SubagentInvocation::Single(make_task(&["crates/b/src/lib.rs"]));
+        assert!(invocation_owns_overlap_warning(&single_b, &[completed], None).is_none());
     }
 }

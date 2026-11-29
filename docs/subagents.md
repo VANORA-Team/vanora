@@ -149,10 +149,10 @@ parent session ID when available, start/end timestamps, and a truncated result
 or error summary. Worktree branch/path and delivery details live in the managed
 `subagent-worktrees` delivery manifest.
 
-`task_get` shows the effective working directory, current activity, last event,
-and any completed steps. Pass `timeoutMs` to wait briefly before returning the
-current record. The wait is capped at one second and a wait timeout leaves the
-task running.
+`task_get` shows the effective working directory, declared `owns` paths when
+present, current activity, last event, and any completed steps. Pass `timeoutMs`
+to wait briefly before returning the current record. The wait is capped at one
+second and a wait timeout leaves the task running.
 
 ## Working directory and isolation
 
@@ -218,7 +218,12 @@ child reaches a boundary first consumes queued input.
 Each task in `tasks` or `chain` accepts `owns` and `context`.
 
 - `owns` lists repository-relative paths or prefixes the lane expects to change.
-  Overlapping values produce a warning; they do not block the run.
+  Non-empty `owns` values are injected into the child's system prompt
+  (`<owned_paths>`), shown in the sibling roster and `task_get` progress, and
+  preserved across snapshots and `resume`. Normalized path-segment overlaps
+  between parallel `tasks` lanes or against other currently `running` tasks in
+  the session produce a non-blocking warning in the `agent` tool result
+  (sequential `chain` steps share one branch and do not warn internally).
 - `context: "fork"` starts the child from the parent conversation instead of a
   fresh context. The default is `fresh`.
 

@@ -19,6 +19,7 @@ fn step(agent: &str, status: SubagentStepStatus, activity: Option<&str>) -> Suba
         agent: agent.to_owned(),
         prompt: format!("{agent} the parser change\nwith details"),
         cwd: None,
+        owns: Vec::new(),
         status,
         model: Some("gpt-5".to_owned()),
         model_source: Some("role".to_owned()),

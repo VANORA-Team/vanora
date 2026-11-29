@@ -628,6 +628,7 @@ fn preview_gallery() {
             agent: agent.to_owned(),
             prompt: prompt.to_owned(),
             cwd: None,
+            owns: Vec::new(),
             status,
             model: Some("gpt-5.2-sol".to_owned()),
             model_source: Some("role".to_owned()),

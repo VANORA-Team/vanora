@@ -3388,6 +3388,17 @@ async fn run_subagents(
     if cancellation.is_cancelled() {
         bail!("subagent invocation was cancelled before launch");
     }
+    let running_runs = background_subagents
+        .map(BackgroundSubagentManager::runs)
+        .unwrap_or_default();
+    let excluded_task_id = resume_request
+        .as_ref()
+        .map(|(task_id, _, _)| task_id.as_str());
+    let owns_warning = crate::subagent_request::invocation_owns_overlap_warning(
+        &parsed.invocation,
+        &running_runs,
+        excluded_task_id,
+    );
     let task_count = tasks.len();
     if action == Some("start") && background {
         let manager = background_subagents
@@ -3492,6 +3503,10 @@ async fn run_subagents(
             && target.watch(subagent_completion(manager.subscribe(), task_id))
         {
             content.push_str(" A completion notification will arrive in this session. Continue other work instead of polling.");
+        }
+        if let Some(warning) = &owns_warning {
+            content.push_str("\n\n");
+            content.push_str(warning);
         }
         return Ok((content, false));
     }
@@ -3621,8 +3636,12 @@ async fn run_subagents(
             true,
         ));
     }
-    let (output, any_error, value) = result?;
+    let (mut output, any_error, value) = result?;
     metadata.value = value;
+    if let Some(warning) = &owns_warning {
+        output.push_str("\n\n");
+        output.push_str(warning);
+    }
     Ok((output, any_error))
 }
 
@@ -3866,6 +3885,9 @@ pub(crate) fn format_subagent_step_progress(
     }
     if let Some(cwd) = &step.cwd {
         let _ = write!(progress, " · cwd {}", cwd.display());
+    }
+    if !step.owns.is_empty() {
+        let _ = write!(progress, " · owns [{}]", step.owns.join(", "));
     }
     if let Some(activity) = &step.activity {
         let _ = write!(progress, " · {activity}");
@@ -4470,7 +4492,16 @@ fn sibling_roster(manager: &BackgroundSubagentManager) -> String {
             .first()
             .map(|step| step.agent.as_str())
             .unwrap_or("-");
-        roster.push_str(&format!("- {}  {agent}  {status}\n", run.task_id));
+        let owns = crate::subagent_request::collect_step_owns(&run.steps);
+        if owns.is_empty() {
+            roster.push_str(&format!("- {}  {agent}  {status}\n", run.task_id));
+        } else {
+            roster.push_str(&format!(
+                "- {}  {agent}  {status}  owns=[{}]\n",
+                run.task_id,
+                owns.join(", ")
+            ));
+        }
     }
     roster.push_str("</sibling_agents>");
     roster
@@ -4701,6 +4732,11 @@ async fn run_child_agent(
             "{system_prompt}\n\nReturn only a JSON value matching this schema. Do not wrap it in prose or a code fence:\n{}",
             serde_json::to_string_pretty(schema)?
         ),
+        None => system_prompt,
+    };
+
+    let system_prompt = match crate::subagent_request::format_owned_paths_prompt(&task.owns) {
+        Some(owned_paths) => format!("{system_prompt}\n\n{owned_paths}"),
         None => system_prompt,
     };
 
@@ -7847,6 +7883,36 @@ mod flat_tool_tests {
         assert!(roster.contains(registration.run.task_id()), "{roster}");
         assert!(roster.contains("worker"), "{roster}");
         assert!(roster.contains("running"), "{roster}");
+        assert!(!roster.contains("owns=["), "{roster}");
+
+        let owned = crate::subagent_runtime::BackgroundSubagentStart {
+            kind: crate::subagent_runtime::BackgroundSubagentKind::Single,
+            tasks: vec![crate::subagent_runtime::BackgroundSubagentTaskSpec {
+                agent: "worker".to_owned(),
+                prompt: "edit core".to_owned(),
+                cwd: None,
+                isolation: None,
+                owns: vec!["crates/vanora-core".to_owned()],
+                context: crate::SubagentContext::Fresh,
+                model: None,
+                model_source: None,
+                schema: None,
+            }],
+            parent_session_id: None,
+            origin: None,
+        };
+        let owned_registration = manager.begin_run(owned, false).expect("owned registration");
+        let roster = super::sibling_roster(&manager);
+        assert!(
+            roster.contains("owns=[crates/vanora-core]"),
+            "sibling roster should include owns: {roster}"
+        );
+        let snapshot = manager.snapshot(owned_registration.run.task_id()).unwrap();
+        let progress = super::format_subagent_step_progress(&snapshot.steps[0], snapshot.status);
+        assert!(
+            progress.contains("owns [crates/vanora-core]"),
+            "task_get progress should include owns: {progress}"
+        );
     }
 
     #[test]
@@ -8706,5 +8772,132 @@ pub(crate) mod subagent_sync_tests {
             restored_manager.snapshot(&task_id).unwrap().status,
             BackgroundSubagentStatus::Completed
         );
+    }
+
+    #[tokio::test]
+    async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warning() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let seen_systems = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen_systems);
+        let transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            if let Some(system) = body.get("system") {
+                seen_clone.lock().unwrap().push(system.to_string());
+            }
+            agent_response(json!({"type": "text", "text": "done-ok"}), "end_turn")
+        });
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = sync_test_config(root, transport);
+        let manager = BackgroundSubagentManager::new();
+        let permission = ChildPermission {
+            axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            workflow: None,
+            on_task_started: None,
+        };
+        let mut grants = HashSet::new();
+
+        // Foreground parallel invocation with overlapping owns succeeds and appends warning,
+        // while injecting `<owned_paths>` into the child system prompt.
+        let foreground = run_task_tool(
+            "start",
+            &json!({
+                "background": false,
+                "tasks": [
+                    {"agent": "explorer", "task": "check a", "owns": ["crates/a"]},
+                    {"agent": "explorer", "task": "check b", "owns": ["crates/a/src/lib.rs"]}
+                ]
+            }),
+            root,
+            &workspace,
+            &executor,
+            permission.clone(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("foreground parallel run should not be blocked by overlapping owns");
+        assert!(!foreground.is_error, "{}", foreground.content);
+        assert!(
+            foreground.content.contains("done-ok"),
+            "{}",
+            foreground.content
+        );
+        assert!(
+            foreground
+                .content
+                .contains("Warning: overlapping owns paths:"),
+            "{}",
+            foreground.content
+        );
+        let systems = seen_systems.lock().unwrap().clone();
+        assert!(
+            systems
+                .iter()
+                .any(|system| system.contains("<owned_paths>") && system.contains("crates/a")),
+            "child system prompt should include <owned_paths>: {systems:?}"
+        );
+
+        // Background invocation overlapping an already-running task emits warning in receipt.
+        let active = manager
+            .begin_run(
+                crate::subagent_runtime::BackgroundSubagentStart {
+                    kind: crate::subagent_runtime::BackgroundSubagentKind::Single,
+                    tasks: vec![crate::subagent_runtime::BackgroundSubagentTaskSpec {
+                        agent: "explorer".to_owned(),
+                        prompt: "hold crates/shared".to_owned(),
+                        cwd: None,
+                        isolation: None,
+                        owns: vec!["crates/shared".to_owned()],
+                        context: crate::SubagentContext::Fresh,
+                        model: None,
+                        model_source: None,
+                        schema: None,
+                    }],
+                    parent_session_id: None,
+                    origin: None,
+                },
+                false,
+            )
+            .expect("active running task");
+        let background = run_task_tool(
+            "start",
+            &json!({
+                "background": true,
+                "agent": "explorer",
+                "task": "check shared",
+                "owns": ["crates/shared/src/lib.rs"]
+            }),
+            root,
+            &workspace,
+            &executor,
+            permission,
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("background run should not be blocked by overlapping owns");
+        assert!(!background.is_error, "{}", background.content);
+        assert!(
+            background
+                .content
+                .contains("Warning: overlapping owns paths:")
+                && background.content.contains(active.run.task_id()),
+            "{}",
+            background.content
+        );
+        drop(active);
     }
 }

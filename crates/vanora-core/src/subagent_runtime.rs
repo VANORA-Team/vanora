@@ -173,6 +173,8 @@ pub struct SubagentStepSnapshot {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owns: Vec<String>,
     pub status: SubagentStepStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -248,6 +250,7 @@ fn steps_from_specs(
             agent: task.agent.clone(),
             prompt: task.prompt.clone(),
             cwd: task.cwd.clone(),
+            owns: task.owns.clone(),
             status,
             model: task.model.clone(),
             model_source: task.model_source.clone(),
@@ -391,7 +394,7 @@ impl SubagentRunCheckpoint {
                 prompt: step.prompt.clone(),
                 cwd: step.cwd.clone(),
                 isolation: None,
-                owns: Vec::new(),
+                owns: step.owns.clone(),
                 context: crate::SubagentContext::Fresh,
                 model: step.model.clone(),
                 model_source: step.model_source.clone(),
@@ -4248,5 +4251,38 @@ mod progress_tests {
         .await
         .unwrap();
         assert_eq!(results[1].result.as_deref(), Ok("1:y"));
+    }
+
+    #[test]
+    fn snapshot_and_checkpoint_fallback_preserve_step_owns() {
+        let invocation = SubagentInvocation::Single(SubagentTask {
+            agent: "worker".to_owned(),
+            task: "update core".to_owned(),
+            cwd: None,
+            isolation: None,
+            owns: vec!["crates/vanora-core/src/team.rs".to_owned()],
+            context: crate::SubagentContext::Fresh,
+            schema: None,
+        });
+        let start = BackgroundSubagentStart::from_invocation(&invocation, None);
+        let persisted =
+            PersistedBackgroundSubagentTask::from_start("task-owns".to_owned(), start, 1);
+        let snapshot = persisted.snapshot();
+        assert_eq!(
+            snapshot.steps[0].owns,
+            vec!["crates/vanora-core/src/team.rs".to_owned()]
+        );
+
+        let restored = SubagentRunCheckpoint::from_snapshot(&snapshot);
+        assert_eq!(
+            restored.tasks[0].owns,
+            vec!["crates/vanora-core/src/team.rs".to_owned()]
+        );
+        match restored.invocation() {
+            SubagentInvocation::Single(task) => {
+                assert_eq!(task.owns, vec!["crates/vanora-core/src/team.rs".to_owned()]);
+            }
+            other => panic!("expected single invocation, got {other:?}"),
+        }
     }
 }

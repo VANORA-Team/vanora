@@ -463,6 +463,12 @@ fn bounded_subagent_runs(
                         .and_then(std::path::Path::to_str)
                         .filter(|cwd| cwd.len() <= SUBAGENT_METADATA_BYTES)
                         .map(Into::into),
+                    owns: step
+                        .owns
+                        .iter()
+                        .take(64)
+                        .map(|entry| prefix(entry, SUBAGENT_METADATA_BYTES))
+                        .collect(),
                     status: step.status,
                     model: step
                         .model
@@ -1536,6 +1542,7 @@ mod tests {
             agent: "worker".into(),
             prompt: long.clone(),
             cwd: None,
+            owns: vec![long.clone()],
             status: SubagentStepStatus::Running,
             model: None,
             model_source: None,
@@ -1601,6 +1608,7 @@ mod tests {
             Some(SUBAGENT_METADATA_BYTES - 1)
         );
         assert_eq!(current.steps[0].log[0].len(), SUBAGENT_METADATA_BYTES - 1);
+        assert_eq!(current.steps[0].owns[0].len(), SUBAGENT_METADATA_BYTES - 1);
         assert_eq!(
             (
                 current.steps[0].turns,
