@@ -2096,6 +2096,30 @@ mod tests {
             title_segments(&tool_detail("custom", json!({"query": "hello"}))),
             [("custom".to_owned(), title_style("toolTitle", false))]
         );
+        assert_eq!(
+            title_segments(&tool_detail(
+                "workflow",
+                json!({"action": "start", "title": "Status band review", "script": "return 1;"})
+            )),
+            [
+                ("workflow".to_owned(), title_style("toolTitle", true)),
+                (
+                    " Status band review".to_owned(),
+                    title_style("toolOutput", false)
+                ),
+            ]
+        );
+        assert_eq!(
+            title_segments(&tool_detail(
+                "workflow",
+                json!({"action": "status", "run_id": "cell-550e8400-e29b-41d4-a716-446655440000"})
+            )),
+            [
+                ("workflow".to_owned(), title_style("toolTitle", true)),
+                (" status".to_owned(), title_style("toolOutput", false)),
+            ],
+            "workflow status titles never leak run_id"
+        );
     }
 
     #[test]

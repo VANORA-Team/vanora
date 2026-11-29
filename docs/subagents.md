@@ -276,7 +276,7 @@ in sections, each under a header that counts it:
 │   │ │ ● Bash cargo test -p vanora-tu…│
 │   ├ ▸ ✓ explorer               1m 16s│
 │   └ ▸ ◌ tester                       │
-│   ◆ cell-2 · merge             1m 02s│
+│   ◆ Status band review · merge 1m 02s│
 │   ▸ ● explorer: Map the callers … 20s│
 │     ↳ grep render_band               │
 │                                      │

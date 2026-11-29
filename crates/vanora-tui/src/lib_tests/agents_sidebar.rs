@@ -265,7 +265,11 @@ fn the_sidebar_lists_runs_newest_first_with_their_agents_and_what_they_do() {
         "{texts:#?}"
     );
     assert!(at("fixer: fixer the parser change") < at("batch 2 agents"));
-    assert!(at("batch 2 agents") < at("◆ cell-3 · merge"));
+    assert!(at("batch 2 agents") < at("◆ Workflow · merge"));
+    assert!(
+        !texts.iter().any(|row| row.contains("cell-3")),
+        "internal workflow cell IDs stay out of the sidebar: {texts:#?}"
+    );
     // A single agent's activity sits under its run; a batch lists its agents in a tree and says
     // how many of them are done.
     assert!(texts[at("fixer:") + 1].contains("↳ edit src/lib.rs"));
@@ -292,7 +296,7 @@ fn the_sidebar_lists_runs_newest_first_with_their_agents_and_what_they_do() {
     );
     assert!(texts[at("├ ▸ ● reviewer")].trim_end().ends_with("45s"));
     // What finished follows under its own header, one row a run.
-    assert!(at("◆ cell-3") < at("FINISHED"));
+    assert!(at("◆ Workflow") < at("FINISHED"));
     assert!(
         texts[at("FINISHED")].trim_end().ends_with(" 1"),
         "{texts:#?}"
@@ -751,8 +755,12 @@ fn a_batchs_overview_lists_its_agents_and_result() {
         "{text}"
     );
     assert!(
-        text.contains("batch · working · 1m 30s · 2 agents · batch"),
+        text.contains("batch · working · 1m 30s · 2 agents"),
         "{text}"
+    );
+    assert!(
+        !text.contains("2 agents · batch"),
+        "the internal task ID stays off the overview header: {text}"
     );
     assert!(
         text.contains("● reviewer · working · 45s · gpt-5 (role) · 3 turns"),
@@ -779,7 +787,11 @@ fn a_workflows_runs_are_listed_under_it() {
             .position(|row| row.contains(needle))
             .unwrap_or_else(|| panic!("{needle:?} in {texts:#?}"))
     };
-    assert!(at("◆ cell-3") < at("fixer: fixer the parser change"));
+    assert!(at("◆ Workflow") < at("fixer: fixer the parser change"));
+    assert!(
+        !texts.iter().any(|row| row.contains("cell-3")),
+        "no internal workflow IDs in the sidebar: {texts:#?}"
+    );
     assert!(
         texts[at("fixer:")].starts_with("   ▸ ● "),
         "indented under its workflow: {texts:#?}"
@@ -800,6 +812,11 @@ fn a_workflows_runs_are_listed_under_it() {
     app.focus_agents();
     app.open_agent(AgentKey::Workflow("cell-3".to_owned()));
     let text = page_text(&app, &AgentKey::Workflow("cell-3".to_owned()), 90);
+    assert!(text.contains("◆ Workflow"), "{text}");
+    assert!(
+        !text.contains("cell-3"),
+        "the workflow page hides its internal cell ID: {text}"
+    );
     assert!(
         text.contains("● fixer: fixer the parser change · working"),
         "{text}"
@@ -813,9 +830,11 @@ fn a_workflows_runs_are_listed_under_it() {
     );
     handle_key(&mut app, key(KeyCode::Enter), 80);
     assert_eq!(app.agent_view, Some(AgentKey::Run("solo".to_owned())));
+    let solo_text = page_text(&app, &AgentKey::Run("solo".to_owned()), 90);
+    assert!(solo_text.contains("started by Workflow"), "{solo_text}");
     assert!(
-        page_text(&app, &AgentKey::Run("solo".to_owned()), 90)
-            .contains("started by workflow cell-3")
+        !solo_text.contains("cell-3"),
+        "child pages never show raw workflow IDs: {solo_text}"
     );
     handle_key(&mut app, key(KeyCode::Esc), 80);
     assert_eq!(
@@ -1405,4 +1424,102 @@ fn the_sidebar_keeps_the_selected_entry_in_view() {
     assert_eq!(sidebar_scroll(0, 30, 10, Some(14)), 5);
     assert_eq!(sidebar_scroll(12, 30, 10, Some(3)), 3);
     assert_eq!(sidebar_scroll(25, 30, 10, None), 20);
+}
+
+#[test]
+fn workflow_and_subagent_labels_hide_internal_ids() {
+    let mut app = agents_app();
+    app.workflow_cells = vec![
+        WorkflowCellSnapshot {
+            id: "cell-550e8400-e29b-41d4-a716-446655440001".to_owned(),
+            title: None,
+            started_at_ms: NOW - 30_000,
+            queued: false,
+            running: true,
+            elapsed_ms: 30_000,
+            output: "## phase: explore\n".to_owned(),
+        },
+        WorkflowCellSnapshot {
+            id: "cell-550e8400-e29b-41d4-a716-446655440002".to_owned(),
+            title: None,
+            started_at_ms: NOW - 10_000,
+            queued: false,
+            running: true,
+            elapsed_ms: 10_000,
+            output: "## phase: verify\n".to_owned(),
+        },
+        WorkflowCellSnapshot {
+            id: "cell-550e8400-e29b-41d4-a716-446655440003".to_owned(),
+            title: Some("Status band review".to_owned()),
+            started_at_ms: NOW - 5_000,
+            queued: false,
+            running: true,
+            elapsed_ms: 5_000,
+            output: "## phase: merge\n".to_owned(),
+        },
+    ];
+    app.subagent_runs[2].origin = Some("cell-550e8400-e29b-41d4-a716-446655440003".to_owned());
+    app.subagent_runs[1].origin = Some("cell-550e8400-e29b-41d4-a716-446655449999".to_owned());
+
+    let sidebar = texts(&crate::widgets::agents::sidebar_rows(&app, 48, NOW));
+    let joined = sidebar.join("\n");
+    assert!(joined.contains("◆ Status band review · merge"), "{joined}");
+    assert!(joined.contains("◆ Workflow 2 · verify"), "{joined}");
+    assert!(joined.contains("◆ Workflow 1 · explore"), "{joined}");
+    let pos_titled = sidebar
+        .iter()
+        .position(|row| row.contains("Status band review"))
+        .unwrap();
+    let pos_w2 = sidebar
+        .iter()
+        .position(|row| row.contains("Workflow 2"))
+        .unwrap();
+    let pos_w1 = sidebar
+        .iter()
+        .position(|row| row.contains("Workflow 1"))
+        .unwrap();
+    assert!(
+        pos_titled < pos_w2 && pos_w2 < pos_w1,
+        "workflows are ordered newest first: {sidebar:#?}"
+    );
+    assert!(
+        !joined.contains("cell-550e"),
+        "sidebar leaked internal workflow ID: {joined}"
+    );
+
+    let workflow_page = page_text(
+        &app,
+        &AgentKey::Workflow("cell-550e8400-e29b-41d4-a716-446655440003".to_owned()),
+        90,
+    );
+    assert!(
+        workflow_page.contains("◆ Status band review"),
+        "{workflow_page}"
+    );
+    assert!(
+        workflow_page.contains("workflow · running"),
+        "{workflow_page}"
+    );
+    assert!(!workflow_page.contains("cell-550e"), "{workflow_page}");
+
+    let child_page = page_text(&app, &AgentKey::Run("solo".to_owned()), 90);
+    assert!(
+        child_page.contains("started by workflow · Status band review"),
+        "{child_page}"
+    );
+    let orphaned_page = page_text(&app, &AgentKey::Run("batch".to_owned()), 90);
+    assert!(
+        orphaned_page.contains("started by a workflow"),
+        "{orphaned_page}"
+    );
+    assert!(!orphaned_page.contains("cell-550e"), "{orphaned_page}");
+
+    let empty_run = run(
+        "subagent-internal-00000042",
+        BackgroundSubagentKind::Parallel,
+        BackgroundSubagentStatus::Running,
+        Vec::new(),
+        NOW,
+    );
+    assert_eq!(crate::run_title(&empty_run), "batch");
 }

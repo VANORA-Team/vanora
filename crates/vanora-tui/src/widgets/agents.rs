@@ -331,7 +331,10 @@ fn push_item_rows(
             } else {
                 ("◇", "success")
             };
-            let mut left = vec![text::span(theme::fg("text"), cell.id.clone())];
+            let mut left = vec![text::span(
+                theme::fg("text"),
+                crate::workflow_title(app, cell),
+            )];
             if cell.queued {
                 left.push(text::span(theme::fg("muted"), " · queued"));
             } else if let Some(phase) = last_phase(cell) {
@@ -945,10 +948,18 @@ fn tool_label(call: &vanora_core::SubagentToolCall) -> (String, String) {
         "bash" => field(&["command"]),
         "read" | "write" | "edit" | "ls" => field(&["path", "file_path"]),
         "grep" | "find" => field(&["pattern"]),
+        "workflow" => field(&["title", "action"]),
         _ => call
             .input
             .as_object()
-            .and_then(|input| input.values().find_map(serde_json::Value::as_str))
+            .and_then(|input| {
+                input.iter().find_map(|(key, value)| {
+                    if key == "id" || key.ends_with("_id") || key.ends_with("Id") {
+                        return None;
+                    }
+                    value.as_str()
+                })
+            })
             .map(str::to_owned),
     }
     .unwrap_or_default();

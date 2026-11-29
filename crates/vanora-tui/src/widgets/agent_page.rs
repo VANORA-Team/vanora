@@ -170,7 +170,7 @@ pub(crate) fn agent_page(app: &App, key: &AgentKey, width: usize, now_ms: u64) -
                 _ if run.steps.len() == 1 => {
                     agent_history_page(&mut page, app, run, 0, &run.steps[0], now_ms);
                 }
-                _ => run_overview(&mut page, run, now_ms),
+                _ => run_overview(&mut page, app, run, now_ms),
             }
         }
     }
@@ -301,8 +301,8 @@ fn agent_history_page(
     facts.extend(step_facts(step, now_ms));
     page.line(muted_line(facts.join(" · ")));
     let mut origin = Vec::new();
-    if let Some(cell) = &run.origin {
-        origin.push(format!("started by workflow {cell}"));
+    if let Some(workflow) = crate::run_origin_label(app, run) {
+        origin.push(workflow);
     }
     if let Some(branch) = &step.branch {
         origin.push(format!("branch {branch}"));
@@ -718,7 +718,7 @@ fn summary_rows(
 }
 
 /// A run of several agents: one entry per agent with how far it got, then the combined result.
-fn run_overview(page: &mut Page, run: &BackgroundSubagentSnapshot, now_ms: u64) {
+fn run_overview(page: &mut Page, app: &App, run: &BackgroundSubagentSnapshot, now_ms: u64) {
     let (glyph, color) = run_glyph(run.status);
     page.line(title_line(glyph, color, &run_title(run)));
     let mut facts = vec![
@@ -729,10 +729,9 @@ fn run_overview(page: &mut Page, run: &BackgroundSubagentSnapshot, now_ms: u64) 
         facts.push(elapsed);
     }
     facts.push(format!("{} agents", run.steps.len()));
-    facts.push(run.task_id.clone());
     page.line(muted_line(facts.join(" · ")));
-    if let Some(cell) = &run.origin {
-        page.line(muted_line(format!("started by workflow {cell}")));
+    if let Some(workflow) = crate::run_origin_label(app, run) {
+        page.line(muted_line(workflow));
     }
     page.section("Agents", "accent");
     for (index, step) in run.steps.iter().enumerate() {
@@ -832,11 +831,19 @@ fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms
     } else {
         ("◇", "success", "finished")
     };
-    page.line(title_line(glyph, color, &format!("workflow {}", cell.id)));
-    page.line(muted_line(format!(
-        "{state} · {}",
-        format_elapsed(cell.elapsed_ms / 1_000)
-    )));
+    let title = crate::workflow_title(app, cell);
+    page.line(title_line(glyph, color, &title));
+    let mut facts = Vec::new();
+    if cell
+        .title
+        .as_deref()
+        .is_some_and(|title| !title.trim().is_empty())
+    {
+        facts.push("workflow".to_owned());
+    }
+    facts.push(state.to_owned());
+    facts.push(format_elapsed(cell.elapsed_ms / 1_000));
+    page.line(muted_line(facts.join(" · ")));
     let runs = crate::cell_runs(app, &cell.id);
     if !runs.is_empty() {
         page.section("Agents", "accent");

@@ -750,7 +750,7 @@ fn preview_gallery() {
             agents.unread_subagent_runs.insert("subagent-1".to_owned());
             agents.workflow_cells = vec![WorkflowCellSnapshot {
                 id: "cell-2".to_owned(),
-                title: None,
+                title: Some("Status band review".to_owned()),
                 started_at_ms: now - 62_000,
                 queued: false,
                 running: true,

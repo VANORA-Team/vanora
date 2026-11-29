@@ -277,6 +277,17 @@ pub(crate) fn tool_title_segments(
             }
             segments
         }
+        "workflow" => {
+            let mut segments = vec![name("workflow")];
+            if let Some(summary) = workflow_call_summary(&detail.input) {
+                segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(" {}", compact_tool_summary(&summary)),
+                });
+            }
+            segments
+        }
         "ask" => {
             let questions = ask_questions(&detail.input);
             let mut segments = vec![name("ask")];
@@ -367,6 +378,25 @@ pub(crate) fn tool_title_segments(
             segments
         }
         _ => plain(sanitize_single_line(&detail.name)),
+    }
+}
+
+/// What a `workflow` call shows in its card title: its human title on start, or its action on
+/// status/result/cancel (never its internal `run_id`).
+fn workflow_call_summary(input: &Value) -> Option<String> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("start");
+    match action {
+        "start" => input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned),
+        other if !other.trim().is_empty() => Some(other.trim().to_owned()),
+        _ => None,
     }
 }
 

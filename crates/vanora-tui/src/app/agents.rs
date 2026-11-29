@@ -219,15 +219,93 @@ pub(crate) fn ordered_runs(
 /// A run's name: its single agent and the first line of its task, or for a batch or chain the
 /// first task and how many agents run it.
 pub(crate) fn run_title(run: &BackgroundSubagentSnapshot) -> String {
-    let task = run
-        .steps
-        .first()
-        .map(|step| crate::task_label(&step.prompt))
-        .unwrap_or_else(|| run.task_id.clone());
     match run.steps.as_slice() {
-        [step] => format!("{}: {task}", step.agent),
-        steps => format!("{} {} agents: {task}", run.kind.run_label(), steps.len()),
+        [] => run.kind.run_label().to_owned(),
+        [step] => {
+            let task = crate::task_label(&step.prompt);
+            if task.is_empty() {
+                step.agent.clone()
+            } else {
+                format!("{}: {task}", step.agent)
+            }
+        }
+        steps => {
+            let task = crate::task_label(&steps[0].prompt);
+            if task.is_empty() {
+                format!("{} {} agents", run.kind.run_label(), steps.len())
+            } else {
+                format!("{} {} agents: {task}", run.kind.run_label(), steps.len())
+            }
+        }
     }
+}
+
+/// The workflow cells in sidebar order, newest first.
+pub(crate) fn ordered_workflow_cells(cells: &[WorkflowCellSnapshot]) -> Vec<&WorkflowCellSnapshot> {
+    let mut ordered = cells.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        right
+            .started_at_ms
+            .cmp(&left.started_at_ms)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    ordered
+}
+
+/// A workflow cell's human-readable name: its explicit title when set, otherwise `Workflow` (or
+/// `Workflow 1`, `Workflow 2`, … in start order when several untitled workflows are listed).
+pub(crate) fn workflow_title(app: &App, cell: &WorkflowCellSnapshot) -> String {
+    if let Some(title) = cell
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return sanitize_single_line(title);
+    }
+    let mut untitled = app
+        .workflow_cells
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .title
+                .as_deref()
+                .is_none_or(|title| title.trim().is_empty())
+        })
+        .collect::<Vec<_>>();
+    if untitled.len() <= 1 {
+        return "Workflow".to_owned();
+    }
+    untitled.sort_by(|left, right| {
+        left.started_at_ms
+            .cmp(&right.started_at_ms)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    match untitled
+        .iter()
+        .position(|candidate| candidate.id == cell.id)
+    {
+        Some(index) => format!("Workflow {}", index + 1),
+        None => "Workflow".to_owned(),
+    }
+}
+
+/// A human-readable note saying which workflow started `run`, without exposing its internal cell
+/// ID.
+pub(crate) fn run_origin_label(app: &App, run: &BackgroundSubagentSnapshot) -> Option<String> {
+    run.origin.as_deref()?;
+    Some(match run_cell(app, run) {
+        Some(cell)
+            if cell
+                .title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty()) =>
+        {
+            format!("started by workflow · {}", workflow_title(app, cell))
+        }
+        Some(cell) => format!("started by {}", workflow_title(app, cell)),
+        None => "started by a workflow".to_owned(),
+    })
 }
 
 /// The listed workflow cell whose script started `run`, under which the sidebar lists it.
@@ -285,7 +363,7 @@ pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
             menu.finished.push(MenuItem::Run(run));
         }
     }
-    for cell in &app.workflow_cells {
+    for cell in ordered_workflow_cells(&app.workflow_cells) {
         let item = MenuItem::Workflow(cell, cell_runs(app, &cell.id));
         if cell.is_active() {
             menu.running.push(item);
