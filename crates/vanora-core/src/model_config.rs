@@ -1327,6 +1327,63 @@ fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool
     (Arc::unwrap_or_clone(store), can_persist)
 }
 
+/// Restore cached remote provider model overlays from `<agent_dir>/models-store.json`
+/// without performing any network requests.
+///
+/// Called during startup before model selection so cached dynamic catalogs (including
+/// Radius gateway models and newer pi.dev metadata overlays) are available immediately.
+pub fn restore_cached_model_catalogs() {
+    let Ok(data_dir) = crate::resolve_agent_dir() else {
+        return;
+    };
+    let store_path = data_dir.join("models-store.json");
+    let (store, _) = load_model_catalog_store_shared(&store_path);
+    let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
+
+    // Restore Radius from its authoritative models-store entry (or legacy auth.json fallback).
+    let radius_stored = store.get("radius").cloned().and_then(|value| {
+        match parse_remote_model_catalog_cache("radius", value) {
+            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
+            Ok(_) | Err(_) => None,
+        }
+    });
+    if let Some(stored) = radius_stored {
+        replace_authoritative_dynamic_provider_models("radius", stored.models);
+        replace_dynamic_provider_image_models("radius", stored.images);
+        replace_dynamic_provider_classifier_models("radius", stored.classifiers);
+    } else if let Ok(Some(config)) = load_legacy_radius_gateway_config() {
+        let models = radius_gateway_models("radius", &config);
+        let images = radius_gateway_image_models("radius", &config);
+        let classifiers = radius_gateway_classifier_models("radius", &config);
+        if !models.is_empty() || !images.is_empty() || !classifiers.is_empty() {
+            replace_authoritative_dynamic_provider_models("radius", models);
+            replace_dynamic_provider_image_models("radius", images);
+            replace_dynamic_provider_classifier_models("radius", classifiers);
+        }
+    }
+
+    for (provider_id, value) in store.iter() {
+        if provider_id == "radius"
+            || provider_id == crate::provider::VANORA_PROVIDER_ID
+            || provider_spec(provider_id).is_none()
+        {
+            continue;
+        }
+        let Ok(cache) = parse_remote_model_catalog_cache(provider_id, value.clone()) else {
+            continue;
+        };
+        let catalog = cache.catalog_newer_than(local_generated_at_ms);
+        let models = if provider_id == "openrouter" {
+            merge_provider_models("openrouter", &catalog.models)
+        } else {
+            catalog.models
+        };
+        replace_dynamic_provider_models(provider_id, models);
+        replace_dynamic_provider_image_models(provider_id, catalog.images);
+        replace_dynamic_provider_classifier_models(provider_id, catalog.classifiers);
+    }
+}
+
 async fn refresh_provider_model_catalog_inner(
     provider_id: &str,
     credential: Option<&str>,
@@ -1337,10 +1394,17 @@ async fn refresh_provider_model_catalog_inner(
         return;
     }
     if provider_id == crate::provider::VANORA_PROVIDER_ID {
-        let result = if let Some(credential) = credential.filter(|key| !key.is_empty()) {
-            crate::provider::refresh_vanora_catalog(credential).await
-        } else {
-            crate::login_provider_models(provider_id).await.map(|_| ())
+        let result = match credential.filter(|key| !key.is_empty()) {
+            Some(key) if crate::provider::vanora_oauth_session_id(key).is_none() => {
+                crate::provider::refresh_vanora_catalog(key).await
+            }
+            _ => match crate::resolve_pi_credential_token(provider_id).await {
+                Ok(Some(token)) if !token.is_empty() => {
+                    crate::provider::refresh_vanora_catalog(&token).await
+                }
+                Ok(_) => crate::login_provider_models(provider_id).await.map(|_| ()),
+                Err(error) => Err(error),
+            },
         };
         if let Err(error) = result {
             eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");

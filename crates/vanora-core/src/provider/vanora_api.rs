@@ -2,6 +2,9 @@
 
 use std::{
     collections::VecDeque,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -9,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,6 +29,8 @@ pub(super) const TOKEN_URL: &str =
 const ORIGIN: &str = "https://vanora.dev";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_CATALOGS: usize = 8;
+const CACHE_FILE_NAME: &str = "vanora-catalog-cache.json";
+const CACHE_VERSION: u32 = 1;
 
 type Catalog = Arc<[ModelRecord]>;
 
@@ -34,54 +39,228 @@ struct CatalogEntry {
     models: Catalog,
 }
 
-static CATALOGS: Mutex<VecDeque<CatalogEntry>> = Mutex::new(VecDeque::new());
+struct CatalogStore {
+    loaded_path: Option<PathBuf>,
+    entries: VecDeque<CatalogEntry>,
+}
+
+impl CatalogStore {
+    const fn new() -> Self {
+        Self {
+            loaded_path: None,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn ensure_loaded(&mut self, path: Option<&Path>) {
+        let target = path.map(Path::to_path_buf);
+        if self.loaded_path == target {
+            return;
+        }
+        self.loaded_path = target.clone();
+        self.entries.clear();
+        if let Some(path) = target.as_deref()
+            && let Some(entries) = read_disk_cache(path)
+        {
+            self.entries = entries;
+        }
+    }
+
+    fn current_catalog(&mut self, path: Option<&Path>) -> Option<Vec<ModelRecord>> {
+        self.ensure_loaded(path);
+        let models = self
+            .entries
+            .front()
+            .map(|entry| Arc::clone(&entry.models))?;
+        Some(
+            models
+                .iter()
+                .cloned()
+                .map(|mut model| {
+                    model.cost = Default::default();
+                    model
+                })
+                .collect(),
+        )
+    }
+
+    fn catalog_for_credential(&mut self, path: Option<&Path>, credential: &str) -> Option<Catalog> {
+        self.ensure_loaded(path);
+        let fingerprint = credential_fingerprint(credential);
+        self.entries
+            .iter()
+            .find(|entry| entry.credential == fingerprint)
+            .map(|entry| Arc::clone(&entry.models))
+    }
+
+    fn remember(&mut self, path: Option<&Path>, credential: &str, models: Vec<ModelRecord>) {
+        self.ensure_loaded(path);
+        let fingerprint = credential_fingerprint(credential);
+        self.entries.retain(|entry| entry.credential != fingerprint);
+        self.entries.push_front(CatalogEntry {
+            credential: fingerprint,
+            models: models.into(),
+        });
+        self.entries.truncate(MAX_CATALOGS);
+        if let Some(path) = path {
+            let _ = write_disk_cache(path, &self.entries);
+        }
+    }
+
+    fn forget(&mut self, path: Option<&Path>) {
+        self.entries.clear();
+        self.loaded_path = None;
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiskCatalogCache {
+    version: u32,
+    entries: Vec<DiskCatalogEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiskCatalogEntry {
+    credential: String,
+    models: Vec<ModelRecord>,
+}
+
+static CATALOGS: Mutex<CatalogStore> = Mutex::new(CatalogStore::new());
+
+fn cache_path() -> Option<PathBuf> {
+    crate::resolve_agent_dir()
+        .ok()
+        .map(|directory| directory.join(CACHE_FILE_NAME))
+}
+
+/// Key cached Vanora catalogs by OAuth session ID when available so rotating
+/// short-lived access tokens continue hitting the same cached catalog, and by
+/// a salted SHA-256 digest for API keys so distinct keys stay isolated without
+/// writing raw credentials to disk.
+fn credential_fingerprint(credential: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    if let Some(session_id) = oauth_session_id(credential) {
+        hasher.update(b"oauth-sid:");
+        hasher.update(session_id.as_bytes());
+    } else {
+        hasher.update(b"api-key:");
+        hasher.update(credential.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0_u8; 32];
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        *slot = (nibble(chunk[0])? << 4) | nibble(chunk[1])?;
+    }
+    Some(out)
+}
+
+fn read_disk_cache(path: &Path) -> Option<VecDeque<CatalogEntry>> {
+    let bytes = fs::read(path).ok()?;
+    let cache: DiskCatalogCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.version != CACHE_VERSION {
+        return None;
+    }
+    let mut entries = VecDeque::new();
+    for entry in cache.entries.into_iter().take(MAX_CATALOGS) {
+        let Some(credential) = decode_hex_32(&entry.credential) else {
+            continue;
+        };
+        entries.push_back(CatalogEntry {
+            credential,
+            models: entry.models.into(),
+        });
+    }
+    Some(entries)
+}
+
+fn write_disk_cache(path: &Path, entries: &VecDeque<CatalogEntry>) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(parent)?;
+    let payload = DiskCatalogCache {
+        version: CACHE_VERSION,
+        entries: entries
+            .iter()
+            .map(|entry| DiskCatalogEntry {
+                credential: encode_hex_32(&entry.credential),
+                models: entry.models.to_vec(),
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&payload)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
 
 /// The synchronous picker can identify models without resolving a credential.
 pub(super) fn current_catalog() -> Option<Vec<ModelRecord>> {
-    let models = CATALOGS
+    let path = cache_path();
+    CATALOGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .front()
-        .map(|entry| Arc::clone(&entry.models))?;
-    Some(
-        models
-            .iter()
-            .cloned()
-            .map(|mut model| {
-                model.cost = Default::default();
-                model
-            })
-            .collect(),
-    )
+        .current_catalog(path.as_deref())
 }
 
 /// Resolve metadata and prices only for the credential that fetched them.
-pub(super) fn catalog_for_credential(credential: &str) -> Option<Catalog> {
-    let fingerprint: [u8; 32] = Sha256::digest(credential.as_bytes()).into();
+pub(crate) fn catalog_for_credential(credential: &str) -> Option<Catalog> {
+    let path = cache_path();
     CATALOGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|entry| entry.credential == fingerprint)
-        .map(|entry| Arc::clone(&entry.models))
+        .catalog_for_credential(path.as_deref(), credential)
 }
 
 pub(super) fn remember_catalog(credential: &str, models: Vec<ModelRecord>) {
-    let credential = Sha256::digest(credential.as_bytes()).into();
-    let mut catalogs = CATALOGS.lock().unwrap_or_else(PoisonError::into_inner);
-    catalogs.retain(|entry| entry.credential != credential);
-    catalogs.push_front(CatalogEntry {
-        credential,
-        models: models.into(),
-    });
-    catalogs.truncate(MAX_CATALOGS);
-}
-
-pub(super) fn forget_catalogs() {
+    let path = cache_path();
     CATALOGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+        .remember(path.as_deref(), credential, models);
+}
+
+pub(super) fn forget_catalogs() {
+    let path = cache_path();
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .forget(path.as_deref());
 }
 
 #[derive(Deserialize)]
@@ -107,7 +286,7 @@ impl TokenResponse {
 }
 
 /// Identify access tokens from the same desktop login after a token rotation.
-pub(super) fn oauth_session_id(token: &str) -> Option<String> {
+pub(crate) fn oauth_session_id(token: &str) -> Option<String> {
     let claims = token.split('.').nth(1)?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
     if claims.get("iss")?.as_str()? != ISSUER || claims.get("azp")?.as_str()? != CLIENT_ID {
@@ -324,6 +503,67 @@ mod tests {
                 "models": []
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn vanora_catalog_persists_on_disk_and_survives_oauth_token_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_file = directory.path().join(CACHE_FILE_NAME);
+        let models = parse_models(json!({
+            "models": [{ "id": "cached-vanora-model", "api": "openai-responses" }]
+        }))
+        .unwrap();
+
+        let make_jwt = |sid: &str, token_version: &str| {
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": ISSUER,
+                    "azp": CLIENT_ID,
+                    "sid": sid,
+                    "jti": token_version
+                }))
+                .unwrap(),
+            );
+            format!("header.{payload}.sig")
+        };
+        let oauth_v1 = make_jwt("session-1", "v1");
+        let oauth_v2 = make_jwt("session-1", "v2");
+
+        let mut writer = CatalogStore::new();
+        writer.remember(Some(&cache_file), &oauth_v1, models.clone());
+        assert!(cache_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let raw = fs::read_to_string(&cache_file).unwrap();
+        assert!(
+            !raw.contains(&oauth_v1),
+            "disk cache must never store raw credentials"
+        );
+
+        let mut reader = CatalogStore::new();
+        let loaded = reader
+            .catalog_for_credential(Some(&cache_file), &oauth_v2)
+            .expect("rotated OAuth token with same session ID hits persisted cache");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "cached-vanora-model");
+        assert!(
+            reader
+                .catalog_for_credential(Some(&cache_file), "sk-different-api-key")
+                .is_none(),
+            "distinct API keys stay isolated"
+        );
+
+        reader.forget(Some(&cache_file));
+        assert!(!cache_file.exists());
+        assert!(
+            reader
+                .catalog_for_credential(Some(&cache_file), &oauth_v2)
+                .is_none()
         );
     }
 }
