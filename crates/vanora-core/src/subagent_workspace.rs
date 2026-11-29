@@ -112,6 +112,20 @@ pub(crate) struct IsolatedSubagentWorkspace {
     workspace_trusted: bool,
 }
 
+pub(crate) struct WorktreeDelivery {
+    pub(crate) summary: String,
+    pub(crate) metadata: Option<WorktreeDeliveryMetadata>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct WorktreeDeliveryMetadata {
+    pub(crate) branch: String,
+    pub(crate) path: String,
+    pub(crate) patch: String,
+    pub(crate) source_snapshot: String,
+    pub(crate) changed_paths: Vec<String>,
+}
+
 struct WorkspaceState {
     repo_root: PathBuf,
     /// The parent checkout's Git directory: the only repository delivery
@@ -372,6 +386,12 @@ impl IsolatedSubagentWorkspace {
     }
 
     pub(crate) async fn finish(&self) -> Result<String> {
+        self.finish_delivery()
+            .await
+            .map(|delivery| delivery.summary)
+    }
+
+    pub(crate) async fn finish_delivery(&self) -> Result<WorktreeDelivery> {
         self.state
             .lifecycle
             .compare_exchange(
@@ -686,6 +706,19 @@ pub(crate) fn repository_root(directory: &Path) -> Result<PathBuf> {
     let root = git_text(directory, ["rev-parse", "--show-toplevel"])
         .with_context(|| format!("find Git repository for {}", directory.display()))?;
     canonical_path(Path::new(root.trim())).context("resolve Git repository root")
+}
+
+/// Whether `directory` lies inside a Git repository with at least one commit,
+/// which is the precondition for creating an isolated subagent worktree.
+pub(crate) fn supports_worktree_isolation(directory: &Path) -> bool {
+    let Ok(directory) = canonical_path(directory) else {
+        return false;
+    };
+    let Ok(repo_root) = repository_root(&directory) else {
+        return false;
+    };
+    directory.starts_with(&repo_root)
+        && git_text(&repo_root, ["rev-parse", "--verify", "HEAD^{commit}"]).is_ok()
 }
 
 fn create_worktree_snapshot(parent_root: &Path, managed_root: &Path) -> Result<PreparedWorktree> {
@@ -1653,7 +1686,7 @@ fn commit_identity(repo_root: &Path) -> (String, String) {
     (name, email)
 }
 
-fn finish_worktree(state: &WorkspaceState) -> Result<String> {
+fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
     let WorkspaceState {
         repo_root,
         git_dir,
@@ -1749,9 +1782,12 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
     let diff_names = diff(&["--name-status", snapshot_commit])?;
     if diff_stat.trim().is_empty() {
         cleanup_worktree(repo_root, worktree_root, container, branch)?;
-        return Ok(format!(
-            "Workspace delivery:\nstatus: no file changes; isolated worktree and branch removed\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
-        ));
+        return Ok(WorktreeDelivery {
+            summary: format!(
+                "Workspace delivery:\nstatus: no file changes; isolated worktree and branch removed\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
+            ),
+            metadata: None,
+        });
     }
     // What the worktree changes on top of the branch: the subagent's
     // uncommitted work.
@@ -1795,6 +1831,13 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         truncate_lines(&diff_names, 120),
         truncate_lines(&commits, 80),
     );
+    let changed_paths = diff_names
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(120)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     write_manifest_with_child_tip(
         container,
         repo_root,
@@ -1807,7 +1850,16 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         import_problem.as_deref(),
         Some(&child_tip),
     )?;
-    Ok(delivery)
+    Ok(WorktreeDelivery {
+        summary: delivery,
+        metadata: Some(WorktreeDeliveryMetadata {
+            branch: branch.clone(),
+            path: worktree_root.display().to_string(),
+            patch,
+            source_snapshot: snapshot_commit.clone(),
+            changed_paths,
+        }),
+    })
 }
 
 /// Fast-forward `branch` in the parent repository to the commit the

@@ -616,21 +616,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_session_list".to_owned(),
-            description: "List the registered independent sessions in the local Team mailbox, including their session IDs and names.".to_owned(),
+            description: "List the registered independent sessions in the local Team mailbox, including their session IDs, names, status, and workspace paths so teammates can see whether they share a checkout or work in separate Git worktrees. Linked Git worktrees of the same repository share the default repository team automatically.".to_owned(),
             input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Create a shared task for coordination across independent Team sessions. Use depends_on for prerequisite task IDs. Find teammates with team_session_list and coordinate through send_message with session. Teammates can claim ready tasks with team_task_claim and report completion with team_task_update.".to_owned(),
+            description: "Create a shared task for coordination across independent Team sessions. Use depends_on for prerequisite task IDs. Find teammates and their workspaces with team_session_list and coordinate through send_message with session. For parallel editing work, keep each teammate in an independent Git worktree and branch instead of editing the same checkout concurrently, and record owned files, branch, or worktree expectations in details. Teammates can claim ready tasks with team_task_claim and report completion with team_task_update.".to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_update".to_owned(),
-            description: "Update a shared team task's status, owner, title, or details.".to_owned(),
+            description: "Update a shared team task's status, owner, title, or details. When completing an editing task from an independent Git worktree, include the branch name, worktree path, and verification summary in details or a handoff message.".to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::ToolExecutionMode::Sequential),
@@ -653,10 +653,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "workflow".to_owned(),
             description: concat!(
                 "Run a multi-stage subagent workflow. The script can read files and coordinate explorer, worker, and reviewer stages under their permissions. When target files or interfaces are not yet known, run explorer agents first and pass their findings to later stages; give worker agents only bounded code changes with disjoint file scopes in task and owns, not open-ended exploration. Start all ready independent steps in a stage together. ",
-                "For example, map unknown context with await parallel([agent({agent: 'explorer', task: 'Trace validation callers'}), agent({agent: 'explorer', task: 'Inspect config fallback tests'})]), then delegate edits with await parallel([agent({agent: 'worker', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
+                "In a Git repository, single agent() steps honor their role's default isolation: explorer runs read-only in place (direct), while writable roles (worker, default) isolate in independent Git worktrees by default and deliver branches, worktree paths, and diffs without modifying the parent checkout (non-Git directories fall back to direct). Pass isolation: 'worktree' explicitly to require isolation, or isolation: 'direct' only for intentional in-place edits or when a reviewer inspects a worker's delivered worktree via cwd. ",
+                "For example, map unknown context with await parallel([agent({agent: 'explorer', task: 'Trace validation callers'}), agent({agent: 'explorer', task: 'Inspect config fallback tests'})]), then delegate isolated edits with await parallel([agent({agent: 'worker', isolation: 'worktree', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', isolation: 'worktree', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
                 "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages, and pass a short title so the workflow has a readable name. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
-                "Set cwd for each step that targets another directory or project, schema for a JSON result, and isolation: 'worktree' for an isolated Git copy (or 'direct' for in-place execution). The script receives args. ",
+                "Set cwd for each step that targets another directory or project, and schema for a JSON result (when a worktree step changes files and returns a JSON object, _worktree is attached with branch, path, patch, source_snapshot, and changed_paths). The script receives args. ",
                 "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, cancel to stop the run, or resume with run_id to continue a cancelled, failed, or interrupted workflow from its saved progress (reusing completed steps and resuming stopped child subagents)."
             ).to_owned(),
             input_schema: json!({
@@ -1557,6 +1558,9 @@ where
                             crate::team::TeamSessionStatus::Idle => "idle",
                         }
                     ));
+                    if let Some(workspace) = session.workspace.as_deref() {
+                        output.push_str(&format!("  workspace={workspace}"));
+                    }
                 }
                 output
             })
@@ -7856,6 +7860,149 @@ mod flat_tool_tests {
         assert!(
             workflow.input_schema.get("required").is_none(),
             "workflow must default to start"
+        );
+        assert!(
+            workflow.description.contains("isolation: 'worktree'"),
+            "workflow description must guide worktree isolation: {}",
+            workflow.description
+        );
+        assert!(
+            workflow.description.contains("_worktree"),
+            "workflow description must document _worktree schema metadata: {}",
+            workflow.description
+        );
+        let team_list = super::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "team_session_list")
+            .expect("team_session_list");
+        assert!(
+            team_list.description.contains("worktree"),
+            "team_session_list description must mention worktrees: {}",
+            team_list.description
+        );
+        let prompt = crate::agent::model_system_prompt(
+            crate::agent::default_system_prompt(),
+            &super::definitions(),
+        );
+        assert!(
+            prompt.contains("independent Git worktrees by default"),
+            "system prompt must guide workflow worktree isolation: {prompt}"
+        );
+        assert!(
+            prompt.contains("separate Git worktrees and branches"),
+            "system prompt must guide team worktree isolation: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_session_list_includes_teammate_workspace_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("team");
+        let main_ws = dir.path().join("repo");
+        let wt_ws = dir.path().join("wt-feature");
+        std::fs::create_dir_all(&main_ws).unwrap();
+        std::fs::create_dir_all(&wt_ws).unwrap();
+        let lead = crate::team::TeamMembership::for_test(&base, &main_ws);
+        let mate = crate::team::TeamMembership::for_test(&base, &wt_ws);
+        lead.join("lead-session", Some("shared-crew")).unwrap();
+        mate.join("mate-session", Some("shared-crew")).unwrap();
+
+        let workspace = crate::tool_fs::ToolWorkspace::local(&main_ws).unwrap();
+        let executor: std::sync::Arc<dyn crate::tool_command::ToolCommandExecutor> =
+            std::sync::Arc::new(crate::tool_command::LocalToolCommandExecutor::default());
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::legacy_permission_preset(PermissionMode::Allow),
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
+        let mut allowed = HashSet::new();
+        let mut mcp = crate::mcp::McpClientManager::empty(main_ws.clone());
+        let mut goal = crate::GoalState::default();
+        let mut todos = crate::TodoState::default();
+        let mut store = crate::codemode::CodeModeStore::new();
+        let mut cells = crate::codemode::CellRegistry::default();
+        let config = crate::SubagentConfig {
+            provider: "anthropic".parse().unwrap(),
+            api: None,
+            model: "test-model".to_owned(),
+            api_key: String::new(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            agent_user_dir: dir.path().join("agents"),
+            agent_project_dir: main_ws.join(".vanora/agents"),
+            subagent_models: Default::default(),
+            fork_messages: Default::default(),
+            request_options: crate::ProviderRequestOptions::default(),
+            provider_overrides: std::collections::HashMap::new(),
+            codemode_mode: crate::CodeModeMode::On,
+            codemode_inline_budget: None,
+            tool_execution_mode: crate::ToolExecutionMode::Sequential,
+            system_prompt: String::new(),
+            origin: None,
+            team: lead.clone(),
+        };
+        let call = crate::model::ToolCall {
+            id: "call-team-list".to_owned(),
+            name: "team_session_list".to_owned(),
+            input: serde_json::json!({}),
+            arguments_error: None,
+        };
+        let mut persist_goal = |_: &crate::GoalState| Ok(());
+        let mut persist_todos = |_: &crate::TodoState| Ok(());
+        let mut persist_plan = |_: &crate::permissions::PlanState| Ok(());
+        let mut emit_event = |_: crate::AgentEvent| Ok(());
+        let mut persist_store = |_: &crate::codemode::StoreWrites| Ok(());
+        let mut execution_started_at = None;
+        let cancellation = crate::CancellationToken::new();
+        let result = super::execute(super::ToolExecuteContext {
+            call: &call,
+            root: &main_ws,
+            workspace: &workspace,
+            command_executor: &executor,
+            desktop: None,
+            permissions: &mut permissions,
+            reviewer: None,
+            interaction: None,
+            queue: None,
+            session_allowed_tools: &mut allowed,
+            mcp: &mut mcp,
+            goal: &mut goal,
+            todos: &mut todos,
+            persist_goal: &mut persist_goal,
+            persist_todos: &mut persist_todos,
+            publish_preview: None,
+            persist_plan: &mut persist_plan,
+            emit_event: &mut emit_event,
+            codemode_store: &mut store,
+            codemode_cells: &mut cells,
+            persist_codemode_store: &mut persist_store,
+            subagent_config: &config,
+            background_subagents: None,
+            cancellation: &cancellation,
+            allowed_tools: None,
+            model_image_resize: None,
+            execution_started_at: &mut execution_started_at,
+            plugins: None,
+            session_id: "lead-session",
+            session_search: None,
+            plugin_actions: None,
+        })
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("mate-session"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains(&format!("workspace={}", wt_ws.display())),
+            "team_session_list should report teammate workspace: {}",
+            result.content
         );
     }
 

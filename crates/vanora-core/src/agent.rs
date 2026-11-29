@@ -83,15 +83,15 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("agent") || has("workflow"),
-                "For substantial work, match each delegated task to its role: explorer for read-only investigation, worker for bounded edits once target files and interfaces are known, and reviewer for read-only verification. Explore unknown code paths before dispatching workers instead of bundling open-ended investigation into a worker task. Start ready independent assignments together early, with disjoint write scopes for edits, advance the critical path while they run, and verify their results.",
+                "For substantial work, match each delegated task to its role: explorer for read-only investigation, worker for bounded edits once target files and interfaces are known, and reviewer for read-only verification. Explore unknown code paths before dispatching workers instead of bundling open-ended investigation into a worker task. Start ready independent assignments together early, with disjoint write scopes in isolated Git worktrees for edits, advance the critical path while they run, and verify their results.",
             ),
             (
                 has("workflow"),
-                "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. Assign worker agents only bounded code changes with a clear deliverable, file scope, and checks; leave assigned files to their workers. As the main agent, coordinate dependencies, review and integrate worker changes, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
+                "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. In a Git repository, workflow worker steps isolate in independent Git worktrees by default and deliver branches/diffs without modifying the parent checkout; keep that isolation for parallel or staged edits instead of setting isolation: 'direct' unless intentional in-place changes are required. Assign worker agents only bounded code changes with a clear deliverable, file scope, and checks; leave assigned files to their workers. When a reviewer stage inspects a worker's isolated output, pass the worker's delivered worktree path as cwd with isolation: 'direct' (or pass the delivered diff). As the main agent, coordinate dependencies, review and integrate worker branches/patches, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
             ),
             (
                 has("team_session_list"),
-                "Use Team tools when independent sessions need a shared mailbox or task board.",
+                "Use Team tools when independent sessions need a shared mailbox or task board. Check team_session_list to see each teammate's workspace; keep parallel editing teammates on separate Git worktrees and branches (linked worktrees of the same repository share the default repository team automatically), avoid concurrent edits in the same checkout, and record the branch, worktree path, and owned files in team task details and handoff messages.",
             ),
             (
                 has("codemode"),

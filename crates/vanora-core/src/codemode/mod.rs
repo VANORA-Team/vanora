@@ -1348,6 +1348,252 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_worker_defaults_to_isolated_worktree_and_attaches_schema_metadata() {
+        use std::{fs, process::Command};
+
+        let build = std::env::current_exe().unwrap();
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)
+            .unwrap()
+            .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+        {
+            return;
+        }
+        let fixture = tempfile::tempdir_in(target).unwrap();
+        let repo = fixture.path().join("repo");
+        let src = repo.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app.txt"), "original\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "src/app.txt"]);
+        git(&[
+            "-c",
+            "user.name=Workflow Default Worktree",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial app",
+        ]);
+
+        let mut host = TestHost::new();
+        host.subagent_config.agent_user_dir = fixture.path().join("data/agents");
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(|request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let first_prompt = messages[0]["content"].to_string();
+                if first_prompt.contains("Inspect app") {
+                    if messages.len() == 1 {
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "read_app_explore",
+                                "name": "read",
+                                "input": {"path": "src/app.txt"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        assert!(messages.last().unwrap().to_string().contains("original"));
+                        workflow_child_response(
+                            &[json!({"type": "text", "text": "found original"})],
+                            "end_turn",
+                        )
+                    }
+                } else if first_prompt.contains("Update app") {
+                    if messages.len() == 1 {
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "write_app_worker",
+                                "name": "write",
+                                "input": {"path": "src/app.txt", "content": "isolated update\n"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        workflow_child_response(
+                            &[json!({"type": "text", "text": r#"{"summary":"updated app"}"#})],
+                            "end_turn",
+                        )
+                    }
+                } else if first_prompt.contains("Review worktree") {
+                    if messages.len() == 1 {
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "read_app_review",
+                                "name": "read",
+                                "input": {"path": "src/app.txt"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        let last = messages.last().unwrap().to_string();
+                        assert!(
+                            last.contains("isolated update"),
+                            "reviewer must see the worker's worktree edit: {last}"
+                        );
+                        workflow_child_response(
+                            &[json!({"type": "text", "text": "review saw isolated update"})],
+                            "end_turn",
+                        )
+                    }
+                } else {
+                    panic!("unexpected workflow prompt: {first_prompt}");
+                }
+            }));
+
+        let script = r#"
+            phase("explore");
+            const explored = await agent({ agent: "explorer", cwd: args.repo, task: "Inspect app" });
+            phase("implement");
+            const edit = await agent({
+                agent: "worker",
+                cwd: args.repo,
+                owns: ["src/app.txt"],
+                task: "Update app after: " + explored,
+                schema: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"] }
+            });
+            if (!edit._worktree || !edit._worktree.branch || !edit._worktree.path) {
+                throw new Error("missing _worktree delivery metadata: " + JSON.stringify(edit));
+            }
+            phase("review");
+            const review = await agent({
+                agent: "reviewer",
+                cwd: edit._worktree.path,
+                isolation: "direct",
+                task: "Review worktree on " + edit._worktree.branch
+            });
+            return { summary: edit.summary, worktree: edit._worktree, review };
+        "#;
+
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"workflow": true, "args": {"repo": repo}, "code": script}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("updated app"), "{}", result.content);
+        assert!(
+            result.content.contains("vanora/subagent/"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result.content.contains("review saw isolated update"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("app.txt")).unwrap(),
+            "original\n",
+            "default workflow worker must not mutate the parent Git checkout"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_worker_explicit_direct_edits_git_repo_in_place() {
+        use std::{fs, process::Command};
+
+        let fixture = tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("app.txt"), "original\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "app.txt"]);
+        git(&[
+            "-c",
+            "user.name=Workflow Direct",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial app",
+        ]);
+
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_responses(vec![
+                workflow_child_response(
+                    &[json!({
+                        "type": "tool_use",
+                        "id": "write_direct",
+                        "name": "write",
+                        "input": {"path": "app.txt", "content": "direct edit\n"}
+                    })],
+                    "tool_use",
+                ),
+                workflow_child_response(
+                    &[json!({"type": "text", "text": "direct finished"})],
+                    "end_turn",
+                ),
+            ]));
+
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({
+                "workflow": true,
+                "args": {"repo": repo},
+                "code": "return await agent({ agent: 'worker', cwd: args.repo, isolation: 'direct', task: 'Edit in place' });"
+            }),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("direct finished"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "direct edit\n",
+            "explicit isolation: 'direct' must edit the target checkout in place"
+        );
+    }
+
+    #[tokio::test]
     async fn script_goal_uses_model_action_rules() {
         let mut host = TestHost::new();
         let mut session = TestSession::default();

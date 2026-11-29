@@ -96,14 +96,20 @@ A session is in no team until it joins one. In the TUI, `/team join` joins the
 workspace's team and `/team join <name>` joins a named team, which sessions in
 other workspaces can join too; `/team leave` leaves. The agent joins its
 workspace's team on its own the first time it messages another session or
-creates, claims or updates a shared task. A session that joined no team
-registers nowhere and sees no team: two sessions in unrelated projects, or two
-checkouts that happen to share a directory name, never see each other.
+creates, claims or updates a shared task. Linked Git worktrees of the same
+repository share the repository's default team (scoped by the Git common
+directory), so parallel editing teammates can work in independent worktrees and
+branches without stepping on each other's checkout while still sharing one
+mailbox and task board. A session that joined no team registers nowhere and
+sees no team: two sessions in unrelated projects, or two distinct clones that
+happen to share a directory name, never see each other.
 
 Each team keeps its members, its mailboxes and its task board apart from every
 other team, under `<data>/team/teams/`. A member's registration carries its
 name (or, without one, the start of its first message), its workspace, its
-local process PID, and whether it is working on a run or idle. It is refreshed
+local process PID, and whether it is working on a run or idle.
+`team_session_list` includes each member's `workspace` path so teammates can
+tell whether they share a checkout or have separate worktrees. It is refreshed
 every 30 seconds for as long as the session is open and removed when the
 session leaves the team, starts a new conversation with `/new`, or closes; a
 local process that exits without leaving is cleaned up on the next member or
@@ -504,7 +510,13 @@ from its saved conversation and retained Git worktree. Results saved this way
 preserve output and child summaries. Uncollected CodeMode store writes belong to
 the original live session.
 
-Single `agent()` steps in a local workflow use direct mode by default. Set
+Single `agent()` steps in a local workflow follow their role's default
+isolation: `explorer` runs read-only in place (`direct`), while writable roles
+(`worker`, `default`) isolate in an independent Git worktree by default when
+the target directory is inside a Git repository with a commit (and fall back to
+`direct` for non-Git directories). Pass `isolation: "worktree"` to require a
+Git worktree, or `isolation: "direct"` for intentional in-place work (such as a
+`reviewer` stage inspecting a worker's delivered worktree path via `cwd`). Set
 `cwd` to select the [working directory](#working-directory-and-isolation).
 Describing a repository path in the task text leaves the working directory
 unchanged. The same permission checks apply to top-level and workflow calls.
@@ -517,7 +529,10 @@ object with `status: "failed"` and an `error` message.
 
 An awaited single `agent()` call with `schema` in a local workflow returns the
 validated JSON value to the script. For example, an object with a `findings`
-property can be read as `result.findings`.
+property can be read as `result.findings`. When a worktree step with `schema`
+modifies files and returns a JSON object, Vanora attaches a `_worktree` field
+(`branch`, `path`, `patch`, `source_snapshot`, `changed_paths`) so downstream
+stages and the parent session can locate and review the isolated branch.
 
 Use `workflow status` with the `run_id` to see the latest phase alongside
 each child task ID, directory, activity, and last event. `workflow result`

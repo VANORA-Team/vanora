@@ -89,28 +89,105 @@ pub(crate) fn base_dir(agent_user_dir: &Path) -> Option<PathBuf> {
     agent_user_dir.parent().map(|parent| parent.join("team"))
 }
 
-/// A team's name for the workspace at `workspace`: the directory's own name.
+/// A team's name for the workspace at `workspace`: the repository name when
+/// inside a Git checkout or linked worktree, otherwise the directory's own name.
 pub(crate) fn workspace_team_name(workspace: &Path) -> String {
-    workspace
-        .file_name()
+    if let Some((name, _)) = git_workspace_team_identity(workspace) {
+        return name;
+    }
+    directory_team_name(workspace)
+}
+
+/// The directory of the team named `name`. The workspace's own team carries a
+/// hash of its Git common directory (so linked worktrees of the same repository
+/// join the same default team, while distinct clones stay apart) or, outside
+/// Git, its canonical workspace path. A team the reader named is the same team
+/// from any workspace.
+fn team_dir(base: &Path, name: &str, workspace: Option<&Path>) -> PathBuf {
+    let mut key = slug(name);
+    if let Some(workspace) = workspace {
+        let scope = git_workspace_team_identity(workspace)
+            .map(|(_, common_dir)| common_dir)
+            .unwrap_or_else(|| {
+                fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf())
+            });
+        key.push_str(&format!(
+            "-{:08x}",
+            fnv1a(scope.to_string_lossy().as_bytes()) as u32
+        ));
+    }
+    base.join("teams").join(key)
+}
+
+fn directory_team_name(path: &Path) -> String {
+    path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "workspace".to_owned())
 }
 
-/// The directory of the team named `name`. The workspace's own team also carries a hash of the
-/// workspace's path, so two checkouts with the same directory name stay apart; a team the reader
-/// named is the same team from any workspace.
-fn team_dir(base: &Path, name: &str, workspace: Option<&Path>) -> PathBuf {
-    let mut key = slug(name);
-    if let Some(workspace) = workspace {
-        let path = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        key.push_str(&format!(
-            "-{:08x}",
-            fnv1a(path.to_string_lossy().as_bytes()) as u32
-        ));
+/// Resolve `(team_name, git_common_dir)` when `workspace` lies inside a Git
+/// checkout or linked worktree, purely from Git metadata on disk.
+fn git_workspace_team_identity(workspace: &Path) -> Option<(String, PathBuf)> {
+    let start = fs::canonicalize(workspace).ok()?;
+    let mut cursor = Some(start.as_path());
+    while let Some(dir) = cursor {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            let common_dir = fs::canonicalize(&dot_git).unwrap_or(dot_git);
+            return Some((directory_team_name(dir), common_dir));
+        }
+        if dot_git.is_file() {
+            let content = fs::read_to_string(&dot_git).ok()?;
+            let raw_gitdir = content
+                .lines()
+                .next()?
+                .trim()
+                .strip_prefix("gitdir:")?
+                .trim();
+            if raw_gitdir.is_empty() {
+                return None;
+            }
+            let gitdir_path = Path::new(raw_gitdir);
+            let resolved_gitdir = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                dir.join(gitdir_path)
+            };
+            let git_dir = fs::canonicalize(&resolved_gitdir).unwrap_or(resolved_gitdir);
+            let commondir_file = git_dir.join("commondir");
+            let common_dir = if let Ok(raw_common) = fs::read_to_string(&commondir_file)
+                && let Some(first_line) = raw_common.lines().next().map(str::trim)
+                && !first_line.is_empty()
+            {
+                let common_path = Path::new(first_line);
+                let resolved_common = if common_path.is_absolute() {
+                    common_path.to_path_buf()
+                } else {
+                    git_dir.join(common_path)
+                };
+                fs::canonicalize(&resolved_common).unwrap_or(resolved_common)
+            } else {
+                git_dir
+            };
+            let name = if common_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+                && let Some(repo_root) = common_dir.parent()
+            {
+                directory_team_name(repo_root)
+            } else {
+                common_dir
+                    .file_name()
+                    .and_then(|leaf| leaf.to_str())
+                    .map(|leaf| leaf.strip_suffix(".git").unwrap_or(leaf))
+                    .filter(|leaf| !leaf.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| directory_team_name(dir))
+            };
+            return Some((name, common_dir));
+        }
+        cursor = dir.parent();
     }
-    base.join("teams").join(key)
+    None
 }
 
 /// `name` as a directory name: lowercase letters, digits and dashes.
@@ -870,6 +947,100 @@ mod tests {
             drain(&team_dir(&base, "Release crew", None), "there")?.len(),
             1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn linked_git_worktrees_share_the_default_repository_team() -> Result<()> {
+        use std::process::Command;
+
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let main_repo = data.path().join("repos").join("app");
+        let linked_wt = data.path().join("worktrees").join("feature-a");
+        let linked_subdir = linked_wt.join("nested");
+        let separate_clone = data.path().join("other").join("app");
+        fs::create_dir_all(&main_repo)?;
+        fs::create_dir_all(&separate_clone)?;
+        fs::write(main_repo.join("README.md"), "hello\n")?;
+        fs::write(separate_clone.join("README.md"), "other\n")?;
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&main_repo, &["init", "--quiet"]);
+        run_git(&main_repo, &["add", "README.md"]);
+        run_git(
+            &main_repo,
+            &[
+                "-c",
+                "user.name=Team Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "initial",
+            ],
+        );
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feat/a",
+                linked_wt.to_str().unwrap(),
+            ],
+        );
+        fs::create_dir_all(&linked_subdir)?;
+        run_git(&separate_clone, &["init", "--quiet"]);
+
+        let lead = TeamMembership::for_test(&base, &main_repo);
+        let mate = TeamMembership::for_test(&base, &linked_wt);
+        let nested_mate = TeamMembership::for_test(&base, &linked_subdir);
+        let outsider = TeamMembership::for_test(&base, &separate_clone);
+
+        let (lead_team, lead_root) = lead.join("lead", None)?;
+        let (mate_team, mate_root) = mate.join("mate", None)?;
+        let (nested_team, nested_root) = nested_mate.join("nested", None)?;
+        let (outsider_team, outsider_root) = outsider.join("outsider", None)?;
+
+        assert_eq!(lead_team, "app");
+        assert_eq!(mate_team, "app");
+        assert_eq!(nested_team, "app");
+        assert_eq!(outsider_team, "app");
+        assert_eq!(lead_root, mate_root);
+        assert_eq!(lead_root, nested_root);
+        assert_ne!(
+            lead_root, outsider_root,
+            "distinct clones with the same folder name must stay in separate teams"
+        );
+
+        let seen = snapshot(&lead, "lead")?;
+        let ids = seen
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["mate", "nested"]);
+        assert_eq!(
+            seen.sessions[0].workspace.as_deref(),
+            Some(linked_wt.display().to_string().as_str())
+        );
+        assert!(snapshot(&outsider, "outsider")?.sessions.is_empty());
         Ok(())
     }
 

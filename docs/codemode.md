@@ -154,8 +154,11 @@ CodeMode exposes the script's returned value and console output.
 The separate `workflow` tool exposes `agent`, the read-only file tools
 (`read`, `grep`, `find`, `ls`), and read-only web tools. Its script delegates
 edits and commands to agents. An awaited single `agent()` step uses the target
-directory selected by `cwd`, including a directory without Git. Use
-`isolation: "worktree"` to have the step run in a Git worktree. See
+directory selected by `cwd` and honors its role's default isolation: `explorer`
+runs directly in place, while `worktree` roles (`worker`, `default`) isolate in
+an independent Git worktree by default inside a Git repository and fall back to
+`direct` for non-Git directories. Pass `isolation: "worktree"` to require a Git
+worktree or `isolation: "direct"` for intentional in-place execution. See
 [subagent permissions and directory selection](subagents.md#working-directory-and-isolation).
 
 If a workflow yields, it returns a `run_id`. `status` shows the phase and
