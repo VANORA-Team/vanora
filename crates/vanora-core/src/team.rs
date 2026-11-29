@@ -34,6 +34,9 @@ const SESSION_TTL_SECS: u64 = 120;
 /// How often a member refreshes its registration.
 const HEARTBEAT_SECS: u64 = 30;
 
+/// How often an idle member checks its mailbox for incoming messages.
+const INBOX_POLL_MS: u64 = 100;
+
 /// Most characters of the first message a member's title keeps.
 const TITLE_CHARS: usize = 60;
 
@@ -71,6 +74,14 @@ impl TeamSession {
             .map(str::to_owned)
             .unwrap_or_else(|| self.id.chars().take(8).collect())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredTeamSession {
+    #[serde(flatten)]
+    session: TeamSession,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
 }
 
 /// The directory every team lives under, beside the user's agent definitions.
@@ -160,6 +171,7 @@ struct MembershipState {
     base: Option<PathBuf>,
     workspace: PathBuf,
     name: Option<crate::SessionNameHandle>,
+    queue: Option<crate::AgentQueueHandle>,
     member: Mutex<Option<Member>>,
 }
 
@@ -179,6 +191,7 @@ impl Drop for Member {
             heartbeat.abort();
         }
         let _ = fs::remove_file(sessions_dir(&self.root).join(format!("{}.json", self.id)));
+        let _ = release_member_tasks(&self.root, &self.id);
     }
 }
 
@@ -187,11 +200,13 @@ impl TeamMembership {
         base: Option<PathBuf>,
         workspace: PathBuf,
         name: crate::SessionNameHandle,
+        queue: crate::AgentQueueHandle,
     ) -> Self {
         Self(Arc::new(MembershipState {
             base,
             workspace,
             name: Some(name),
+            queue: Some(queue),
             member: Mutex::new(None),
         }))
     }
@@ -203,6 +218,23 @@ impl TeamMembership {
             base: Some(base.to_path_buf()),
             workspace: workspace.to_path_buf(),
             name: None,
+            queue: None,
+            member: Mutex::new(None),
+        }))
+    }
+
+    /// A test membership attached to a session queue so idle inbox wakeups can be verified.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_queue(
+        base: &Path,
+        workspace: &Path,
+        queue: crate::AgentQueueHandle,
+    ) -> Self {
+        Self(Arc::new(MembershipState {
+            base: Some(base.to_path_buf()),
+            workspace: workspace.to_path_buf(),
+            name: None,
+            queue: Some(queue),
             member: Mutex::new(None),
         }))
     }
@@ -212,6 +244,11 @@ impl TeamMembership {
             .member
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether this session is currently joined to any team.
+    pub(crate) fn is_joined(&self) -> bool {
+        self.member().is_some()
     }
 
     /// The team the session `id` belongs to, and its directory. A subagent's loop shares the
@@ -240,27 +277,34 @@ impl TeamMembership {
                 (name, root)
             }
         };
-        let mut member = self.member();
-        if member
-            .as_ref()
-            .is_some_and(|member| member.id == id && member.root == root)
-        {
-            return Ok((team, root));
-        }
-        let title = member.as_ref().and_then(|member| member.title.clone());
-        *member = Some(Member {
-            team: team.clone(),
-            root: root.clone(),
-            id: id.to_owned(),
-            title,
-            status: TeamSessionStatus::Idle,
-            heartbeat: None,
-        });
-        let record = self.record(member.as_ref().expect("joined just now"));
-        write_registration(&root, &record)?;
-        if let Some(joined) = member.as_mut() {
-            joined.heartbeat = self.heartbeat();
-        }
+        let previous = {
+            let mut member = self.member();
+            if member
+                .as_ref()
+                .is_some_and(|member| member.id == id && member.root == root)
+            {
+                return Ok((team, root));
+            }
+            let title = member.as_ref().and_then(|member| member.title.clone());
+            let previous = member.replace(Member {
+                team: team.clone(),
+                root: root.clone(),
+                id: id.to_owned(),
+                title,
+                status: TeamSessionStatus::Idle,
+                heartbeat: None,
+            });
+            let record = self.record(member.as_ref().expect("joined just now"));
+            if let Err(error) = write_registration(&root, &record, Some(std::process::id())) {
+                *member = previous;
+                return Err(error);
+            }
+            if let Some(joined) = member.as_mut() {
+                joined.heartbeat = self.heartbeat();
+            }
+            previous
+        };
+        drop(previous);
         Ok((team, root))
     }
 
@@ -272,9 +316,13 @@ impl TeamMembership {
         }
     }
 
-    /// Leave the team, removing the registration. Returns the team left.
+    /// Leave the team, removing the registration and releasing any in-progress tasks. Returns
+    /// the team left.
     pub(crate) fn leave(&self) -> Option<String> {
-        self.member().take().map(|member| member.team.clone())
+        let removed = self.member().take();
+        let team = removed.as_ref().map(|member| member.team.clone());
+        drop(removed);
+        team
     }
 
     /// The directory a session in no team reads the workspace's team from, without joining it.
@@ -304,7 +352,10 @@ impl TeamMembership {
             return;
         };
         change(member);
-        let _ = write_registration(&member.root, &self.record(member));
+        if member.heartbeat.is_none() {
+            member.heartbeat = self.heartbeat();
+        }
+        let _ = write_registration(&member.root, &self.record(member), Some(std::process::id()));
     }
 
     /// What the member's registration says now.
@@ -319,22 +370,91 @@ impl TeamMembership {
         }
     }
 
-    /// Refresh the registration for as long as the membership lasts, in the runtime the session
-    /// runs in; without one, the runs refresh it.
+    /// Refresh the registration and wake an idle member when mail arrives, in the runtime the
+    /// session runs in; without one, the runs refresh it.
     fn heartbeat(&self) -> Option<tokio::task::JoinHandle<()>> {
-        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let runtime = tokio::runtime::Handle::try_current().ok().or_else(|| {
+            self.0
+                .queue
+                .as_ref()
+                .and_then(crate::AgentQueueHandle::runtime_handle)
+        })?;
         let state: Weak<MembershipState> = Arc::downgrade(&self.0);
         Some(runtime.spawn(async move {
-            let every = Duration::from_secs(HEARTBEAT_SECS);
-            let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            let poll_every = Duration::from_millis(INBOX_POLL_MS);
+            let heartbeat_every = Duration::from_secs(HEARTBEAT_SECS);
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + poll_every, poll_every);
+            let mut last_heartbeat = tokio::time::Instant::now();
             loop {
-                refresh.tick().await;
+                tick.tick().await;
                 let Some(state) = state.upgrade() else {
                     return;
                 };
-                TeamMembership(state).update(|_| {});
+                let membership = TeamMembership(state);
+                membership.deliver_idle_inbox();
+                if last_heartbeat.elapsed() >= heartbeat_every {
+                    last_heartbeat = tokio::time::Instant::now();
+                    membership.update(|_| {});
+                }
             }
         }))
+    }
+
+    /// Deliver queued team mail into the session's background notification channel while idle.
+    fn deliver_idle_inbox(&self) {
+        let Some(queue) = self.0.queue.as_ref() else {
+            return;
+        };
+        if queue.status().running {
+            return;
+        }
+        let Some(sender) = queue.background_sender() else {
+            return;
+        };
+        let Some((root, id)) = ({
+            let member = self.member();
+            member
+                .as_ref()
+                .filter(|member| member.status == TeamSessionStatus::Idle)
+                .map(|member| (member.root.clone(), member.id.clone()))
+        }) else {
+            return;
+        };
+        let path = inboxes_dir(&root).join(format!("{id}.jsonl"));
+        if !path.exists() {
+            return;
+        }
+        let Ok(_lock) = lock_inbox(&root, &id) else {
+            return;
+        };
+        // Re-check membership and queue idle state after acquiring the inbox lock so a run that
+        // started concurrently consumes the mailbox at its turn boundary instead.
+        let still_idle = {
+            let member = self.member();
+            member.as_ref().is_some_and(|member| {
+                member.id == id && member.root == root && member.status == TeamSessionStatus::Idle
+            })
+        };
+        if !still_idle || queue.status().running {
+            return;
+        }
+        let Ok(contents) = fs::read_to_string(&path) else {
+            return;
+        };
+        let notifications = contents
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<TeamMessage>(line).ok())
+            .filter(|message| message.mode != "stop")
+            .map(|message| format_message(&message))
+            .collect::<Vec<_>>();
+        if notifications.is_empty() {
+            return;
+        }
+        if sender.send_when_idle(notifications).unwrap_or(false) {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -351,9 +471,27 @@ impl Drop for TeamRun {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TeamMessage {
     pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
     pub text: String,
     #[serde(default = "default_mode")]
     pub mode: String,
+}
+
+/// Format a team message with its sender label and session ID for delivery to an agent turn.
+pub(crate) fn format_message(message: &TeamMessage) -> String {
+    match message
+        .from_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty() && *label != message.from)
+    {
+        Some(label) => format!(
+            "[Team message from {label} ({})]:\n{}",
+            message.from, message.text
+        ),
+        None => format!("[Team message from {}]:\n{}", message.from, message.text),
+    }
 }
 
 fn default_mode() -> String {
@@ -387,7 +525,7 @@ fn inboxes_dir(root: &Path) -> PathBuf {
 }
 
 /// Write `session`'s registration into the team at `root`, replacing the one before.
-fn write_registration(root: &Path, session: &TeamSession) -> Result<()> {
+fn write_registration(root: &Path, session: &TeamSession, pid: Option<u32>) -> Result<()> {
     validate_id(&session.id)?;
     let directory = sessions_dir(root);
     fs::create_dir_all(&directory)
@@ -395,7 +533,11 @@ fn write_registration(root: &Path, session: &TeamSession) -> Result<()> {
     let path = directory.join(format!("{}.json", session.id));
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)
         .with_context(|| format!("create a registration in {}", directory.display()))?;
-    serde_json::to_writer(temporary.as_file_mut(), session)
+    let stored = StoredTeamSession {
+        session: session.clone(),
+        pid,
+    };
+    serde_json::to_writer(temporary.as_file_mut(), &stored)
         .with_context(|| format!("write team session {}", temporary.path().display()))?;
     temporary
         .persist(&path)
@@ -416,6 +558,7 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
             status: TeamSessionStatus::Idle,
             updated_at: now(),
         },
+        Some(std::process::id()),
     )
 }
 
@@ -424,8 +567,8 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
 pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
     let name = fs::read(sessions_dir(root).join(format!("{id}.json")))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<TeamSession>(&bytes).ok())
-        .and_then(|session| session.name);
+        .and_then(|bytes| serde_json::from_slice::<StoredTeamSession>(&bytes).ok())
+        .and_then(|stored| stored.session.name);
     register_named(root, id, name.as_deref())
 }
 
@@ -446,18 +589,22 @@ pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let Ok(session) = fs::read(&path)
+        let Ok(stored) = fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<TeamSession>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<StoredTeamSession>(&bytes).ok())
             .ok_or(())
         else {
             continue;
         };
-        if session.updated_at < cutoff {
+        let is_stale = stored.session.updated_at < cutoff
+            || stored
+                .pid
+                .is_some_and(|pid| !crate::daemon::endpoint_is_live(pid));
+        if is_stale {
             let _ = fs::remove_file(&path);
             continue;
         }
-        sessions.push(session);
+        sessions.push(stored.session);
     }
     sessions.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(sessions)
@@ -500,12 +647,19 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
         }
         session
     };
+    let from_name = known
+        .iter()
+        .find(|session| session.id == from)
+        .and_then(|session| session.name.clone().or_else(|| session.title.clone()))
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty());
     let target = &session.id;
     validate_id(target)?;
     let _lock = lock_inbox(root, target)?;
     let path = inboxes_dir(root).join(format!("{target}.jsonl"));
     let message = TeamMessage {
         from: from.to_owned(),
+        from_name,
         text: text.to_owned(),
         mode: mode.to_owned(),
     };
@@ -806,6 +960,189 @@ mod tests {
         sender.join().expect("sender thread")?;
         received.extend(drain(&root, "receiver")?);
         assert_eq!(received.len(), 40);
+        Ok(())
+    }
+
+    #[test]
+    fn send_snapshots_sender_name_and_formats_delivery_header() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        register_named(directory.path(), "session-a", Some("Code reviewer"))?;
+        register(directory.path(), "session-b")?;
+        register(directory.path(), "session-c")?;
+
+        send(
+            directory.path(),
+            "session-a",
+            "session-b",
+            "Please check parser.rs",
+            "steer",
+        )?;
+        send(
+            directory.path(),
+            "session-c",
+            "session-b",
+            "No name attached",
+            "follow_up",
+        )?;
+
+        let messages = drain(directory.path(), "session-b")?;
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].from_name.as_deref(), Some("Code reviewer"));
+        assert_eq!(
+            format_message(&messages[0]),
+            "[Team message from Code reviewer (session-a)]:\nPlease check parser.rs"
+        );
+        assert_eq!(messages[1].from_name, None);
+        assert_eq!(
+            format_message(&messages[1]),
+            "[Team message from session-c]:\nNo name attached"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_member_wakes_on_non_stop_messages_without_stealing_working_or_disabled_mail()
+    -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("project");
+
+        // A member whose queue does not enable background input must leave the inbox intact.
+        let disabled_queue = crate::AgentQueueHandle::new_detached();
+        let disabled = TeamMembership::for_test_with_queue(&base, &workspace, disabled_queue);
+        let (_, root) = disabled.join("disabled", None)?;
+        register_named(&root, "lead", Some("Tech lead"))?;
+        send(&root, "lead", "disabled", "wait for next run", "follow_up")?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(drain(&root, "disabled")?.len(), 1);
+        drop(disabled);
+
+        // An idle member with background input enabled wakes on non-stop mail and clears the file.
+        let queue = crate::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let worker = TeamMembership::for_test_with_queue(&base, &workspace, queue.clone());
+        let (_, root) = worker.join("worker", None)?;
+
+        // A stop-only message must not wake an already-idle session.
+        send(&root, "lead", "worker", "stop now", "stop")?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), queue.next_background_input())
+                .await
+                .is_err(),
+            "stop message must not wake an idle member"
+        );
+        assert_eq!(drain(&root, "worker")?.len(), 1);
+
+        // While working, the background poller must not steal mail from turn-boundary drain.
+        let run = worker
+            .begin_run("worker", title_from_message("Active task"))
+            .expect("working run guard");
+        send(&root, "lead", "worker", "steer while working", "steer")?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), queue.next_background_input())
+                .await
+                .is_err(),
+            "working member must keep mail for turn-boundary consumption"
+        );
+        assert_eq!(drain(&root, "worker")?.len(), 1);
+        drop(run);
+
+        // Once idle again, a non-stop message wakes the session with sender identity preserved.
+        send(&root, "lead", "worker", "Review PR #42", "follow_up")?;
+        let notification =
+            tokio::time::timeout(Duration::from_secs(2), queue.next_background_input()).await?;
+        assert_eq!(
+            notification,
+            crate::BackgroundInput::Notification(
+                "[Team message from Tech lead (lead)]:\nReview PR #42".to_owned()
+            )
+        );
+        assert!(
+            drain(&root, "worker")?.is_empty(),
+            "inbox should be removed after notification delivery"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dead_pid_leave_drop_and_pending_update_release_tasks() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("project");
+        let lead = TeamMembership::for_test(&base, &workspace);
+        let mate = TeamMembership::for_test(&base, &workspace);
+        let (_, root) = lead.join("lead", None)?;
+        mate.join("mate", None)?;
+
+        let active = create_task(&root, "lead", "active work", "", &[])?;
+        let done = create_task(&root, "lead", "finished work", "", &[])?;
+        claim_task(&root, &active.id, "mate")?;
+        claim_task(&root, &done.id, "mate")?;
+        update_task(&root, &done.id, Some("completed"), None, None, None)?;
+
+        // Leaving releases in_progress tasks owned by the departing member while keeping completed ones.
+        mate.leave();
+        let tasks = list_tasks(&root)?;
+        let active_after = tasks.iter().find(|task| task.id == active.id).unwrap();
+        assert_eq!(active_after.status, "pending");
+        assert_eq!(active_after.owner, None);
+        let done_after = tasks.iter().find(|task| task.id == done.id).unwrap();
+        assert_eq!(done_after.status, "completed");
+        assert_eq!(done_after.owner.as_deref(), Some("mate"));
+
+        // Dropping the last membership handle releases in_progress tasks too.
+        let mate2 = TeamMembership::for_test(&base, &workspace);
+        mate2.join("mate2", None)?;
+        claim_task(&root, &active.id, "mate2")?;
+        drop(mate2);
+        let tasks = list_tasks(&root)?;
+        let active_after_drop = tasks.iter().find(|task| task.id == active.id).unwrap();
+        assert_eq!(active_after_drop.status, "pending");
+        assert_eq!(active_after_drop.owner, None);
+
+        // Resetting status back to pending without an explicit owner clears owner.
+        claim_task(&root, &active.id, "lead")?;
+        let reset = update_task(&root, &active.id, Some("pending"), None, None, None)?;
+        assert_eq!(reset.status, "pending");
+        assert_eq!(reset.owner, None);
+
+        // A dead local PID registration is pruned immediately and its in_progress task can be claimed.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("true").spawn()?;
+            let dead_pid = child.id();
+            child.wait()?;
+            assert!(!crate::daemon::endpoint_is_live(dead_pid));
+
+            write_registration(
+                &root,
+                &TeamSession {
+                    id: "crashed".to_owned(),
+                    name: Some("Crashed worker".to_owned()),
+                    title: None,
+                    workspace: None,
+                    status: TeamSessionStatus::Working,
+                    updated_at: now(),
+                },
+                Some(dead_pid),
+            )?;
+            // Mark the task in_progress owned by the dead PID member directly.
+            update_task(
+                &root,
+                &active.id,
+                Some("in_progress"),
+                Some("crashed"),
+                None,
+                None,
+            )?;
+            let claimed = claim_task(&root, &active.id, "lead")?;
+            assert_eq!(claimed.status, "in_progress");
+            assert_eq!(claimed.owner.as_deref(), Some("lead"));
+            assert!(
+                list(&root)?.iter().all(|session| session.id != "crashed"),
+                "dead PID registration should be removed"
+            );
+        }
         Ok(())
     }
 }
@@ -1158,6 +1495,66 @@ pub(crate) fn create_task(
     Ok(task)
 }
 
+/// Release any `in_progress` tasks owned by `owner` when the member leaves or closes.
+fn release_member_tasks(root: &Path, owner: &str) -> Result<()> {
+    if !tasks_path(root).exists() {
+        return Ok(());
+    }
+    let _lock = TaskLock::acquire(root)?;
+    let mut store = read_tasks(root)?;
+    let timestamp = now();
+    let mut changed = false;
+    for task in &mut store.tasks {
+        if task.status == "in_progress" && task.owner.as_deref() == Some(owner) {
+            task.status = "pending".to_owned();
+            task.owner = None;
+            task.updated_at = timestamp;
+            changed = true;
+        }
+    }
+    if changed {
+        write_tasks(root, &store)?;
+    }
+    Ok(())
+}
+
+/// Reset `in_progress` tasks whose owner is no longer in the team's live sessions directory.
+///
+/// Skips reclamation when no `sessions/` directory exists so standalone task-board unit tests
+/// continue to work without session registrations.
+fn reclaim_orphaned_tasks(root: &Path, store: &mut TaskStore) -> Result<bool> {
+    if !sessions_dir(root).is_dir() {
+        return Ok(false);
+    }
+    if !store
+        .tasks
+        .iter()
+        .any(|task| task.status == "in_progress" && task.owner.is_some())
+    {
+        return Ok(false);
+    }
+    let live_ids = list(root)?
+        .into_iter()
+        .map(|session| session.id)
+        .collect::<std::collections::HashSet<_>>();
+    let timestamp = now();
+    let mut changed = false;
+    for task in &mut store.tasks {
+        if task.status == "in_progress"
+            && task
+                .owner
+                .as_deref()
+                .is_some_and(|owner| !live_ids.contains(owner))
+        {
+            task.status = "pending".to_owned();
+            task.owner = None;
+            task.updated_at = timestamp;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 pub(crate) fn update_task(
     root: &Path,
     id: &str,
@@ -1180,6 +1577,9 @@ pub(crate) fn update_task(
         .with_context(|| format!("team task {id:?} was not found"))?;
     if let Some(status) = status {
         task.status = status.to_owned();
+        if status == "pending" && owner.is_none() {
+            task.owner = None;
+        }
     }
     if let Some(owner) = owner {
         task.owner = Some(owner.to_owned());
@@ -1199,6 +1599,9 @@ pub(crate) fn update_task(
 pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask> {
     let _lock = TaskLock::acquire(root)?;
     let mut store = read_tasks(root)?;
+    if reclaim_orphaned_tasks(root, &mut store)? {
+        write_tasks(root, &store)?;
+    }
     let completed = store
         .tasks
         .iter()
@@ -1233,5 +1636,9 @@ pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask>
 
 pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TeamTask>> {
     let _lock = TaskLock::acquire(root)?;
-    Ok(read_tasks(root)?.tasks)
+    let mut store = read_tasks(root)?;
+    if reclaim_orphaned_tasks(root, &mut store)? {
+        write_tasks(root, &store)?;
+    }
+    Ok(store.tasks)
 }

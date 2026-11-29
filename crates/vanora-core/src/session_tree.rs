@@ -700,6 +700,8 @@ impl AgentSession {
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
         self.pending_switch.take();
+        // The team was the old conversation's; the forked conversation joins its own when asked.
+        self.subagent_config.team.leave();
         self.queue.reset_background_input();
         self.queue.clear_queue();
         self.queue.restore_modes(settings);

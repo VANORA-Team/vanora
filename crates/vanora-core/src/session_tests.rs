@@ -2455,6 +2455,29 @@ module.exports = function (vanora) {
         assert!(!session.has_nonpersistent_runtime_state());
     }
 
+    #[test]
+    fn joined_team_keeps_idle_session_from_reclamation_and_new_session_releases_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut session = AgentSession::create(run_config(directory.path()), store).unwrap();
+        assert!(!session.has_nonpersistent_runtime_state());
+
+        session.join_team(Some("standby-crew")).unwrap();
+        assert!(session.has_nonpersistent_runtime_state());
+
+        let session_id = session.session_id().unwrap().to_string();
+        let (_, root) = session.subagent_config.team.current(&session_id).unwrap();
+        let task = crate::team::create_task(&root, &session_id, "standby task", "", &[]).unwrap();
+        crate::team::claim_task(&root, &task.id, &session_id).unwrap();
+
+        // Switching via `/new` leaves the team and releases the member's in_progress task.
+        session.new_session(None).unwrap();
+        assert!(!session.has_nonpersistent_runtime_state());
+        let tasks = crate::team::list_tasks(&root).unwrap();
+        assert_eq!(tasks[0].status, "pending");
+        assert_eq!(tasks[0].owner, None);
+    }
+
     #[tokio::test]
     async fn pending_model_switch_clamps_and_persists_the_effective_thinking_level() {
         let directory = tempfile::tempdir().unwrap();

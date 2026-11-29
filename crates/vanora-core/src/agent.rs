@@ -1482,11 +1482,11 @@ async fn run_prompt_inner(
             for message in crate::team::drain(&root, session_id).unwrap_or_default() {
                 match message.mode.as_str() {
                     "steer" => {
-                        queue.steer(message.text);
+                        queue.steer(crate::team::format_message(&message));
                     }
                     "stop" => cancellation.cancel(),
                     _ => {
-                        queue.follow_up(message.text);
+                        queue.follow_up(crate::team::format_message(&message));
                     }
                 }
             }

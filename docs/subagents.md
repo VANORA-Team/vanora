@@ -102,20 +102,31 @@ checkouts that happen to share a directory name, never see each other.
 
 Each team keeps its members, its mailboxes and its task board apart from every
 other team, under `<data>/team/teams/`. A member's registration carries its
-name (or, without one, the start of its first message), its workspace, and
-whether it is working on a run or idle. It is refreshed every 30 seconds for
-as long as the session is open and removed when the session leaves the team,
-starts a new conversation with `/new`, or closes; a session that dies without
-leaving drops out two minutes after its last refresh.
+name (or, without one, the start of its first message), its workspace, its
+local process PID, and whether it is working on a run or idle. It is refreshed
+every 30 seconds for as long as the session is open and removed when the
+session leaves the team, starts a new conversation with `/new`, or closes; a
+local process that exits without leaving is cleaned up on the next member or
+task check (with a two-minute TTL fallback). Leaving, switching conversations,
+or going offline also resets any `in_progress` shared tasks owned by that
+member back to `pending` with `owner` cleared; updating a task back to
+`pending` without specifying a new `owner` clears `owner` as well. On
+`vanora-server`, joining a team counts as live runtime state so idle session
+reclamation does not evict a standby teammate early.
 
 `team_session_list` lists the other members of the session's team, or of the
 workspace's team while it joined none, without joining. Use their session IDs
 with `send_message` and its `session` field. Both Team messages and subagent
 messages default to `steer`. Set `follow_up` when the target should finish its
-current work first. A Team message waits in the mailbox until the target can
-process another turn. A message you send yourself, from `/team message` or the
-sidebar, is not subject to the workspace's file-access policy: the mailbox is
-in Vanora's data directory, not in a project.
+current work first. Delivered Team messages include the sender's readable
+label snapshot and session ID (`[Team message from <label> (<id>)]:`). A
+working session drains messages at turn boundaries (`steer`, `follow_up`, or
+`stop`); an idle joined session with background input enabled automatically
+wakes up when non-`stop` messages arrive, and falls back to reading queued mail
+on its next run when background delivery is unavailable. A message you send
+yourself, from `/team message` or the sidebar, is not subject to the
+workspace's file-access policy: the mailbox is in Vanora's data directory, not
+in a project.
 
 `list_agents` lists subagent definitions. `agent_workspaces` lists their
 worktrees.

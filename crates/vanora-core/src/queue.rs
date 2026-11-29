@@ -149,6 +149,28 @@ impl BackgroundInputSender {
         Ok(())
     }
 
+    pub(crate) fn send_when_idle(&self, notifications: Vec<String>) -> Result<bool> {
+        if notifications.is_empty() {
+            return Ok(false);
+        }
+        let queue = self.queue.upgrade().context("the session has closed")?;
+        let mut state = queue_lock(&queue.state);
+        anyhow::ensure!(
+            state.background_generation == Some(self.generation),
+            "the session has changed"
+        );
+        if state.run != QueueRunState::Idle {
+            return Ok(false);
+        }
+        for text in notifications {
+            state
+                .background_input
+                .push_back(BackgroundInput::Notification(text));
+        }
+        queue.background_ready.notify_one();
+        Ok(true)
+    }
+
     fn start_task(&self) -> Option<BackgroundTaskGuard> {
         let queue = self.queue.upgrade()?;
         let mut state = queue_lock(&queue.state);
@@ -344,6 +366,10 @@ impl AgentQueueHandle {
             generation,
             runtime: self.0.background_runtime.get()?.clone(),
         })
+    }
+
+    pub(crate) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0.background_runtime.get().cloned()
     }
 
     pub(crate) fn reset_background_input(&self) {

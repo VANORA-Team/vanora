@@ -505,6 +505,7 @@ impl AgentSession {
             .flatten()
             .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let session_name = Arc::new(Mutex::new(SessionNameState::default()));
+        let queue = AgentQueueHandle::new(defaults);
         // The session joins no team until it is asked to; its registration carries its workspace
         // and its name.
         subagent_config.team = crate::team::TeamMembership::new(
@@ -514,6 +515,7 @@ impl AgentSession {
                 state: Arc::clone(&session_name),
                 read_snapshot: Arc::clone(&read_snapshot),
             },
+            queue.clone(),
         );
         let session = Self {
             provider,
@@ -585,7 +587,7 @@ impl AgentSession {
             bash_control: BashControlHandle::default(),
             computer_use: crate::ComputerUseControl::default(),
             browser: None,
-            queue: AgentQueueHandle::new(defaults),
+            queue,
             pending_switch: PendingSwitchHandle::default(),
             mcp,
             plugins: Arc::clone(&plugins),
@@ -1882,6 +1884,7 @@ impl AgentSession {
             || self.pending_switch.has_pending()
             || self.background_subagents.active_count() != 0
             || self.queue.has_background_activity()
+            || self.subagent_config.team.is_joined()
             || self.request_options.model_speed == Some(ModelSpeed::Fast)
             || self.mcp.has_live_connections()
             || (self.plugins_started && !self.plugins.is_empty())
