@@ -317,6 +317,8 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::subagent_request::SubagentExecutionMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owns: Vec<String>,
     #[serde(default)]
@@ -327,6 +329,156 @@ pub(crate) struct BackgroundSubagentTaskSpec {
     pub model_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
+}
+
+/// Resumable state for one step inside a subagent run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubagentStepCheckpoint {
+    #[serde(default)]
+    pub messages: Vec<crate::model::Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_container: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_value: Option<serde_json::Value>,
+}
+
+/// Full resumable checkpoint for a subagent run, kept in memory and mirrored to
+/// disk beside `tasks.json` when persistence is configured.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubagentRunCheckpoint {
+    pub task_id: String,
+    pub kind: BackgroundSubagentKind,
+    pub tasks: Vec<BackgroundSubagentTaskSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_worktree_container: Option<PathBuf>,
+    #[serde(default)]
+    pub step_snapshots: Vec<SubagentStepSnapshot>,
+    #[serde(default)]
+    pub steps: Vec<SubagentStepCheckpoint>,
+}
+
+impl SubagentRunCheckpoint {
+    fn from_start(
+        task_id: String,
+        start: &BackgroundSubagentStart,
+        step_snapshots: Vec<SubagentStepSnapshot>,
+    ) -> Self {
+        let steps = start
+            .tasks
+            .iter()
+            .map(|_| SubagentStepCheckpoint::default())
+            .collect();
+        Self {
+            task_id,
+            kind: start.kind,
+            tasks: start.tasks.clone(),
+            shared_worktree_container: None,
+            step_snapshots,
+            steps,
+        }
+    }
+
+    fn from_snapshot(snapshot: &BackgroundSubagentSnapshot) -> Self {
+        let tasks = snapshot
+            .steps
+            .iter()
+            .map(|step| BackgroundSubagentTaskSpec {
+                agent: step.agent.clone(),
+                prompt: step.prompt.clone(),
+                cwd: step.cwd.clone(),
+                isolation: None,
+                owns: Vec::new(),
+                context: crate::SubagentContext::Fresh,
+                model: step.model.clone(),
+                model_source: step.model_source.clone(),
+                schema: None,
+            })
+            .collect();
+        let steps = snapshot
+            .steps
+            .iter()
+            .map(|_| SubagentStepCheckpoint::default())
+            .collect();
+        Self {
+            task_id: snapshot.task_id.clone(),
+            kind: snapshot.kind,
+            tasks,
+            shared_worktree_container: None,
+            step_snapshots: snapshot.steps.clone(),
+            steps,
+        }
+    }
+
+    pub(crate) fn invocation(&self) -> SubagentInvocation {
+        let mut tasks = self
+            .tasks
+            .iter()
+            .map(|spec| SubagentTask {
+                agent: spec.agent.clone(),
+                task: spec.prompt.clone(),
+                cwd: spec.cwd.clone(),
+                isolation: spec.isolation,
+                owns: spec.owns.clone(),
+                context: spec.context,
+                schema: spec.schema.clone(),
+            })
+            .collect::<Vec<_>>();
+        match self.kind {
+            BackgroundSubagentKind::Single => {
+                if let Some(task) = tasks.drain(..).next() {
+                    SubagentInvocation::Single(task)
+                } else {
+                    SubagentInvocation::Parallel(Vec::new())
+                }
+            }
+            BackgroundSubagentKind::Parallel => SubagentInvocation::Parallel(tasks),
+            BackgroundSubagentKind::Chain => SubagentInvocation::Chain(tasks),
+        }
+    }
+}
+
+/// Ensure any `Assistant` turn with tool calls in a recovered checkpoint is
+/// followed by a `ToolResult` for every call ID so providers accept the
+/// resumed transcript cleanly.
+pub(crate) fn sanitize_checkpoint_messages(messages: &mut Vec<crate::model::Message>) {
+    let mut sanitized = Vec::with_capacity(messages.len());
+    let mut index = 0;
+    while index < messages.len() {
+        let message = messages[index].clone();
+        match &message {
+            crate::model::Message::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
+                let calls = tool_calls.clone();
+                sanitized.push(message);
+                index += 1;
+                let mut seen = HashSet::new();
+                while index < messages.len() {
+                    let crate::model::Message::ToolResult { id, .. } = &messages[index] else {
+                        break;
+                    };
+                    seen.insert(id.clone());
+                    sanitized.push(messages[index].clone());
+                    index += 1;
+                }
+                for call in &calls {
+                    if !seen.contains(&call.id) {
+                        sanitized.push(crate::agent::synthetic_interrupted_tool_result(
+                            call,
+                            "tool execution interrupted before completion".to_owned(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                sanitized.push(message);
+                index += 1;
+            }
+        }
+    }
+    *messages = sanitized;
 }
 
 /// Caller-supplied metadata persisted before a background job is spawned.
@@ -361,6 +513,7 @@ impl BackgroundSubagentStart {
                     agent: task.agent,
                     prompt: task.task,
                     cwd: task.cwd,
+                    isolation: task.isolation,
                     owns: task.owns,
                     context: task.context,
                     model: None,
@@ -410,6 +563,7 @@ impl PersistedBackgroundSubagentTask {
                         MAX_PERSISTED_SUBAGENT_PROMPT_CHARS,
                     ),
                     cwd: task.cwd,
+                    isolation: task.isolation,
                     owns: task.owns,
                     context: task.context,
                     model: task.model,
@@ -558,9 +712,9 @@ struct BackgroundSubagentPersistence {
 impl BackgroundSubagentPersistence {
     fn load(path: PathBuf, restored_at_ms: u64) -> Self {
         let has_existing_state = path.exists()
-            || path
-                .parent()
-                .is_some_and(|parent| parent.join("history").is_dir());
+            || path.parent().is_some_and(|parent| {
+                parent.join("history").is_dir() || parent.join("checkpoints").is_dir()
+            });
         let _file_lock = has_existing_state.then(|| StoreFileLock::acquire(&path));
         let mut records = if has_existing_state {
             read_persisted_records(&path)
@@ -607,11 +761,7 @@ impl BackgroundSubagentPersistence {
 
     /// Where the history of run `task_id` is kept, when its ID is safe as a file name.
     fn history_path(&self, task_id: &str) -> Option<PathBuf> {
-        let safe = !task_id.is_empty()
-            && task_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-        if !safe {
+        if !safe_task_file_id(task_id) {
             return None;
         }
         Some(self.history_dir()?.join(format!("{task_id}.jsonl")))
@@ -619,6 +769,37 @@ impl BackgroundSubagentPersistence {
 
     fn history_dir(&self) -> Option<PathBuf> {
         Some(self.path.parent()?.join("history"))
+    }
+
+    fn checkpoint_dir(&self) -> Option<PathBuf> {
+        Some(self.path.parent()?.join("checkpoints"))
+    }
+
+    fn checkpoint_path(&self, task_id: &str) -> Option<PathBuf> {
+        if !safe_task_file_id(task_id) {
+            return None;
+        }
+        Some(self.checkpoint_dir()?.join(format!("{task_id}.json")))
+    }
+
+    fn save_checkpoint(&self, checkpoint: &SubagentRunCheckpoint) {
+        let Some(path) = self.checkpoint_path(&checkpoint.task_id) else {
+            return;
+        };
+        if let Ok(serialized) = serde_json::to_vec(checkpoint)
+            && let Err(error) = write_private_file(&path, &serialized, "subagent checkpoint")
+        {
+            eprintln!(
+                "vanora: warning: could not save subagent checkpoint {}: {error:#}",
+                path.display()
+            );
+        }
+    }
+
+    fn load_checkpoint(&self, task_id: &str) -> Option<SubagentRunCheckpoint> {
+        let path = self.checkpoint_path(task_id)?;
+        let bytes = std::fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
     /// What the agents of the persisted run `task_id` did, as its journal recorded it.
@@ -636,36 +817,67 @@ impl BackgroundSubagentPersistence {
             if let Some(path) = self.history_path(task_id) {
                 let _ = std::fs::remove_file(path);
             }
-        }
-    }
-
-    /// Delete the histories of runs the store no longer keeps, such as runs pruned while
-    /// another process held the store. Never removes histories for live tasks.
-    fn remove_orphan_histories(&self) {
-        let Some(directory) = self.history_dir() else {
-            return;
-        };
-        let Ok(files) = std::fs::read_dir(&directory) else {
-            return;
-        };
-        let records = lock(&self.records);
-        let live_tasks = lock(live_persisted_tasks()).clone();
-        for file in files.flatten() {
-            let path = file.path();
-            let kept = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|task_id| {
-                    records.contains_key(task_id) || live_tasks.contains(task_id)
-                });
-            if !kept
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonl")
-            {
+            if let Some(path) = self.checkpoint_path(task_id) {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+
+    /// Delete the histories and checkpoints of runs the store no longer keeps, such as runs
+    /// pruned while another process held the store. Never removes files for live tasks.
+    fn remove_orphan_histories(&self) {
+        let records = lock(&self.records);
+        let live_tasks = lock(live_persisted_tasks()).clone();
+        for (directory, expected_ext) in [
+            (self.history_dir(), "jsonl"),
+            (self.checkpoint_dir(), "json"),
+        ] {
+            let Some(directory) = directory else {
+                continue;
+            };
+            let Ok(files) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                let kept = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|task_id| {
+                        records.contains_key(task_id) || live_tasks.contains(task_id)
+                    });
+                if !kept
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == expected_ext)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    fn mark_running(&self, task_id: &str) {
+        let _file_lock = StoreFileLock::acquire(&self.path);
+        let mut records = lock(&self.records);
+        let existing = records.get(task_id).cloned();
+        if self.path.exists() {
+            *records = read_persisted_records(&self.path);
+        }
+        if !records.contains_key(task_id)
+            && let Some(record) = existing
+        {
+            records.insert(task_id.to_owned(), record);
+        }
+        let Some(record) = records.get_mut(task_id) else {
+            return;
+        };
+        record.status = BackgroundSubagentStatus::Running;
+        record.owner_pid = Some(std::process::id());
+        record.ended_at_ms = None;
+        record.result = None;
+        record.error = None;
+        self.persist(&records);
     }
 
     fn settle(&self, task_id: &str, snapshot: &BackgroundSubagentSnapshot, ended_at_ms: u64) {
@@ -711,6 +923,13 @@ impl BackgroundSubagentPersistence {
             );
         }
     }
+}
+
+fn safe_task_file_id(task_id: &str) -> bool {
+    !task_id.is_empty()
+        && task_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Drop the oldest finished records past the store's bound, and return their IDs.
@@ -1051,8 +1270,10 @@ struct BackgroundSubagentTask {
     /// tasks have no inbox, so queued input is dropped with the task.
     inbox: Option<AgentQueueHandle>,
     /// What each agent of a run this process started did. A run restored
-    /// after a restart kept no record of it.
+    /// after a restart reads this lazily from its journal.
     histories: Option<StepHistories>,
+    /// Resumable conversation and worktree checkpoint for this run.
+    checkpoint: Option<std::sync::Arc<Mutex<SubagentRunCheckpoint>>>,
 }
 
 /// The detailed history of each agent in a run, in step order.
@@ -1075,6 +1296,9 @@ struct ThreadReservation {
     reserved_threads: usize,
     released: AtomicBool,
     live_task_id: Option<String>,
+    /// Foreground run state settled to `Cancelled` if its future is dropped
+    /// before `RunHandle::settle` runs.
+    foreground_state: Option<(watch::Sender<BackgroundSubagentSnapshot>, RunRegistry)>,
 }
 
 impl ThreadReservation {
@@ -1093,7 +1317,29 @@ impl ThreadReservation {
 
 impl Drop for ThreadReservation {
     fn drop(&mut self) {
+        let already_released = self.released.load(Ordering::Acquire);
         self.release();
+        if !already_released && let Some((state, registry)) = &self.foreground_state {
+            let changed = state.send_if_modified(|snapshot| {
+                if snapshot.status.is_terminal() {
+                    return false;
+                }
+                let ended = now_ms();
+                snapshot.status = BackgroundSubagentStatus::Cancelled;
+                snapshot.ended_at_ms = Some(ended);
+                for step in &mut snapshot.steps {
+                    step.activity = None;
+                    if !step.status.is_terminal() {
+                        step.status = SubagentStepStatus::Cancelled;
+                        step.ended_at_ms = Some(ended);
+                    }
+                }
+                true
+            });
+            if changed {
+                registry.publish();
+            }
+        }
     }
 }
 
@@ -1109,6 +1355,10 @@ pub(crate) struct RunHandle {
     histories: StepHistories,
     /// Where a persisted run keeps its history on disk.
     journal: Option<std::sync::Arc<HistoryJournal>>,
+    /// Resumable conversation and worktree checkpoint for this run.
+    checkpoint: std::sync::Arc<Mutex<SubagentRunCheckpoint>>,
+    /// Store mirrored on settle and checkpoint writes when persistence is configured.
+    persistence: Option<std::sync::Arc<BackgroundSubagentPersistence>>,
 }
 
 /// The session's runs and the watch that publishes their snapshots together.
@@ -1131,6 +1381,29 @@ impl RunRegistry {
 impl RunHandle {
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
+    }
+
+    /// Record the isolated worktree container shared by single or chained steps.
+    pub(crate) fn set_shared_worktree(&self, container: PathBuf) {
+        let snapshot = {
+            let mut checkpoint = lock(&self.checkpoint);
+            checkpoint.shared_worktree_container = Some(container);
+            checkpoint.clone()
+        };
+        if let Some(persistence) = &self.persistence {
+            persistence.save_checkpoint(&snapshot);
+        }
+    }
+
+    fn flush_checkpoint_steps(&self, step_snapshots: &[SubagentStepSnapshot]) {
+        let snapshot = {
+            let mut checkpoint = lock(&self.checkpoint);
+            checkpoint.step_snapshots = step_snapshots.to_vec();
+            checkpoint.clone()
+        };
+        if let Some(persistence) = &self.persistence {
+            persistence.save_checkpoint(&snapshot);
+        }
     }
 
     /// Change this run's snapshot and republish the session's run list when
@@ -1199,11 +1472,24 @@ impl RunHandle {
         status: BackgroundSubagentStatus,
         output: Option<String>,
         error: Option<String>,
-    ) {
+    ) -> BackgroundSubagentSnapshot {
         let snapshot = self.terminal_snapshot(status, output, error);
+        self.flush_checkpoint_steps(&snapshot.steps);
         self.compact_journal();
-        self.publish(snapshot);
+        if let Some(persistence) = &self.persistence {
+            persistence.settle(&self.task_id, &snapshot, now_ms());
+        }
+        {
+            let mut tasks = lock(&self.registry.tasks);
+            if let Some(task) = tasks.get_mut(&self.task_id)
+                && let Some(inbox) = task.inbox.take()
+            {
+                inbox.clear_queue();
+            }
+        }
+        self.publish(snapshot.clone());
         self.release_threads();
+        snapshot
     }
 
     /// Rewrite the run's history journal from what it keeps, once it has ended.
@@ -1230,6 +1516,8 @@ impl RunHandle {
             registry: self.registry.clone(),
             histories: self.histories.clone(),
             journal: self.journal.clone(),
+            checkpoint: self.checkpoint.clone(),
+            persistence: self.persistence.clone(),
         }
     }
 }
@@ -1255,6 +1543,9 @@ impl WorkflowSubagents {
             bail!("workflow stopped before the subagent could launch");
         }
         let registration = begin()?;
+        state
+            .children
+            .retain(|(existing, _)| existing.task_id() != registration.run.task_id());
         state.children.push((
             registration.run.without_thread_reservation(),
             registration.cancellation.clone(),
@@ -1340,6 +1631,40 @@ impl StepProgress {
         });
     }
 
+    pub(crate) fn set_worktree(&self, container: PathBuf) {
+        let snapshot = {
+            let mut checkpoint = lock(&self.run.checkpoint);
+            if checkpoint.steps.len() <= self.index {
+                checkpoint
+                    .steps
+                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
+            }
+            checkpoint.steps[self.index].worktree_container = Some(container);
+            checkpoint.clone()
+        };
+        if let Some(persistence) = &self.run.persistence {
+            persistence.save_checkpoint(&snapshot);
+        }
+    }
+
+    /// Record one canonical conversation message produced by this step so a
+    /// cancelled or interrupted run can resume from the exact turn boundary.
+    pub(crate) fn record_message(&self, message: &crate::model::Message) {
+        let snapshot = {
+            let mut checkpoint = lock(&self.run.checkpoint);
+            if checkpoint.steps.len() <= self.index {
+                checkpoint
+                    .steps
+                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
+            }
+            checkpoint.steps[self.index].messages.push(message.clone());
+            checkpoint.clone()
+        };
+        if let Some(persistence) = &self.run.persistence {
+            persistence.save_checkpoint(&snapshot);
+        }
+    }
+
     pub(crate) fn preparing(&self, activity: &str) {
         self.update_step(|step| {
             step.activity = Some(activity.to_owned());
@@ -1420,6 +1745,12 @@ impl StepProgress {
         value: Option<serde_json::Value>,
     ) {
         let ended = now_ms();
+        let completed_output = (!cancelled)
+            .then(|| result.as_ref().ok().cloned())
+            .flatten();
+        let completed_value = (!cancelled && result.is_ok())
+            .then(|| value.clone())
+            .flatten();
         self.update_step(|step| {
             step.activity = None;
             step.ended_at_ms = Some(ended);
@@ -1450,6 +1781,24 @@ impl StepProgress {
             }
             true
         });
+        let step_snapshots = self.run.state.borrow().steps.clone();
+        let checkpoint_snapshot = {
+            let mut checkpoint = lock(&self.run.checkpoint);
+            if checkpoint.steps.len() <= self.index {
+                checkpoint
+                    .steps
+                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
+            }
+            if let Some(output) = completed_output {
+                checkpoint.steps[self.index].completed_output = Some(output);
+                checkpoint.steps[self.index].completed_value = completed_value;
+            }
+            checkpoint.step_snapshots = step_snapshots;
+            checkpoint.clone()
+        };
+        if let Some(persistence) = &self.run.persistence {
+            persistence.save_checkpoint(&checkpoint_snapshot);
+        }
     }
 }
 
@@ -1633,7 +1982,26 @@ impl BackgroundSubagentManager {
                 if !record.status.is_terminal() {
                     continue;
                 }
-                let (state, _) = watch::channel(record.snapshot());
+                let mut snapshot = record.snapshot();
+                let checkpoint = persistence.load_checkpoint(task_id).map(|mut checkpoint| {
+                    if checkpoint.step_snapshots.len() == snapshot.steps.len() {
+                        for (restored_step, saved_step) in snapshot
+                            .steps
+                            .iter_mut()
+                            .zip(checkpoint.step_snapshots.iter_mut())
+                        {
+                            if saved_step.status == SubagentStepStatus::Completed {
+                                *restored_step = saved_step.clone();
+                            } else if !saved_step.status.is_terminal() {
+                                saved_step.status = restored_step.status;
+                                saved_step.ended_at_ms = restored_step.ended_at_ms;
+                                saved_step.activity = None;
+                            }
+                        }
+                    }
+                    std::sync::Arc::new(Mutex::new(checkpoint))
+                });
+                let (state, _) = watch::channel(snapshot);
                 tasks.insert(
                     task_id.clone(),
                     BackgroundSubagentTask {
@@ -1641,6 +2009,7 @@ impl BackgroundSubagentManager {
                         state,
                         inbox: None,
                         histories: None,
+                        checkpoint,
                     },
                 );
             }
@@ -1722,6 +2091,11 @@ impl BackgroundSubagentManager {
         start: BackgroundSubagentStart,
         turn: &CancellationToken,
     ) -> Result<RunRegistration> {
+        let run = self.linked_foreground_token(turn);
+        self.begin_run_with(start, false, run)
+    }
+
+    fn linked_foreground_token(&self, turn: &CancellationToken) -> CancellationToken {
         let run = CancellationToken::new();
         if turn.is_cancelled() {
             run.cancel();
@@ -1734,7 +2108,7 @@ impl BackgroundSubagentManager {
                 }
             });
         }
-        self.begin_run_with(start, false, run)
+        run
     }
 
     fn begin_run_with(
@@ -1757,11 +2131,16 @@ impl BackgroundSubagentManager {
                 .map(|_| Mutex::new(StepHistory::default()))
                 .collect(),
         );
-        // A persisted run keeps its history on disk too, so it outlives the process.
-        let journal = background
-            .then(|| self.persistence.as_ref()?.history_path(&task_id))
-            .flatten()
+        // Persisted runs keep both history and resumable checkpoints on disk so
+        // cancelled or interrupted foreground and background runs can resume.
+        let journal = self
+            .persistence
+            .as_ref()
+            .and_then(|persistence| persistence.history_path(&task_id))
             .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
+        let checkpoint_data =
+            SubagentRunCheckpoint::from_start(task_id.clone(), &start, steps.clone());
+        let checkpoint = std::sync::Arc::new(Mutex::new(checkpoint_data.clone()));
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
             parent_session_id: start.parent_session_id.clone(),
@@ -1823,26 +2202,30 @@ impl BackgroundSubagentManager {
                     state: state.clone(),
                     inbox: Some(inbox.clone()),
                     histories: Some(histories.clone()),
+                    checkpoint: Some(checkpoint.clone()),
                 },
             );
         }
 
-        let live_task_id = if background && let Some(persistence) = &self.persistence {
+        let live_task_id = if let Some(persistence) = &self.persistence {
             register_live_persisted_task(&task_id);
             persistence.upsert(PersistedBackgroundSubagentTask::from_start(
                 task_id.clone(),
                 start,
                 started_at_ms,
             ));
+            persistence.save_checkpoint(&checkpoint_data);
             Some(task_id.clone())
         } else {
             None
         };
+        let registry = self.registry();
         let thread_reservation = std::sync::Arc::new(ThreadReservation {
             active_threads: self.active_threads.clone(),
             reserved_threads,
             released: AtomicBool::new(false),
             live_task_id,
+            foreground_state: (!background).then(|| (state.clone(), registry.clone())),
         });
         self.publish_runs();
 
@@ -1851,13 +2234,275 @@ impl BackgroundSubagentManager {
                 task_id,
                 state,
                 thread_reservation: Some(thread_reservation),
-                registry: self.registry(),
+                registry,
                 histories,
                 journal,
+                checkpoint,
+                persistence: self.persistence.clone(),
             },
             cancellation,
             inbox,
         })
+    }
+
+    /// Inspect a terminal run and load its resumable checkpoint, validating
+    /// ownership by `parent_session_id` when present.
+    pub(crate) fn inspect_for_resume(
+        &self,
+        task_id: &str,
+        parent_session_id: Option<&str>,
+    ) -> Result<(BackgroundSubagentSnapshot, SubagentRunCheckpoint)> {
+        let (snapshot, checkpoint) = {
+            let tasks = lock(&self.tasks);
+            if let Some(task) = tasks.get(task_id) {
+                (
+                    task.state.borrow().clone(),
+                    task.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| lock(checkpoint).clone()),
+                )
+            } else {
+                drop(tasks);
+                let snapshot = self
+                    .persisted_snapshot(task_id)
+                    .with_context(|| format!("subagent task {task_id:?} was not found"))?;
+                (snapshot, None)
+            }
+        };
+        if let (Some(owner), Some(caller)) =
+            (snapshot.parent_session_id.as_deref(), parent_session_id)
+            && !caller.is_empty()
+            && owner != caller
+        {
+            bail!("subagent task {task_id:?} belongs to another session");
+        }
+        if !snapshot.status.is_terminal() {
+            bail!(
+                "subagent task {task_id:?} is still {}; use send_message to steer it or task_get to inspect it",
+                snapshot.status.as_str()
+            );
+        }
+        let mut checkpoint = checkpoint
+            .or_else(|| {
+                self.persistence
+                    .as_ref()
+                    .and_then(|persistence| persistence.load_checkpoint(task_id))
+            })
+            .unwrap_or_else(|| SubagentRunCheckpoint::from_snapshot(&snapshot));
+        if checkpoint.step_snapshots.len() != snapshot.steps.len() {
+            checkpoint.step_snapshots = snapshot.steps.clone();
+        }
+        if checkpoint.steps.len() < checkpoint.tasks.len() {
+            checkpoint
+                .steps
+                .resize_with(checkpoint.tasks.len(), SubagentStepCheckpoint::default);
+        }
+        Ok((snapshot, checkpoint))
+    }
+
+    /// Reactivate a stopped/interrupted/failed/completed run in the foreground
+    /// under its original `task_id`, returning both the live registration and
+    /// its saved checkpoint snapshot.
+    pub(crate) fn begin_resumed_foreground_run(
+        &self,
+        task_id: &str,
+        reopen_completed: bool,
+        turn: &CancellationToken,
+    ) -> Result<(RunRegistration, SubagentRunCheckpoint)> {
+        let run = self.linked_foreground_token(turn);
+        self.resume_run_with(task_id, reopen_completed, false, run)
+    }
+
+    fn resume_run_with(
+        &self,
+        task_id: &str,
+        reopen_completed: bool,
+        background: bool,
+        cancellation: CancellationToken,
+    ) -> Result<(RunRegistration, SubagentRunCheckpoint)> {
+        let (prior_snapshot, mut checkpoint_data) = self.inspect_for_resume(task_id, None)?;
+        let restored_histories = self.restore_histories(&prior_snapshot);
+        let inbox = AgentQueueHandle::new_detached();
+        let resumed_at_ms = now_ms();
+
+        let (state, histories, checkpoint_arc, reserved_threads) = {
+            let mut tasks = lock(&self.tasks);
+            if !tasks.contains_key(task_id) {
+                if tasks.len() >= MAX_BACKGROUND_SUBAGENT_TASKS {
+                    let removable = tasks
+                        .iter()
+                        .find(|(_, task)| task.state.borrow().status.is_terminal())
+                        .map(|(id, _)| id.clone());
+                    if let Some(id) = removable {
+                        if let Some(removed) = tasks.remove(&id)
+                            && let Some(inbox) = removed.inbox
+                        {
+                            inbox.clear_queue();
+                        }
+                    } else {
+                        bail!(
+                            "this session already retains {MAX_BACKGROUND_SUBAGENT_TASKS} active background subagent tasks"
+                        );
+                    }
+                }
+                let (state, _) = watch::channel(prior_snapshot.clone());
+                tasks.insert(
+                    task_id.to_owned(),
+                    BackgroundSubagentTask {
+                        cancellation: CancellationToken::new(),
+                        state,
+                        inbox: None,
+                        histories: restored_histories.clone(),
+                        checkpoint: Some(std::sync::Arc::new(Mutex::new(checkpoint_data.clone()))),
+                    },
+                );
+            }
+            if background {
+                let active = tasks
+                    .values()
+                    .filter(|task| !task.state.borrow().status.is_terminal())
+                    .count();
+                if active >= MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS {
+                    bail!(
+                        "this session already has {MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS} active background subagent tasks"
+                    );
+                }
+            }
+            let current_status = tasks
+                .get(task_id)
+                .map(|task| task.state.borrow().status)
+                .with_context(|| format!("subagent task {task_id:?} was not found"))?;
+            if !current_status.is_terminal() {
+                bail!(
+                    "subagent task {task_id:?} is still {}; use send_message to steer it or task_get to inspect it",
+                    current_status.as_str()
+                );
+            }
+
+            let step_count = checkpoint_data.tasks.len().max(prior_snapshot.steps.len());
+            let should_run = |index: usize, status: SubagentStepStatus| -> bool {
+                if status != SubagentStepStatus::Completed {
+                    return true;
+                }
+                if !reopen_completed {
+                    return false;
+                }
+                !matches!(checkpoint_data.kind, BackgroundSubagentKind::Chain)
+                    || index + 1 == step_count
+            };
+            let steps_to_run = prior_snapshot
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(index, step)| should_run(*index, step.status))
+                .count()
+                .max(1);
+            {
+                let mut active = lock(&self.active_threads);
+                if *active + steps_to_run > MAX_ACTIVE_SUBAGENT_THREADS {
+                    bail!(
+                        "this session already has {} active subagent threads; at most {MAX_ACTIVE_SUBAGENT_THREADS} run at once",
+                        *active
+                    );
+                }
+                *active += steps_to_run;
+            }
+
+            let task = tasks.get_mut(task_id).expect("task exists");
+            let histories = task
+                .histories
+                .clone()
+                .or(restored_histories)
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(
+                        (0..step_count)
+                            .map(|_| Mutex::new(StepHistory::default()))
+                            .collect(),
+                    )
+                });
+            let mut next_snapshot = task.state.borrow().clone();
+            next_snapshot.status = BackgroundSubagentStatus::Running;
+            next_snapshot.ended_at_ms = None;
+            next_snapshot.output = None;
+            next_snapshot.error = None;
+            for (index, step) in next_snapshot.steps.iter_mut().enumerate() {
+                if should_run(index, step.status) {
+                    step.status = SubagentStepStatus::Pending;
+                    step.ended_at_ms = None;
+                    step.error = None;
+                    step.activity = None;
+                    if let Some(history) = histories.get(index) {
+                        step.history_revision = lock(history)
+                            .record_notice("Resumed from saved progress", resumed_at_ms);
+                    }
+                    if reopen_completed && let Some(saved) = checkpoint_data.steps.get_mut(index) {
+                        saved.completed_output = None;
+                        saved.completed_value = None;
+                    }
+                }
+            }
+            checkpoint_data.step_snapshots = next_snapshot.steps.clone();
+            let checkpoint_arc = match &task.checkpoint {
+                Some(existing) => {
+                    *lock(existing) = checkpoint_data.clone();
+                    existing.clone()
+                }
+                None => std::sync::Arc::new(Mutex::new(checkpoint_data.clone())),
+            };
+            task.cancellation = cancellation.clone();
+            task.inbox = Some(inbox.clone());
+            task.histories = Some(histories.clone());
+            task.checkpoint = Some(checkpoint_arc.clone());
+            task.state.send_replace(next_snapshot);
+            (task.state.clone(), histories, checkpoint_arc, steps_to_run)
+        };
+
+        let journal = self
+            .persistence
+            .as_ref()
+            .and_then(|persistence| persistence.history_path(task_id))
+            .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
+        if let Some(journal) = &journal {
+            for (index, history) in histories.iter().enumerate() {
+                let entries = lock(history).take_unjournaled();
+                journal.append(index, &entries);
+            }
+        }
+        let live_task_id = if let Some(persistence) = &self.persistence {
+            register_live_persisted_task(task_id);
+            persistence.mark_running(task_id);
+            persistence.save_checkpoint(&checkpoint_data);
+            Some(task_id.to_owned())
+        } else {
+            None
+        };
+        let registry = self.registry();
+        let thread_reservation = std::sync::Arc::new(ThreadReservation {
+            active_threads: self.active_threads.clone(),
+            reserved_threads,
+            released: AtomicBool::new(false),
+            live_task_id,
+            foreground_state: (!background).then(|| (state.clone(), registry.clone())),
+        });
+        self.publish_runs();
+
+        Ok((
+            RunRegistration {
+                run: RunHandle {
+                    task_id: task_id.to_owned(),
+                    state,
+                    thread_reservation: Some(thread_reservation),
+                    registry,
+                    histories,
+                    journal,
+                    checkpoint: checkpoint_arc,
+                    persistence: self.persistence.clone(),
+                },
+                cancellation,
+                inbox,
+            },
+            checkpoint_data,
+        ))
     }
 
     /// Start a background job on the active Tokio runtime and retain its result.
@@ -1885,16 +2530,52 @@ impl BackgroundSubagentManager {
         F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
     {
-        let runtime = self
-            .handle
-            .clone()
-            .or_else(|| Handle::try_current().ok())
-            .context("background subagents require an active Tokio runtime")?;
         let begin = || self.begin_run(start, true);
         let registration = match workflow {
             Some(workflow) => workflow.register(begin)?,
             None => begin()?,
         };
+        self.spawn_registered_job(registration, job)
+    }
+
+    /// Resume a stopped, interrupted, failed, or completed run in the
+    /// background under its original `task_id`.
+    pub(crate) fn resume_owned<F, Fut>(
+        &self,
+        task_id: &str,
+        reopen_completed: bool,
+        workflow: Option<&WorkflowSubagents>,
+        job: F,
+    ) -> Result<String>
+    where
+        F: FnOnce(BackgroundSubagentContext, SubagentRunCheckpoint) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
+    {
+        let mut captured_checkpoint = None;
+        let mut begin = || {
+            let (registration, checkpoint) =
+                self.resume_run_with(task_id, reopen_completed, true, CancellationToken::new())?;
+            captured_checkpoint = Some(checkpoint);
+            Ok(registration)
+        };
+        let registration = match workflow {
+            Some(workflow) => workflow.register(begin)?,
+            None => begin()?,
+        };
+        let checkpoint = captured_checkpoint.expect("resume_run_with captured checkpoint");
+        self.spawn_registered_job(registration, move |context| job(context, checkpoint))
+    }
+
+    fn spawn_registered_job<F, Fut>(&self, registration: RunRegistration, job: F) -> Result<String>
+    where
+        F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
+    {
+        let runtime = self
+            .handle
+            .clone()
+            .or_else(|| Handle::try_current().ok())
+            .context("background subagents require an active Tokio runtime")?;
         let task_id = registration.run.task_id().to_owned();
         let run_for_task = registration.run.clone();
         let cancellation = registration.cancellation;
@@ -1949,6 +2630,7 @@ impl BackgroundSubagentManager {
                 ),
             };
             let snapshot = run_for_task.terminal_snapshot(status, output, error);
+            run_for_task.flush_checkpoint_steps(&snapshot.steps);
             run_for_task.compact_journal();
             if let Some(persistence) = &task_persistence {
                 persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
@@ -2559,6 +3241,7 @@ mod background_persistence_tests {
                     agent: "reviewer".to_owned(),
                     prompt: "Review the change".to_owned(),
                     cwd: None,
+                    isolation: None,
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
@@ -2569,6 +3252,7 @@ mod background_persistence_tests {
                     agent: "tester".to_owned(),
                     prompt: "Test {previous}".to_owned(),
                     cwd: Some(PathBuf::from("crates/vanora-core")),
+                    isolation: None,
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,
@@ -3179,6 +3863,7 @@ mod progress_tests {
                     agent: agent.to_owned(),
                     prompt: format!("{agent} the change"),
                     cwd: None,
+                    isolation: None,
                     owns: Vec::new(),
                     context: crate::SubagentContext::Fresh,
                     model: None,

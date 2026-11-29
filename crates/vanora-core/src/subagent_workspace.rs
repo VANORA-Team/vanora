@@ -244,6 +244,107 @@ impl IsolatedSubagentWorkspace {
         })
     }
 
+    /// Reopen a retained worktree from `existing_container` when it is still
+    /// present on disk for the same parent workspace, or prepare a fresh one
+    /// (recovering a pruned `delivery.patch` when available).
+    pub(crate) async fn reopen_or_prepare(
+        existing_container: Option<&Path>,
+        parent_root: &Path,
+        workspace: &ToolWorkspace,
+        command_executor: &std::sync::Arc<dyn ToolCommandExecutor>,
+        managed_root: &Path,
+    ) -> Result<Self> {
+        let Some(container) = existing_container else {
+            return Self::prepare(parent_root, workspace, command_executor, managed_root).await;
+        };
+        let canonical_parent = canonical_path(parent_root)
+            .with_context(|| format!("resolve parent tool directory {}", parent_root.display()))?;
+        let native_root = workspace.local_root().ok_or_else(|| {
+            anyhow::anyhow!(
+                "subagent isolation unavailable: filesystem backend does not expose a local Git workspace"
+            )
+        })?;
+        let native_root =
+            canonical_path(&native_root).context("resolve native filesystem workspace root")?;
+        if native_root != canonical_parent {
+            bail!(
+                "subagent isolation unavailable: filesystem root {} does not match agent root {}",
+                native_root.display(),
+                canonical_parent.display()
+            );
+        }
+
+        let container_owned = container.to_path_buf();
+        let parent_for_reopen = canonical_parent.clone();
+        let reopened = tokio::task::spawn_blocking(move || {
+            reopen_worktree_snapshot(&container_owned, &parent_for_reopen)
+        })
+        .await
+        .context("subagent workspace reopen task failed")??;
+        let Some((prepared, last_child_tip)) = reopened else {
+            let fresh =
+                Self::prepare(parent_root, workspace, command_executor, managed_root).await?;
+            let patch_path = container.join("delivery.patch");
+            if container.join(PRUNED_MARKER).is_file() && patch_path.is_file() {
+                let worktree_root = fresh.state.worktree_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    apply_pruned_delivery_patch(&worktree_root, &patch_path)
+                })
+                .await
+                .context("subagent pruned patch recovery task failed")??;
+            }
+            return Ok(fresh);
+        };
+
+        let tool_root = map_task_working_directory(
+            &prepared.parent_root,
+            &prepared.repo_root,
+            &prepared.worktree_root,
+            None,
+        )?;
+        let parent = std::sync::Arc::clone(command_executor);
+        let checkout = prepared.worktree_root.clone();
+        let isolated_executor =
+            tokio::task::spawn_blocking(move || parent.isolated_for(&tool_root, &checkout))
+                .await
+                .context("subagent executor task failed")
+                .and_then(|executor| executor)?;
+        write_manifest_with_child_tip(
+            &prepared.container,
+            &prepared.repo_root,
+            &prepared.parent_root,
+            &prepared.worktree_root,
+            &prepared.branch,
+            &prepared.snapshot_commit,
+            "running",
+            None,
+            None,
+            last_child_tip.as_deref(),
+        )
+        .context("record reopened isolated subagent workspace start")?;
+        let guarded_executor: std::sync::Arc<dyn ToolCommandExecutor> =
+            std::sync::Arc::new(GuardedToolCommandExecutor {
+                inner: isolated_executor,
+                worktree_root: prepared.worktree_root.clone(),
+                forbidden_roots: vec![prepared.parent_root.clone(), prepared.repo_root.clone()],
+            });
+
+        Ok(Self {
+            state: std::sync::Arc::new(WorkspaceState {
+                repo_root: prepared.repo_root,
+                git_dir: prepared.git_dir,
+                parent_root: prepared.parent_root,
+                worktree_root: prepared.worktree_root,
+                container: prepared.container,
+                branch: prepared.branch,
+                snapshot_commit: prepared.snapshot_commit,
+                lifecycle: std::sync::atomic::AtomicU8::new(WORKSPACE_ACTIVE),
+            }),
+            command_executor: guarded_executor,
+            workspace_trusted: workspace.workspace_trusted,
+        })
+    }
+
     pub(crate) fn command_executor(&self) -> &std::sync::Arc<dyn ToolCommandExecutor> {
         &self.command_executor
     }
@@ -365,6 +466,10 @@ impl IsolatedSubagentWorkspace {
 
     pub(crate) fn worktree_root(&self) -> &Path {
         &self.state.worktree_root
+    }
+
+    pub(crate) fn container_path(&self) -> &Path {
+        &self.state.container
     }
 }
 
@@ -1567,6 +1672,10 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         .err()
         .map(|error| format!("{error:#}"));
     let mut tip = branch_tip(repo_root, branch).unwrap_or_else(|| snapshot_commit.clone());
+    // Remember the branch tip before any synthetic delivery commit so reopening
+    // this worktree later can reset the branch back here and keep subsequent
+    // child commits fast-forwardable.
+    let child_tip = tip.clone();
     let index = container.join(DELIVERY_INDEX);
     index_worktree(git_dir, worktree_root, &index, snapshot_commit, &tip)
         .context("include untracked subagent outputs in delivery diff")?;
@@ -1686,7 +1795,7 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         truncate_lines(&diff_names, 120),
         truncate_lines(&commits, 80),
     );
-    write_manifest(
+    write_manifest_with_child_tip(
         container,
         repo_root,
         parent_root,
@@ -1696,6 +1805,7 @@ fn finish_worktree(state: &WorkspaceState) -> Result<String> {
         "completed",
         Some(&patch),
         import_problem.as_deref(),
+        Some(&child_tip),
     )?;
     Ok(delivery)
 }
@@ -1956,6 +2066,119 @@ fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
     )
 }
 
+fn reopen_worktree_snapshot(
+    container: &Path,
+    expected_parent_root: &Path,
+) -> Result<Option<(PreparedWorktree, Option<String>)>> {
+    if !container.is_dir() || container.join(PRUNED_MARKER).is_file() {
+        return Ok(None);
+    }
+    let manifest_path = container.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(None);
+    };
+    let field = |key: &str| {
+        manifest
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let (Some(repo), Some(parent), Some(worktree), Some(branch), Some(snapshot_commit)) = (
+        field("repository"),
+        field("parentWorkspace"),
+        field("worktree"),
+        field("branch"),
+        field("sourceSnapshot"),
+    ) else {
+        return Ok(None);
+    };
+    let worktree_root = PathBuf::from(&worktree);
+    let repo_root = PathBuf::from(&repo);
+    if !worktree_root.is_dir() || !repo_root.is_dir() {
+        return Ok(None);
+    }
+    let Ok(parent_root) = canonical_path(Path::new(&parent)) else {
+        return Ok(None);
+    };
+    if parent_root != expected_parent_root {
+        return Ok(None);
+    }
+    let repo_root = canonical_path(&repo_root)
+        .with_context(|| format!("resolve reopened repository root {}", repo_root.display()))?;
+    let worktree_root = canonical_path(&worktree_root)
+        .with_context(|| format!("resolve reopened worktree {}", worktree_root.display()))?;
+    let container = canonical_path(container)
+        .with_context(|| format!("resolve reopened container {}", container.display()))?;
+    let git_dir = PathBuf::from(
+        git_text(&repo_root, ["rev-parse", "--absolute-git-dir"])
+            .context("locate the parent checkout's Git directory")?
+            .trim(),
+    );
+    let last_child_tip = field("lastChildTip");
+    if let Some(child_tip) = last_child_tip.as_deref()
+        && branch_tip(&repo_root, &branch).as_deref() != Some(child_tip)
+    {
+        let branch_ref = format!("refs/heads/{branch}");
+        git_output(&repo_root, ["update-ref", &branch_ref, child_tip])
+            .context("reset subagent branch ref before reopening worktree")?;
+    }
+    // Remove prior delivery artifacts so the resumed run's finalization builds
+    // a clean delivery index and writes a fresh patch via `create_new(true)`.
+    for stale_name in ["delivery.patch", DELIVERY_INDEX] {
+        let stale = container.join(stale_name);
+        if let Err(error) = fs::remove_file(&stale)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error)
+                .with_context(|| format!("remove prior delivery file {}", stale.display()));
+        }
+    }
+    Ok(Some((
+        PreparedWorktree {
+            repo_root,
+            git_dir,
+            parent_root,
+            worktree_root,
+            container,
+            branch,
+            snapshot_commit,
+        },
+        last_child_tip,
+    )))
+}
+
+fn apply_pruned_delivery_patch(worktree_root: &Path, patch_path: &Path) -> Result<()> {
+    let contents = fs::read_to_string(patch_path)
+        .with_context(|| format!("read pruned delivery patch {}", patch_path.display()))?;
+    if contents.trim().is_empty() {
+        return Ok(());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(worktree_root)
+        .args(WORKTREE_GIT_CONFIG)
+        .args(["apply", "--whitespace=nowarn", "--"])
+        .arg(patch_path)
+        .output()
+        .with_context(|| format!("apply pruned delivery patch {}", patch_path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "could not reapply pruned worktree patch {}: {}",
+            patch_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_manifest(
     container: &Path,
@@ -1968,7 +2191,34 @@ fn write_manifest(
     patch: Option<&str>,
     details: Option<&str>,
 ) -> Result<()> {
-    let value = serde_json::json!({
+    write_manifest_with_child_tip(
+        container,
+        repo_root,
+        parent_root,
+        worktree_root,
+        branch,
+        snapshot_commit,
+        status,
+        patch,
+        details,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_manifest_with_child_tip(
+    container: &Path,
+    repo_root: &Path,
+    parent_root: &Path,
+    worktree_root: &Path,
+    branch: &str,
+    snapshot_commit: &str,
+    status: &str,
+    patch: Option<&str>,
+    details: Option<&str>,
+    last_child_tip: Option<&str>,
+) -> Result<()> {
+    let mut value = serde_json::json!({
         "version": 2,
         "status": status,
         "repository": repo_root,
@@ -1989,6 +2239,9 @@ fn write_manifest(
             .as_millis()
             .min(u128::from(u64::MAX)) as u64,
     });
+    if let Some(child_tip) = last_child_tip {
+        value["lastChildTip"] = serde_json::Value::String(child_tip.to_owned());
+    }
     let path = container.join("manifest.json");
     fs::write(&path, serde_json::to_vec_pretty(&value)?)
         .with_context(|| format!("write subagent workspace manifest {}", path.display()))?;

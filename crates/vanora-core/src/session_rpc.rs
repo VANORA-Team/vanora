@@ -908,6 +908,7 @@ mod tests {
                         agent: "worker".to_owned(),
                         prompt: "inspect".to_owned(),
                         cwd: None,
+                        isolation: None,
                         owns: Vec::new(),
                         context: crate::SubagentContext::Fresh,
                         model: None,

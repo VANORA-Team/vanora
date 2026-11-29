@@ -3915,6 +3915,12 @@ fn tool_result_message(
     tool_result_message_with_blocks(call, content, is_error, duration_ms, Vec::new())
 }
 
+/// Build a canonical error tool-result message for an interrupted tool call
+/// when restoring a persisted subagent conversation checkpoint.
+pub(crate) fn synthetic_interrupted_tool_result(call: &ToolCall, content: String) -> Message {
+    tool_result_message(call, content, true, None)
+}
+
 fn tool_result_message_with_blocks(
     call: &ToolCall,
     content: String,
@@ -4032,11 +4038,12 @@ where
 
 /// Whether a tool call must finish after cancellation instead of being
 /// dropped. Bash returns the output it already collected, file mutations keep
-/// their per-path lock until the write settles, and process termination must
-/// not leave a process group running.
+/// their per-path lock until the write settles, foreground subagents settle
+/// their checkpoints and worktrees while reporting their resumable task ID,
+/// and process termination must not leave a process group running.
 fn settles_before_cancel(call: &ToolCall) -> bool {
     match call.name.as_str() {
-        "bash" | "write" | "edit" => true,
+        "bash" | "write" | "edit" | "agent" => true,
         "write_stdin" => call.input.get("terminate").and_then(Value::as_bool) == Some(true),
         _ => false,
     }

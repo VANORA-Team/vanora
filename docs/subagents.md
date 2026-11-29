@@ -5,10 +5,11 @@ Vanora discovers TOML subagent definitions from `~/.vanora/agents/*.toml` and
 definitions with the same name, and both override the built-in roles
 `default`, `worker`, `explorer`, and `reviewer`.
 
-The model sees flat tools: `agent` starts a run, `task_list`, `task_get`,
+The model sees flat tools: `agent` starts or resumes a run, `task_list`, `task_get`,
 `task_stop`, and `send_message` manage task IDs, `list_agents` lists roles, and
 `agent_workspaces` lists retained worktrees. `agent` takes a single task, a
-parallel `tasks` array, or a ordered `chain`; each task names an `agent` and a
+parallel `tasks` array, an ordered `chain`, or `resume` with an existing task
+ID (and an optional follow-up `task`); each new task names an `agent` and a
 `task`.
 
 ## Definitions
@@ -163,15 +164,25 @@ branch and diff. Set the mode on individual entries when passing a `tasks` or
 `chain` array.
 
 Task metadata is written atomically to
-`<workspace>/.vanora/subagents/tasks.json`. The file is bounded to 64 records;
-the oldest terminal records are pruned first. Persisted tasks and results are
-capped at 4,000 characters each.
+`<workspace>/.vanora/subagents/tasks.json` for both background and foreground
+(`background: false`) runs, alongside resumable step checkpoints in
+`<workspace>/.vanora/subagents/checkpoints/<task_id>.json`. The store is bounded
+to 64 records; the oldest terminal records and their history/checkpoint files
+are pruned first. Persisted task summaries and results are capped at 4,000
+characters each.
 
 On startup the store is loaded into the new session. A task persisted as
-`running` or `cancelling` is restored as `interrupted`: `task_get` returns the
-retained metadata and an explanatory error, but the task is not resumed. A
-malformed store is ignored with a warning; persistence failures do not stop the
-background job.
+`running` or `cancelling` is restored as `interrupted`: startup does not
+auto-resume it, and `task_get` returns its retained metadata and status. Any
+non-running task (`cancelled`, `interrupted`, `failed`, or `completed`) —
+including a foreground or background run stopped by pressing `Esc` or calling
+`task_stop` — can be explicitly resumed in place by calling `agent` with
+`resume: "<taskId>"` (and an optional follow-up `task` prompt and `background`
+flag). Resuming continues under the original task ID, skips already-completed
+steps in `tasks`/`chain` runs, restores each unfinished child's saved
+conversation (synthesizing error results for any mid-tool crash), and reopens
+its retained Git worktree. A malformed store is ignored with a warning;
+persistence failures do not stop the job.
 
 ## Messages
 
@@ -240,17 +251,19 @@ entries and about 768 KB: the oldest entries go first, a message or a reply
 keeps up to 16,000 characters, a tool result up to 12,000 (its beginning and its
 end), and each string in a tool's arguments up to 8,000.
 
-A background run also keeps its history on disk, in
-`<workspace>/.vanora/subagents/history/<task_id>.jsonl`, next to the task store
-and readable only by you. Each change to an entry is appended as it happens,
-except the output a running command prints, which reaches the file with the
-call's next change; the file is rewritten from the bounded history once it
+Runs also keep their history and resumable checkpoints on disk, in
+`<workspace>/.vanora/subagents/history/<task_id>.jsonl` and
+`<workspace>/.vanora/subagents/checkpoints/<task_id>.json`, next to the task
+store and readable only by you. Each change to an entry is appended as it
+happens, except the output a running command prints, which reaches the file with
+the call's next change; the file is rewritten from the bounded history once it
 passes 4 MB and when the run ends. A run restored after a restart reads it back,
-so its agents' histories are still there; when the process stopped in the
-middle of the run, a turn or tool call that never ended is marked as cut short,
-and the history ends with a note that the process stopped. A history file goes
-when its task record is pruned. Runs a turn waits on (`background: false`) are
-not persisted, so they are not restored either.
+so its agents' histories are still there; when the process stopped in the middle
+of the run, a turn or tool call that never ended is marked as cut short, and the
+history ends with a note that the process stopped. A history file and checkpoint
+go when their task record is pruned. Both background runs and runs a turn waits
+on (`background: false`) are persisted so a run interrupted by `Esc` or a
+restart keeps its task ID, history, and resumable checkpoint.
 
 The **agents sidebar** opens on the right of a terminal at least 100 columns
 wide while a run is working, and steps aside when every run has ended unless

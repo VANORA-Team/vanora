@@ -11,9 +11,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::{
-    ChildPermission, SubagentLocation, ToolCall, authorize, child_session_permissions,
-    definition_permission_mode, execute_subagent_work, format_subagent_results,
-    permission_mode_for, run_child_agent,
+    ChildPermission, SubagentLocation, SubagentResumePlan, ToolCall, authorize,
+    child_session_permissions, definition_permission_mode, execute_subagent_work,
+    format_subagent_results, permission_mode_for, run_child_agent,
 };
 use crate::{
     AgentQueueHandle, CancellationToken, PermissionMode, SandboxMode, SubagentConfig,
@@ -56,6 +56,7 @@ pub(super) async fn dispatch_subagent_work(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     run: Option<RunHandle>,
+    resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool, Option<Value>)> {
     // Older direct and grouped calls keep their role defaults and shared-chain
     // checkout. Both frontends can opt in to directory execution per task.
@@ -118,6 +119,7 @@ pub(super) async fn dispatch_subagent_work(
             inbox,
             background_subagents,
             run,
+            resume,
         ))
         .await?;
         return Ok((content, failed, None));
@@ -125,6 +127,7 @@ pub(super) async fn dispatch_subagent_work(
 
     let grants = Mutex::new(session_allowed_tools.clone());
     let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+        let completed = resume.and_then(|plan| plan.completed_step(index));
         let definition = definitions
             .get(&task.agent)
             .expect("validated agent definition")
@@ -134,6 +137,8 @@ pub(super) async fn dispatch_subagent_work(
             SubagentIsolation::Worktree => SubagentExecutionMode::Worktree,
         });
         let step = run.as_ref().map(|run| run.step(index));
+        let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
+        let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
         let grants = &grants;
         let args = (
             &root,
@@ -145,6 +150,9 @@ pub(super) async fn dispatch_subagent_work(
             &cancellation,
         );
         async move {
+            if let Some((content, value)) = completed {
+                return Ok(ScopedOutput { content, value });
+            }
             let mut step_grants = grants
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -164,6 +172,8 @@ pub(super) async fn dispatch_subagent_work(
                 inbox,
                 background_subagents,
                 step,
+                step_resume,
+                prompt_override,
             ))
             .await;
             grants
@@ -217,6 +227,8 @@ async fn execute_scoped_task(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     step: Option<StepProgress>,
+    step_resume: Option<&crate::subagent_runtime::SubagentStepCheckpoint>,
+    prompt_override: Option<String>,
 ) -> Result<ScopedOutput> {
     let directory = root.join(task.cwd.take().unwrap_or_else(|| PathBuf::from(".")));
     let structured = task.schema.is_some();
@@ -279,16 +291,19 @@ async fn execute_scoped_task(
                     .parent()
                     .context("subagent isolation requires a configured Vanora data directory")?
                     .join("subagent-worktrees");
-                Some(
-                    IsolatedSubagentWorkspace::prepare(
-                        &scope.path,
-                        &target_workspace,
-                        command_executor,
-                        &managed_root,
-                    )
-                    .await
-                    .context("create an isolated Git worktree for the subagent")?,
+                let isolated = IsolatedSubagentWorkspace::reopen_or_prepare(
+                    step_resume.and_then(|saved| saved.worktree_container.as_deref()),
+                    &scope.path,
+                    &target_workspace,
+                    command_executor,
+                    &managed_root,
                 )
+                .await
+                .context("create an isolated Git worktree for the subagent")?;
+                if let Some(step) = &step {
+                    step.set_worktree(isolated.container_path().to_path_buf());
+                }
+                Some(isolated)
             }
         };
         let result = async {
@@ -339,6 +354,8 @@ async fn execute_scoped_task(
                 inbox,
                 background_subagents,
                 step.as_ref(),
+                step_resume.map(|saved| saved.messages.as_slice()),
+                prompt_override,
             )
             .await
             .and_then(|content| {

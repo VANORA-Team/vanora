@@ -607,6 +607,11 @@ impl StepHistory {
         Recorded::Changed
     }
 
+    pub(crate) fn record_notice(&mut self, message: impl Into<String>, now_ms: u64) -> u64 {
+        self.notice(now_ms, SubagentNoticeLevel::Info, message.into());
+        self.revision
+    }
+
     fn notice(&mut self, now_ms: u64, level: SubagentNoticeLevel, message: String) {
         self.push(
             now_ms,

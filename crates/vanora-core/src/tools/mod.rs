@@ -513,12 +513,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Delegate a bounded task to a subagent. Match the role to the task: explorer for read-only investigation, worker for scoped edits once target files and interfaces are known, reviewer for read-only review, or call list_agents to inspect configured roles. ",
+                "Delegate a bounded task to a subagent, or resume a cancelled, interrupted, failed, or completed subagent run by passing resume with its taskId. Match the role to the task: explorer for read-only investigation, worker for scoped edits once target files and interfaces are known, reviewer for read-only review, or call list_agents to inspect configured roles. ",
                 "Explore unknown code paths before dispatching workers; do not use worker for read-only exploration or bundle open-ended investigation into a worker task. ",
                 "For substantial work, pass ready independent assignments together in one tasks batch with separate write scopes. Use agent and task for a single assignment, or chain when each assignment needs the previous result. ",
+                "When a subagent run is cancelled or interrupted, prefer calling agent with resume and its taskId (with an optional task instruction) so the subagent itself continues from its saved conversation and Git worktree instead of redoing its work in the parent session or starting from scratch. ",
                 "Give each task its own deliverable and verification criteria. Set owns for edits. ",
                 "When you need the result before you can proceed, pass background: false. ",
-                "Background runs return a taskId for task_get, send_message, and task_stop. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
+                "Background runs return a taskId for task_get, send_message, task_stop, and agent resume. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
                 "Keep working on independent steps while they run, then review and integrate the results. ",
                 "explorer runs read-only in place by default (and follows cwd, including outside Git); pass isolation: worktree when read-only work needs an isolated Git snapshot away from concurrent edits. Writable roles isolate in a Git worktree by default; set cwd and isolation: direct only for intentional in-place work. ",
                 "Project-defined roles require confirmation. Child agents cannot spawn agents."
@@ -528,6 +529,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "properties":{
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
+                    "resume":{"type":"string","minLength":1,"description":"Task ID of a cancelled, interrupted, failed, or completed subagent run to resume from its saved conversation and worktree."},
                     "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
                     "cwd":{"type":"string"},
@@ -539,9 +541,10 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "background":{"type":"boolean","description":"Keep running after this tool returns. Defaults to true; pass false to wait for the result."}
                 },
                 "oneOf":[
-                    {"required":["agent","task"],"not":{"anyOf":[{"required":["tasks"]},{"required":["chain"]}]}},
-                    {"required":["tasks"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
-                    {"required":["chain"],"not":{"anyOf":[{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
+                    {"required":["agent","task"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},
+                    {"required":["tasks"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
+                    {"required":["chain"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
+                    {"required":["resume"],"not":{"anyOf":[{"required":["agent"]},{"required":["tasks"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -2992,6 +2995,8 @@ fn optional_string_arg<'a>(input: &'a Value, name: &str) -> Result<Option<&'a st
     }
 }
 
+pub(crate) type SubagentStartObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What a child agent inherits from the session that starts it.
 ///
 /// The axes travel with the rules so a child cannot end up with the parent's
@@ -3003,6 +3008,7 @@ pub(crate) struct ChildPermission {
     approval_lifetime: CancellationToken,
     web_search: SearchSession,
     pub(crate) workflow: Option<crate::subagent_runtime::WorkflowSubagents>,
+    pub(crate) on_task_started: Option<SubagentStartObserver>,
 }
 
 impl ChildPermission {
@@ -3013,8 +3019,108 @@ impl ChildPermission {
             approval_lifetime: permissions.approval_lifetime.clone(),
             web_search: permissions.web_search.clone(),
             workflow: None,
+            on_task_started: None,
         }
     }
+}
+
+/// Saved progress used when resuming a stopped, interrupted, failed, or
+/// completed subagent run under its original `task_id`.
+#[derive(Clone, Debug)]
+pub(super) struct SubagentResumePlan {
+    pub shared_worktree_container: Option<PathBuf>,
+    pub step_snapshots: Vec<crate::subagent_runtime::SubagentStepSnapshot>,
+    pub steps: Vec<crate::subagent_runtime::SubagentStepCheckpoint>,
+    pub follow_up_task: Option<String>,
+}
+
+impl SubagentResumePlan {
+    fn from_checkpoint(
+        checkpoint: crate::subagent_runtime::SubagentRunCheckpoint,
+        follow_up_task: Option<String>,
+    ) -> Self {
+        Self {
+            shared_worktree_container: checkpoint.shared_worktree_container,
+            step_snapshots: checkpoint.step_snapshots,
+            steps: checkpoint.steps,
+            follow_up_task,
+        }
+    }
+
+    pub(super) fn completed_step(&self, index: usize) -> Option<(String, Option<Value>)> {
+        let step = self.step_snapshots.get(index)?;
+        if step.status != crate::subagent_runtime::SubagentStepStatus::Completed {
+            return None;
+        }
+        let saved = self.steps.get(index);
+        let output = saved
+            .and_then(|saved| saved.completed_output.clone())
+            .or_else(|| step.output.clone())
+            .unwrap_or_default();
+        let value = saved
+            .and_then(|saved| saved.completed_value.clone())
+            .or_else(|| step.value.clone());
+        Some((output, value))
+    }
+
+    pub(super) fn step_checkpoint(
+        &self,
+        index: usize,
+    ) -> Option<&crate::subagent_runtime::SubagentStepCheckpoint> {
+        self.steps.get(index)
+    }
+
+    pub(super) fn prompt_override(&self, index: usize) -> Option<String> {
+        let has_messages = self
+            .steps
+            .get(index)
+            .is_some_and(|saved| !saved.messages.is_empty());
+        if !has_messages {
+            return None;
+        }
+        Some(self.follow_up_task.clone().unwrap_or_else(|| {
+            "Execution was interrupted. Continue your assigned task from your current progress and workspace state without repeating completed work.".to_owned()
+        }))
+    }
+}
+
+fn parse_subagent_resume(
+    input: &Value,
+) -> Result<(String, Option<String>, crate::subagents::AgentScope)> {
+    let object = input
+        .as_object()
+        .context("subagent resume invocation must be a JSON object")?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "resume" | "task" | "background" | "agentScope"
+        ) {
+            bail!("field {key:?} cannot be combined with `resume`");
+        }
+    }
+    let task_id = object
+        .get("resume")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .context("`resume` must be a non-empty taskId string")?
+        .to_owned();
+    let follow_up_task = match object.get("task") {
+        None => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(_) => bail!("optional `task` on resume must be a non-empty string"),
+    };
+    let agent_scope = match object.get("agentScope") {
+        None => crate::subagents::AgentScope::Both,
+        Some(Value::String(scope)) => match scope.as_str() {
+            "user" => crate::subagents::AgentScope::User,
+            "project" => crate::subagents::AgentScope::Project,
+            "both" => crate::subagents::AgentScope::Both,
+            other => bail!("unsupported agentScope {other:?}"),
+        },
+        Some(_) => bail!("`agentScope` must be a string"),
+    };
+    Ok((task_id, follow_up_task, agent_scope))
 }
 
 /// A child's permissions: the parent's axes and rules, with `sandbox_active`
@@ -3164,11 +3270,37 @@ async fn run_subagents(
         .as_object_mut()
         .context("subagent invocation must be a JSON object")?;
     fields.remove("action");
-    let parsed = parse_subagent_invocation(&invocation_input)?;
     let background = input
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
+        let (resume_task_id, follow_up_task, agent_scope) =
+            parse_subagent_resume(&invocation_input)?;
+        let manager =
+            background_subagents.context("subagent resume requires an active subagent manager")?;
+        let (prior_snapshot, checkpoint) = manager.inspect_for_resume(
+            &resume_task_id,
+            config.request_options.session_id.as_deref(),
+        )?;
+        if prior_snapshot.status == BackgroundSubagentStatus::Completed && follow_up_task.is_none()
+        {
+            metadata.task_id = Some(prior_snapshot.task_id.clone());
+            metadata.snapshot = Some(prior_snapshot.clone());
+            return Ok((format_background_snapshot(&prior_snapshot, true), false));
+        }
+        let reopen_completed = prior_snapshot.status == BackgroundSubagentStatus::Completed;
+        let parsed = crate::subagent_request::ParsedSubagentInvocation {
+            invocation: checkpoint.invocation(),
+            agent_scope,
+        };
+        (
+            parsed,
+            Some((resume_task_id, follow_up_task, reopen_completed)),
+        )
+    } else {
+        (parse_subagent_invocation(&invocation_input)?, None)
+    };
     let (definitions, project_agent_names) = discover_agent_catalog(
         &config.agent_user_dir,
         &config.agent_project_dir,
@@ -3229,7 +3361,6 @@ async fn run_subagents(
     if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
-        let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
         let interaction = if permission.workflow.is_some()
             || tasks.iter().any(|task| {
                 task.isolation.is_some()
@@ -3243,39 +3374,88 @@ async fn run_subagents(
             None
         };
         let invocation = parsed.invocation;
-        let config = config.clone();
+        let config_for_job = config.clone();
         let root = root.to_path_buf();
         let workspace = workspace.clone();
         let command_executor = Arc::clone(command_executor);
         let child_manager = manager.clone();
         let mut grants = session_allowed_tools.clone();
         let workflow = permission.workflow.clone();
-        let task_id = manager.start_owned(start, workflow.as_ref(), move |context| async move {
-            let (task_cancellation, inbox, run) = context.into_parts();
-            let (output, is_error, _) = Box::pin(dispatch_subagent_work(
-                invocation,
-                definitions,
-                root,
-                workspace,
-                command_executor,
-                config,
-                permission,
-                interaction,
-                &mut grants,
-                task_cancellation,
-                Some(&inbox),
-                Some(&child_manager),
-                Some(run),
-            ))
-            .await?;
-            Ok(BackgroundSubagentResult {
-                output: limit_output(output),
-                is_error,
-            })
-        })?;
+        let on_task_started = permission.on_task_started.clone();
+        let (task_id, verb) =
+            if let Some((resume_task_id, follow_up_task, reopen_completed)) = resume_request {
+                let task_id = manager.resume_owned(
+                    &resume_task_id,
+                    reopen_completed,
+                    workflow.as_ref(),
+                    move |context, checkpoint| async move {
+                        let (task_cancellation, inbox, run) = context.into_parts();
+                        let resume_plan =
+                            SubagentResumePlan::from_checkpoint(checkpoint, follow_up_task);
+                        let (output, is_error, _) = Box::pin(dispatch_subagent_work(
+                            invocation,
+                            definitions,
+                            root,
+                            workspace,
+                            command_executor,
+                            config_for_job,
+                            permission,
+                            interaction,
+                            &mut grants,
+                            task_cancellation,
+                            Some(&inbox),
+                            Some(&child_manager),
+                            Some(run),
+                            Some(&resume_plan),
+                        ))
+                        .await?;
+                        Ok(BackgroundSubagentResult {
+                            output: limit_output(output),
+                            is_error,
+                        })
+                    },
+                )?;
+                (task_id, "Resumed")
+            } else {
+                let start = subagent_start(
+                    &invocation,
+                    &invocation_tasks(&invocation),
+                    &definitions,
+                    config,
+                );
+                let task_id =
+                    manager.start_owned(start, workflow.as_ref(), move |context| async move {
+                        let (task_cancellation, inbox, run) = context.into_parts();
+                        let (output, is_error, _) = Box::pin(dispatch_subagent_work(
+                            invocation,
+                            definitions,
+                            root,
+                            workspace,
+                            command_executor,
+                            config_for_job,
+                            permission,
+                            interaction,
+                            &mut grants,
+                            task_cancellation,
+                            Some(&inbox),
+                            Some(&child_manager),
+                            Some(run),
+                            None,
+                        ))
+                        .await?;
+                        Ok(BackgroundSubagentResult {
+                            output: limit_output(output),
+                            is_error,
+                        })
+                    })?;
+                (task_id, "Started")
+            };
+        if let Some(observer) = &on_task_started {
+            observer(&task_id);
+        }
         metadata.task_id = Some(task_id.clone());
         let mut content = format!(
-            "Started background subagent task {task_id} ({task_count} task(s)). Use `task_get` to collect its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
+            "{verb} background subagent task {task_id} ({task_count} task(s)). Use `task_get` to collect its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
         );
         if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
             && target.watch(subagent_completion(manager.subscribe(), task_id))
@@ -3288,16 +3468,45 @@ async fn run_subagents(
     // A foreground run is registered too, so frontends can follow, steer and
     // stop it while the turn waits on it. Its cancellation follows the turn's,
     // and stopping it from a frontend ends only the run.
-    let registration = background_subagents
-        .map(|manager| {
-            let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
-            let begin = || manager.begin_foreground_run(start, cancellation);
-            match &permission.workflow {
-                Some(workflow) => workflow.register(begin),
-                None => begin(),
-            }
-        })
-        .transpose()?;
+    let (registration, resume_plan) =
+        if let Some((resume_task_id, follow_up_task, reopen_completed)) = resume_request {
+            let manager = background_subagents
+                .context("subagent resume requires an active subagent manager")?;
+            let mut captured_checkpoint = None;
+            let mut begin = || {
+                let (registration, checkpoint) = manager.begin_resumed_foreground_run(
+                    &resume_task_id,
+                    reopen_completed,
+                    cancellation,
+                )?;
+                captured_checkpoint = Some(checkpoint);
+                Ok(registration)
+            };
+            let registration = match &permission.workflow {
+                Some(workflow) => workflow.register(begin)?,
+                None => begin()?,
+            };
+            let checkpoint = captured_checkpoint.expect("resumed foreground checkpoint");
+            (
+                Some(registration),
+                Some(SubagentResumePlan::from_checkpoint(
+                    checkpoint,
+                    follow_up_task,
+                )),
+            )
+        } else {
+            let registration = background_subagents
+                .map(|manager| {
+                    let start = subagent_start(&parsed.invocation, &tasks, &definitions, config);
+                    let begin = || manager.begin_foreground_run(start, cancellation);
+                    match &permission.workflow {
+                        Some(workflow) => workflow.register(begin),
+                        None => begin(),
+                    }
+                })
+                .transpose()?;
+            (registration, None)
+        };
     let run_cancellation = registration.as_ref().map_or_else(
         || cancellation.clone(),
         |registration| registration.cancellation.clone(),
@@ -3311,6 +3520,11 @@ async fn run_subagents(
         .as_ref()
         .map(|registration| &registration.inbox);
     metadata.task_id = run.as_ref().map(|run| run.task_id().to_owned());
+    if let (Some(observer), Some(task_id)) =
+        (&permission.on_task_started, metadata.task_id.as_deref())
+    {
+        observer(task_id);
+    }
     let result = Box::pin(dispatch_subagent_work(
         parsed.invocation,
         definitions,
@@ -3325,13 +3539,15 @@ async fn run_subagents(
         inbox,
         background_subagents,
         run,
+        resume_plan.as_ref(),
     ))
     .await;
-    if let Some(registration) = &registration {
+    let was_cancelled = run_cancellation.is_cancelled();
+    let settled = if let Some(registration) = &registration {
         let run = &registration.run;
-        match &result {
+        let snapshot = match &result {
             Ok((output, any_error, _)) => run.settle(
-                if run_cancellation.is_cancelled() {
+                if was_cancelled {
                     BackgroundSubagentStatus::Cancelled
                 } else if *any_error {
                     BackgroundSubagentStatus::Failed
@@ -3346,7 +3562,7 @@ async fn run_subagents(
                 },
             ),
             Err(error) => run.settle(
-                if run_cancellation.is_cancelled() {
+                if was_cancelled {
                     BackgroundSubagentStatus::Cancelled
                 } else {
                     BackgroundSubagentStatus::Failed
@@ -3354,10 +3570,25 @@ async fn run_subagents(
                 None,
                 Some(format!("{error:#}")),
             ),
-        }
+        };
         // The run is over; this also ends the task that forwarded the turn's
         // cancellation to it.
         run_cancellation.cancel();
+        Some(snapshot)
+    } else {
+        None
+    };
+    if was_cancelled && let Some(snapshot) = settled {
+        let task_id = snapshot.task_id.clone();
+        metadata.task_id = Some(task_id.clone());
+        metadata.snapshot = Some(snapshot.clone());
+        return Ok((
+            format!(
+                "Subagent task {task_id} was cancelled before completion. Call `agent` with `resume: \"{task_id}\"` to continue it from its saved conversation and worktree.\n\n{}",
+                format_background_snapshot(&snapshot, true)
+            ),
+            true,
+        ));
     }
     let (output, any_error, value) = result?;
     metadata.value = value;
@@ -3535,10 +3766,10 @@ fn format_background_message_outcome(
             ),
         },
         BackgroundSubagentMessageOutcome::Interrupted => format!(
-            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart."
+            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart. Call `agent` with `resume: \"{task_id}\"` to resume it."
         ),
         BackgroundSubagentMessageOutcome::NotRunning(status) => format!(
-            "Background subagent task {task_id} is {} and cannot receive messages.",
+            "Background subagent task {task_id} is {} and cannot receive messages. Call `agent` with `resume: \"{task_id}\"` to resume or continue it.",
             status.as_str()
         ),
     }
@@ -3635,6 +3866,7 @@ async fn execute_subagent_work(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     run: Option<RunHandle>,
+    resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
     let unisolated = invocation_tasks(&invocation).iter().all(|task| {
@@ -3656,6 +3888,7 @@ async fn execute_subagent_work(
             inbox,
             background_subagents.as_ref(),
             run,
+            resume,
         )
         .await;
     }
@@ -3676,7 +3909,10 @@ async fn execute_subagent_work(
             let results = execute_indexed_subagent_invocation(
                 &SubagentInvocation::Parallel(tasks),
                 |index, task| {
+                    let completed = resume.and_then(|plan| plan.completed_step(index));
                     let step = step(index);
+                    let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
+                    let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
                     let definition = definitions.get(&task.agent).cloned();
                     let root = root.clone();
                     let workspace = workspace.clone();
@@ -3688,10 +3924,14 @@ async fn execute_subagent_work(
                     let background_subagents = background_subagents.clone();
                     let permission = permission.clone();
                     async move {
+                        if let Some((output, _)) = completed {
+                            return Ok(output);
+                        }
                         let definition = definition.ok_or_else(|| {
                             anyhow::anyhow!("subagent {:?} was not found", task.agent)
                         })?;
-                        let isolated = IsolatedSubagentWorkspace::prepare(
+                        let isolated = IsolatedSubagentWorkspace::reopen_or_prepare(
+                            step_resume.and_then(|saved| saved.worktree_container.as_deref()),
                             &root,
                             &workspace,
                             &command_executor,
@@ -3714,6 +3954,9 @@ async fn execute_subagent_work(
                                 return Err(error);
                             }
                         };
+                        if let Some(step) = &step {
+                            step.set_worktree(isolated.container_path().to_path_buf());
+                        }
                         let result = run_isolated_subagent_task(
                             task,
                             definition,
@@ -3725,6 +3968,8 @@ async fn execute_subagent_work(
                             inbox,
                             background_subagents.as_ref(),
                             step,
+                            step_resume.map(|saved| saved.messages.as_slice()),
+                            prompt_override,
                         )
                         .await;
                         let delivery = match isolated.finish().await {
@@ -3746,7 +3991,8 @@ async fn execute_subagent_work(
             // Single and chained tasks share one isolated branch. This keeps
             // chain output visible to the next task without exposing the
             // parent's working tree.
-            let isolated = IsolatedSubagentWorkspace::prepare(
+            let isolated = IsolatedSubagentWorkspace::reopen_or_prepare(
+                resume.and_then(|plan| plan.shared_worktree_container.as_deref()),
                 &root,
                 &workspace,
                 &command_executor,
@@ -3756,8 +4002,14 @@ async fn execute_subagent_work(
             .context(
                 "subagent was not started because an isolated Git worktree could not be created",
             )?;
+            if let Some(run) = &run {
+                run.set_shared_worktree(isolated.container_path().to_path_buf());
+            }
             let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+                let completed = resume.and_then(|plan| plan.completed_step(index));
                 let step = step(index);
+                let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
+                let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
                 let definition = definitions.get(&task.agent).cloned();
                 let isolated = isolated.clone();
                 let config = config.clone();
@@ -3766,6 +4018,9 @@ async fn execute_subagent_work(
                 let background_subagents = background_subagents.clone();
                 let permission = permission.clone();
                 async move {
+                    if let Some((output, _)) = completed {
+                        return Ok(output);
+                    }
                     let definition = definition.ok_or_else(|| {
                         anyhow::anyhow!("subagent {:?} was not found", task.agent)
                     })?;
@@ -3780,6 +4035,8 @@ async fn execute_subagent_work(
                         inbox,
                         background_subagents.as_ref(),
                         step,
+                        step_resume.map(|saved| saved.messages.as_slice()),
+                        prompt_override,
                     )
                     .await
                 }
@@ -3815,10 +4072,14 @@ async fn execute_unisolated_work(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     run: Option<RunHandle>,
+    resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
     let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+        let completed = resume.and_then(|plan| plan.completed_step(index));
         let step = run.as_ref().map(|run| run.step(index));
+        let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
+        let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
         let definition = definitions.get(&task.agent).cloned();
         let root = root.clone();
         let workspace = workspace.clone();
@@ -3829,6 +4090,9 @@ async fn execute_unisolated_work(
         let cancellation = cancellation.clone();
         let background_subagents = background_subagents.clone();
         async move {
+            if let Some((output, _)) = completed {
+                return Ok(output);
+            }
             let definition = definition
                 .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
             run_one_subagent(
@@ -3845,6 +4109,8 @@ async fn execute_unisolated_work(
                 inbox,
                 background_subagents.as_ref(),
                 step,
+                step_resume.map(|saved| saved.messages.as_slice()),
+                prompt_override,
             )
             .await
         }
@@ -3865,6 +4131,8 @@ async fn run_isolated_subagent_task(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     step: Option<StepProgress>,
+    prior_messages: Option<&[crate::model::Message]>,
+    prompt_override: Option<String>,
 ) -> Result<String> {
     let (child_root, child_workspace) = match isolated.task_workspace(task.cwd.as_deref()).await {
         Ok(workspace) => workspace,
@@ -3889,6 +4157,8 @@ async fn run_isolated_subagent_task(
         inbox,
         background_subagents,
         step,
+        prior_messages,
+        prompt_override,
     )
     .await
 }
@@ -4223,6 +4493,8 @@ async fn run_one_subagent(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     step: Option<StepProgress>,
+    prior_messages: Option<&[crate::model::Message]>,
+    prompt_override: Option<String>,
 ) -> Result<String> {
     let structured = task.schema.is_some();
     if let Some(step) = &step {
@@ -4243,6 +4515,8 @@ async fn run_one_subagent(
         inbox,
         background_subagents,
         step.as_ref(),
+        prior_messages,
+        prompt_override,
     )
     .await;
     if let Some(step) = &step {
@@ -4278,6 +4552,8 @@ async fn run_child_agent(
     inbox: Option<&AgentQueueHandle>,
     background_subagents: Option<&BackgroundSubagentManager>,
     step: Option<&StepProgress>,
+    prior_messages: Option<&[crate::model::Message]>,
+    prompt_override: Option<String>,
 ) -> Result<String> {
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before start");
@@ -4404,13 +4680,29 @@ async fn run_child_agent(
             format!("{system_prompt}\n\n{roster}")
         });
 
-    let mut messages = if task.context == crate::SubagentContext::Fork {
-        config
+    let mut messages = if let Some(saved) = prior_messages.filter(|saved| !saved.is_empty()) {
+        let mut restored = saved.to_vec();
+        let before = restored.len();
+        crate::subagent_runtime::sanitize_checkpoint_messages(&mut restored);
+        if let Some(step) = step {
+            for message in restored.iter().skip(before) {
+                step.record_message(message);
+            }
+        }
+        restored
+    } else if task.context == crate::SubagentContext::Fork {
+        let forked = config
             .fork_messages
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(step) = step {
+            for message in &forked {
+                step.record_message(message);
+            }
+        }
+        forked
     } else {
         Vec::new()
     };
@@ -4419,7 +4711,13 @@ async fn run_child_agent(
     let mut session_allowed_tools = HashSet::new();
     let mut child_mid_convo = crate::agent::MidConvoState::default();
     let mut child_mcp = McpClientManager::empty(child_root.to_path_buf());
-    let mut no_persist_message = |_message: &crate::model::Message| -> Result<()> { Ok(()) };
+    let persist_step = step.cloned();
+    let mut persist_child_message = move |message: &crate::model::Message| -> Result<()> {
+        if let Some(step) = &persist_step {
+            step.record_message(message);
+        }
+        Ok(())
+    };
     let mut no_persist_goal = |_goal: &GoalState| -> Result<()> { Ok(()) };
     let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
     let limit_flag = Arc::clone(&limit_reached);
@@ -4440,6 +4738,7 @@ async fn run_child_agent(
     let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
     let child_interaction = interaction.map(|interaction| interaction.for_subagent(step));
+    let prompt = prompt_override.unwrap_or(task.task);
     let result = crate::agent::run_prompt(
         &provider,
         &mut messages,
@@ -4460,12 +4759,12 @@ async fn run_child_agent(
         child_config,
         background_subagents,
         &mut child_mid_convo,
-        task.task,
+        prompt,
         &child_cancellation,
         inbox,
         &system_prompt,
         Some(&allowed_tools),
-        &mut no_persist_message,
+        &mut persist_child_message,
         &mut no_persist_goal,
         &mut no_persist_todos,
         &child_request_options,
@@ -6240,6 +6539,7 @@ mod tool_alignment_tests {
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
             workflow: None,
+            on_task_started: None,
         };
         let make = json!({"command": "make test"});
 
@@ -7501,6 +7801,7 @@ mod flat_tool_tests {
                 agent: "worker".to_owned(),
                 prompt: "inspect".to_owned(),
                 cwd: None,
+                isolation: None,
                 owns: Vec::new(),
                 context: crate::SubagentContext::Fresh,
                 model: None,
@@ -7688,6 +7989,7 @@ pub(crate) mod subagent_sync_tests {
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
                 workflow: None,
+                on_task_started: None,
             },
             None,
             &mut HashSet::new(),
@@ -7846,6 +8148,7 @@ pub(crate) mod subagent_sync_tests {
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
                 workflow: None,
+                on_task_started: None,
             },
             None,
             &mut HashSet::new(),
@@ -7862,6 +8165,515 @@ pub(crate) mod subagent_sync_tests {
             result.0.contains("found explorer target content"),
             "{}",
             result.0
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_subagent_cancelled_by_esc_resumes_conversation_and_worktree() {
+        use std::process::Command;
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        let build = std::env::current_exe().unwrap();
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)
+            .unwrap()
+            .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+        {
+            return;
+        }
+        let fixture = tempfile::tempdir_in(target).unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "seed.txt"]);
+        git(&[
+            "-c",
+            "user.name=Resume Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial seed",
+        ]);
+
+        let turn2_started = Arc::new(Notify::new());
+        let turn2_notify = Arc::clone(&turn2_started);
+        let pass1_transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            if messages.len() == 1 {
+                agent_response(
+                    json!({
+                        "type": "tool_use",
+                        "id": "write_work_1",
+                        "name": "write",
+                        "input": {"path": "work.txt", "content": "from-pass-1\n"}
+                    }),
+                    "tool_use",
+                )
+            } else {
+                turn2_notify.notify_one();
+                MockResponse::stalled(200)
+            }
+        });
+
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut config = sync_test_config(&repo, pass1_transport);
+        config.agent_user_dir = fixture.path().join("data/agents");
+        let manager =
+            BackgroundSubagentManager::with_persistence(fixture.path().join("tasks.json"));
+        let permission = || ChildPermission {
+            axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            workflow: None,
+            on_task_started: None,
+        };
+
+        let cancellation = CancellationToken::new();
+        let cancel_trigger = cancellation.clone();
+        let cancel_task = tokio::spawn(async move {
+            turn2_started.notified().await;
+            cancel_trigger.cancel();
+        });
+        let mut grants = HashSet::new();
+        let cancelled = run_task_tool(
+            "start",
+            &json!({
+                "agent": "worker",
+                "task": "Write work.txt and finish it",
+                "background": false
+            }),
+            &repo,
+            &workspace,
+            &executor,
+            permission(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+        .expect("cancelled foreground agent settles");
+        cancel_task.await.unwrap();
+
+        assert!(cancelled.is_error, "{}", cancelled.content);
+        let details = cancelled.details.as_ref().expect("cancelled details");
+        let task_id = details["taskId"]
+            .as_str()
+            .expect("cancelled taskId")
+            .to_owned();
+        assert_eq!(details["status"], "cancelled");
+        assert!(
+            cancelled
+                .content
+                .contains(&format!("resume: \"{task_id}\"")),
+            "{}",
+            cancelled.content
+        );
+        assert!(
+            !repo.join("work.txt").exists(),
+            "parent repo must stay clean"
+        );
+
+        let seen_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let pass2_transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].as_array().unwrap().clone();
+            let call_index = {
+                let mut seen = seen_clone.lock().unwrap();
+                seen.push(Value::Array(messages.clone()));
+                seen.len()
+            };
+            match call_index {
+                1 => agent_response(
+                    json!({
+                        "type": "tool_use",
+                        "id": "read_work_resumed",
+                        "name": "read",
+                        "input": {"path": "work.txt"}
+                    }),
+                    "tool_use",
+                ),
+                2 => {
+                    let read_result = messages.last().unwrap().to_string();
+                    assert!(
+                        read_result.contains("from-pass-1"),
+                        "reopened worktree should preserve pass-1 file: {read_result}"
+                    );
+                    agent_response(
+                        json!({
+                            "type": "tool_use",
+                            "id": "commit_resumed",
+                            "name": "bash",
+                            "input": {
+                                "command": "printf 'from-pass-2\\n' > work2.txt && git add work.txt work2.txt && git -c user.name='Resume Test' -c user.email='test@example.invalid' -c commit.gpgsign=false commit -m 'resumed worktree commit'"
+                            }
+                        }),
+                        "tool_use",
+                    )
+                }
+                _ => {
+                    let last = messages.last().unwrap().to_string();
+                    if let Some(id) = last
+                        .split("Process running with session ID ")
+                        .nth(1)
+                        .and_then(|rest| rest.split(['\\', '\n', '"']).next())
+                    {
+                        return agent_response(
+                            json!({
+                                "type": "tool_use",
+                                "id": format!("wait_commit_{call_index}"),
+                                "name": "write_stdin",
+                                "input": {"sessionId": id, "yieldMs": 2000}
+                            }),
+                            "tool_use",
+                        );
+                    }
+                    assert!(
+                        last.contains("resumed worktree commit"),
+                        "commit inside reopened worktree should succeed: {last}"
+                    );
+                    agent_response(
+                        json!({"type": "text", "text": "resumed-all-done"}),
+                        "end_turn",
+                    )
+                }
+            }
+        });
+        config.request_options.http_transport = Some(pass2_transport);
+
+        let resumed = run_task_tool(
+            "start",
+            &json!({"resume": task_id, "background": false}),
+            &repo,
+            &workspace,
+            &executor,
+            permission(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("resumed foreground agent completes");
+
+        assert!(!resumed.is_error, "{}", resumed.content);
+        assert_eq!(
+            resumed.details.as_ref().unwrap()["taskId"],
+            json!(task_id),
+            "resume should keep the original taskId"
+        );
+        assert!(
+            resumed.content.contains("resumed-all-done"),
+            "{}",
+            resumed.content
+        );
+        assert!(resumed.content.contains("work.txt"), "{}", resumed.content);
+        assert!(resumed.content.contains("work2.txt"), "{}", resumed.content);
+        assert!(
+            !resumed.content.contains("fast-forward"),
+            "resetting delivery ref to lastChildTip should avoid non-fast-forward errors: {}",
+            resumed.content
+        );
+
+        let first_resumed_messages = seen_requests.lock().unwrap()[0].clone();
+        let first_resumed_text = first_resumed_messages.to_string();
+        assert!(
+            first_resumed_messages.as_array().unwrap().len() >= 3,
+            "resumed turn must carry prior conversation messages: {first_resumed_text}"
+        );
+        assert!(
+            first_resumed_text.contains("write_work_1"),
+            "resumed turn must retain pass-1 tool_use/tool_result history: {first_resumed_text}"
+        );
+        assert_eq!(
+            manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Completed
+        );
+        assert!(!repo.join("work.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn chain_subagent_cancelled_midway_skips_completed_step_on_resume() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let step1_started = Arc::new(Notify::new());
+        let step1_notify = Arc::clone(&step1_started);
+        let pass1_transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let first_prompt = body["messages"][0]["content"].to_string();
+            if first_prompt.contains("Collect facts") {
+                agent_response(
+                    json!({"type": "text", "text": "step-zero-facts"}),
+                    "end_turn",
+                )
+            } else {
+                assert!(
+                    first_prompt.contains("step-zero-facts"),
+                    "step 1 must receive step 0 output: {first_prompt}"
+                );
+                step1_notify.notify_one();
+                MockResponse::stalled(200)
+            }
+        });
+
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut config = sync_test_config(root, pass1_transport);
+        let manager = BackgroundSubagentManager::new();
+        let permission = || ChildPermission {
+            axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            workflow: None,
+            on_task_started: None,
+        };
+
+        let cancellation = CancellationToken::new();
+        let cancel_trigger = cancellation.clone();
+        let cancel_task = tokio::spawn(async move {
+            step1_started.notified().await;
+            cancel_trigger.cancel();
+        });
+        let mut grants = HashSet::new();
+        let cancelled = run_task_tool(
+            "start",
+            &json!({
+                "chain": [
+                    {"agent": "explorer", "task": "Collect facts"},
+                    {"agent": "explorer", "task": "Summarize: {previous}"}
+                ],
+                "background": false
+            }),
+            root,
+            &workspace,
+            &executor,
+            permission(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+        .expect("cancelled chain settles");
+        cancel_task.await.unwrap();
+
+        assert!(cancelled.is_error, "{}", cancelled.content);
+        let task_id = cancelled.details.as_ref().unwrap()["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(cancelled.details.as_ref().unwrap()["status"], "cancelled");
+
+        let resumed_calls = Arc::new(AtomicUsize::new(0));
+        let calls_counter = Arc::clone(&resumed_calls);
+        let pass2_transport = MockTransport::with_handler(move |request| {
+            calls_counter.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].to_string();
+            assert!(
+                !messages.contains("Collect facts"),
+                "completed step 0 must not be re-executed on resume: {messages}"
+            );
+            assert!(
+                messages.contains("step-zero-facts"),
+                "resumed step 1 must preserve step 0 output: {messages}"
+            );
+            agent_response(
+                json!({"type": "text", "text": "step-one-summary"}),
+                "end_turn",
+            )
+        });
+        config.request_options.http_transport = Some(pass2_transport);
+
+        let resumed = run_task_tool(
+            "start",
+            &json!({"resume": task_id, "background": false}),
+            root,
+            &workspace,
+            &executor,
+            permission(),
+            None,
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("resumed chain completes");
+
+        assert!(!resumed.is_error, "{}", resumed.content);
+        assert_eq!(resumed.details.as_ref().unwrap()["taskId"], json!(task_id));
+        assert_eq!(
+            resumed_calls.load(Ordering::SeqCst),
+            1,
+            "only the incomplete step should invoke the provider"
+        );
+        assert!(
+            resumed.content.contains("step-zero-facts"),
+            "{}",
+            resumed.content
+        );
+        assert!(
+            resumed.content.contains("step-one-summary"),
+            "{}",
+            resumed.content
+        );
+        assert_eq!(
+            manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Completed
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_subagent_restored_after_restart_resumes_with_sanitized_tool_call() {
+        use std::sync::Mutex;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let tasks_path = root.join(".vanora/subagents/tasks.json");
+
+        let task_id = {
+            let manager = BackgroundSubagentManager::with_persistence(tasks_path.clone());
+            let spec = crate::subagent_runtime::BackgroundSubagentStart {
+                kind: crate::subagent_runtime::BackgroundSubagentKind::Single,
+                tasks: vec![crate::subagent_runtime::BackgroundSubagentTaskSpec {
+                    agent: "explorer".to_owned(),
+                    prompt: "Inspect notes.txt".to_owned(),
+                    cwd: None,
+                    isolation: None,
+                    owns: Vec::new(),
+                    context: crate::SubagentContext::Fresh,
+                    schema: None,
+                    model: Some("test-model".to_owned()),
+                    model_source: Some("parent".to_owned()),
+                }],
+                parent_session_id: None,
+                origin: None,
+            };
+            let registration = manager.begin_run(spec, true).unwrap();
+            let id = registration.run.task_id().to_owned();
+            let step = registration.run.step(0);
+            step.started();
+            step.record_message(&crate::model::Message::User("Inspect notes.txt".to_owned()));
+            step.record_message(&crate::model::Message::Assistant {
+                text: "Reading notes.txt".to_owned(),
+                tool_calls: vec![crate::model::ToolCall {
+                    id: "call_crash_1".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({"path": "notes.txt"}),
+                    arguments_error: None,
+                }],
+                usage: None,
+                stop_reason: Some("toolUse".to_owned()),
+                response_id: None,
+                replay: None,
+            });
+            // Drop without settling to simulate a hard process exit mid-tool-call.
+            id
+        };
+
+        let restored_manager = BackgroundSubagentManager::with_persistence(tasks_path);
+        assert_eq!(
+            restored_manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Interrupted
+        );
+
+        let seen_body = Arc::new(Mutex::new(None::<Value>));
+        let seen_clone = Arc::clone(&seen_body);
+        let transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            *seen_clone.lock().unwrap() = Some(body);
+            agent_response(
+                json!({"type": "text", "text": "recovered-after-restart"}),
+                "end_turn",
+            )
+        });
+        let workspace = ToolWorkspace::local(root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let config = sync_test_config(root, transport);
+        let permission = ChildPermission {
+            axes: crate::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            workflow: None,
+            on_task_started: None,
+        };
+        let mut grants = HashSet::new();
+        let resumed = run_task_tool(
+            "start",
+            &json!({"resume": task_id, "background": false}),
+            root,
+            &workspace,
+            &executor,
+            permission,
+            None,
+            &mut grants,
+            &config,
+            Some(&restored_manager),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("restored interrupted subagent resumes cleanly");
+
+        assert!(!resumed.is_error, "{}", resumed.content);
+        assert!(
+            resumed.content.contains("recovered-after-restart"),
+            "{}",
+            resumed.content
+        );
+        let body = seen_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("provider request sent");
+        let serialized = body["messages"].to_string();
+        assert!(
+            serialized.contains("call_crash_1"),
+            "prior tool call should be preserved: {serialized}"
+        );
+        assert!(
+            serialized.contains("\"type\":\"tool_result\"")
+                && serialized.contains("\"tool_use_id\":\"call_crash_1\""),
+            "orphan tool_use must receive a synthetic tool_result: {serialized}"
+        );
+        assert_eq!(
+            restored_manager.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Completed
         );
     }
 }
