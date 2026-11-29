@@ -274,6 +274,7 @@ pub(crate) struct ProviderClient {
     adapter: std::sync::Arc<ProviderAdapter>,
     model_cost: Option<ModelCost>,
     dynamic_oauth: Option<DynamicOAuthSource>,
+    vanora_plan_auth: Option<vanora_api::PlanAuth>,
     model_reasoning: bool,
     model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
@@ -456,6 +457,9 @@ impl ProviderClient {
         } else {
             None
         };
+        let vanora_plan_auth = (kind.id() == vanora_api::ID)
+            .then(|| vanora_api::plan_auth(&api_key, base_url.as_deref()))
+            .flatten();
         let model_cost = model_record.as_ref().and_then(|record| {
             let cost = &record.cost;
             // The gateway omits pricing for models that use billing rules
@@ -682,6 +686,7 @@ impl ProviderClient {
             adapter: std::sync::Arc::new(provider),
             model_cost,
             dynamic_oauth,
+            vanora_plan_auth,
             model_reasoning,
             model_thinking_level_map,
             model_image_resize,
@@ -1075,6 +1080,9 @@ impl ProviderClient {
     /// Starts fetching the account's plan quota when the provider reads one from an endpoint of
     /// its own and the last fetch has gone stale; the fetch runs in the background.
     pub(crate) fn refresh_plan_quota(&self) {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            vanora_api::refresh_plan_quota(auth);
+        }
         if let ProviderAdapter::OpenAiCodexResponses(provider) = self.adapter.as_ref() {
             provider.refresh_plan_quota();
         }
@@ -1086,6 +1094,9 @@ impl ProviderClient {
     pub(crate) fn plan_quota_fetch(
         &self,
     ) -> Option<futures_util::future::BoxFuture<'static, Option<crate::PlanQuota>>> {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            return Some(vanora_api::plan_quota_fetch(auth));
+        }
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota_fetch(),
             _ => None,
@@ -1096,6 +1107,9 @@ impl ProviderClient {
     /// read one. Providers that report the quota in their response headers are read by the
     /// agent from those instead.
     pub(crate) fn plan_quota(&self) -> Option<crate::PlanQuota> {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            return vanora_api::plan_quota(auth);
+        }
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota(),
             _ => None,

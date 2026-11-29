@@ -4119,6 +4119,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             let result = session
                                 .set_model_with_speed(&request.provider, &request.model_id, request.speed)
                                 .await;
+                            let switched = result.is_ok();
                             let (model_info, error) = match result {
                                 Ok(model_info) => (Some(model_info), None),
                                 Err(error) => (None, Some(format!("{error:#}"))),
@@ -4131,6 +4132,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if switched {
+                                spawn_plan_quota_fetch(tab_id, &session, &event_tx);
+                            }
                         }
                         SessionSettingRequest::Thinking(request) => {
                             let command = request.command.clone();
@@ -4163,6 +4167,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 Ok(None) => (None, None, None),
                                 Err(error) => (None, None, Some(format!("{error:#}"))),
                             };
+                            let switched = model_info.is_some();
                             event_tx
                                 .send((tab_id, UiEvent::ModelCycleFinished {
                                     model_info,
@@ -4171,6 +4176,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if switched {
+                                spawn_plan_quota_fetch(tab_id, &session, &event_tx);
+                            }
                         }
                         SessionSettingRequest::CycleThinkingLevel => {
                             let result = session.cycle_thinking_level();
@@ -4938,6 +4946,15 @@ pub(crate) fn send_agent_state(
         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
     // The plan's quota shows as soon as the session opens rather than after the first message:
     // a provider that reads it from an endpoint of its own fetches it now, off the worker's loop.
+    spawn_plan_quota_fetch(tab_id, session, event_tx);
+    Ok(())
+}
+
+fn spawn_plan_quota_fetch(
+    tab_id: usize,
+    session: &AgentSession,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
     if let Some(fetch) = session.plan_quota_fetch()
         && let Ok(runtime) = tokio::runtime::Handle::try_current()
     {
@@ -4948,5 +4965,4 @@ pub(crate) fn send_agent_state(
             }
         });
     }
-    Ok(())
 }
