@@ -2371,12 +2371,7 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
                 };
                 output.push(choose(
                     index == *selected,
-                    &format!(
-                        "{} · {status} · {} · {}",
-                        task.host,
-                        task.id(),
-                        task.request().task
-                    ),
+                    &format!("{} · {status} · {}", task.host, task.request().task),
                 ));
             }
             if app.host_tasks.records.is_empty() {
@@ -2387,10 +2382,7 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
         Panel::Detail { key, first_row } => {
             let waiting = app.host_tasks.waiting.get(key);
             if let Some(task) = app.host_tasks.records.get(key) {
-                output.push(row(
-                    "text",
-                    &format!("{} · {} · {}", task.host, task.id(), task.status()),
-                ));
+                output.push(row("text", &format!("{} · {}", task.host, task.status())));
                 if let Some(requests) = waiting {
                     for interaction in requests.iter().take(3) {
                         output.push(row("warning", &interaction_summary(&interaction.kind)));
