@@ -109,6 +109,24 @@ impl StartupDraft {
         Ok(Some(result))
     }
 
+    fn set_status(&mut self, status: &str) -> Result<()> {
+        let Some((terminal, app)) = &mut self.preview else {
+            return Ok(());
+        };
+        app.status = status.to_owned();
+        let io = terminal.session.terminal_io();
+        let size = terminal::size().context("read terminal size")?;
+        let images = ImageProtocol::detect();
+        terminal.terminal.draw(
+            &io,
+            size,
+            |_| Vec::new(),
+            |frame| draw(app, &[], 0, frame, images),
+            |rows| park_cursor(rows.caret),
+        )?;
+        Ok(())
+    }
+
     fn handle_event(
         app: &mut App,
         io: &TerminalIo<ProgramStatusReporter>,
@@ -872,6 +890,7 @@ async fn run_with_args(
             .provider
             .clone()
             .or_else(|| env::var("VANORA_PROVIDER").ok());
+        vanora_core::restore_cached_model_catalogs();
         let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
         startup_warnings.extend(model_config_warnings);
         let requested_provider = provider_name
@@ -910,13 +929,26 @@ async fn run_with_args(
                 let provider = requested_provider
                     .context("select a provider with --provider or VANORA_PROVIDER")?;
                 validate_provider_api(&provider, args.api)?;
-                let auth = vanora_core::resolve_provider_auth(
+                let mut auth = vanora_core::check_provider_auth(
                     provider.clone(),
                     args.api_key.clone(),
                     args.base_url.as_deref(),
                     true,
                 )
                 .await?;
+                if provider.id() == "vanora"
+                    && auth.configured
+                    && vanora_core::configured_chat_models_for_provider(&provider, &auth, args.api)
+                        .is_empty()
+                {
+                    auth = vanora_core::resolve_provider_auth(
+                        provider.clone(),
+                        args.api_key.clone(),
+                        args.base_url.as_deref(),
+                        true,
+                    )
+                    .await?;
+                }
                 if !scope_patterns.is_empty() {
                     explicit_scope_records =
                         Some(vanora_core::configured_chat_models_for_provider(
@@ -930,7 +962,7 @@ async fn run_with_args(
                 }
                 (provider, model.clone(), auth, autocomplete_models)
             } else {
-                let candidates = vanora_core::configured_chat_models_with_diagnostics(
+                let mut candidates = vanora_core::configured_chat_models_with_diagnostics(
                     requested_provider.clone(),
                     args.api,
                     args.api_key.clone(),
@@ -939,6 +971,30 @@ async fn run_with_args(
                     |warning| startup_warnings.push(warning),
                 )
                 .await?;
+                if requested_provider.is_none()
+                    && configured_default_model
+                        .as_deref()
+                        .is_some_and(|default| default.starts_with("vanora/"))
+                    && !candidates
+                        .iter()
+                        .any(|candidate| candidate.provider.id() == "vanora")
+                    && let Ok(vanora_provider) = "vanora".parse::<ProviderKind>()
+                {
+                    let vanora_candidates = vanora_core::configured_chat_models_with_diagnostics(
+                        Some(vanora_provider),
+                        args.api,
+                        None,
+                        args.base_url.as_deref(),
+                        Some(model_config.as_ref()),
+                        |warning| startup_warnings.push(warning),
+                    )
+                    .await;
+                    match vanora_candidates {
+                        Ok(extra) => candidates.extend(extra),
+                        Err(error) => startup_warnings
+                            .push(format!("cannot resolve Vanora API credentials: {error:#}")),
+                    }
+                }
                 let autocomplete_models = candidates
                     .iter()
                     .flat_map(|provider| provider.models.iter().cloned())
@@ -1008,6 +1064,7 @@ async fn run_with_args(
         else {
             return Ok(());
         };
+        startup.set_status("Starting session…")?;
         let model_record = autocomplete_models
             .iter()
             .find(|record| record.provider == provider.id() && record.id == model)
@@ -1064,9 +1121,9 @@ async fn run_with_args(
         let api_key = auth.api_key;
         let mut request_options = auth.request_options;
         vanora_settings.apply_provider_retry_options(&mut request_options);
-        if provider.is_builtin() && provider.id() != "vanora" {
-            // The Vanora gateway fetched its catalog during auth resolution. Other built-in
-            // providers can update their locally available catalogs for later lookups.
+        if provider.is_builtin() {
+            // Startup selected from static and cached catalogs; refresh the
+            // active built-in provider's remote catalog in the background.
             let catalog_provider = provider.id().to_owned();
             let catalog_key = (!api_key.is_empty()).then(|| api_key.clone());
             let catalog_base = base_url.clone();
