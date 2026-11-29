@@ -1530,10 +1530,22 @@ pub(crate) struct WorkflowSubagents(std::sync::Arc<Mutex<WorkflowSubagentState>>
 struct WorkflowSubagentState {
     closed: bool,
     stopping: bool,
+    settled_children: Vec<BackgroundSubagentSnapshot>,
     children: Vec<(RunHandle, CancellationToken)>,
 }
 
 impl WorkflowSubagents {
+    pub(crate) fn attach_settled(&self, snapshot: BackgroundSubagentSnapshot) {
+        let mut state = lock(&self.0);
+        if !state
+            .settled_children
+            .iter()
+            .any(|existing| existing.task_id == snapshot.task_id)
+        {
+            state.settled_children.push(snapshot);
+        }
+    }
+
     pub(crate) fn register(
         &self,
         begin: impl FnOnce() -> Result<RunRegistration>,
@@ -1543,6 +1555,9 @@ impl WorkflowSubagents {
             bail!("workflow stopped before the subagent could launch");
         }
         let registration = begin()?;
+        state
+            .settled_children
+            .retain(|existing| existing.task_id != registration.run.task_id());
         state
             .children
             .retain(|(existing, _)| existing.task_id() != registration.run.task_id());
@@ -1558,11 +1573,15 @@ impl WorkflowSubagents {
     }
 
     pub(crate) fn snapshots(&self) -> Vec<BackgroundSubagentSnapshot> {
-        lock(&self.0)
-            .children
-            .iter()
-            .map(|(run, _)| run.state.borrow().clone())
-            .collect()
+        let state = lock(&self.0);
+        let mut snapshots = state.settled_children.clone();
+        snapshots.extend(
+            state
+                .children
+                .iter()
+                .map(|(run, _)| run.state.borrow().clone()),
+        );
+        snapshots
     }
 
     pub(crate) fn cancel(&self) {

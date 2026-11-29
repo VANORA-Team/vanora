@@ -657,12 +657,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages, and pass a short title so the workflow has a readable name. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
                 "Set cwd for each step that targets another directory or project, schema for a JSON result, and isolation: 'worktree' for an isolated Git copy (or 'direct' for in-place execution). The script receives args. ",
-                "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
+                "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, cancel to stop the run, or resume with run_id to continue a cancelled, failed, or interrupted workflow from its saved progress (reusing completed steps and resuming stopped child subagents)."
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "action":{"type":"string","enum":["start","status","result","cancel"],"default":"start"},
+                    "action":{"type":"string","enum":["start","status","result","cancel","resume"],"default":"start"},
                     "title":{"type":"string","minLength":1},
                     "script":{"type":"string","minLength":1},
                     "args":{"type":"object"},
@@ -672,6 +672,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "oneOf":[
                     {"properties":{"action":{"const":"start"}},"required":["script"],"not":{"required":["run_id"]}},
                     {"properties":{"action":{"const":"result"}},"required":["action","run_id"],"not":{"anyOf":[{"required":["title"]},{"required":["script"]},{"required":["args"]}]}},
+                    {"properties":{"action":{"const":"resume"}},"required":["action","run_id"],"not":{"anyOf":[{"required":["title"]},{"required":["script"]},{"required":["args"]}]}},
                     {"properties":{"action":{"enum":["status","cancel"]}},"required":["action","run_id"],"not":{"anyOf":[{"required":["title"]},{"required":["script"]},{"required":["args"]},{"required":["yield_time_ms"]}]}}
                 ],
                 "additionalProperties":false
@@ -1292,6 +1293,36 @@ where
                         emit_event,
                         codemode_store,
                         persist_codemode_store,
+                    ))
+                    .await;
+                }
+                "resume" => {
+                    return Box::pin(crate::codemode::execute_resume(
+                        codemode_cells,
+                        &call.id,
+                        &call.input,
+                        root,
+                        workspace,
+                        command_executor,
+                        permissions,
+                        interaction,
+                        queue,
+                        session_allowed_tools,
+                        mcp,
+                        goal,
+                        todos,
+                        persist_goal,
+                        persist_todos,
+                        persist_plan,
+                        emit_event,
+                        codemode_store,
+                        persist_codemode_store,
+                        subagent_config,
+                        background_subagents,
+                        cancellation,
+                        allowed_tools,
+                        model_image_resize,
+                        reviewer,
                     ))
                     .await;
                 }

@@ -475,12 +475,18 @@ the workflow as `queued` until its script gets a worker and shows its
 subagent runs once they start. `workflow.workers` limits concurrent
 workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
-Saved conversations keep Workflow results and their run IDs on disk.
-Use the same `run_id` after reopening the conversation to query or collect
-a completed run. A run whose script stopped before it could save a result
-reports `interrupted`. Reopening does not start its script or child agents
-again. Results saved this way preserve output and child summaries. Uncollected
-CodeMode store writes belong to the original live session.
+Saved conversations keep Workflow records, their script and `args`, completed
+`agent()` step outputs/values, child task IDs, and run IDs on disk. Use the same
+`run_id` after reopening the conversation to query or collect a completed run. A
+run whose script stopped before it could save a result reports `interrupted`;
+reopening does not start its script or child agents automatically. Call
+`workflow` with `action: "resume"` and `run_id` to continue a `cancelled`,
+`interrupted`, or `failed` workflow in place under the same `run_id`:
+already-completed `agent()` steps replay their saved output/value without
+re-running, and incomplete `agent()` steps resume their existing child subagent
+from its saved conversation and retained Git worktree. Results saved this way
+preserve output and child summaries. Uncollected CodeMode store writes belong to
+the original live session.
 
 Single `agent()` steps in a local workflow use direct mode by default. Set
 `cwd` to select the [working directory](#working-directory-and-isolation).
@@ -501,10 +507,12 @@ Use `workflow status` with the `run_id` to see the latest phase alongside
 each child task ID, directory, activity, and last event. `workflow result`
 also returns completed results and failures while other tasks are still
 running. The `yield_time_ms` field controls how long the result call waits.
-`workflow cancel` requests cancellation of unfinished tasks. The run reports
-`cancelling` during child cleanup, then `cancelled`. The same `run_id` still
-returns the results already collected. Use a child task ID with `task_get` to
-inspect an individual task.
+`workflow cancel` (or pressing `Esc` during the initiating turn) requests
+cancellation of unfinished tasks. The run reports `cancelling` during child
+cleanup, then `cancelled`. The same `run_id` still returns the results already
+collected and can be continued with `workflow` `action: "resume"` and `run_id`.
+Use a child task ID with `task_get` to inspect an individual task, or pass it to
+`agent` with `resume` to continue that child directly.
 
 For a deadline, put `// @options: {"timeout_ms": 120000}` on the first line
 of the workflow script. The deadline includes the time spent waiting for

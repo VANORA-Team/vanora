@@ -34,7 +34,7 @@ use super::{
         truncate_chars,
     },
     validate_store,
-    workflow_history::{self, WorkflowOutcome, WorkflowRecord},
+    workflow_history::{self, WorkflowAgentStepRecord, WorkflowOutcome, WorkflowRecord},
 };
 use crate::{
     AgentEvent, AgentQueueHandle, CancellationToken, GoalState, InteractionClient, InteractionKind,
@@ -311,6 +311,7 @@ async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
                     started_at_ms: 0,
                     workflow: None,
                     workflow_history: None,
+                    workflow_resume: None,
                 });
                 full_cells.insert(id, record);
             }
@@ -321,6 +322,200 @@ async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
         registry.clear();
         assert!(task.await.unwrap_err().is_cancelled());
     }
+}
+
+#[derive(Clone)]
+struct WorkflowResumeMeta {
+    script: String,
+    args: Value,
+    prior_agent_steps: Vec<WorkflowAgentStepRecord>,
+    prior_subagents: Vec<crate::subagent_runtime::BackgroundSubagentSnapshot>,
+    agent_steps: Arc<Mutex<Vec<WorkflowAgentStepRecord>>>,
+    persist_handle: Arc<Mutex<Option<(PathBuf, WorkflowRecord)>>>,
+}
+
+impl WorkflowResumeMeta {
+    fn new(
+        script: String,
+        args: Value,
+        prior_agent_steps: Vec<WorkflowAgentStepRecord>,
+        prior_subagents: Vec<crate::subagent_runtime::BackgroundSubagentSnapshot>,
+    ) -> Self {
+        Self {
+            script,
+            args,
+            prior_agent_steps,
+            prior_subagents,
+            agent_steps: Arc::new(Mutex::new(Vec::new())),
+            persist_handle: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn attach_persistence(&self, directory: PathBuf, record: WorkflowRecord) {
+        *self
+            .persist_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((directory, record));
+    }
+
+    fn find_prior(&self, key: &str, ordinal: usize) -> Option<&WorkflowAgentStepRecord> {
+        self.prior_agent_steps
+            .iter()
+            .find(|step| step.key == key && step.ordinal == ordinal)
+    }
+
+    fn find_prior_snapshot(
+        &self,
+        task_id: &str,
+    ) -> Option<crate::subagent_runtime::BackgroundSubagentSnapshot> {
+        self.prior_subagents
+            .iter()
+            .find(|snapshot| snapshot.task_id == task_id)
+            .cloned()
+    }
+
+    fn record_started(&self, key: String, ordinal: usize, task_id: String) {
+        let updated = {
+            let mut steps = self
+                .agent_steps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = steps
+                .iter_mut()
+                .find(|step| step.key == key && step.ordinal == ordinal)
+            {
+                existing.task_id = task_id;
+            } else {
+                steps.push(WorkflowAgentStepRecord {
+                    key,
+                    ordinal,
+                    task_id,
+                    completed_output: None,
+                    completed_value: None,
+                });
+            }
+            steps.clone()
+        };
+        self.flush_steps(&updated);
+    }
+
+    fn record_completed(
+        &self,
+        key: String,
+        ordinal: usize,
+        task_id: Option<String>,
+        output: String,
+        value: Option<Value>,
+    ) {
+        let updated = {
+            let mut steps = self
+                .agent_steps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = steps
+                .iter_mut()
+                .find(|step| step.key == key && step.ordinal == ordinal)
+            {
+                if let Some(task_id) = task_id {
+                    existing.task_id = task_id;
+                }
+                existing.completed_output = Some(output);
+                existing.completed_value = value;
+            } else {
+                steps.push(WorkflowAgentStepRecord {
+                    key,
+                    ordinal,
+                    task_id: task_id.unwrap_or_default(),
+                    completed_output: Some(output),
+                    completed_value: value,
+                });
+            }
+            steps.clone()
+        };
+        self.flush_steps(&updated);
+    }
+
+    fn snapshot_steps(&self) -> Vec<WorkflowAgentStepRecord> {
+        let mut combined = self
+            .agent_steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Retain prior records for later steps that were not reached before
+        // another interruption, so a subsequent resume keeps their progress.
+        for prior in &self.prior_agent_steps {
+            if !combined
+                .iter()
+                .any(|step| step.key == prior.key && step.ordinal == prior.ordinal)
+            {
+                combined.push(prior.clone());
+            }
+        }
+        combined
+    }
+
+    fn flush_steps(&self, steps: &[WorkflowAgentStepRecord]) {
+        let to_save = {
+            let mut guard = self
+                .persist_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_mut().map(|(directory, record)| {
+                let mut combined = steps.to_vec();
+                for prior in &self.prior_agent_steps {
+                    if !combined
+                        .iter()
+                        .any(|step| step.key == prior.key && step.ordinal == prior.ordinal)
+                    {
+                        combined.push(prior.clone());
+                    }
+                }
+                record.agent_steps = combined;
+                (directory.clone(), record.clone())
+            })
+        };
+        if let Some((directory, record)) = to_save
+            && let Err(error) = record.save(&directory)
+        {
+            eprintln!(
+                "vanora: could not save workflow progress {}: {error:#}",
+                record.id
+            );
+        }
+    }
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys = map.keys().cloned().collect::<Vec<_>>();
+            keys.sort();
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize_json(&map[&key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_workflow_agent_key(input: &Value) -> String {
+    let normalized = match input {
+        Value::Object(map) => {
+            let mut filtered = serde_json::Map::new();
+            for (key, value) in map {
+                if matches!(key.as_str(), "background" | "resume") {
+                    continue;
+                }
+                filtered.insert(key.clone(), canonicalize_json(value));
+            }
+            Value::Object(filtered)
+        }
+        other => canonicalize_json(other),
+    };
+    serde_json::to_string(&normalized).unwrap_or_default()
 }
 
 struct CellRecord {
@@ -335,6 +530,7 @@ struct CellRecord {
     started_at_ms: u64,
     workflow: Option<WorkflowSubagents>,
     workflow_history: Option<(PathBuf, WorkflowRecord)>,
+    workflow_resume: Option<WorkflowResumeMeta>,
 }
 
 type CellMap = Arc<Mutex<HashMap<String, Arc<CellRecord>>>>;
@@ -580,6 +776,9 @@ fn remember_cell_result(record: &CellRecord, result: ToolResult, applied: bool) 
             && let Some(workflow) = &record.workflow
         {
             let mut saved = saved.clone();
+            if let Some(resume) = &record.workflow_resume {
+                saved.agent_steps = resume.snapshot_steps();
+            }
             saved.outcome = Some(WorkflowOutcome {
                 result: result.clone(),
                 subagents: workflow.snapshots(),
@@ -781,6 +980,13 @@ async fn authorize_store_writes(
     .await
 }
 
+struct WorkflowResumeSeed {
+    run_id: String,
+    started_at_ms: u64,
+    prior_agent_steps: Vec<WorkflowAgentStepRecord>,
+    prior_subagents: Vec<crate::subagent_runtime::BackgroundSubagentSnapshot>,
+}
+
 /// Run a script while servicing each nested call through the built-in tool
 /// executor. A live session collects initial output briefly and can continue
 /// once a background cell ID is available. A one-shot host without a
@@ -791,6 +997,247 @@ pub(crate) async fn execute(
     kind: ScriptKind,
     call_id: &str,
     input: &Value,
+    root: &std::path::Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    permissions: &mut SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
+    session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
+    goal: &mut GoalState,
+    todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    persist_plan: &mut impl FnMut(&crate::permissions::PlanState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
+    subagent_config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    cancellation: &CancellationToken,
+    allowed_tools: Option<&HashSet<String>>,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    reviewer: Option<&dyn AutoReviewer>,
+) -> ToolResult {
+    execute_with_seed(
+        cells,
+        kind,
+        call_id,
+        input,
+        None,
+        root,
+        workspace,
+        command_executor,
+        permissions,
+        interaction,
+        queue,
+        session_allowed_tools,
+        mcp,
+        goal,
+        todos,
+        persist_goal,
+        persist_todos,
+        persist_plan,
+        emit_event,
+        codemode_store,
+        persist_codemode_store,
+        subagent_config,
+        background_subagents,
+        cancellation,
+        allowed_tools,
+        model_image_resize,
+        reviewer,
+    )
+    .await
+}
+
+/// Resume a cancelled, failed, or interrupted workflow under its original
+/// `run_id`, reusing outputs from completed `agent()` calls and resuming
+/// cancelled/interrupted child subagents from their saved checkpoints.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_resume(
+    cells: &mut CellRegistry,
+    call_id: &str,
+    input: &Value,
+    root: &std::path::Path,
+    workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    permissions: &mut SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    queue: Option<&AgentQueueHandle>,
+    session_allowed_tools: &mut HashSet<String>,
+    mcp: &mut McpClientManager,
+    goal: &mut GoalState,
+    todos: &mut TodoState,
+    persist_goal: &mut impl FnMut(&GoalState) -> Result<()>,
+    persist_todos: &mut impl FnMut(&TodoState) -> Result<()>,
+    persist_plan: &mut impl FnMut(&crate::permissions::PlanState) -> Result<()>,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+    codemode_store: &mut CodeModeStore,
+    persist_codemode_store: &mut impl FnMut(&StoreWrites) -> Result<()>,
+    subagent_config: &SubagentConfig,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    cancellation: &CancellationToken,
+    allowed_tools: Option<&HashSet<String>>,
+    model_image_resize: Option<&crate::ModelImageResizeOptions>,
+    reviewer: Option<&dyn AutoReviewer>,
+) -> ToolResult {
+    let Some(run_id) = input.get("run_id").and_then(Value::as_str) else {
+        return error_result("workflow resume requires a string field `run_id`");
+    };
+    let (script, args, title, original_call_id, seed) = if let Some(record) =
+        cells.get(ScriptKind::Workflow, run_id)
+    {
+        let (outcome_state, delivered) = {
+            let shared = record
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                shared
+                    .outcome
+                    .as_ref()
+                    .map(|outcome| outcome.result.clone()),
+                shared.delivered.clone(),
+            )
+        };
+        let Some(existing_result) = delivered.or(outcome_state) else {
+            return error_result(format!(
+                "Workflow {run_id} is still running. Use workflow status or result instead."
+            ));
+        };
+        if !existing_result.is_error && !record.cancellation.is_cancelled() {
+            return workflow_view(&record, existing_result, true);
+        }
+        let Some(resume_meta) = record.workflow_resume.clone() else {
+            return error_result(format!(
+                "Workflow {run_id} cannot be resumed because its script source was not retained."
+            ));
+        };
+        let prior_subagents = record
+            .workflow
+            .as_ref()
+            .map(WorkflowSubagents::snapshots)
+            .unwrap_or_default();
+        let prior_agent_steps = resume_meta.snapshot_steps();
+        let original_call_id = record
+            .workflow_history
+            .as_ref()
+            .map(|(_, saved)| saved.call_id.clone())
+            .unwrap_or_else(|| call_id.to_owned());
+        let title = record.title.clone();
+        let started_at_ms = record.started_at_ms;
+        cells.remove(ScriptKind::Workflow, run_id);
+        (
+            resume_meta.script,
+            resume_meta.args,
+            title,
+            original_call_id,
+            WorkflowResumeSeed {
+                run_id: run_id.to_owned(),
+                started_at_ms,
+                prior_agent_steps,
+                prior_subagents,
+            },
+        )
+    } else {
+        let restored_record = {
+            let mut restored = cells
+                .restored_workflows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(position) = restored.iter().position(|record| record.id == run_id) else {
+                return unknown_cell_result(ScriptKind::Workflow, run_id);
+            };
+            let existing = &restored[position];
+            if let Some(outcome) = &existing.outcome
+                && !outcome.result.is_error
+                && !outcome.cancelled
+            {
+                return restored_workflow_result(existing, true);
+            }
+            if existing.script.is_none() {
+                return error_result(format!(
+                    "Workflow {run_id} cannot be resumed because its saved record does not include script source."
+                ));
+            }
+            restored.remove(position)
+        };
+        let script = restored_record.script.expect("script checked above");
+        let args = if restored_record.args.is_null() {
+            serde_json::json!({})
+        } else {
+            restored_record.args
+        };
+        let prior_subagents = restored_record
+            .outcome
+            .map(|outcome| outcome.subagents)
+            .unwrap_or_default();
+        (
+            script,
+            args,
+            restored_record.title,
+            restored_record.call_id,
+            WorkflowResumeSeed {
+                run_id: run_id.to_owned(),
+                started_at_ms: restored_record.started_at_ms,
+                prior_agent_steps: restored_record.agent_steps,
+                prior_subagents,
+            },
+        )
+    };
+
+    let mut resume_input = serde_json::json!({
+        "code": script,
+        "args": args,
+        "yield_time_ms": 0,
+    });
+    if let Some(title) = title {
+        resume_input["title"] = Value::String(title);
+    }
+    if let Some(yield_time) = input.get("yield_time_ms") {
+        resume_input["yield_time_ms"] = yield_time.clone();
+    }
+    execute_with_seed(
+        cells,
+        ScriptKind::Workflow,
+        &original_call_id,
+        &resume_input,
+        Some(seed),
+        root,
+        workspace,
+        command_executor,
+        permissions,
+        interaction,
+        queue,
+        session_allowed_tools,
+        mcp,
+        goal,
+        todos,
+        persist_goal,
+        persist_todos,
+        persist_plan,
+        emit_event,
+        codemode_store,
+        persist_codemode_store,
+        subagent_config,
+        background_subagents,
+        cancellation,
+        allowed_tools,
+        model_image_resize,
+        reviewer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_with_seed(
+    cells: &mut CellRegistry,
+    kind: ScriptKind,
+    call_id: &str,
+    input: &Value,
+    resume_seed: Option<WorkflowResumeSeed>,
     root: &std::path::Path,
     workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -830,12 +1277,12 @@ pub(crate) async fn execute(
         Ok(source) => source,
         Err(error) => return error_result(format!("{error:#}")),
     };
+    let workflow_args = input
+        .get("args")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     if kind == ScriptKind::Workflow {
-        let args = input
-            .get("args")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        parsed.code = format!("const args = {args};\n{}", parsed.code);
+        parsed.code = format!("const args = {workflow_args};\n{}", parsed.code);
     }
 
     let mut definitions = match tools::definitions_for(allowed_tools) {
@@ -894,12 +1341,29 @@ pub(crate) async fn execute(
         .filter(|title| !title.is_empty())
         .map(str::to_owned);
     let started_at = StdInstant::now();
-    let started_at_ms = now_ms();
+    let (existing_id, started_at_ms, prior_agent_steps, prior_subagents) = match resume_seed {
+        Some(seed) => (
+            Some(seed.run_id),
+            seed.started_at_ms,
+            seed.prior_agent_steps,
+            seed.prior_subagents,
+        ),
+        None => (None, now_ms(), Vec::new(), Vec::new()),
+    };
+    let workflow_resume = (kind == ScriptKind::Workflow).then(|| {
+        WorkflowResumeMeta::new(
+            source.to_owned(),
+            workflow_args,
+            prior_agent_steps,
+            prior_subagents,
+        )
+    });
     let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
     let job = CellJob {
         kind,
         title,
         workflow: (kind == ScriptKind::Workflow).then(WorkflowSubagents::default),
+        workflow_resume,
         call_id: call_id.to_owned(),
         parsed,
         manifest,
@@ -934,7 +1398,7 @@ pub(crate) async fn execute(
                 kind.tool_name()
             ));
         }
-        let record = match start_cell(cells, kind, job) {
+        let record = match start_cell(cells, kind, job, existing_id) {
             Ok(record) => record,
             Err(error) => return error_result(format!("Could not save workflow start: {error:#}")),
         };
@@ -1128,6 +1592,7 @@ struct CellJob {
     kind: ScriptKind,
     title: Option<String>,
     workflow: Option<WorkflowSubagents>,
+    workflow_resume: Option<WorkflowResumeMeta>,
     call_id: String,
     parsed: ParsedSource,
     manifest: Vec<ToolManifestEntry>,
@@ -1219,13 +1684,15 @@ fn start_cell(
     cells: &mut CellRegistry,
     kind: ScriptKind,
     mut job: CellJob,
+    existing_id: Option<String>,
 ) -> Result<Arc<CellRecord>> {
-    let id = match kind {
+    let id = existing_id.unwrap_or_else(|| match kind {
         ScriptKind::CodeMode => format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed)),
         ScriptKind::Workflow => format!("cell-{}", uuid::Uuid::new_v4()),
-    };
+    });
     let title = job.title.clone();
     let started_at_ms = job.started_at_ms;
+    let workflow_resume = job.workflow_resume.clone();
     let history = if kind == ScriptKind::Workflow
         && let Some(directory) = &cells.workflow_directory
     {
@@ -1234,9 +1701,19 @@ fn start_cell(
             title: title.clone(),
             call_id: job.call_id.clone(),
             started_at_ms,
+            script: workflow_resume.as_ref().map(|meta| meta.script.clone()),
+            args: workflow_resume
+                .as_ref()
+                .map_or(Value::Null, |meta| meta.args.clone()),
+            agent_steps: workflow_resume
+                .as_ref()
+                .map_or_else(Vec::new, WorkflowResumeMeta::snapshot_steps),
             outcome: None,
         };
         saved.save(directory)?;
+        if let Some(meta) = &workflow_resume {
+            meta.attach_persistence(directory.clone(), saved.clone());
+        }
         Some((directory.clone(), saved))
     } else {
         None
@@ -1254,6 +1731,7 @@ fn start_cell(
     let task_notify = Arc::clone(&notify);
     let workflow = job.workflow.clone();
     let task_workflow = workflow.clone();
+    let task_resume = workflow_resume.clone();
     let task_history = history.clone();
     let handle = tokio::spawn(async move {
         // A background cell task is `'static` and cannot borrow the session's
@@ -1304,6 +1782,9 @@ fn start_cell(
                 }
             }
             if let Some((directory, mut saved)) = task_history {
+                if let Some(meta) = &task_resume {
+                    saved.agent_steps = meta.snapshot_steps();
+                }
                 saved.outcome = Some(WorkflowOutcome {
                     result: outcome.result.clone(),
                     subagents: workflow.snapshots(),
@@ -1345,6 +1826,7 @@ fn start_cell(
         started_at_ms,
         workflow,
         workflow_history: history,
+        workflow_resume,
     });
     lock_cells(cells.cells(kind)).insert(id, Arc::clone(&record));
     Ok(record)
@@ -1461,8 +1943,8 @@ fn workflow_view(record: &CellRecord, result: ToolResult, include_results: bool)
 fn restored_workflow_result(record: &WorkflowRecord, include_results: bool) -> ToolResult {
     let Some(outcome) = &record.outcome else {
         let mut result = error_result(format!(
-            "Workflow {} was interrupted before its result was saved.",
-            record.id,
+            "Workflow {} was interrupted before its result was saved. Use workflow with action \"resume\" and run_id \"{}\" to resume from saved progress.",
+            record.id, record.id,
         ));
         result.details = Some(serde_json::json!({"run_id": record.id, "status": "interrupted"}));
         return result;
@@ -1527,6 +2009,11 @@ fn format_workflow_result(
         result
             .content
             .push_str(&format!("\nWorkflow {id} {status}."));
+        if status == "cancelled" {
+            result.content.push_str(&format!(
+                " Use workflow with action \"resume\" and run_id \"{id}\" to resume from saved progress."
+            ));
+        }
     }
     let mut steps = Vec::new();
     for run in runs {
@@ -1923,6 +2410,7 @@ async fn run_cell<S: CellEventSink>(
     let mut model_call_count = 0usize;
     let mut model_usage: Option<ProviderUsage> = None;
     let approval_lifetime = job.permissions.approval_lifetime.clone();
+    let mut agent_call_ordinals: HashMap<String, usize> = HashMap::new();
 
     let response = loop {
         tokio::select! {
@@ -2160,7 +2648,58 @@ async fn run_cell<S: CellEventSink>(
                 if tools::is_stateless_tool(&nested_call.name) || nested_call.name == "agent" {
                     if nested_call.name == "agent" {
                         let reply_sender = nested.reply;
-                        let call = authorized.into_call();
+                        let mut call = authorized.into_call();
+                        let step_key = canonical_workflow_agent_key(&call.input);
+                        let ordinal = {
+                            let counter = agent_call_ordinals.entry(step_key.clone()).or_insert(0);
+                            let current = *counter;
+                            *counter += 1;
+                            current
+                        };
+                        if let Some(resume_meta) = &job.workflow_resume
+                            && let Some(prior) = resume_meta.find_prior(&step_key, ordinal)
+                        {
+                            if let Some(output) = &prior.completed_output {
+                                if let Some(workflow) = &job.workflow {
+                                    let snapshot = job
+                                        .background_subagents
+                                        .as_ref()
+                                        .and_then(|manager| manager.snapshot(&prior.task_id).ok())
+                                        .or_else(|| resume_meta.find_prior_snapshot(&prior.task_id));
+                                    if let Some(snapshot) = snapshot {
+                                        workflow.attach_settled(snapshot);
+                                    }
+                                }
+                                resume_meta.record_completed(
+                                    step_key.clone(),
+                                    ordinal,
+                                    (!prior.task_id.is_empty()).then(|| prior.task_id.clone()),
+                                    output.clone(),
+                                    prior.completed_value.clone(),
+                                );
+                                let mut cached = ToolResult::text(output.clone(), false);
+                                cached.codemode_value = prior.completed_value.clone();
+                                let reply = finish_nested_result(
+                                    &mut calls[record_index],
+                                    cached,
+                                    nested_started_at,
+                                    false,
+                                );
+                                let _ = reply_sender.send(reply);
+                                continue;
+                            }
+                            if !prior.task_id.is_empty()
+                                && job
+                                    .background_subagents
+                                    .as_ref()
+                                    .is_some_and(|manager| manager.snapshot(&prior.task_id).is_ok())
+                            {
+                                call.input = serde_json::json!({
+                                    "resume": prior.task_id,
+                                    "background": false,
+                                });
+                            }
+                        }
                         let root = job.root.clone();
                         let workspace = job.workspace.clone();
                         let command_executor = Arc::clone(&job.command_executor);
@@ -2170,8 +2709,15 @@ async fn run_cell<S: CellEventSink>(
                         let background = job.background_subagents.clone();
                         let queue = job.queue.clone();
                         let cancellation = job.cancellation.clone();
+                        let workflow_resume = job.workflow_resume.clone();
                         let mut subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
                         subagent_permission.workflow = job.workflow.clone();
+                        if let Some(meta) = workflow_resume.clone() {
+                            let key = step_key.clone();
+                            subagent_permission.on_task_started = Some(Arc::new(move |task_id: &str| {
+                                meta.record_started(key.clone(), ordinal, task_id.to_owned());
+                            }));
+                        }
                         subagent_running.push(Box::pin(async move {
                             let (result, grants) = tools::execute_subagent_nested(
                                 call,
@@ -2184,9 +2730,27 @@ async fn run_cell<S: CellEventSink>(
                                 config,
                                 background,
                                 queue,
-                                cancellation,
+                                cancellation.clone(),
                             )
                             .await;
+                            if let Some(meta) = &workflow_resume
+                                && !result.is_error
+                                && !cancellation.is_cancelled()
+                            {
+                                let task_id = result
+                                    .details
+                                    .as_ref()
+                                    .and_then(|details| details.get("taskId"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                meta.record_completed(
+                                    step_key,
+                                    ordinal,
+                                    task_id,
+                                    result.content.clone(),
+                                    result.codemode_value.clone(),
+                                );
+                            }
                             (record_index, reply_sender, result, nested_started_at, grants)
                         }));
                         continue;

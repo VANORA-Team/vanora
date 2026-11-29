@@ -22,7 +22,7 @@ pub use self::runtime::{WorkflowCellSnapshot, WorkflowCells};
 pub(crate) use self::{
     declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
     runtime::{
-        CellRegistry, ScriptKind, execute, execute_terminate, execute_wait,
+        CellRegistry, ScriptKind, execute, execute_resume, execute_terminate, execute_wait,
         normalize_script_workers, set_codemode_worker_limit, set_workflow_worker_limit,
         workflow_cells, workflow_status,
     },
@@ -289,6 +289,58 @@ mod tests {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_workflow_resume(
+        host: &mut TestHost,
+        session: &mut TestSession,
+        input: Value,
+        interaction: Option<&InteractionClient>,
+        permission_mode: PermissionMode,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::legacy_permission_preset(permission_mode),
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
+        if session.disable_web_search {
+            permissions.web_search.set_enabled(false);
+        }
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+        crate::codemode::execute_resume(
+            &mut session.cells,
+            "test-codemode-resume",
+            &input,
+            &host.root,
+            &host.workspace,
+            &host.command_executor,
+            &mut permissions,
+            interaction,
+            session.queue.as_ref(),
+            &mut session.allowed,
+            &mut host.mcp,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut persist_plan,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+            &host.subagent_config,
+            session.subagents.as_ref(),
+            cancellation,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     fn result_cell_id(result: &ToolResult) -> String {
         result
             .details
@@ -540,6 +592,9 @@ mod tests {
             title: Some("Interrupted release check".to_owned()),
             call_id: "test-codemode".to_owned(),
             started_at_ms: crate::subagent_runtime::now_ms(),
+            script: None,
+            args: Value::Null,
+            agent_steps: Vec::new(),
             outcome: None,
         }
         .save(records.path())?;
@@ -1814,5 +1869,546 @@ mod tests {
             ticks.load(std::sync::atomic::Ordering::Relaxed) >= 3,
             "sibling Tokio task should advance while QuickJS executes synchronously"
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_cancelled_by_parent_token_replays_completed_steps_and_resumes_interrupted_worktree()
+     {
+        use std::{
+            fs,
+            process::Command,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        use tokio::sync::Notify;
+
+        let build = std::env::current_exe().unwrap();
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)
+            .unwrap()
+            .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+        {
+            return;
+        }
+        let fixture = tempfile::tempdir_in(target).unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "seed.txt"]);
+        git(&[
+            "-c",
+            "user.name=Workflow Resume",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial seed",
+        ]);
+
+        let worker_turn2 = Arc::new(Notify::new());
+        let worker_turn2_notify = Arc::clone(&worker_turn2);
+        let mut host = TestHost::new();
+        host.subagent_config.agent_user_dir = fixture.path().join("data/agents");
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(move |request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let first_prompt = messages[0]["content"].to_string();
+                if first_prompt.contains("Scan repo") {
+                    workflow_child_response(
+                        &[json!({"type": "text", "text": "scan-done"})],
+                        "end_turn",
+                    )
+                } else if first_prompt.contains("Edit draft.txt") {
+                    if messages.len() == 1 {
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "write_draft_1",
+                                "name": "write",
+                                "input": {"path": "draft.txt", "content": "pass-1-draft\n"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        worker_turn2_notify.notify_one();
+                        MockResponse::stalled(200)
+                    }
+                } else {
+                    panic!("unexpected pass-1 workflow prompt: {first_prompt}");
+                }
+            }));
+
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::with_persistence(
+                fixture.path().join("tasks.json"),
+            )),
+            ..TestSession::default()
+        };
+        let mut updates = session.subagents.as_ref().unwrap().subscribe();
+        let script = r#"
+            phase("Stage 1");
+            const [scan, edit] = await parallel([
+                agent({ agent: "explorer", cwd: args.repo, task: "Scan repo" }),
+                agent({ agent: "worker", cwd: args.repo, isolation: "worktree", task: "Edit draft.txt" }),
+            ]);
+            phase("Stage 2");
+            const summary = await agent({
+                agent: "explorer",
+                cwd: args.repo,
+                task: "Combine: " + scan + " | " + edit,
+            });
+            return { scan, edit, summary };
+        "#;
+
+        let parent_cancellation = CancellationToken::new();
+        let started = run_codemode(
+            &mut host,
+            &mut session,
+            json!({
+                "workflow": true,
+                "yield_time_ms": 0,
+                "args": {"repo": repo},
+                "code": script
+            }),
+            None,
+            PermissionMode::Allow,
+            &parent_cancellation,
+        )
+        .await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .expect("workflow run_id")
+            .to_owned();
+
+        // Wait until explorer completed AND worker finished turn 1's write and entered turn 2.
+        timeout(Duration::from_secs(8), async {
+            worker_turn2.notified().await;
+            loop {
+                {
+                    let runs = updates.borrow_and_update();
+                    let scan_done = runs.iter().any(|run| {
+                        run.status.as_str() == "completed"
+                            && run
+                                .steps
+                                .iter()
+                                .any(|step| step.prompt.contains("Scan repo"))
+                    });
+                    let worker_waiting = runs.iter().any(|run| {
+                        run.status.as_str() == "running"
+                            && run.steps.iter().any(|step| {
+                                step.prompt.contains("Edit draft.txt") && step.turns >= 2
+                            })
+                    });
+                    if scan_done && worker_waiting {
+                        break;
+                    }
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("stage 1 should reach partial completion before Esc");
+        // Yield briefly so the completed step result is persisted in WorkflowResumeMeta.
+        sleep(Duration::from_millis(50)).await;
+
+        // Simulate pressing Esc on the parent turn.
+        parent_cancellation.cancel();
+        let cancelled = timeout(Duration::from_secs(8), async {
+            loop {
+                let waited = run_script_wait(
+                    super::ScriptKind::Workflow,
+                    &mut session,
+                    &run_id,
+                    200,
+                    None,
+                    PermissionMode::Allow,
+                )
+                .await;
+                if !matches!(
+                    waited.details.as_ref().unwrap()["status"].as_str(),
+                    Some("queued" | "running" | "cancelling")
+                ) {
+                    break waited;
+                }
+            }
+        })
+        .await
+        .expect("workflow settles after parent cancellation");
+        assert_eq!(cancelled.details.as_ref().unwrap()["status"], "cancelled");
+        assert!(
+            cancelled.content.contains("action \"resume\"") && cancelled.content.contains(&run_id),
+            "cancelled workflow should include resume hint: {}",
+            cancelled.content
+        );
+        assert!(!repo.join("draft.txt").exists());
+
+        let worker_resume_calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls_clone = Arc::clone(&worker_resume_calls);
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(move |request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let first_prompt = messages[0]["content"].to_string();
+                assert!(
+                    !first_prompt.contains("Scan repo"),
+                    "completed step must be replayed without invoking provider: {first_prompt}"
+                );
+                if first_prompt.contains("Edit draft.txt") {
+                    let call = worker_calls_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        assert!(
+                            messages.len() >= 3
+                                && Value::Array(messages.clone())
+                                    .to_string()
+                                    .contains("write_draft_1"),
+                            "resumed workflow child must keep pass-1 conversation: {messages:?}"
+                        );
+                        workflow_child_response(
+                            &[json!({
+                                "type": "tool_use",
+                                "id": "read_draft_resumed",
+                                "name": "read",
+                                "input": {"path": "draft.txt"}
+                            })],
+                            "tool_use",
+                        )
+                    } else {
+                        let last = messages.last().unwrap().to_string();
+                        assert!(
+                            last.contains("pass-1-draft"),
+                            "reopened workflow worktree must retain draft.txt: {last}"
+                        );
+                        workflow_child_response(
+                            &[json!({"type": "text", "text": "edit-done"})],
+                            "end_turn",
+                        )
+                    }
+                } else if first_prompt.contains("Combine:") {
+                    assert!(
+                        first_prompt.contains("scan-done") && first_prompt.contains("edit-done"),
+                        "stage 2 must receive both replayed and resumed outputs: {first_prompt}"
+                    );
+                    workflow_child_response(
+                        &[json!({"type": "text", "text": "all-combined"})],
+                        "end_turn",
+                    )
+                } else {
+                    panic!("unexpected pass-2 workflow prompt: {first_prompt}");
+                }
+            }));
+
+        let mut resumed = run_workflow_resume(
+            &mut host,
+            &mut session,
+            json!({"run_id": run_id, "yield_time_ms": 5000}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        if matches!(
+            resumed.details.as_ref().and_then(|d| d["status"].as_str()),
+            Some("queued" | "running")
+        ) {
+            resumed = timeout(Duration::from_secs(8), async {
+                loop {
+                    let waited = run_script_wait(
+                        super::ScriptKind::Workflow,
+                        &mut session,
+                        &run_id,
+                        200,
+                        None,
+                        PermissionMode::Allow,
+                    )
+                    .await;
+                    if !matches!(
+                        waited.details.as_ref().unwrap()["status"].as_str(),
+                        Some("queued" | "running")
+                    ) {
+                        break waited;
+                    }
+                }
+            })
+            .await
+            .expect("resumed workflow finishes");
+        }
+
+        assert!(!resumed.is_error, "{}", resumed.content);
+        let details = resumed.details.as_ref().unwrap();
+        assert_eq!(details["run_id"], json!(run_id));
+        assert_eq!(details["status"], "completed");
+        assert!(resumed.content.contains("scan-done"), "{}", resumed.content);
+        assert!(resumed.content.contains("edit-done"), "{}", resumed.content);
+        assert!(
+            resumed.content.contains("all-combined"),
+            "{}",
+            resumed.content
+        );
+        assert!(
+            worker_resume_calls.load(Ordering::SeqCst) >= 2,
+            "worker should have resumed and verified its retained worktree"
+        );
+        assert!(!repo.join("draft.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_workflow_restored_after_reopen_resumes_from_saved_agent_steps() {
+        use std::{
+            fs,
+            path::Path,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        use tokio::sync::Notify;
+
+        fn copy_dir_recursive(source: &Path, destination: &Path) {
+            fs::create_dir_all(destination).unwrap();
+            for entry in fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let from = entry.path();
+                let to = destination.join(entry.file_name());
+                if from.is_dir() {
+                    copy_dir_recursive(&from, &to);
+                } else {
+                    fs::copy(&from, &to).unwrap();
+                }
+            }
+        }
+
+        let live_records = tempdir().unwrap();
+        let reopened_records = tempdir().unwrap();
+        let live_subagents_dir = tempdir().unwrap();
+        let reopened_subagents_dir = tempdir().unwrap();
+
+        let messages = vec![crate::model::Message::Assistant {
+            text: String::new(),
+            tool_calls: vec![crate::model::ToolCall {
+                id: "test-codemode".to_owned(),
+                name: "workflow".to_owned(),
+                input: json!({"script": "two-step workflow"}),
+                arguments_error: None,
+            }],
+            usage: None,
+            stop_reason: Some("toolUse".to_owned()),
+            response_id: None,
+            replay: None,
+        }];
+
+        let step2_started = Arc::new(Notify::new());
+        let step2_notify = Arc::clone(&step2_started);
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(move |request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let prompt = body["messages"][0]["content"].to_string();
+                if prompt.contains("Step one") {
+                    workflow_child_response(
+                        &[json!({"type": "text", "text": "first-output"})],
+                        "end_turn",
+                    )
+                } else {
+                    assert!(
+                        prompt.contains("Step two: first-output"),
+                        "step 2 should receive step 1 output: {prompt}"
+                    );
+                    step2_notify.notify_one();
+                    MockResponse::stalled(200)
+                }
+            }));
+
+        let mut live = TestSession {
+            subagents: Some(BackgroundSubagentManager::with_persistence(
+                live_subagents_dir.path().join("tasks.json"),
+            )),
+            ..TestSession::default()
+        };
+        live.cells
+            .restore_workflow_history(Some(live_records.path().to_path_buf()), &messages);
+
+        let live_cancellation = CancellationToken::new();
+        let started = run_codemode(
+            &mut host,
+            &mut live,
+            json!({
+                "workflow": true,
+                "yield_time_ms": 0,
+                "code": r#"
+                    const first = await agent({ agent: "explorer", task: "Step one" });
+                    const second = await agent({ agent: "explorer", task: "Step two: " + first });
+                    return first + " -> " + second;
+                "#
+            }),
+            None,
+            PermissionMode::Allow,
+            &live_cancellation,
+        )
+        .await;
+        let run_id = started.details.as_ref().unwrap()["run_id"]
+            .as_str()
+            .expect("workflow run_id")
+            .to_owned();
+
+        // Wait until step 1 completed and step 2's task_id is persisted on disk with outcome=null.
+        timeout(Duration::from_secs(8), async {
+            step2_started.notified().await;
+            loop {
+                let found = fs::read_dir(live_records.path())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .find(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                    .and_then(|entry| fs::read_to_string(entry.path()).ok())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                if let Some(record) = found
+                    && record["outcome"].is_null()
+                    && let Some(steps) = record["agent_steps"].as_array()
+                    && steps.len() == 2
+                    && steps[0]["completedOutput"]
+                        .as_str()
+                        .is_some_and(|output| output.contains("first-output"))
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("workflow record should persist live step 1 output and step 2 taskId");
+
+        // Snapshot disk state before cleanly cancelling the live task to simulate a hard exit.
+        copy_dir_recursive(live_records.path(), reopened_records.path());
+        copy_dir_recursive(live_subagents_dir.path(), reopened_subagents_dir.path());
+        live_cancellation.cancel();
+        let _ = run_script_wait(
+            super::ScriptKind::Workflow,
+            &mut live,
+            &run_id,
+            1000,
+            None,
+            PermissionMode::Allow,
+        )
+        .await;
+        drop(live);
+
+        let mut reopened = TestSession {
+            subagents: Some(BackgroundSubagentManager::with_persistence(
+                reopened_subagents_dir.path().join("tasks.json"),
+            )),
+            ..TestSession::default()
+        };
+        reopened
+            .cells
+            .restore_workflow_history(Some(reopened_records.path().to_path_buf()), &messages);
+
+        let status = crate::codemode::workflow_status(&reopened.cells, &json!({"run_id": run_id}));
+        assert!(status.is_error, "{}", status.content);
+        assert_eq!(status.details.as_ref().unwrap()["status"], "interrupted");
+        assert!(
+            status.content.contains("action \"resume\""),
+            "{}",
+            status.content
+        );
+
+        let resumed_calls = Arc::new(AtomicUsize::new(0));
+        let calls_counter = Arc::clone(&resumed_calls);
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(move |request| {
+                calls_counter.fetch_add(1, Ordering::SeqCst);
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let prompt = body["messages"].to_string();
+                assert!(
+                    !prompt.contains("Step one"),
+                    "completed step 1 must be replayed from saved workflow record: {prompt}"
+                );
+                assert!(
+                    prompt.contains("Step two: first-output"),
+                    "step 2 should resume with step 1 output: {prompt}"
+                );
+                workflow_child_response(
+                    &[json!({"type": "text", "text": "second-output"})],
+                    "end_turn",
+                )
+            }));
+
+        let mut resumed = run_workflow_resume(
+            &mut host,
+            &mut reopened,
+            json!({"run_id": run_id, "yield_time_ms": 5000}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        if matches!(
+            resumed.details.as_ref().and_then(|d| d["status"].as_str()),
+            Some("queued" | "running")
+        ) {
+            resumed = timeout(Duration::from_secs(8), async {
+                loop {
+                    let waited = run_script_wait(
+                        super::ScriptKind::Workflow,
+                        &mut reopened,
+                        &run_id,
+                        200,
+                        None,
+                        PermissionMode::Allow,
+                    )
+                    .await;
+                    if !matches!(
+                        waited.details.as_ref().unwrap()["status"].as_str(),
+                        Some("queued" | "running")
+                    ) {
+                        break waited;
+                    }
+                }
+            })
+            .await
+            .expect("reopened resumed workflow finishes");
+        }
+
+        assert!(!resumed.is_error, "{}", resumed.content);
+        assert_eq!(resumed.details.as_ref().unwrap()["run_id"], json!(run_id));
+        assert_eq!(resumed.details.as_ref().unwrap()["status"], "completed");
+        assert!(
+            resumed.content.contains("first-output -> second-output"),
+            "{}",
+            resumed.content
+        );
+        assert_eq!(
+            resumed_calls.load(Ordering::SeqCst),
+            1,
+            "only step 2 should invoke the provider after reopen"
+        );
+
+        let mut verify_reopen = TestSession::default();
+        verify_reopen
+            .cells
+            .restore_workflow_history(Some(reopened_records.path().to_path_buf()), &messages);
+        let persisted =
+            crate::codemode::workflow_status(&verify_reopen.cells, &json!({"run_id": run_id}));
+        assert!(!persisted.is_error, "{}", persisted.content);
+        assert_eq!(persisted.details.as_ref().unwrap()["status"], "completed");
     }
 }

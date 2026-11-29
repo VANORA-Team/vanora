@@ -12,6 +12,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{model::Message, subagent_runtime::BackgroundSubagentSnapshot, tools::ToolResult};
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorkflowAgentStepRecord {
+    pub key: String,
+    pub ordinal: usize,
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_value: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct WorkflowRecord {
     pub id: String,
@@ -19,6 +31,12 @@ pub(super) struct WorkflowRecord {
     pub title: Option<String>,
     pub call_id: String,
     pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub args: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_steps: Vec<WorkflowAgentStepRecord>,
     pub outcome: Option<WorkflowOutcome>,
 }
 
@@ -33,9 +51,7 @@ pub(super) struct WorkflowOutcome {
 
 impl WorkflowRecord {
     pub fn save(&self, directory: &Path) -> Result<()> {
-        if self.outcome.is_none() {
-            fs::create_dir_all(directory)?;
-        }
+        fs::create_dir_all(directory)?;
         let path = directory.join(format!("{:020}-{}.json", self.started_at_ms, self.id));
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(&mut temporary, self)?;
