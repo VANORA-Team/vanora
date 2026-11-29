@@ -228,6 +228,8 @@ fn agents_app() -> App {
     ];
     app.workflow_cells = vec![WorkflowCellSnapshot {
         id: "cell-3".to_owned(),
+        title: None,
+        started_at_ms: NOW - 12_000,
         queued: false,
         running: true,
         elapsed_ms: 12_000,

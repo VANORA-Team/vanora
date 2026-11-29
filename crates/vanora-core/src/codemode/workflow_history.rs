@@ -15,6 +15,8 @@ use crate::{model::Message, subagent_runtime::BackgroundSubagentSnapshot, tools:
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct WorkflowRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub call_id: String,
     pub started_at_ms: u64,
     pub outcome: Option<WorkflowOutcome>,

@@ -301,12 +301,14 @@ async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
                 let id = format!("cell-{index}");
                 let record = Arc::new(CellRecord {
                     id: id.clone(),
+                    title: None,
                     kind: full_kind,
                     cancellation: CancellationToken::new(),
                     abort: task.abort_handle(),
                     shared: Arc::new(Mutex::new(CellShared::default())),
                     notify: Arc::new(tokio::sync::Notify::new()),
                     started_at: StdInstant::now(),
+                    started_at_ms: 0,
                     workflow: None,
                     workflow_history: None,
                 });
@@ -323,12 +325,14 @@ async fn a_full_cell_registry_leaves_room_for_the_other_script_kind() {
 
 struct CellRecord {
     id: String,
+    title: Option<String>,
     kind: ScriptKind,
     cancellation: CancellationToken,
     abort: tokio::task::AbortHandle,
     shared: Arc<Mutex<CellShared>>,
     notify: Arc<tokio::sync::Notify>,
     started_at: StdInstant,
+    started_at_ms: u64,
     workflow: Option<WorkflowSubagents>,
     workflow_history: Option<(PathBuf, WorkflowRecord)>,
 }
@@ -465,7 +469,7 @@ fn lock_cells(cells: &CellMap) -> std::sync::MutexGuard<'_, HashMap<String, Arc<
 pub struct WorkflowCells(CellMap, Arc<Mutex<Vec<WorkflowRecord>>>);
 
 impl WorkflowCells {
-    /// The workflow cells by ID.
+    /// The workflow cells, newest first.
     pub fn snapshot(&self) -> Vec<WorkflowCellSnapshot> {
         let mut cells = workflow_snapshots(&self.0);
         cells.extend(
@@ -475,6 +479,8 @@ impl WorkflowCells {
                 .iter()
                 .map(|record| WorkflowCellSnapshot {
                     id: record.id.clone(),
+                    title: record.title.clone(),
+                    started_at_ms: record.started_at_ms,
                     queued: false,
                     running: false,
                     elapsed_ms: record
@@ -487,7 +493,12 @@ impl WorkflowCells {
                     ),
                 }),
         );
-        cells.sort_by(|left, right| left.id.cmp(&right.id));
+        cells.sort_by(|left, right| {
+            right
+                .started_at_ms
+                .cmp(&left.started_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         cells
     }
 }
@@ -497,6 +508,10 @@ impl WorkflowCells {
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowCellSnapshot {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
     #[serde(default)]
     pub queued: bool,
     pub running: bool,
@@ -524,6 +539,8 @@ fn workflow_snapshots(cells: &CellMap) -> Vec<WorkflowCellSnapshot> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             WorkflowCellSnapshot {
                 id: record.id.clone(),
+                title: record.title.clone(),
+                started_at_ms: record.started_at_ms,
                 queued: shared.outcome.is_none() && !shared.admitted,
                 running: shared.outcome.is_none() && shared.admitted,
                 elapsed_ms: record
@@ -870,10 +887,18 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
     };
 
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
     let started_at = StdInstant::now();
+    let started_at_ms = now_ms();
     let deadline = parsed.timeout.map(|timeout| TokioInstant::now() + timeout);
     let job = CellJob {
         kind,
+        title,
         workflow: (kind == ScriptKind::Workflow).then(WorkflowSubagents::default),
         call_id: call_id.to_owned(),
         parsed,
@@ -898,6 +923,7 @@ pub(crate) async fn execute(
         cancellation: cancellation.clone(),
         model_image_resize: model_image_resize.cloned(),
         started_at,
+        started_at_ms,
         deadline,
     };
 
@@ -1100,6 +1126,7 @@ pub(crate) async fn execute_terminate(
 
 struct CellJob {
     kind: ScriptKind,
+    title: Option<String>,
     workflow: Option<WorkflowSubagents>,
     call_id: String,
     parsed: ParsedSource,
@@ -1124,6 +1151,7 @@ struct CellJob {
     cancellation: CancellationToken,
     model_image_resize: Option<crate::ModelImageResizeOptions>,
     started_at: StdInstant,
+    started_at_ms: u64,
     deadline: Option<TokioInstant>,
 }
 
@@ -1196,13 +1224,16 @@ fn start_cell(
         ScriptKind::CodeMode => format!("cell-{}", NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed)),
         ScriptKind::Workflow => format!("cell-{}", uuid::Uuid::new_v4()),
     };
+    let title = job.title.clone();
+    let started_at_ms = job.started_at_ms;
     let history = if kind == ScriptKind::Workflow
         && let Some(directory) = &cells.workflow_directory
     {
         let saved = WorkflowRecord {
             id: id.clone(),
+            title: title.clone(),
             call_id: job.call_id.clone(),
-            started_at_ms: now_ms(),
+            started_at_ms,
             outcome: None,
         };
         saved.save(directory)?;
@@ -1304,12 +1335,14 @@ fn start_cell(
     });
     let record = Arc::new(CellRecord {
         id: id.clone(),
+        title,
         kind,
         cancellation,
         abort: handle.abort_handle(),
         shared,
         notify,
         started_at,
+        started_at_ms,
         workflow,
         workflow_history: history,
     });

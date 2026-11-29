@@ -474,7 +474,12 @@ mod tests {
         let started = run_codemode(
             &mut TestHost::new(),
             &mut live,
-            json!({"workflow": true, "yield_time_ms": 0, "code": "return 'persisted workflow output';"}),
+            json!({
+                "workflow": true,
+                "title": "Verify release notes",
+                "yield_time_ms": 0,
+                "code": "return 'persisted workflow output';"
+            }),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
@@ -483,6 +488,20 @@ mod tests {
         let id = started.details.as_ref().unwrap()["run_id"]
             .as_str()
             .expect("run ID");
+        let live_snapshots = live.cells.handle().snapshot();
+        assert_eq!(
+            live_snapshots
+                .iter()
+                .find(|cell| cell.id == id)
+                .and_then(|cell| cell.title.as_deref()),
+            Some("Verify release notes")
+        );
+        assert!(
+            live_snapshots
+                .iter()
+                .find(|cell| cell.id == id)
+                .is_some_and(|cell| cell.started_at_ms > 0)
+        );
         let notification = timeout(Duration::from_secs(5), queue.next_background_input()).await?;
         assert!(matches!(
             notification,
@@ -518,6 +537,7 @@ mod tests {
 
         workflow_history::WorkflowRecord {
             id: "cell-interrupted".to_owned(),
+            title: Some("Interrupted release check".to_owned()),
             call_id: "test-codemode".to_owned(),
             started_at_ms: crate::subagent_runtime::now_ms(),
             outcome: None,
@@ -529,6 +549,21 @@ mod tests {
         let interrupted = workflow_status(&reopened.cells, &json!({"run_id": "cell-interrupted"}));
         assert!(interrupted.is_error);
         assert_eq!(interrupted.details.unwrap()["status"], "interrupted");
+        let snapshots = reopened.cells.handle().snapshot();
+        assert_eq!(
+            snapshots
+                .iter()
+                .find(|cell| cell.id == id)
+                .and_then(|cell| cell.title.as_deref()),
+            Some("Verify release notes")
+        );
+        assert_eq!(
+            snapshots
+                .iter()
+                .find(|cell| cell.id == "cell-interrupted")
+                .and_then(|cell| cell.title.as_deref()),
+            Some("Interrupted release check")
+        );
         Ok(())
     }
 

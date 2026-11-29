@@ -651,7 +651,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             description: concat!(
                 "Run a multi-stage subagent workflow. The script can read files and coordinate explorer, worker, and reviewer stages under their permissions. When target files or interfaces are not yet known, run explorer agents first and pass their findings to later stages; give worker agents only bounded code changes with disjoint file scopes in task and owns, not open-ended exploration. Start all ready independent steps in a stage together. ",
                 "For example, map unknown context with await parallel([agent({agent: 'explorer', task: 'Trace validation callers'}), agent({agent: 'explorer', task: 'Inspect config fallback tests'})]), then delegate edits with await parallel([agent({agent: 'worker', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
-                "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages. ",
+                "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages, and pass a short title so the workflow has a readable name. ",
                 "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
                 "Set cwd for each step that targets another directory or project, schema for a JSON result, and isolation: 'worktree' for an isolated Git copy (or 'direct' for in-place execution). The script receives args. ",
                 "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, or cancel to stop the run."
@@ -660,6 +660,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "type":"object",
                 "properties":{
                     "action":{"type":"string","enum":["start","status","result","cancel"],"default":"start"},
+                    "title":{"type":"string","minLength":1},
                     "script":{"type":"string","minLength":1},
                     "args":{"type":"object"},
                     "run_id":{"type":"string","minLength":1},
@@ -667,8 +668,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 },
                 "oneOf":[
                     {"properties":{"action":{"const":"start"}},"required":["script"],"not":{"required":["run_id"]}},
-                    {"properties":{"action":{"const":"result"}},"required":["action","run_id"],"not":{"anyOf":[{"required":["script"]},{"required":["args"]}]}},
-                    {"properties":{"action":{"enum":["status","cancel"]}},"required":["action","run_id"],"not":{"anyOf":[{"required":["script"]},{"required":["args"]},{"required":["yield_time_ms"]}]}}
+                    {"properties":{"action":{"const":"result"}},"required":["action","run_id"],"not":{"anyOf":[{"required":["title"]},{"required":["script"]},{"required":["args"]}]}},
+                    {"properties":{"action":{"enum":["status","cancel"]}},"required":["action","run_id"],"not":{"anyOf":[{"required":["title"]},{"required":["script"]},{"required":["args"]},{"required":["yield_time_ms"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -1218,6 +1219,9 @@ where
                     };
                     let args = call.input.get("args").cloned().unwrap_or_else(|| json!({}));
                     let mut input = json!({"code": script, "args": args, "yield_time_ms": 0});
+                    if let Some(title) = call.input.get("title") {
+                        input["title"] = title.clone();
+                    }
                     if let Some(yield_time) = call.input.get("yield_time_ms") {
                         input["yield_time_ms"] = yield_time.clone();
                     }
