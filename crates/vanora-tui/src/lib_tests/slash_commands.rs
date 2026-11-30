@@ -121,6 +121,10 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
         find_command("followup").unwrap(),
         find_command("follow-up").unwrap()
     ));
+    assert!(std::ptr::eq(
+        find_command("exit").unwrap(),
+        find_command("quit").unwrap()
+    ));
     assert!(find_command("sidebar-new").is_none());
 
     assert!(matches!(
@@ -136,6 +140,28 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
             .immediate_action(RunState::Editing)
             .is_none()
     );
+}
+
+#[test]
+fn exit_is_suggested_and_quits_from_the_editor() {
+    for state in [RunState::Editing, RunState::Running] {
+        assert!(
+            prompt_command_suggestions("exi", state, &[])
+                .iter()
+                .any(|item| item.value == "exit")
+        );
+        let mut app = test_app();
+        app.state = state;
+        app.set_prompt("/exit".to_owned());
+        assert!(matches!(
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                80
+            ),
+            Action::Quit
+        ));
+    }
 }
 
 #[test]
@@ -356,7 +382,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         SubmissionOutcome::Handled
     );
     assert_eq!(tabs[0].app.status, "/steer requires an active turn");
-    for command in ["/new title", "/quit extra"] {
+    for command in ["/new title", "/quit extra", "/exit extra"] {
         assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Blocked);
     }
     assert_eq!(

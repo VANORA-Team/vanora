@@ -33,6 +33,7 @@ cargo build --release --locked --package vanora-cli
 On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). On Windows, provision the service once with `vanora sandbox install`.
 
 Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
+Use `/exit` or `/quit` to close the TUI.
 
 ```sh
 vanora                                      # Interactive TUI

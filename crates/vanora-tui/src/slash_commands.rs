@@ -749,7 +749,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         OptionalSettings(handle_tui_plan_command),
     )
     .arguments(Values(&["on", "off", "status", "set"])),
-    Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit)).suggest_during(Both),
+    Command::new("quit", "Quit Vanora", "", Immediate(|| Action::Quit))
+        .aliases(&["exit"])
+        .suggest_during(Both),
     // Reloading replaces the instructions and skills the running task works with.
     Command::new(
         "reload",

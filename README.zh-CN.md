@@ -33,6 +33,7 @@ cargo build --release --locked --package vanora-cli
 在 Linux 与 Windows 上，单文件 `vanora` / `vanora.exe` 均直接内置沙箱运行时（详见[沙箱构建说明](docs/sandbox.md#building-from-source)）；Windows 首次启用运行一次 `vanora sandbox install` 即可。
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
+输入 `/exit` 或 `/quit` 即可退出 TUI。
 
 ```sh
 vanora                                      # 交互式 TUI
