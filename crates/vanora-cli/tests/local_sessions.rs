@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs::{self, File, FileTimes};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -424,12 +426,8 @@ impl TestProject {
     }
 
     fn binary_command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vanora"));
-        command
-            .env_clear()
-            .env("HOME", &self.1)
-            .env("USERPROFILE", &self.1)
-            .current_dir(env!("CARGO_TARGET_TMPDIR"));
+        let mut command = common::isolated_vanora(&self.1);
+        command.current_dir(env!("CARGO_TARGET_TMPDIR"));
         command
     }
 

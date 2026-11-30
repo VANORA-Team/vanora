@@ -1,3 +1,5 @@
+mod common;
+
 use std::{path::Path, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
@@ -16,10 +18,7 @@ struct Client {
 
 impl Client {
     fn start(home: &Path, models: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vanora"))
-            .env_clear()
-            .env("HOME", home)
-            .env("USERPROFILE", home)
+        let mut child = Command::from(common::isolated_vanora(home))
             .env("VANORA_MODELS_PATH", models)
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .args([
@@ -29,6 +28,8 @@ impl Client {
                 "fixture",
                 "--model",
                 "test-model",
+                "--approval-policy",
+                "on-request",
                 "--no-context-files",
                 "--no-plugins",
                 "--no-prompt-templates",
@@ -158,6 +159,15 @@ fn test_models(root: &Path, listener: &TcpListener) -> std::path::PathBuf {
     path
 }
 
+fn assert_same_path(actual: &Value, expected: &Path) {
+    let actual = Path::new(actual.as_str().expect("ACP path is a string"));
+    assert!(actual.is_absolute(), "{}", actual.display());
+    assert_eq!(
+        actual.canonicalize().unwrap(),
+        expected.canonicalize().unwrap()
+    );
+}
+
 #[tokio::test]
 async fn editor_can_create_prompt_reload_resume_and_delete_a_session() {
     let project = TempDir::new().unwrap();
@@ -240,13 +250,10 @@ async fn editor_can_create_prompt_reload_resume_and_delete_a_session() {
         .request("locked", "session/resume", original.clone())
         .await;
     assert_eq!(other.response("locked").await.0["error"]["code"], -32001);
-    let mut plain = Command::new(env!("CARGO_BIN_EXE_vanora"));
+    let mut plain = Command::from(common::isolated_vanora(home.path()));
     plain
         .kill_on_drop(true)
         .stdin(Stdio::null())
-        .env_clear()
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
         .env("VANORA_MODELS_PATH", &models)
         .args([
             "--provider",
@@ -274,9 +281,9 @@ async fn editor_can_create_prompt_reload_resume_and_delete_a_session() {
         .await;
     let list = other.result("list").await;
     assert_eq!(list["sessions"][0]["sessionId"], *id);
-    assert_eq!(
-        list["sessions"][0]["additionalDirectories"][0],
-        json!(extra.path())
+    assert_same_path(
+        &list["sessions"][0]["additionalDirectories"][0],
+        extra.path(),
     );
     other
         .request("load", "session/load", original.clone())
@@ -539,7 +546,7 @@ async fn reads_editor_buffer_and_refuses_to_overwrite_its_unsaved_changes() {
             }
             assert_eq!(frame["method"], "session/update", "{frame}");
         };
-        assert_eq!(file["params"]["path"], json!(target));
+        assert_same_path(&file["params"]["path"], &target);
         client.send(json!({"jsonrpc":"2.0","id":file["id"],"result":{"content":"unsaved editor text\n"}})).await;
     }
     let (mut follow_up, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
