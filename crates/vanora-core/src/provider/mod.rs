@@ -915,6 +915,7 @@ impl ProviderClient {
                 "on_response",
                 "on_provider_stream_event",
                 "temperature",
+                "max_tokens",
                 "tool_choice",
                 "mid_convo",
                 "reasoning",
@@ -1281,13 +1282,9 @@ impl ProviderClient {
                 (!sampling_params.is_empty()).then_some(sampling_params);
         }
         // Pi's `buildBaseOptions` defaults `maxTokens` to the model's ceiling and
-        // fits it into the context window. Pi Messages passes `maxTokens` through
-        // untouched, and the Codex Responses request body carries no max-output
-        // field, so both keep the caller's value.
-        if !matches!(
-            self.api,
-            ChatApi::PiMessages | ChatApi::OpenAiCodexResponses
-        ) && (effective_options.max_tokens.is_some() || self.model_max_output_tokens > 0)
+        // fits it into the context window. Pi Messages preserves the caller's value.
+        if self.api != ChatApi::PiMessages
+            && (effective_options.max_tokens.is_some() || self.model_max_output_tokens > 0)
         {
             let context_tokens = if self.model_context_window > 0 {
                 estimate::estimate_context_tokens(model, system, tools)
@@ -1988,8 +1985,15 @@ mod tests {
             .await;
         let requests = transport.requests.lock().unwrap();
         let request = requests.first().expect("captured provider request");
-        let body = serde_json::from_slice(request.body.as_deref().expect("request body"))
-            .expect("request JSON");
+        let raw_body = request.body.as_deref().expect("request body");
+        let body = if request.headers.get("content-encoding").map(String::as_str) == Some("zstd") {
+            let decoded = zstd::bulk::decompress(raw_body, 10 * 1024 * 1024)
+                .expect("decompress provider request");
+            serde_json::from_slice(&decoded)
+        } else {
+            serde_json::from_slice(raw_body)
+        }
+        .expect("request JSON");
         (body, request.headers.clone())
     }
 
@@ -2168,6 +2172,25 @@ mod tests {
             .ensure_supported_request_options(&options)
             .expect_err("Mistral cannot use service tiers");
         assert!(error.to_string().contains("service_tier"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn codex_responses_uses_model_and_explicit_output_limits() {
+        for max_tokens in [None, Some(32)] {
+            let (body, _) = capture_request(
+                ChatApi::OpenAiCodexResponses,
+                json!({}),
+                &[],
+                ProviderRequestOptions {
+                    api_key: Some(SecretString::from(codex_jwt("acct-1", "output-limit"))),
+                    max_tokens,
+                    transport: Some(PreferredTransport::Sse),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(body["max_output_tokens"], max_tokens.unwrap_or(16_384));
+        }
     }
 
     #[tokio::test]
