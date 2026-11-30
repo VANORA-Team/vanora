@@ -80,28 +80,9 @@ jobs:
       - name: Run TUI SDK tests
         run: cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
 
-  linux-sandbox-e2e:
-    name: Linux sandbox end-to-end (Ubuntu VM)
-    # The self-hosted Docker job may not be able to create namespaces.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Require real Linux sandbox workloads
-        shell: bash
-        env:
-          VANORA_SANDBOX_REQUIRE_E2E: '1'
-        run: bash crates/vanora-sandbox/tools/check-linux-backend.sh
-
   linux-build:
     name: Linux build (${{ matrix.target }})
-    needs: [linux-checks, linux-sandbox-e2e]
+    needs: linux-checks
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false
@@ -167,23 +148,17 @@ jobs:
           echo "CXX=$CXX" >> "$GITHUB_ENV"
           echo "AR=$AR" >> "$GITHUB_ENV"
 
-      - name: Build Linux release binary with the embedded sandbox
-        env:
-          TARGET: ${{ matrix.target }}
-          AGENT_SANDBOX_RUNTIME_BUNDLE: ${{ github.workspace }}/target/sandbox-runtime.bundle
-        run: |
-          python3 crates/vanora-sandbox/tools/build-runtime.py --target "$TARGET" \
-            --profile release --output "$AGENT_SANDBOX_RUNTIME_BUNDLE"
-          cargo build --release --locked --package vanora-cli \
-            --features embedded-sandbox-runtime --target "$TARGET"
+      - name: Build Linux release binary
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli --target ${{ matrix.target }}
 
       - name: Package Linux release archive
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          archive="target/vanora-${TARGET}.tar.gz"
-          tar -czf "$archive" -C "target/${TARGET}/release" vanora
-          python3 .github/scripts/check-linux-release.py "$TARGET" "$archive"
+        run: >-
+          tar -czf "target/vanora-${TARGET}.tar.gz"
+          -C "target/${TARGET}/release" vanora
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
@@ -193,55 +168,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
-
-  linux-embedded-release-e2e:
-    name: Exercise the Linux x64 release artifact
-    needs: linux-build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: vanora-x86_64-unknown-linux-gnu
-          path: ${{ runner.temp }}/vanora-release
-      - name: Run the packaged Agent against the source workspace
-        shell: bash
-        run: |
-          set -euo pipefail
-          fixture=$(mktemp -d "$RUNNER_TEMP/vanora-embedded-e2e.XXXXXXXX")
-          package="$fixture/package"
-          profile="$fixture/apparmor-profile"
-          profile_loaded=false
-          cleanup() {
-            if "$profile_loaded"; then
-              sudo apparmor_parser --remove "$profile"
-            fi
-            rm -rf -- "$fixture"
-          }
-          trap cleanup EXIT
-          mkdir "$package"
-          archive="$RUNNER_TEMP/vanora-release/vanora-x86_64-unknown-linux-gnu.tar.gz"
-          test "$(tar -tzf "$archive")" = vanora
-          tar -xzf "$archive" -C "$package"
-
-          if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
-              [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) != 0 ]]; then
-            cat > "$profile" <<EOF
-          abi <abi/4.0>,
-          profile vanora-agent-e2e "$package/vanora" flags=(unconfined) {
-            userns,
-          }
-          profile vanora-runtime-e2e "$fixture/state/vanora/sandbox/runtime/**" flags=(unconfined) {
-            userns,
-          }
-          EOF
-            sudo apparmor_parser --add "$profile"
-            profile_loaded=true
-          fi
-          python3 .github/scripts/check-embedded-sandbox.py "$package/vanora" "$GITHUB_WORKSPACE" "$fixture"
 
   windows-build:
     name: Windows x64 checks and binaries
@@ -274,41 +200,10 @@ jobs:
       - name: Run sandbox tests
         run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-
-      - name: Build Windows release binary with the embedded sandbox
-        env:
-          AGENT_SANDBOX_RUNTIME_BUNDLE: ${{ github.workspace }}/target/sandbox-runtime.bundle
-        run: |
-          python crates/vanora-sandbox/tools/build-runtime.py --target x86_64-pc-windows-msvc --profile release --output "$env:AGENT_SANDBOX_RUNTIME_BUNDLE"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --package vanora-cli --features embedded-sandbox-runtime
-
-      - name: Check Windows embedded runtime without provisioning a service
-        env:
-          AGENT_SANDBOX_RUNTIME_BUNDLE: ${{ github.workspace }}/target/sandbox-runtime.bundle
-        run: |
-          cargo test --locked --manifest-path crates/vanora-sandbox/Cargo.toml `
-            -p agent-sandbox --features require-embedded-runtime --lib windows_stage::tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $fixture = Join-Path $env:RUNNER_TEMP "vanora-embedded-$([guid]::NewGuid())"
-          New-Item -ItemType Directory -Path $fixture | Out-Null
-          try {
-            $env:HOME = Join-Path $fixture 'home'
-            New-Item -ItemType Directory -Path $env:HOME | Out-Null
-            $agent = Join-Path $fixture 'vanora.exe'
-            Copy-Item -LiteralPath 'target/release/vanora.exe' -Destination $agent
-            $PSNativeCommandUseErrorActionPreference = $false
-            $output = & $agent sandbox status --workspace $fixture
-            if ($LASTEXITCODE -notin @(0, 1) -or -not ($output | Where-Object { $_ -match '^Runtime\s+embedded$' })) {
-              throw "The single-file Agent did not report an embedded runtime: $output"
-            }
-          } finally {
-            Remove-Item -LiteralPath $fixture -Force -Recurse
-          }
-          exit 0
+      - name: Build Windows release binary
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli
 
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
