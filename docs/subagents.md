@@ -288,9 +288,9 @@ on (`background: false`) are persisted so a run interrupted by `Esc` or a
 restart keeps its task ID, history, and resumable checkpoint.
 
 The **agents sidebar** opens on the right of a terminal at least 100 columns
-wide while a run is working, and steps aside when every run has ended unless
-it was opened on purpose. It is a menu of the work the session orchestrates,
-in sections, each under a header that counts it:
+wide while a subagent or workflow is active. Once all of that work ends, it
+automatically closes unless you opened it manually or are still using it. It
+lists the work the session orchestrates in sections, each with a count:
 
 ```
 ╭─ Agents · 3 working · 1 new ─────────╮
@@ -492,9 +492,8 @@ so `parallel` and `pipeline` can compose it.
 The top-level `agent` tool starts background runs by default. Workflow runs
 appear alongside subagent runs in `/sidebar`. Each session retains up to 64
 workflow runs.
-Starting a workflow opens the sidebar on wide terminals. The sidebar shows
-the workflow as `queued` until its script gets a worker and shows its
-subagent runs once they start. `workflow.workers` limits concurrent
+The sidebar shows the workflow as `queued` until its script gets a worker and
+shows its subagent runs once they start. `workflow.workers` limits concurrent
 workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
 Saved conversations keep Workflow records, their script and `args`, completed

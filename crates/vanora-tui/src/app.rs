@@ -465,6 +465,8 @@ pub(crate) struct App {
     pub(crate) branch_summary_skip_prompt: bool,
     pub(crate) subagent_runs: Vec<BackgroundSubagentSnapshot>,
     pub(crate) workflow_cells: Vec<WorkflowCellSnapshot>,
+    /// Workflow launch calls that may not have published a cell yet.
+    pub(crate) workflow_launches: HashSet<String>,
     pub(crate) unread_subagent_runs: HashSet<String>,
     pub(crate) sidebar_dismissed: bool,
     /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
@@ -820,6 +822,7 @@ impl App {
             branch_summary_skip_prompt: false,
             subagent_runs: Vec::new(),
             workflow_cells: Vec::new(),
+            workflow_launches: HashSet::new(),
             unread_subagent_runs: HashSet::new(),
             sidebar_dismissed: false,
             sidebar_forced: false,

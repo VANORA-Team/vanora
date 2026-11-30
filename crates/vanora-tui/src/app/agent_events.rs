@@ -462,7 +462,8 @@ impl App {
                         .is_some_and(|script| !script.trim().is_empty())
                 {
                     self.sidebar_dismissed = false;
-                    self.sidebar_forced = true;
+                    self.workflow_launches.insert(id.clone());
+                    self.workflows_stale = true;
                 }
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
@@ -497,6 +498,10 @@ impl App {
                 details,
                 ..
             } => {
+                if name == "workflow" {
+                    self.workflow_launches.remove(&id);
+                    self.workflows_stale = true;
+                }
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
                 if !self.transcript.record_tool_end(
@@ -562,6 +567,10 @@ impl App {
                 self.notification_stop_reason = stop_reason.clone();
                 self.notification_error = error_message.clone();
                 self.turn_open = false;
+                if !self.workflow_launches.is_empty() {
+                    self.workflow_launches.clear();
+                    self.workflows_stale = true;
+                }
                 self.painted_submitted_prompt = false;
                 self.user_message_open = false;
                 // The turn as the working row counted it; a tab that joined the run mid-turn has

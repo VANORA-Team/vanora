@@ -384,7 +384,8 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
                     .iter()
                     .zip(&tab.app.workflow_cells)
                     .any(|(old, new)| {
-                        old.running != new.running
+                        old.queued != new.queued
+                            || old.running != new.running
                             || old.output.len() != new.output.len()
                             || old.elapsed_ms / 1_000 != new.elapsed_ms / 1_000
                     })

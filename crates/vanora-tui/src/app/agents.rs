@@ -815,8 +815,8 @@ impl App {
             .retain(|(task_id, _)| runs.iter().any(|run| &run.task_id == task_id));
     }
 
-    /// Whether the sidebar should list the workflow cells again now: the agent's workflow tool
-    /// just ran, a run names a cell the sidebar does not list yet, or a listed cell is still active.
+    /// Whether the sidebar should list the workflow cells again now: the agent's workflow tool ran,
+    /// a run names an unlisted cell, or a workflow is launching, queued or running.
     pub(crate) fn workflows_due(&mut self, now: Instant) -> bool {
         let unknown = self
             .subagent_runs
@@ -825,7 +825,7 @@ impl App {
             .filter(|origin| !self.workflow_cells.iter().any(|cell| &cell.id == origin))
             .filter(|origin| !self.requested_run_origins.contains(origin))
             .collect::<Vec<_>>();
-        let active = self.workflow_cells.iter().any(|cell| cell.is_active());
+        let active = self.has_active_workflows();
         let polled = active
             && self
                 .workflows_requested_at
@@ -836,6 +836,11 @@ impl App {
             self.workflows_requested_at = Some(now);
         }
         due
+    }
+
+    pub(crate) fn has_active_workflows(&self) -> bool {
+        !self.workflow_launches.is_empty()
+            || self.workflow_cells.iter().any(|cell| cell.is_active())
     }
 
     /// Whether the sidebar should list the team sessions again, once.

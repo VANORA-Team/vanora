@@ -141,14 +141,7 @@ impl App {
                 }
                 self.queue_modes_initialized = true;
             }
-            UiEvent::Agent(event) => {
-                // A workflow the agent started, waited on or stopped shows in the sidebar at once.
-                if matches!(&event, vanora_core::AgentEvent::ToolCallEnd { name, .. } if name == "workflow")
-                {
-                    self.workflows_stale = true;
-                }
-                self.handle_agent_event(event);
-            }
+            UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::WorkflowCells(cells) => self.workflow_cells = cells,
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)

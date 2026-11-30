@@ -43,7 +43,7 @@ fn terminal_progress_tracks_the_active_run_and_compaction() {
 }
 
 #[test]
-fn starting_a_workflow_reopens_the_sidebar() {
+fn starting_a_workflow_reopens_the_sidebar_until_a_failed_launch_ends() {
     let mut app = test_app();
     app.sidebar_dismissed = true;
     app.handle_agent_event(AgentEvent::ToolCallStart {
@@ -60,6 +60,18 @@ fn starting_a_workflow_reopens_the_sidebar() {
         arguments_error: None,
     });
     assert!(subagent_sidebar_visible(&app, 120));
+    assert!(app.workflows_due(Instant::now()));
+
+    app.handle_agent_event(AgentEvent::ToolCallEnd {
+        id: "start".to_owned(),
+        name: "workflow".to_owned(),
+        content: "Could not start workflow".to_owned(),
+        is_error: true,
+        duration_ms: None,
+        details: None,
+    });
+    assert!(!subagent_sidebar_visible(&app, 120));
+    assert!(app.workflows_due(Instant::now()));
 }
 
 #[test]

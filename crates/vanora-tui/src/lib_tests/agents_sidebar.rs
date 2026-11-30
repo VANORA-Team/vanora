@@ -353,11 +353,21 @@ fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
     assert_eq!(rows.sidebar.entry_at(area.x + 2, row), Some(&entry));
     assert_eq!(rows.sidebar.entry_at(area.x - 1, row), None);
 
-    // Every run over and nothing kept it open: the sidebar steps aside.
     for run in &mut app.subagent_runs {
         run.status = BackgroundSubagentStatus::Completed;
     }
+    assert!(crate::subagent_sidebar_visible(&app, 140));
+
+    // A workflow can keep the sidebar visible between agents or while queued.
+    app.workflow_cells[0].running = false;
+    app.workflow_cells[0].queued = true;
+    assert!(crate::subagent_sidebar_visible(&app, 140));
+    app.workflow_cells[0].queued = false;
     assert!(!crate::subagent_sidebar_visible(&app, 140));
+
+    let _ = app.focus_agents();
+    app.blur_agents();
+    assert!(crate::subagent_sidebar_visible(&app, 140));
 }
 
 #[test]
