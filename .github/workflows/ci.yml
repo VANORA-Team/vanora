@@ -22,9 +22,116 @@ concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+
 jobs:
+  # macOS
+  macos-checks:
+    name: macOS check (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run macOS sandbox Clippy
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p macos-agent-sandbox --all-targets --locked -- -D warnings
+
+      - name: Run macOS sandbox tests
+        run: >-
+          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p macos-agent-sandbox --locked
+
+  macos-build:
+    name: macOS build and release (${{ matrix.target }})
+    needs: macos-checks
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            arch: arm64
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            arch: x86_64
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Hosted runners use HTTPS for the submodules. A private submodule
+          # needs repository read access beyond the workflow token.
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS release binary
+        run: >-
+          cargo build --release --locked
+          --package vanora-cli --target ${{ matrix.target }}
+
+      - name: Build and verify signed macOS desktop helper
+        env:
+          VANORA_MACOS_HELPER_ARCH: ${{ matrix.arch }}
+          VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
+        run: bash crates/vanora-computer-use/src/macos/build-helper.sh "target/${{ matrix.target }}/release"
+
+      - name: Release · Package and verify macOS archive
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          archive="target/vanora-${TARGET}.tar.gz"
+          tar -czf "$archive" -C "target/$TARGET/release" vanora VanoraDesktop.app
+          installed=$(mktemp -d)
+          trap 'rm -rf -- "$installed"' EXIT
+          tar -xzf "$archive" -C "$installed"
+          for executable in vanora VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos; do
+            reported=$(xcrun lipo -archs "$installed/$executable")
+            read -r actual extra <<< "$reported"
+            if [[ $actual != "$ARCH" || -n $extra ]]; then
+              printf '%s has architecture %s, expected %s\n' "$executable" "$reported" "$ARCH" >&2
+              exit 1
+            fi
+          done
+          codesign --verify --strict "$installed/VanoraDesktop.app"
+
+      - name: Release · Upload macOS archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-${{ matrix.target }}
+          path: target/vanora-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  # Linux
   linux-checks:
-    name: Check workspace (Linux x64, Debian 13)
+    name: Linux check (x64, Debian 13)
     runs-on: [self-hosted, linux, x64, docker-debian13]
     timeout-minutes: 120
     steps:
@@ -81,74 +188,9 @@ jobs:
       - name: Run TUI SDK tests
         run: cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
 
-  windows-checks:
-    name: Check workspace (Windows x64)
-    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
-          persist-credentials: false
-          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
-      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
-        uses: ./.github/actions/checkout-sandbox
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-
-      - name: Run Windows sandbox Clippy
-        run: >-
-          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
-
-      - name: Run sandbox tests
-        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
-
-  macos-checks:
-    name: Check workspace (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, macos-15-intel]
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-
-      - name: Run macOS sandbox Clippy
-        run: >-
-          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p macos-agent-sandbox --all-targets --locked -- -D warnings
-
-      - name: Run macOS sandbox tests
-        run: >-
-          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p macos-agent-sandbox --locked
-
   linux-build:
-    name: Linux build (${{ matrix.target }})
+    name: Linux build and release (${{ matrix.target }})
+    needs: linux-checks
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false
@@ -219,14 +261,14 @@ jobs:
           cargo build --release --locked
           --package vanora-cli --target ${{ matrix.target }}
 
-      - name: Package Linux release archive
+      - name: Release · Package Linux archive
         env:
           TARGET: ${{ matrix.target }}
         run: >-
           tar -czf "target/vanora-${TARGET}.tar.gz"
           -C "target/${TARGET}/release" vanora
 
-      - name: Upload Linux release archive
+      - name: Release · Upload Linux archive
         uses: actions/upload-artifact@v4
         with:
           name: vanora-${{ matrix.target }}
@@ -235,8 +277,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Windows
+  windows-checks:
+    name: Windows check (x64)
+    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
+      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
+        uses: ./.github/actions/checkout-sandbox
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run Windows sandbox Clippy
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
+
+      - name: Run sandbox tests
+        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+
   windows-build:
-    name: Windows build (x86_64-pc-windows-msvc)
+    name: Windows build and release (x86_64-pc-windows-msvc)
+    needs: windows-checks
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
@@ -255,78 +330,10 @@ jobs:
           cargo build --release --locked
           --package vanora-cli
 
-      - name: Upload Windows binary
+      - name: Release · Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
           name: vanora-x86_64-pc-windows-msvc
           path: target/release/vanora.exe
-          if-no-files-found: error
-          retention-days: 14
-
-  macos-build:
-    name: macOS build (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            arch: arm64
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            arch: x86_64
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Hosted runners use HTTPS for the submodules. A private submodule
-          # needs repository read access beyond the workflow token.
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build macOS release binary
-        run: >-
-          cargo build --release --locked
-          --package vanora-cli --target ${{ matrix.target }}
-
-      - name: Build and verify signed macOS desktop helper
-        env:
-          VANORA_MACOS_HELPER_ARCH: ${{ matrix.arch }}
-          VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
-        run: bash crates/vanora-computer-use/src/macos/build-helper.sh "target/${{ matrix.target }}/release"
-
-      - name: Package macOS release archive
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          archive="target/vanora-${TARGET}.tar.gz"
-          tar -czf "$archive" -C "target/$TARGET/release" vanora VanoraDesktop.app
-          installed=$(mktemp -d)
-          trap 'rm -rf -- "$installed"' EXIT
-          tar -xzf "$archive" -C "$installed"
-          for executable in vanora VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos; do
-            reported=$(xcrun lipo -archs "$installed/$executable")
-            read -r actual extra <<< "$reported"
-            if [[ $actual != "$ARCH" || -n $extra ]]; then
-              printf '%s has architecture %s, expected %s\n' "$executable" "$reported" "$ARCH" >&2
-              exit 1
-            fi
-          done
-          codesign --verify --strict "$installed/VanoraDesktop.app"
-
-      - name: Upload macOS release archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: vanora-${{ matrix.target }}
-          path: target/vanora-${{ matrix.target }}.tar.gz
-          compression-level: 0
           if-no-files-found: error
           retention-days: 14
