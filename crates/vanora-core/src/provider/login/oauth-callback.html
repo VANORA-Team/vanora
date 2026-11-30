@@ -3,11 +3,41 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{{heading}} · Vanora</title>
   <link rel="icon" href="data:image/webp;base64,{{logo}}">
   <style>
     * { box-sizing: border-box; }
-    html { color-scheme: light; }
+    :root {
+      --page: #fff;
+      --glow-top: #e3edff;
+      --glow-bottom: #f3f7ff;
+      --card: rgba(255, 255, 255, .86);
+      --border: #e4eaf5;
+      --shadow: rgba(42, 86, 224, .18);
+      --text: #5b6478;
+      --heading: #0f1f4d;
+      --brand: #2a56e0;
+      --badge-ring: #fff;
+      --badge-success: #3b6cf6;
+      --badge-error: #d64545;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #0d1322;
+        --glow-top: #1d3157;
+        --glow-bottom: #152238;
+        --card: rgba(23, 33, 52, .92);
+        --border: #344360;
+        --shadow: rgba(0, 0, 0, .45);
+        --text: #bcc7da;
+        --heading: #edf2ff;
+        --brand: #9ab8ff;
+        --badge-ring: #172134;
+        --badge-success: #315cca;
+        --badge-error: #b63b4b;
+      }
+    }
     body {
       margin: 0;
       min-height: 100vh;
@@ -15,20 +45,20 @@
       place-items: center;
       padding: 24px 16px;
       font: 15px/1.6 system-ui, sans-serif;
-      color: #5b6478;
+      color: var(--text);
       background:
-        radial-gradient(1000px 520px at 50% -10%, #e3edff, transparent 70%),
-        radial-gradient(700px 400px at 50% 110%, #f3f7ff, transparent 70%),
-        #fff;
+        radial-gradient(1000px 520px at 50% -10%, var(--glow-top), transparent 70%),
+        radial-gradient(700px 400px at 50% 110%, var(--glow-bottom), transparent 70%),
+        var(--page);
     }
     main {
       width: min(100%, 440px);
       padding: 44px 36px 32px;
       text-align: center;
-      background: rgba(255, 255, 255, .86);
-      border: 1px solid #e4eaf5;
+      background: var(--card);
+      border: 1px solid var(--border);
       border-radius: 20px;
-      box-shadow: 0 18px 48px -16px rgba(42, 86, 224, .18);
+      box-shadow: 0 18px 48px -16px var(--shadow);
     }
     .mark {
       position: relative;
@@ -44,11 +74,11 @@
       height: 30px;
       display: grid;
       place-items: center;
-      border: 3px solid #fff;
+      border: 3px solid var(--badge-ring);
       border-radius: 50%;
-      background: #3b6cf6;
+      background: var(--badge-success);
     }
-    .error .badge { background: #d64545; }
+    .error .badge { background: var(--badge-error); }
     .badge svg {
       width: 15px;
       height: 15px;
@@ -60,15 +90,15 @@
     }
     .success .cross, .error .check { display: none; }
     .brand {
-      color: #2a56e0;
+      color: var(--brand);
       font-size: 12px;
       font-weight: 600;
       letter-spacing: .14em;
       text-transform: uppercase;
     }
-    h1 { margin: 8px 0 10px; font-size: 24px; line-height: 1.25; color: #0f1f4d; }
+    h1 { margin: 8px 0 10px; font-size: 24px; line-height: 1.25; color: var(--heading); }
     p { margin: 0; }
-    .hint { margin-top: 28px; padding-top: 20px; border-top: 1px solid #e4eaf5; font-size: 13px; }
+    .hint { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 13px; }
     @media (max-width: 420px) {
       main { padding: 36px 22px 26px; }
       h1 { font-size: 21px; }
