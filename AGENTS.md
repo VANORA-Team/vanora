@@ -57,16 +57,30 @@ cargo build --release --locked --package vanora-cli
 ```
 
 CI also checks the pinned `crates/vanora-sandbox` and `crates/vanora-tui-sdk`
-submodules against their own manifests:
+submodules against their own manifests. On Linux:
 
 ```bash
-cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml -p linux-agent-sandbox -- --check
-cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml -p linux-agent-sandbox --all-targets --locked -- -D warnings
+cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml --all -- --check
+cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox --all-targets --locked -- -D warnings
 cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
 cargo fmt --manifest-path crates/vanora-tui-sdk/Cargo.toml --all -- --check
 cargo clippy --manifest-path crates/vanora-tui-sdk/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
+```
+
+On Windows:
+
+```bash
+cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
+cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+```
+
+On macOS:
+
+```bash
+cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml -p agent-sandbox -p macos-agent-sandbox --all-targets --locked -- -D warnings
+cargo test --manifest-path crates/vanora-sandbox/Cargo.toml -p agent-sandbox -p macos-agent-sandbox --locked
 ```
 
 Faster inner loop while the AWS/Google SDKs are not needed:

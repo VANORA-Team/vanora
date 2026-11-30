@@ -53,13 +53,14 @@ jobs:
       # one, and its repository's CI only builds releases, so its tests run
       # here against the revision Vanora pins. Tests that need an installed
       # broker or administrator rights are ignored by default.
-      - name: Check Linux sandbox formatting
-        run: cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml -p linux-agent-sandbox -- --check
+      - name: Check sandbox formatting
+        run: cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml --all -- --check
 
       - name: Run Linux sandbox Clippy
         run: >-
           cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p linux-agent-sandbox --all-targets --locked -- -D warnings
+          -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox
+          --all-targets --locked -- -D warnings
 
       - name: Run sandbox tests
         run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
@@ -80,9 +81,74 @@ jobs:
       - name: Run TUI SDK tests
         run: cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
 
+  windows-checks:
+    name: Check workspace (Windows x64)
+    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
+      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
+        uses: ./.github/actions/checkout-sandbox
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run Windows sandbox Clippy
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
+
+      - name: Run sandbox tests
+        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+
+  macos-checks:
+    name: Check workspace (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run macOS sandbox Clippy
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p macos-agent-sandbox --all-targets --locked -- -D warnings
+
+      - name: Run macOS sandbox tests
+        run: >-
+          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p macos-agent-sandbox --locked
+
   linux-build:
     name: Linux build (${{ matrix.target }})
-    needs: linux-checks
     runs-on: [self-hosted, linux, x64, docker-debian13]
     strategy:
       fail-fast: false
@@ -170,8 +236,7 @@ jobs:
           retention-days: 14
 
   windows-build:
-    name: Windows x64 checks and binaries
-    needs: linux-checks
+    name: Windows build (x86_64-pc-windows-msvc)
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
@@ -183,22 +248,7 @@ jobs:
       - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
         uses: ./.github/actions/checkout-sandbox
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
-
-      # The sandbox submodule is its own Cargo workspace, excluded from this
-      # one, and its repository's CI only builds releases, so its tests run
-      # here against the revision Vanora pins. Tests that need an installed
-      # broker or administrator rights are ignored by default.
-      - name: Run sandbox tests
-        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
       - name: Build Windows release binary
         run: >-
@@ -214,8 +264,7 @@ jobs:
           retention-days: 14
 
   macos-build:
-    name: macOS checks and binaries (${{ matrix.target }})
-    needs: linux-checks
+    name: macOS build (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -238,15 +287,8 @@ jobs:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
 
       - name: Build macOS release binary
         run: >-
