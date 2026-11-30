@@ -391,17 +391,13 @@ fn visit_permissions(
 }
 
 fn not_found(error: &anyhow::Error) -> bool {
-    if error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return true;
-    }
     #[cfg(unix)]
     if error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT) {
         return true;
     }
-    false
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn excluded(name: &OsStr) -> bool {

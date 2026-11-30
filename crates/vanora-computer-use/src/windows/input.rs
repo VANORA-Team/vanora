@@ -104,10 +104,11 @@ pub(super) fn perform(
             // Always release the held mouse button even if an intermediate move fails.
             let release = context.release(held);
             if held.has_pending_releases() {
-                release?;
+                // An unconfirmed release takes priority over a failed move.
+                release.and(drag)
+            } else {
+                drag.and(release)
             }
-            drag?;
-            release
         }
         Input::Scroll {
             point,

@@ -237,9 +237,11 @@ mod platform {
 
     fn reg_string(key: &str, name: &str) -> Option<String> {
         let (bytes, length) = registry_value::<1024>(key, name, RRF_RT_REG_SZ)?;
-        let words: Vec<_> = bytes[..length]
-            .chunks_exact(2)
-            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+        let (pairs, _) = bytes[..length].as_chunks::<2>();
+        let words: Vec<_> = pairs
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
             .take_while(|word| *word != 0)
             .collect();
         Some(String::from_utf16(&words).ok()?.trim().to_owned()).filter(|text| !text.is_empty())

@@ -447,6 +447,7 @@ impl ToolWorkspace {
             ..Self::new(
                 ToolPath::new(root.to_string_lossy().into_owned()),
                 Arc::new(LocalToolFileSystem {
+                    #[cfg(unix)]
                     workspace_root: Some(root.clone()),
                     host_task_checkout: host_task_checkout.map(Path::to_path_buf),
                     #[cfg(target_os = "linux")]
@@ -673,6 +674,7 @@ fn equivalent_editor_text(disk: &str, editor: &str) -> bool {
 pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
+    #[cfg(unix)]
     workspace_root: Option<PathBuf>,
     additional_roots: std::sync::RwLock<Arc<[PathBuf]>>,
     /// The checked-out task root, which can be above its working directory.
