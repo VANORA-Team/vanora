@@ -452,7 +452,7 @@ fn a_copy_confirmation_flashes_between_the_tab_strip_and_the_document() {
     app.handle_worker_event(UiEvent::ClipboardCopyFinished {
         text: "draft".to_owned(),
         truncated: false,
-        system_error: None,
+        attempt: ClipboardCopyAttempt::SystemWritten,
         source: ClipboardCopySource::TranscriptSelection,
     });
     assert_eq!(
@@ -489,7 +489,10 @@ fn a_copy_confirmation_flashes_between_the_tab_strip_and_the_document() {
 #[test]
 fn a_failed_copy_flashes_copy_failed_and_the_flash_expires() {
     let mut app = test_app();
-    app.report_clipboard_copy("Could not copy the selection".to_owned(), false);
+    app.report_clipboard_copy(
+        "Could not copy the selection".to_owned(),
+        ClipboardCopyDelivery::Failed,
+    );
     assert_eq!(app.status, "Could not copy the selection");
     assert_eq!(
         app.flash.as_ref().expect("the failure flashes").message,
@@ -503,6 +506,22 @@ fn a_failed_copy_flashes_copy_failed_and_the_flash_expires() {
     );
     assert!(app.expire_flash(now + CLIPBOARD_FLASH_DURATION + Duration::from_millis(1)));
     assert!(app.flash.is_none(), "the expired flash is dropped");
+}
+
+#[test]
+fn a_terminal_copy_flashes_sent_to_terminal() {
+    let mut app = test_app();
+    app.report_clipboard_copy(
+        "Sent transcript selection to the terminal clipboard (OSC 52)".to_owned(),
+        ClipboardCopyDelivery::Terminal,
+    );
+    assert_eq!(
+        app.flash
+            .as_ref()
+            .expect("the terminal send flashes")
+            .message,
+        "Sent to terminal"
+    );
 }
 
 #[test]

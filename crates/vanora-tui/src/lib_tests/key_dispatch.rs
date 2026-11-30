@@ -967,7 +967,10 @@ fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection()
     ));
     request_clipboard_paste(&mut app, 7, &event_tx);
 
-    assert_eq!(app.status, "Reading clipboard…");
+    assert!(matches!(
+        app.status.as_str(),
+        "Reading clipboard…" | TERMINAL_PASTE_HINT
+    ));
     assert_eq!(
         app.transcript_selection,
         Some(selection),
@@ -1138,7 +1141,7 @@ fn prompt_input_copy_status_names_the_whole_prompt() {
     app.handle_worker_event(UiEvent::ClipboardCopyFinished {
         text: "prompt".to_owned(),
         truncated: false,
-        system_error: None,
+        attempt: ClipboardCopyAttempt::SystemWritten,
         source: ClipboardCopySource::PromptInput,
     });
     assert!(app.status.contains("whole prompt input"));
@@ -1151,7 +1154,7 @@ fn transcript_selection_copy_status_names_the_selection() {
     app.handle_worker_event(UiEvent::ClipboardCopyFinished {
         text: "one\ntwo".to_owned(),
         truncated: false,
-        system_error: None,
+        attempt: ClipboardCopyAttempt::SystemWritten,
         source: ClipboardCopySource::TranscriptSelection,
     });
 

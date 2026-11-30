@@ -1340,7 +1340,7 @@ impl App {
             UiEvent::ClipboardCopyFinished {
                 text,
                 truncated,
-                system_error,
+                attempt,
                 source,
             } => {
                 let subject = match source {
@@ -1352,9 +1352,8 @@ impl App {
                     ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::ImSetup(label) => label,
                 };
-                let (status, copied) =
-                    clipboard_copy_outcome(subject, &text, truncated, system_error);
-                self.report_clipboard_copy(status, copied);
+                let (status, delivery) = clipboard_copy_outcome(subject, &text, truncated, attempt);
+                self.report_clipboard_copy(status, delivery);
             }
             UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
                 if anchor_at.is_some() {

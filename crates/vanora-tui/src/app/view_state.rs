@@ -615,15 +615,18 @@ impl App {
         true
     }
 
-    /// Records the outcome of a finished clipboard copy: the status row keeps the detailed reason,
-    /// and the flash gives the two-word confirmation pi shows over the fullscreen transcript.
-    pub(crate) fn report_clipboard_copy(&mut self, status: String, copied: bool) {
+    /// Shows the detailed copy result in the status row and a short flash above the transcript.
+    pub(crate) fn report_clipboard_copy(
+        &mut self,
+        status: String,
+        delivery: ClipboardCopyDelivery,
+    ) {
         self.status = status;
         self.set_flash(
-            if copied {
-                CLIPBOARD_COPIED_FLASH
-            } else {
-                CLIPBOARD_COPY_FAILED_FLASH
+            match delivery {
+                ClipboardCopyDelivery::System => CLIPBOARD_COPIED_FLASH,
+                ClipboardCopyDelivery::Terminal => "Sent to terminal",
+                ClipboardCopyDelivery::Failed => CLIPBOARD_COPY_FAILED_FLASH,
             },
             CLIPBOARD_FLASH_DURATION,
         );

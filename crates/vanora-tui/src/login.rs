@@ -1096,7 +1096,7 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     handle_key_with_copier(app, key, |url| {
-        crate::commands::copy_text_to_clipboard("sign-in URL", url).0
+        crate::commands::copy_text_to_clipboard("sign-in URL", url)
     })
 }
 

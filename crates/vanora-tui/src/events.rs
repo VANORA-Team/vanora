@@ -371,7 +371,7 @@ pub(crate) enum UiEvent {
     ClipboardCopyFinished {
         text: String,
         truncated: bool,
-        system_error: Option<String>,
+        attempt: ClipboardCopyAttempt,
         source: ClipboardCopySource,
     },
     /// The `/copy` reader found no message to copy.

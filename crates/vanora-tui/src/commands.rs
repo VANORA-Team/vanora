@@ -2313,6 +2313,27 @@ pub(crate) enum ClipboardCopySource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClipboardMode {
+    SystemWithTerminalFallback,
+    System,
+    Terminal,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ClipboardCopyAttempt {
+    SystemWritten,
+    SendToTerminal { system_error: Option<String> },
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClipboardCopyDelivery {
+    System,
+    Terminal,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
     Interaction,
@@ -2489,6 +2510,51 @@ fn write_clipboard_with_arboard(text: &str) -> std::result::Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn clipboard_mode(read_env: impl Fn(&str) -> Option<OsString>) -> ClipboardMode {
+    match read_env("VANORA_CLIPBOARD")
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("system") => ClipboardMode::System,
+        Some("terminal") => ClipboardMode::Terminal,
+        _ => {
+            let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
+                .into_iter()
+                .any(|name| read_env(name).is_some_and(|value| !value.is_empty()));
+            if remote {
+                ClipboardMode::Terminal
+            } else {
+                ClipboardMode::SystemWithTerminalFallback
+            }
+        }
+    }
+}
+
+impl ClipboardMode {
+    fn system_write_failed(self, error: String) -> ClipboardCopyAttempt {
+        if self == Self::SystemWithTerminalFallback {
+            ClipboardCopyAttempt::SendToTerminal {
+                system_error: Some(error),
+            }
+        } else {
+            ClipboardCopyAttempt::Failed(error)
+        }
+    }
+}
+
+fn try_system_clipboard_copy(
+    mode: ClipboardMode,
+    write: impl FnOnce() -> std::result::Result<(), String>,
+) -> ClipboardCopyAttempt {
+    if mode == ClipboardMode::Terminal {
+        return ClipboardCopyAttempt::SendToTerminal { system_error: None };
+    }
+    match write() {
+        Ok(()) => ClipboardCopyAttempt::SystemWritten,
+        Err(error) => mode.system_write_failed(error),
+    }
+}
+
 /// Writes `text` to the system clipboard.
 ///
 /// On Linux the local helpers run first: `wl-copy` and `xclip` fork a process
@@ -2586,9 +2652,9 @@ fn write_osc52_to(
         .map_err(|error| format!("OSC 52 clipboard write failed: {error}"))
 }
 
-/// The OSC 52 fallback the UI status calls after a system clipboard failure.
+/// Sends a clipboard write to the terminal through OSC 52.
 /// The flag reports whether the encoded payload had to be clipped again.
-pub(crate) fn write_osc52_clipboard(text: &str) -> std::result::Result<bool, String> {
+fn write_osc52_clipboard(text: &str) -> std::result::Result<bool, String> {
     write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text)
 }
 
@@ -2847,10 +2913,15 @@ fn spawn_clipboard_paste(
     });
 }
 
-/// Reports the clipboard paste a key or a mouse press asked for before the clipboard read starts:
-/// the status row says what happened, and the returned target is what to read.
-fn clipboard_paste_request(app: &mut App) -> Option<ClipboardPasteTarget> {
+pub(crate) const TERMINAL_PASTE_HINT: &str = "Use your terminal's Paste command to paste text";
+
+/// Resolves the paste target and reports the next step before any clipboard I/O.
+fn clipboard_paste_request(app: &mut App, mode: ClipboardMode) -> Option<ClipboardPasteTarget> {
     match clipboard_paste_target(app) {
+        Some(_) if mode == ClipboardMode::Terminal => {
+            app.status = TERMINAL_PASTE_HINT.to_owned();
+            None
+        }
         Some(target) => {
             app.status = "Reading clipboard…".to_owned();
             Some(target)
@@ -2869,7 +2940,7 @@ pub(crate) fn request_clipboard_paste(
     tab_id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    if let Some(target) = clipboard_paste_request(app) {
+    if let Some(target) = clipboard_paste_request(app, clipboard_mode(|name| env::var_os(name))) {
         spawn_clipboard_paste(event_tx, tab_id, target);
     }
 }
@@ -2882,51 +2953,71 @@ fn clipboard_copy_request(mut text: String, truncated: bool) -> (String, bool) {
     (text, truncated || clipped)
 }
 
-/// What a finished copy of `text` reports, and whether it reached a clipboard. A copy the system
-/// clipboard refused goes to the terminal's clipboard through OSC 52 instead.
+/// Sends an OSC 52 write when the system clipboard was skipped or unavailable and reports the
+/// copy outcome. The terminal can accept or discard the sequence according to its settings.
 pub(crate) fn clipboard_copy_outcome(
     subject: &str,
     text: &str,
     truncated: bool,
-    system_error: Option<String>,
-) -> (String, bool) {
+    attempt: ClipboardCopyAttempt,
+) -> (String, ClipboardCopyDelivery) {
+    finish_clipboard_copy(subject, text, truncated, attempt, write_osc52_clipboard)
+}
+
+fn finish_clipboard_copy(
+    subject: &str,
+    text: &str,
+    truncated: bool,
+    attempt: ClipboardCopyAttempt,
+    write_terminal: impl FnOnce(&str) -> std::result::Result<bool, String>,
+) -> (String, ClipboardCopyDelivery) {
     let truncation = |clipped: bool| {
         if truncated || clipped {
-            " (truncated to 100 KB)"
+            " (truncated)"
         } else {
             ""
         }
     };
-    match system_error {
-        None => (
-            format!(
-                "Copied {subject} to the system clipboard{}",
-                truncation(false)
-            ),
-            true,
-        ),
-        Some(system_error) => match write_osc52_clipboard(text) {
-            Ok(osc_truncated) => (
+    let error = match attempt {
+        ClipboardCopyAttempt::SystemWritten => {
+            return (
                 format!(
-                    "Copied {subject} to the terminal clipboard (OSC 52){}",
-                    truncation(osc_truncated)
+                    "Copied {subject} to the system clipboard{}",
+                    truncation(false)
                 ),
-                true,
-            ),
-            Err(osc_error) => (
-                format!(
-                    "Could not copy the {subject}: system clipboard unavailable ({system_error}); {osc_error}"
-                ),
-                false,
-            ),
+                ClipboardCopyDelivery::System,
+            );
+        }
+        ClipboardCopyAttempt::SendToTerminal { system_error } => match write_terminal(text) {
+            Ok(clipped) => {
+                return (
+                    format!(
+                        "Sent {subject} to the terminal clipboard (OSC 52){}",
+                        truncation(clipped)
+                    ),
+                    ClipboardCopyDelivery::Terminal,
+                );
+            }
+            Err(terminal_error) => match system_error {
+                Some(system_error) => {
+                    format!("system clipboard unavailable ({system_error}); {terminal_error}")
+                }
+                None => terminal_error,
+            },
         },
-    }
+        ClipboardCopyAttempt::Failed(error) => error,
+    };
+    (
+        format!("Could not copy the {subject}: {error}"),
+        ClipboardCopyDelivery::Failed,
+    )
 }
 
-pub(crate) fn copy_text_to_clipboard(subject: &str, text: &str) -> (String, bool) {
+pub(crate) fn copy_text_to_clipboard(subject: &str, text: &str) -> String {
     let (text, truncated) = clipboard_copy_request(text.to_owned(), false);
-    let system_error = write_clipboard_system(&text).err();
-    clipboard_copy_outcome(subject, &text, truncated, system_error)
+    let mode = clipboard_mode(|name| env::var_os(name));
+    let attempt = try_system_clipboard_copy(mode, || write_clipboard_system(&text));
+    clipboard_copy_outcome(subject, &text, truncated, attempt).0
 }
 
 pub(crate) fn spawn_clipboard_copy(
@@ -2938,18 +3029,26 @@ pub(crate) fn spawn_clipboard_copy(
 ) {
     let (text, truncated) = clipboard_copy_request(text, truncated);
     let event_tx = event_tx.clone();
+    let mode = clipboard_mode(|name| env::var_os(name));
     tokio::spawn(async move {
-        let write_text = text.clone();
-        let system_error = tokio::task::spawn_blocking(move || write_clipboard_system(&write_text))
+        let attempt = if mode == ClipboardMode::Terminal {
+            ClipboardCopyAttempt::SendToTerminal { system_error: None }
+        } else {
+            let write_text = text.clone();
+            tokio::task::spawn_blocking(move || {
+                try_system_clipboard_copy(mode, || write_clipboard_system(&write_text))
+            })
             .await
-            .unwrap_or_else(|error| Err(format!("Clipboard write task failed: {error}")))
-            .err();
+            .unwrap_or_else(|error| {
+                mode.system_write_failed(format!("Clipboard write task failed: {error}"))
+            })
+        };
         let _ = event_tx.send((
             tab_id,
             UiEvent::ClipboardCopyFinished {
                 text,
                 truncated,
-                system_error,
+                attempt,
                 source,
             },
         ));
@@ -6352,6 +6451,89 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn clipboard_mode_uses_the_tui_environment_and_accepts_explicit_overrides() {
+        let mode = |vars: &[(&str, &str)]| {
+            clipboard_mode(|name| {
+                vars.iter()
+                    .find_map(|(key, value)| (*key == name).then(|| OsString::from(value)))
+            })
+        };
+        assert_eq!(mode(&[]), ClipboardMode::SystemWithTerminalFallback);
+        assert_eq!(
+            mode(&[("SSH_CONNECTION", "")]),
+            ClipboardMode::SystemWithTerminalFallback
+        );
+        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+            assert_eq!(
+                mode(&[(marker, "present"), ("VANORA_CLIPBOARD", "auto")]),
+                ClipboardMode::Terminal
+            );
+        }
+        assert_eq!(
+            mode(&[("TMUX", "present"), ("VANORA_CLIPBOARD", "terminal")]),
+            ClipboardMode::Terminal
+        );
+        assert_eq!(
+            mode(&[("SSH_TTY", "present"), ("VANORA_CLIPBOARD", "system")]),
+            ClipboardMode::System
+        );
+    }
+
+    #[test]
+    fn terminal_copy_skips_the_system_clipboard_and_reports_a_terminal_send() {
+        let attempt = try_system_clipboard_copy(ClipboardMode::Terminal, || {
+            panic!("terminal mode must not open the system clipboard")
+        });
+        let mut writer = RecordingWriter::default();
+        let (status, delivery) =
+            finish_clipboard_copy("selection", "你好", false, attempt, |text| {
+                write_osc52_to(&mut writer, Osc52Transport::Tmux, text)
+            });
+        assert_eq!(
+            writer.written,
+            b"\x1bPtmux;\x1b\x1b]52;c;5L2g5aW9\x07\x1b\\"
+        );
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(delivery, ClipboardCopyDelivery::Terminal);
+        assert_eq!(status, "Sent selection to the terminal clipboard (OSC 52)");
+    }
+
+    #[test]
+    fn automatic_copy_falls_back_to_the_terminal_and_system_override_reports_the_error() {
+        let blocked_system = || Err("X11 unavailable".to_owned());
+        let attempt =
+            try_system_clipboard_copy(ClipboardMode::SystemWithTerminalFallback, blocked_system);
+        let (status, delivery) = finish_clipboard_copy("selection", "hi", false, attempt, |_| {
+            Err("terminal unavailable".to_owned())
+        });
+        assert_eq!(delivery, ClipboardCopyDelivery::Failed);
+        assert!(status.contains("X11 unavailable") && status.contains("terminal unavailable"));
+
+        let attempt = try_system_clipboard_copy(ClipboardMode::System, blocked_system);
+        let (status, delivery) = finish_clipboard_copy("selection", "hi", false, attempt, |_| {
+            panic!("system override must not write to the terminal")
+        });
+        assert_eq!(delivery, ClipboardCopyDelivery::Failed);
+        assert_eq!(status, "Could not copy the selection: X11 unavailable");
+    }
+
+    #[test]
+    fn terminal_paste_uses_the_terminal_event_without_opening_the_system_clipboard() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        assert_eq!(
+            clipboard_paste_request(&mut app, ClipboardMode::System),
+            Some(ClipboardPasteTarget::Prompt)
+        );
+        assert_eq!(
+            clipboard_paste_request(&mut app, ClipboardMode::Terminal),
+            None
+        );
+        assert_eq!(app.status, TERMINAL_PASTE_HINT);
+        assert!(route_bracketed_paste(&mut app, "你好\nworld"));
+        assert_eq!(app.prompt, "你好\nworld");
     }
 
     #[test]

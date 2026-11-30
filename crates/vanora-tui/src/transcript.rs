@@ -106,9 +106,9 @@ pub(crate) const OSC133_ZONE_FINAL: &str = "\x1b]133;C\x07";
 
 /// How long a copy confirmation stays in the top-right corner, matching pi's flash.
 pub(crate) const CLIPBOARD_FLASH_DURATION: Duration = Duration::from_secs(1);
-/// The flash a copy that reached the system or the terminal clipboard shows.
+/// The flash after a successful system clipboard write.
 pub(crate) const CLIPBOARD_COPIED_FLASH: &str = "Copied!";
-/// The flash a copy both clipboards rejected shows.
+/// The flash when all attempted clipboard writes fail.
 pub(crate) const CLIPBOARD_COPY_FAILED_FLASH: &str = "Copy failed";
 
 /// Theme background token that paints a user message as a full-width band.
