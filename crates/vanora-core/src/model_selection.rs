@@ -617,6 +617,13 @@ pub(crate) async fn apply_model_switch(
     .await?;
     let speed = selected_model_speed(&switch.model, speed)?;
     switch.request_options.model_speed = speed;
+    let identity = provider.history_identity();
+    let identity_changed = identity.0 != switch.provider.id()
+        || identity.1 != switch.api.as_str()
+        || identity.2 != switch.model_id;
+    if !identity_changed {
+        switch.configured_reasoning = *configured_reasoning;
+    }
     let effective_selection = match thinking_override {
         Some(selection) => normalized_thinking_selection(selection, Some(&switch.model)),
         None => normalized_thinking_selection(*thinking_selection, Some(&switch.model)),
@@ -627,10 +634,6 @@ pub(crate) async fn apply_model_switch(
         switch.configured_reasoning,
     );
     switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
-    let identity = provider.history_identity();
-    let identity_changed = identity.0 != switch.provider.id()
-        || identity.1 != switch.api.as_str()
-        || identity.2 != switch.model_id;
     if identity_changed {
         append_session_entry(
             persistence,
@@ -641,24 +644,18 @@ pub(crate) async fn apply_model_switch(
                 "modelId": switch.model_id,
             }),
         )?;
-        *provider = switch.provider_client;
-        *subagent_config = switch.subagent_config;
-        *configured_reasoning = switch.configured_reasoning;
-        *request_options = switch.request_options;
-        *credential_type = switch.credential_type;
-    } else {
-        request_options.model_speed = speed;
     }
-    if effective_selection != *thinking_selection {
-        if let Some(data) = thinking_selection_entry(effective_selection) {
-            append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
-        }
-        *thinking_selection = effective_selection;
-        if !identity_changed {
-            apply_thinking_selection(request_options, effective_selection, *configured_reasoning);
-            subagent_config.request_options.reasoning = request_options.reasoning;
-        }
+    if effective_selection != *thinking_selection
+        && let Some(data) = thinking_selection_entry(effective_selection)
+    {
+        append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
     }
+    *provider = switch.provider_client;
+    *subagent_config = switch.subagent_config;
+    *configured_reasoning = switch.configured_reasoning;
+    *request_options = switch.request_options;
+    *credential_type = switch.credential_type;
+    *thinking_selection = effective_selection;
     Ok(())
 }
 

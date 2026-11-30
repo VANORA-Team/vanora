@@ -397,6 +397,13 @@ impl AgentSession {
         .await?;
         let speed = selected_model_speed(&switch.model, speed)?;
         switch.request_options.model_speed = speed;
+        let identity = self.provider.history_identity();
+        let identity_changed = identity.0 != switch.provider.id()
+            || identity.1 != switch.api.as_str()
+            || identity.2 != switch.model_id;
+        if !identity_changed {
+            switch.configured_reasoning = self.configured_reasoning;
+        }
         let effective_selection =
             normalized_thinking_selection(self.thinking_selection, Some(&switch.model));
         apply_thinking_selection(
@@ -405,24 +412,14 @@ impl AgentSession {
             switch.configured_reasoning,
         );
         switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
-        let identity = self.provider.history_identity();
-        if identity.0 == switch.provider.id()
-            && identity.1 == switch.api.as_str()
-            && identity.2 == switch.model_id
-        {
-            if effective_selection != self.thinking_selection {
-                self.set_thinking_selection(effective_selection)?;
-            }
-            self.request_options.model_speed = speed;
-            return Ok(model_info_with_speed(switch.model_value, speed));
+        if identity_changed {
+            append_session_entry(
+                self.persistence.as_ref(),
+                &self.read_snapshot,
+                "model_change",
+                serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
+            )?;
         }
-
-        append_session_entry(
-            self.persistence.as_ref(),
-            &self.read_snapshot,
-            "model_change",
-            serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
-        )?;
         if effective_selection != self.thinking_selection
             && let Some(data) = thinking_selection_entry(effective_selection)
         {
@@ -433,7 +430,11 @@ impl AgentSession {
                 data,
             )?;
         }
+        if !identity_changed && effective_selection != self.thinking_selection {
+            self.pending_switch.clear_thinking();
+        }
 
+        // Signing in can change the credential without changing the selected model.
         self.provider = switch.provider_client;
         self.subagent_config = switch.subagent_config;
         self.configured_reasoning = switch.configured_reasoning;

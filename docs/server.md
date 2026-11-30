@@ -1346,8 +1346,9 @@ normally, which also happens after cancellation and some model failures.
 When the session is idle, a successful `set_model` applies the change before
 responding and, if the provider, model ID, or API changes, publishes a
 cursor-bearing `session_model_changed` event to every client on that session.
-A no-op selection and a failed selection do not emit it. While a run owns the
-session, `set_model` and `cycle_model` only validate and queue the switch for
+Reselecting the active model reloads provider credentials for later requests.
+Reselection and failed selection do not emit a model change event. While a run
+owns the session, `set_model` and `cycle_model` only validate and queue the switch for
 the next turn boundary. Their successful response data contains `pending: true`
 (and, for `set_model`, the requested model projection fields); no
 `session_model_changed` event is emitted at acceptance, and `get_state.model`

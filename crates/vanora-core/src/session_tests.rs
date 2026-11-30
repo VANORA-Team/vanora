@@ -2445,6 +2445,52 @@ module.exports = function (vanora) {
         assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
     }
 
+    #[tokio::test]
+    async fn reselecting_the_active_model_uses_the_new_credential() -> Result<()> {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir()?;
+        let transport = MockTransport::with_handler(|_| {
+            MockResponse::new(
+                200,
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+            )
+        });
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+
+        for (index, key) in ["sk-reselected", "sk-queued"].into_iter().enumerate() {
+            session
+                .runtime_provider_overrides
+                .get_mut("openai")
+                .unwrap()
+                .api_key = Some(key.to_owned());
+            if index == 0 {
+                session.set_model("openai", "gpt-4o-mini").await?;
+            } else {
+                let pending = session.pending_switch_handle();
+                pending.request_model("openai", "gpt-4o-mini")?;
+                apply_pending(&mut session, &pending).await;
+            }
+            session
+                .provider
+                .complete(
+                    &[],
+                    "system",
+                    &[],
+                    &session.request_options,
+                    &mut |_| Ok(()),
+                )
+                .await?;
+            assert_eq!(
+                transport.request(index).headers["authorization"],
+                format!("Bearer {key}")
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn pending_fast_switch_validates_the_provider_and_keeps_the_chosen_speed() {
         let pending = PendingSwitchHandle::default();
