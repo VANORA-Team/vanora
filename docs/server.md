@@ -43,13 +43,14 @@ session through the protected HTTP API.
 ## Connect a self-hosted Vanora Relay
 
 Deploy the [Vanora Relay network service](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/deployment.md)
-separately with `RELAY_CHANNEL=self` and `RELAY_SELF_TOKEN` configured. Install
+separately with `RELAY_ACCESS_TOKEN` configured. Install
 the upstream [desktop adapter](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/desktop.md)
 on the machine running Vanora. The adapter needs access to the OS credential
 store. On Linux this requires an unlocked Secret Service in the desktop session.
-The integration was verified with [adapter revision `0e78e50`](https://github.com/VANORA-Team/Vanora-relay/commit/0e78e5092ccf805bd4d51e86bdbfaa24a6cdf0da).
+Use the unified `lan` / `relay` Sidecar API introduced in
+[adapter revision `0be0ca2`](https://github.com/VANORA-Team/Vanora-relay/commit/0be0ca2097596e7b167c0ede1655e293dbc3d796).
 
-Set `VANORA_RELAY_SELF_TOKEN` on the Vanora host to the relay's configured token,
+Set `VANORA_RELAY_ACCESS_TOKEN` on the Vanora host to the relay's configured token,
 then share one workspace explicitly:
 
 ```sh
@@ -58,13 +59,14 @@ vanora relay --workspace /path/to/project \
   --adapter /path/to/vanora-desktop
 ```
 
-The adapter can also be installed on `PATH`. Set `VANORA_RELAY_SELF_SIGNAL_URL`
-to reuse a URL across invocations. Public endpoints use `wss`; loopback testing
-can use `ws`. The adapter connects outbound to the relay for signaling, and
-the mobile device exchanges session data with the adapter over WebRTC. The
-adapter launches a local Vanora JSONL RPC worker for each mobile run. That
-worker executes the shared `AgentSession` runtime with the host's configured
-providers and credentials.
+The adapter can also be installed on `PATH`. Set `VANORA_RELAY_SIGNAL_URL`
+to reuse a URL across invocations. `VANORA_RELAY_SELF_SIGNAL_URL` and
+`VANORA_RELAY_SELF_TOKEN` are accepted as fallback names. Public endpoints use
+`wss`. Loopback testing can use `ws`. The adapter connects outbound to the relay
+for signaling, and the mobile device exchanges session data with the adapter
+over WebRTC with an encrypted WSS fallback. The adapter launches a local Vanora
+JSONL RPC worker for each mobile run. That worker executes the shared
+`AgentSession` runtime with the host's configured providers and credentials.
 
 Open the one-time pairing link printed by the command in the mobile app and
 supply the relay token separately. `--include-token` embeds it in the link.
@@ -78,6 +80,8 @@ Relay network service handles signaling. The worker on the Vanora host owns
 the native session history and writes a transcript for the adapter. Each
 shared workspace keeps these local files and its pairing state under
 `~/.vanora/relay`, or under the root set by `--state-dir`.
+The unified adapter stores shared-token pairings in `token.enc`. Devices
+paired by an older adapter using `self.enc` need a new invitation.
 
 ## Use multiple hosts from one TUI
 

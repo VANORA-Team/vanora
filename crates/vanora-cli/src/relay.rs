@@ -24,8 +24,8 @@ use tokio::{
 use url::{Host, Url};
 use vanora_core::{SessionId, SessionStore, session_rpc::SessionHistoryFormat};
 
-const TOKEN_ENV: &str = "VANORA_RELAY_SELF_TOKEN";
-const SIGNAL_ENV: &str = "VANORA_RELAY_SELF_SIGNAL_URL";
+const TOKEN_ENV: &str = "VANORA_RELAY_ACCESS_TOKEN";
+const SIGNAL_ENV: &str = "VANORA_RELAY_SIGNAL_URL";
 const WORKER_STATE_ENV: &str = "VANORA_RELAY_WORKER_STATE_DIR";
 const WORKER_SANDBOX_MODE_ENV: &str = "VANORA_RELAY_WORKER_SANDBOX_MODE";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,7 +53,7 @@ impl Access {
     about = "Share a workspace through a self-hosted Vanora Relay"
 )]
 pub(super) struct RelayArgs {
-    /// WebSocket signal URL. Defaults to VANORA_RELAY_SELF_SIGNAL_URL.
+    /// WebSocket signal URL. Defaults to VANORA_RELAY_SIGNAL_URL.
     #[arg(long)]
     signal_url: Option<String>,
     /// Local workspace explicitly shared with paired devices.
@@ -95,8 +95,11 @@ impl Signal {
     fn load(explicit: Option<String>) -> Result<Self> {
         let raw = explicit
             .or_else(|| env::var(SIGNAL_ENV).ok())
+            .or_else(|| env::var("VANORA_RELAY_SELF_SIGNAL_URL").ok())
             .with_context(|| format!("set --signal-url or {SIGNAL_ENV}"))?;
-        let token = env::var(TOKEN_ENV).with_context(|| format!("read {TOKEN_ENV}"))?;
+        let token = env::var(TOKEN_ENV)
+            .or_else(|_| env::var("VANORA_RELAY_SELF_TOKEN"))
+            .with_context(|| format!("read {TOKEN_ENV}"))?;
         ensure!(
             (32..=512).contains(&token.len()) && token.bytes().all(|byte| byte.is_ascii_graphic()),
             "{TOKEN_ENV} must contain 32 to 512 visible ASCII characters"
@@ -182,7 +185,7 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
             "working_dir": workspace,
             "session_dir": v3_dir,
             "owner": "local",
-            "self_access": true,
+            "relay_access": true,
             "tools": args.tools,
         }],
     })).context("write desktop adapter configuration")?;
@@ -193,17 +196,10 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
         .args([
             "serve",
             "-sidecar",
-            "-channel=self",
             "-relay=false",
             "-identity=",
             "-ca-hex=",
             "-signal=",
-            "-cn-identity=",
-            "-cn-ca-hex=",
-            "-cn-signal=",
-            "-global-identity=",
-            "-global-ca-hex=",
-            "-global-signal=",
         ])
         .arg("-config")
         .arg(config.path())
@@ -242,32 +238,30 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
 
     let startup = async {
         loop {
-            if event_type(&next_event(&mut events, &signal.token).await?) == "ready" {
+            let event = next_event(&mut events, &signal.token).await?;
+            if event_type(&event) == "ready" {
+                ensure!(
+                    event.get("relay_auth").is_some_and(Value::is_string),
+                    "desktop adapter uses an older Sidecar API; install a current vanora-desktop"
+                );
                 break;
             }
-        }
-        if args.revoke_all && state_dir.join("self.enc").try_exists()? {
-            send(
-                &mut input,
-                json!({"type":"access.self.clients.revoke","request_id":"revoke-all"}),
-            )
-            .await?;
-            await_reply(&mut events, "revoke-all", &signal.token).await?;
         }
         send(
             &mut input,
             json!({
-                "type": "access.relay.set", "request_id": "enable-self",
-                "channel": "self", "enabled": true,
-                "signal_url": signal.url.as_str(), "signal_token": signal.token,
+                "type": "access.relay.set", "request_id": "enable-relay",
+                "auth": "token", "enabled": true,
+                "signal_url": signal.url.as_str(), "access_token": signal.token,
             }),
         )
         .await?;
         let (mut ready, mut online) = (false, false);
         while !ready || !online {
             let event = next_event(&mut events, &signal.token).await?;
-            ready |= event.get("request_id").and_then(Value::as_str) == Some("enable-self");
-            if event.get("channel").and_then(Value::as_str) == Some("self") {
+            ready |= event_type(&event) == "access.ok"
+                && event.get("request_id").and_then(Value::as_str) == Some("enable-relay");
+            if is_token_relay_event(&event) {
                 online = match event_type(&event) {
                     "online" => true,
                     "offline" => false,
@@ -275,17 +269,26 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
                 };
             }
         }
+        if args.revoke_all {
+            // Enabling selects the requested server's roster in the shared token vault.
+            send(
+                &mut input,
+                json!({"type":"access.relay.clients.revoke","request_id":"revoke-all","auth":"token"}),
+            )
+            .await?;
+            await_reply(&mut events, "revoke-all", &signal.token).await?;
+        }
         send(
             &mut input,
             json!({
-                "type": "access.self.invite.create", "request_id": "invite",
+                "type": "access.relay.invite.create", "request_id": "invite",
                 "access": args.access.as_str(), "include_token": args.include_token,
             }),
         )
         .await?;
         let invite = await_reply(&mut events, "invite", &signal.token).await?;
         ensure!(
-            event_type(&invite) == "access.self.invite.created",
+            event_type(&invite) == "access.relay.invite.created" && is_token_relay_event(&invite),
             "unexpected desktop adapter invitation reply"
         );
         let link = invite
@@ -320,7 +323,7 @@ pub(super) async fn run(args: RelayArgs) -> Result<()> {
                     return Ok(());
                 };
                 if let Ok(event) = serde_json::from_str::<Value>(&line)
-                    && event.get("channel").and_then(Value::as_str) == Some("self")
+                    && is_token_relay_event(&event)
                     && matches!(event_type(&event), "online" | "offline")
                 {
                     eprintln!("Vanora Relay is {}.", event_type(&event));
@@ -354,6 +357,11 @@ fn event_type(event: &Value) -> &str {
         .unwrap_or_default()
 }
 
+fn is_token_relay_event(event: &Value) -> bool {
+    event.get("mode").and_then(Value::as_str) == Some("relay")
+        && event.get("auth").and_then(Value::as_str) == Some("token")
+}
+
 async fn next_event(events: &mut Lines<AsyncReader<ChildStdout>>, token: &str) -> Result<Value> {
     let line = events
         .next_line()
@@ -363,7 +371,9 @@ async fn next_event(events: &mut Lines<AsyncReader<ChildStdout>>, token: &str) -
     let event = serde_json::from_str(&line).context("decode desktop adapter event")?;
     let kind = event_type(&event);
     let reason = event.get("error").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "error" | "access.error") || (kind == "offline" && !reason.is_empty()) {
+    if matches!(kind, "error" | "access.error")
+        || (kind == "offline" && is_token_relay_event(&event) && !reason.is_empty())
+    {
         let reason = reason.replace(token, "[redacted]");
         bail!("desktop adapter reported {kind} during relay setup: {reason}");
     }
