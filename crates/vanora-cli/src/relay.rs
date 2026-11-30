@@ -538,6 +538,8 @@ impl RelaySession {
                 "relay history has no corresponding native Vanora session"
             );
         }
+        // Windows can reject replacing the transcript while its read handle is open.
+        drop(input);
         let projection = Self {
             id,
             path,
@@ -640,7 +642,8 @@ mod tests {
             "type": "session", "version": 3, "id": id,
             "timestamp": "2026-11-24T12:00:00Z", "cwd": cwd,
         });
-        fs::write(&path, format!("{header}\n"))?;
+        let header_line = format!("{header}\n");
+        fs::write(&path, &header_line)?;
         let relay = RelaySession::open(profile.path(), &cwd, path.clone())?;
         let store = &relay.store;
         store.create_with_id(
@@ -659,9 +662,14 @@ mod tests {
         store.append(id, "message", json!({"type":"user","payload":"second"}))?;
         relay.sync()?;
 
+        // Simulate a worker stopping before it publishes the transcript.
+        let expected_transcript = fs::read_to_string(&path)?;
+        fs::write(&path, &header_line)?;
         let restored = RelaySession::open(profile.path(), &cwd, path.clone())?;
         assert_eq!(restored.store.load(id)?.entries.len(), 4);
-        let records = fs::read_to_string(&path)?
+        let transcript = fs::read_to_string(&path)?;
+        assert_eq!(transcript, expected_transcript);
+        let records = transcript
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<serde_json::Result<Vec<_>>>()?;
