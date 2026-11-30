@@ -60,6 +60,10 @@ use crate::permissions::SandboxMode;
 use pool::SandboxPool;
 use runtime::Overrides;
 
+pub(crate) const MACOS_SANDBOX_DISABLED: bool = cfg!(target_os = "macos");
+pub(crate) const MACOS_SANDBOX_DISABLED_MESSAGE: &str =
+    "OS sandbox is temporarily disabled on macOS";
+
 /// `~/.vanora/sandbox.json` as read by this executor.
 ///
 /// The sandbox runner reads the same file for `toolRoots`; the other fields
@@ -456,6 +460,18 @@ pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCo
         open_error_stage: error
             .downcast_ref::<SandboxOpenError>()
             .map(|error| error.0.stage),
+        retry: true,
+        notice_taken: AtomicBool::new(false),
+    })
+}
+
+pub(crate) fn refuse_read_only_shell_on_macos() -> Arc<dyn ToolCommandExecutor> {
+    Arc::new(RefusedCommandExecutor {
+        reason: format!(
+            "{MACOS_SANDBOX_DISABLED_MESSAGE}. Read-only sessions cannot run shell commands"
+        ),
+        open_error_stage: None,
+        retry: false,
         notice_taken: AtomicBool::new(false),
     })
 }
@@ -463,6 +479,7 @@ pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCo
 struct RefusedCommandExecutor {
     reason: String,
     open_error_stage: Option<HostErrorStage>,
+    retry: bool,
     notice_taken: AtomicBool,
 }
 
@@ -471,6 +488,7 @@ impl RefusedCommandExecutor {
         Arc::new(Self {
             reason: self.reason.clone(),
             open_error_stage: self.open_error_stage,
+            retry: self.retry,
             notice_taken: AtomicBool::new(false),
         })
     }
@@ -490,11 +508,11 @@ impl ToolCommandExecutor for RefusedCommandExecutor {
     }
 
     fn awaits_sandbox(&self) -> bool {
-        true
+        self.retry
     }
 
     fn take_sandbox_notice(&self) -> Option<String> {
-        (!self.notice_taken.swap(true, Ordering::Relaxed))
+        (self.retry && !self.notice_taken.swap(true, Ordering::Relaxed))
             .then(|| sandbox_refusal_notice(&self.reason, self.open_error_stage))
     }
 
@@ -1037,6 +1055,7 @@ fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sa
             config.sdk_config(mode)?
         }
     };
+    anyhow::ensure!(!MACOS_SANDBOX_DISABLED, "{MACOS_SANDBOX_DISABLED_MESSAGE}");
     Sandbox::open(sdk_config).map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
 }
 

@@ -55,7 +55,7 @@ pub(crate) struct Args {
     pub(crate) api_key: Option<String>,
 
     /// Tool permission policy.
-    #[arg(long, value_enum, default_value_t = PermissionModeArg::Ask)]
+    #[arg(long, value_enum, default_value = PermissionMode::startup_default().as_str())]
     pub(crate) permission_mode: PermissionModeArg,
 
     /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.

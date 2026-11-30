@@ -497,7 +497,7 @@ impl AgentSession {
         // to the preset the caller passed. An active plan stays in force on top
         // of the restored axes, so leaving it returns to the saved mode.
         if let Some(axes) = persisted_axes {
-            session.permission.set_axes(axes);
+            session.permission.set_axes(axes.for_host());
         }
         // Re-applying the plan narrows the stored axes to read-only while the
         // plan keeps the saved previous mode for `leave_plan`. A plan saved
@@ -573,7 +573,7 @@ impl AgentSession {
         self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();
-        self.permission.leave_plan();
+        self.permission.leave_plan_on_host();
         self.permission.plan = PlanState::default();
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
@@ -674,7 +674,7 @@ impl AgentSession {
         self.todos = todos;
         self.permission.plan = plan;
         if let Some(axes) = branch_axes {
-            self.permission.set_axes(axes);
+            self.permission.set_axes(axes.for_host());
         }
         if self.permission.plan.is_active() {
             self.permission

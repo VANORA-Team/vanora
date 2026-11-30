@@ -486,6 +486,17 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             client.host_task_submit(&id, &request).await.unwrap();
             let running = wait_started(&client, &id).await;
             let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
+            if cfg!(target_os = "macos") {
+                let finished = wait_terminal(&client, &id).await;
+                assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+                assert_eq!(finished.result.as_deref(), Some(RESULT));
+                assert!(finished.changes_available);
+                for (path, _) in ESCALATION_CASES {
+                    assert!(working_directory.join(path).is_file());
+                    assert!(!target.join(WORKING_DIRECTORY).join(path).exists());
+                }
+                return;
+            }
             if !sandbox_ready {
                 let finished = wait_terminal(&client, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
@@ -1063,16 +1074,19 @@ async fn escalation_model_reply(
         .iter()
         .filter(|message| message["role"] == "tool")
         .collect::<Vec<_>>();
-    if let Some(denied) = results.first() {
-        let content = denied["content"].to_string();
-        if !sandbox_ready {
+    if let Some(first) = results.first() {
+        let content = first["content"].to_string();
+        if cfg!(target_os = "macos") {
+            assert!(content.contains(ESCALATION_OUTPUT), "{content}");
+        } else if !sandbox_ready {
             assert!(
                 content.contains("refusing unconfined commands"),
                 "{content}"
             );
             return model_sse(1, json!({ "role": "assistant", "content": RESULT }), "stop");
+        } else {
+            assert!(content.contains("user denied permission"), "{content}");
         }
-        assert!(content.contains("user denied permission"), "{content}");
     }
     let step = results.len();
     if let Some((path, _)) = ESCALATION_CASES.get(step) {

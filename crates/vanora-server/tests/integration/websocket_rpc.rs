@@ -1925,19 +1925,26 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .session_snapshot(&session)
         .await
         .expect("read initial HTTP snapshot");
-    assert_eq!(
-        snapshot.state.permission_preset,
-        Some(vanora_protocol::PermissionPreset::ApproveForMe)
-    );
+    let (expected_preset, expected_mode, expected_review) = if cfg!(target_os = "macos") {
+        (
+            vanora_protocol::PermissionPreset::FullAccess,
+            vanora_protocol::SandboxMode::DangerFullAccess,
+            false,
+        )
+    } else {
+        (
+            vanora_protocol::PermissionPreset::ApproveForMe,
+            vanora_protocol::SandboxMode::WorkspaceWrite,
+            true,
+        )
+    };
+    assert_eq!(snapshot.state.permission_preset, Some(expected_preset));
     let permission = snapshot
         .state
         .permission
         .expect("initial snapshot must populate permission axes");
-    assert_eq!(
-        permission.sandbox_mode,
-        vanora_protocol::SandboxMode::WorkspaceWrite
-    );
-    assert!(permission.auto_review);
+    assert_eq!(permission.sandbox_mode, expected_mode);
+    assert_eq!(permission.auto_review, expected_review);
     assert_eq!(
         snapshot
             .state

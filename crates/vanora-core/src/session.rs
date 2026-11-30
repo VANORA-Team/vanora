@@ -156,7 +156,8 @@ impl SessionPermissionControl {
         }
         let mut permission = state.permission.clone();
         let axes = update(permission.effective_axes());
-        if permission.axes != axes {
+        let effective = axes.for_host();
+        if permission.axes != effective {
             append_session_entry(
                 self.persistence.as_ref(),
                 &self.read_snapshot,
@@ -165,7 +166,7 @@ impl SessionPermissionControl {
             )
             .context("could not persist permission axes")?;
             let previous = permission.effective_axes();
-            permission.set_axes(axes);
+            permission.set_axes(effective);
             if permission.effective_axes() != previous {
                 self.computer_use.stop();
                 permission.approval_lifetime.cancel();
@@ -264,13 +265,19 @@ pub(crate) fn build_command_executor(
     tool_dir: &Path,
     sandbox_mode: SandboxMode,
 ) -> Arc<dyn ToolCommandExecutor> {
-    if sandbox_mode == SandboxMode::DangerFullAccess {
-        return Arc::new(LocalToolCommandExecutor::default());
+    match sandbox_mode {
+        SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
+        SandboxMode::ReadOnly if crate::sandbox::MACOS_SANDBOX_DISABLED => {
+            crate::sandbox::refuse_read_only_shell_on_macos()
+        }
+        SandboxMode::WorkspaceWrite if crate::sandbox::MACOS_SANDBOX_DISABLED => {
+            Arc::new(LocalToolCommandExecutor::default())
+        }
+        _ => command_executor_from_config(
+            SandboxExecutorConfig::from_environment(tool_dir),
+            sandbox_mode,
+        ),
     }
-    command_executor_from_config(
-        SandboxExecutorConfig::from_environment(tool_dir),
-        sandbox_mode,
-    )
 }
 
 fn command_executor_from_config(
@@ -1643,7 +1650,8 @@ impl AgentSession {
     /// The axes are saved with the session so a resume does not silently fall
     /// back to the preset the caller started with.
     pub fn set_permission_axes(&mut self, axes: crate::permissions::PermissionAxes) -> Result<()> {
-        if self.permission.axes == axes {
+        let effective = axes.for_host();
+        if self.permission.axes == effective {
             return Ok(());
         }
         append_session_entry(
@@ -1655,7 +1663,7 @@ impl AgentSession {
         .context("could not persist permission axes")?;
 
         let previous_axes = self.permission.effective_axes();
-        self.permission.set_axes(axes);
+        self.permission.set_axes(effective);
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         if self.permission.effective_axes() != previous_axes {
             self.computer_use.stop();
@@ -1697,7 +1705,7 @@ impl AgentSession {
             }
             "off" | "exit" | "stop" => {
                 if self.permission.plan.is_active() {
-                    self.permission.leave_plan();
+                    self.permission.leave_plan_on_host();
                 }
             }
             "set" | "update" => {

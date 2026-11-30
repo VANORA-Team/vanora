@@ -4211,16 +4211,10 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
         argv.push("--tool-dir".to_owned());
         argv.push(tool_dir.to_string_lossy().into_owned());
     }
-    match args.permission_mode {
-        PermissionModeArg::Ask => {}
-        PermissionModeArg::Allow => {
-            argv.push("--permission-mode".to_owned());
-            argv.push("allow".to_owned());
-        }
-        PermissionModeArg::ReadOnly => {
-            argv.push("--permission-mode".to_owned());
-            argv.push("read-only".to_owned());
-        }
+    let permission_mode = PermissionMode::from(args.permission_mode);
+    if permission_mode != PermissionMode::startup_default() {
+        argv.push("--permission-mode".to_owned());
+        argv.push(permission_mode.to_string());
     }
     if let Some(preset) = args.permission_preset.as_deref() {
         argv.push("--permission-preset".to_owned());

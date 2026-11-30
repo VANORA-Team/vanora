@@ -27,7 +27,8 @@ pub use super::windows::{
     ProvisionOperation as InstallOperation, ServiceState, ToolRootSuggestion, ToolRootSync,
 };
 use super::{
-    SandboxExecutorConfig, SandboxPaths, SandboxSettings, linux_runtime,
+    MACOS_SANDBOX_DISABLED, MACOS_SANDBOX_DISABLED_MESSAGE, SandboxExecutorConfig, SandboxPaths,
+    SandboxSettings, linux_runtime,
     runtime::{self, Overrides},
     windows::{self, ProvisionPaths},
 };
@@ -137,6 +138,9 @@ impl SandboxStatus {
             );
         }
         if !self.enabled {
+            if MACOS_SANDBOX_DISABLED {
+                return "Sandbox off on macOS (temporarily disabled)".to_owned();
+            }
             return "Sandbox off (unconfined)".to_owned();
         }
         if self.mode == SandboxMode::DangerFullAccess {
@@ -255,6 +259,11 @@ impl SandboxStatus {
             }
             return verdict;
         }
+        if MACOS_SANDBOX_DISABLED && !self.enabled {
+            return format!(
+                "{MACOS_SANDBOX_DISABLED_MESSAGE}. Full-access shell commands use the local executor."
+            );
+        }
         if !self.enabled || self.mode == SandboxMode::DangerFullAccess {
             return "The host sandbox default is off; it does not confine shell commands or their network access.".to_owned();
         }
@@ -342,7 +351,9 @@ pub fn tool_root_changes(sync: &ToolRootSync) -> Option<String> {
 }
 
 fn windows_only(what: &str) -> anyhow::Error {
-    if cfg!(target_os = "linux") {
+    if MACOS_SANDBOX_DISABLED {
+        anyhow!("{MACOS_SANDBOX_DISABLED_MESSAGE}")
+    } else if cfg!(target_os = "linux") {
         anyhow!(
             "{what} applies to the Windows sandbox only. On Linux, `vanora` runs the sandbox runner in-binary, needs no installation, and reads toolRoots from sandbox.json at every command"
         )
@@ -375,6 +386,18 @@ pub struct SandboxAdmin {
 impl SandboxAdmin {
     pub fn from_environment() -> Result<Self> {
         let paths = SandboxPaths::from_environment()?;
+        if MACOS_SANDBOX_DISABLED {
+            return Ok(Self {
+                settings: SandboxSettings {
+                    enabled: false,
+                    mode: SandboxMode::DangerFullAccess,
+                    ..SandboxSettings::default()
+                },
+                settings_file: paths.config_file.clone(),
+                paths,
+                overrides: Overrides::default(),
+            });
+        }
         let (settings, settings_file) = SandboxSettings::load_from_paths(&paths)?;
         Ok(Self {
             settings,
@@ -749,6 +772,7 @@ impl SandboxAdmin {
         &self,
         edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
     ) -> Result<()> {
+        anyhow::ensure!(!MACOS_SANDBOX_DISABLED, "{MACOS_SANDBOX_DISABLED_MESSAGE}");
         let path = &self.settings_file;
         let mut object = match std::fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Value>(&text)

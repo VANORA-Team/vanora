@@ -13,7 +13,15 @@ to build or ship alongside it.
 | --- | --- | --- |
 | Windows | A separate, locked-down local account. A broker service owns its logons, file permissions, firewall filters, desktops and Job objects. `vanora` talks to the service in-process. | `vanora sandbox install` provisions the account and the service through one UAC prompt using `vanora.exe` itself. |
 | Linux | Fresh unprivileged namespaces per command, built by `vanora`'s in-binary sandbox runner. | None. The kernel must allow unprivileged user namespaces. |
+| macOS | The OS sandbox is temporarily disabled. Shell commands in full-access sessions run locally. | None. |
 | Others | No OS sandbox backend. Restricted shell commands are refused. | |
+
+New macOS sessions default to `full-access`. The `ask-for-approval` and
+`approve-for-me` presets use `full-access` on a macOS host, including when a
+session is resumed. Plan mode and explicit read-only sessions still support
+read-only tools and block shell commands on macOS. `vanora sandbox status` and
+`/sandbox status` report the disabled state. macOS ignores the OS sandbox
+settings file during this period.
 
 When the sandbox is enabled but cannot start, Vanora refuses restricted
 shell commands rather than running them locally. `danger-full-access` and
@@ -193,6 +201,8 @@ The `/permissions` presets expand into both axes and the automatic-review flag:
 
 `--sandbox-mode`, `--approval-policy`, and `--auto-review` override the preset,
 and explicit values win over `--permission-preset` and `--permission-mode`.
+On macOS, custom `workspace-write` configurations use `danger-full-access`
+with their configured approval policy. This includes writable relay workers.
 Axes that match no preset are labelled `custom`. Plan mode narrows only the
 sandbox mode to `read-only` and restores the saved mode when it ends; the
 approval policy is unchanged. Explicit ask rules can restrict an otherwise

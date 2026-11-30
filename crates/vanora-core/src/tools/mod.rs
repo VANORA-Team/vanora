@@ -1144,7 +1144,7 @@ where
             match decision {
                 PlanDecision::Execute => {
                     let previous = permissions.clone();
-                    permissions.leave_plan();
+                    permissions.leave_plan_on_host();
                     if let Err(error) = persist_plan(&permissions.plan) {
                         *permissions = previous;
                         return error_result(format!(

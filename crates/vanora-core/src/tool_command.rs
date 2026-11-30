@@ -434,8 +434,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     fn for_workflow_step(
         &self,
         _root: &Path,
-        _mode: crate::SandboxMode,
+        mode: crate::SandboxMode,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
+        if crate::sandbox::MACOS_SANDBOX_DISABLED && mode == crate::SandboxMode::ReadOnly {
+            return Ok(crate::sandbox::refuse_read_only_shell_on_macos());
+        }
         Ok(Arc::new(Self::default()))
     }
 

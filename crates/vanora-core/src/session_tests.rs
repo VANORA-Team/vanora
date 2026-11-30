@@ -815,7 +815,49 @@ module.exports = function (vanora) {
         never_config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
         never_config.approval_policy = Some(crate::permissions::ApprovalPolicy::Never);
         let never = AgentSession::new(never_config).unwrap();
-        assert!(!never.permission.file_access().write_outside);
+        assert_eq!(
+            never.permission.file_access().write_outside,
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_runs_shell_without_a_workspace_sandbox() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut config = run_config(directory.path());
+        config.permission_mode = PermissionMode::startup_default();
+        let mut session = AgentSession::new(config)?;
+        assert_eq!(
+            session.permission_axes(),
+            PermissionPreset::FullAccess.axes()
+        );
+
+        let approval = crate::permissions::ApprovalPolicy::UnlessTrusted;
+        session.set_permission_axes(crate::permissions::PermissionAxes::new(
+            SandboxMode::WorkspaceWrite,
+            approval,
+        ))?;
+        assert_eq!(session.sandbox_mode(), SandboxMode::DangerFullAccess);
+        assert_eq!(session.approval_policy(), approval);
+
+        session.set_permission_preset(PermissionPreset::ReadOnly)?;
+        assert!(session.command_executor.sandbox_refusal().is_some());
+        assert!(!session.command_executor.awaits_sandbox());
+
+        let live = session.begin_live_permissions();
+        let (preset, axes) = live.update(|_| PermissionPreset::ApproveForMe.axes())?;
+        assert_eq!(preset, PermissionPreset::FullAccess);
+        assert_eq!(axes, PermissionPreset::FullAccess.axes());
+        session.finish_live_permissions();
+
+        let output = session
+            .rpc_bash_execution_handle()
+            .start("printf 'macOS local shell'", false)
+            .execute_and_record(&mut |_| Ok(()))
+            .await?;
+        assert_eq!(output.output.trim(), "macOS local shell");
+        Ok(())
     }
 
     #[test]
@@ -1093,17 +1135,21 @@ module.exports = function (vanora) {
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
         config.permission_preset = Some(PermissionPreset::ApproveForMe);
+        let starting = PermissionPreset::ApproveForMe.axes().for_host();
+        let planning = crate::permissions::PermissionAxes {
+            sandbox_mode: SandboxMode::ReadOnly,
+            ..starting
+        }
+        .matching_preset();
         let mut session =
             AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new()).unwrap();
         session.persist_pending_for_test().unwrap();
         assert!(!session.plan_state().is_active());
-        assert_eq!(session.permission_preset(), PermissionPreset::ApproveForMe);
+        assert_eq!(session.permission_preset(), starting.matching_preset());
 
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
         assert!(session.plan_state().is_active());
-        // Plan mode narrows only the sandbox mode; approve-for-me's automatic
-        // review leaves axes that match no bundle.
-        assert_eq!(session.permission_preset(), PermissionPreset::Custom);
+        assert_eq!(session.permission_preset(), planning);
         session
             .apply_plan_action(&json!({"action": "set", "plan": "1. Add the gate"}))
             .unwrap();
@@ -1114,7 +1160,7 @@ module.exports = function (vanora) {
         let mut resumed = AgentSession::resume(config, store.clone(), id).unwrap();
         assert!(resumed.plan_state().is_active());
         assert_eq!(resumed.plan_state().plan(), Some("1. Add the gate"));
-        assert_eq!(resumed.permission_preset(), PermissionPreset::Custom);
+        assert_eq!(resumed.permission_preset(), planning);
         assert_eq!(
             resumed.sandbox_mode(),
             SandboxMode::ReadOnly,
@@ -1124,7 +1170,7 @@ module.exports = function (vanora) {
         resumed
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
-        assert_eq!(resumed.permission_preset(), PermissionPreset::ApproveForMe);
+        assert_eq!(resumed.permission_preset(), starting.matching_preset());
 
         // A persisted inactive plan must not keep a session in read-only mode
         // after it is resumed.
@@ -1146,7 +1192,7 @@ module.exports = function (vanora) {
         assert!(!resumed_inactive.plan_state().is_active());
         assert_eq!(
             resumed_inactive.permission_preset(),
-            PermissionPreset::ApproveForMe
+            starting.matching_preset()
         );
     }
 
@@ -1179,13 +1225,8 @@ module.exports = function (vanora) {
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
         assert_eq!(
-            resumed.sandbox_mode(),
-            SandboxMode::WorkspaceWrite,
-            "leaving a legacy plan restores the mode it narrowed"
-        );
-        assert_eq!(
-            resumed.permission_preset(),
-            PermissionPreset::AskForApproval
+            resumed.permission_axes(),
+            PermissionPreset::AskForApproval.axes().for_host()
         );
     }
 
@@ -1194,22 +1235,19 @@ module.exports = function (vanora) {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
         config.permission_preset = Some(PermissionPreset::AskForApproval);
+        let starting = PermissionPreset::AskForApproval.axes().for_host();
         let mut session = AgentSession::new(config).unwrap();
-        assert_eq!(
-            session.permission_preset(),
-            PermissionPreset::AskForApproval
-        );
-        assert_eq!(
-            session.permission.effective_sandbox_mode(),
-            SandboxMode::WorkspaceWrite
-        );
-        assert_eq!(
-            session.command_executor_sandbox_mode,
-            SandboxMode::WorkspaceWrite
-        );
+        assert_eq!(session.permission_axes(), starting);
+        assert_eq!(session.command_executor_sandbox_mode, starting.sandbox_mode);
 
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
-        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
+        assert_eq!(
+            session.permission_axes(),
+            crate::permissions::PermissionAxes {
+                sandbox_mode: SandboxMode::ReadOnly,
+                ..starting
+            }
+        );
         assert_eq!(
             session.permission.effective_sandbox_mode(),
             SandboxMode::ReadOnly
@@ -1219,34 +1257,24 @@ module.exports = function (vanora) {
         session
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
-        assert_eq!(
-            session.permission_preset(),
-            PermissionPreset::AskForApproval
-        );
-        assert_eq!(
-            session.permission.effective_sandbox_mode(),
-            SandboxMode::WorkspaceWrite
-        );
-        assert_eq!(
-            session.command_executor_sandbox_mode,
-            SandboxMode::WorkspaceWrite
-        );
+        assert_eq!(session.permission_axes(), starting);
+        assert_eq!(session.command_executor_sandbox_mode, starting.sandbox_mode);
     }
 
     #[test]
     fn permission_axes_persist_and_resume_over_the_starting_preset() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
-        let config = run_config(directory.path());
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::ReadOnly);
         let mut session =
             AgentSession::create_with_id(config, store.clone(), SessionId::new()).unwrap();
         session.persist_pending_for_test().unwrap();
-        session
-            .set_permission_axes(crate::permissions::PermissionAxes::new(
-                SandboxMode::WorkspaceWrite,
-                crate::permissions::ApprovalPolicy::Never,
-            ))
-            .unwrap();
+        let requested = crate::permissions::PermissionAxes::new(
+            SandboxMode::WorkspaceWrite,
+            crate::permissions::ApprovalPolicy::Never,
+        );
+        session.set_permission_axes(requested).unwrap();
         let id = session.session_id().unwrap();
         drop(session);
 
@@ -1254,12 +1282,7 @@ module.exports = function (vanora) {
         let mut resume_config = run_config(directory.path());
         resume_config.permission_preset = Some(PermissionPreset::FullAccess);
         let resumed = AgentSession::resume(resume_config, store, id).unwrap();
-        assert_eq!(resumed.permission_preset(), PermissionPreset::Custom);
-        assert_eq!(
-            resumed.approval_policy(),
-            crate::permissions::ApprovalPolicy::Never
-        );
-        assert_eq!(resumed.sandbox_mode(), SandboxMode::WorkspaceWrite);
+        assert_eq!(resumed.permission_axes(), requested.for_host());
     }
 
     #[test]
@@ -1364,6 +1387,7 @@ module.exports = function (vanora) {
         assert!(!session.permission.approval_lifetime.is_cancelled());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn workspace_write_with_never_axes_denies_an_outside_write_without_a_prompt() {
         let directory = tempfile::tempdir().unwrap();
@@ -1430,7 +1454,12 @@ module.exports = function (vanora) {
     async fn direct_rpc_bash_honors_standing_rules_and_rejects_retired_permission_handles() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::AskForApproval);
+        if cfg!(target_os = "macos") {
+            config.permission_preset = Some(PermissionPreset::FullAccess);
+            config.approval_policy = Some(crate::permissions::ApprovalPolicy::UnlessTrusted);
+        } else {
+            config.permission_preset = Some(PermissionPreset::AskForApproval);
+        }
         let mut session = AgentSession::new(config).unwrap();
         session.set_tool_command_executor(Arc::new(LocalToolCommandExecutor::default()));
         session.permission.rules =

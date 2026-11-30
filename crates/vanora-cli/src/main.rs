@@ -104,7 +104,7 @@ struct RuntimeArgs {
     models: Vec<String>,
 
     /// Side-effect permission policy (allow, ask, or read-only).
-    #[arg(long, default_value = "ask")]
+    #[arg(long, default_value_t = PermissionMode::startup_default())]
     permission_mode: PermissionMode,
 
     /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.

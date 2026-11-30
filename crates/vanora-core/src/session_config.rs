@@ -190,13 +190,28 @@ pub enum ToolExecutionMode {
     Sequential,
 }
 
-impl fmt::Display for PermissionMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
+impl PermissionMode {
+    /// Default for frontends starting a session on this host.
+    pub const fn startup_default() -> Self {
+        if crate::sandbox::MACOS_SANDBOX_DISABLED {
+            Self::Allow
+        } else {
+            Self::Ask
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
             Self::Allow => "allow",
             Self::Ask => "ask",
             Self::ReadOnly => "read-only",
-        })
+        }
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -612,5 +627,5 @@ pub(crate) fn permission_axes_for_config(config: &RunConfig) -> crate::permissio
     if let Some(auto_review) = config.auto_review {
         axes.auto_review = auto_review;
     }
-    axes
+    axes.for_host()
 }

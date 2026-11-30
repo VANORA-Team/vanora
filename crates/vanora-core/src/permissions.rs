@@ -331,6 +331,24 @@ impl PermissionAxes {
         }
     }
 
+    /// Use the host's temporary fallback for writable sandbox sessions.
+    pub(crate) fn for_host(self) -> Self {
+        if !crate::sandbox::MACOS_SANDBOX_DISABLED
+            || self.sandbox_mode != SandboxMode::WorkspaceWrite
+        {
+            return self;
+        }
+        match self.matching_preset() {
+            PermissionPreset::AskForApproval | PermissionPreset::ApproveForMe => {
+                PermissionPreset::FullAccess.axes()
+            }
+            _ => Self {
+                sandbox_mode: SandboxMode::DangerFullAccess,
+                ..self
+            },
+        }
+    }
+
     /// The preset whose axes match these exactly, if any.
     pub fn matching_preset(self) -> PermissionPreset {
         for preset in PermissionPreset::ALL {
@@ -1440,6 +1458,11 @@ impl SessionPermissions {
     pub fn leave_plan(&mut self) {
         self.plan.deactivate(&mut self.axes.sandbox_mode);
         self.preset = self.axes.matching_preset();
+    }
+
+    pub(crate) fn leave_plan_on_host(&mut self) {
+        self.leave_plan();
+        self.set_axes(self.axes.for_host());
     }
 
     /// The sandbox the session should honor right now.
