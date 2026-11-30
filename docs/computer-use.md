@@ -139,7 +139,9 @@ Run `vanora computer-use status` on the execution host to check the selected bac
 
 The macOS CI jobs produce `vanora-aarch64-apple-darwin.tar.gz` and `vanora-x86_64-apple-darwin.tar.gz`. CI extracts each archive, verifies that the CLI and helper match its architecture, and checks the extracted helper's signature.
 
-For private submodules, configure the Actions secret `VANORA_CI_REPOSITORIES_TOKEN` with read access to this repository and its Sandbox and TUI SDK submodule repositories. Self-hosted jobs use runner Git credentials without prompting when the secret is absent. A manual Rust CI run can select `windows_hosted` to build and test on GitHub-hosted Windows. Every branch push starts independent check and build jobs for Linux, Windows, and macOS. Build jobs upload their artifacts after a successful build and packaging. Native graphical acceptance uses the resulting package in a dedicated graphical login.
+For private submodules, configure the Actions secret `VANORA_CI_REPOSITORIES_TOKEN` with read access to this repository and its Sandbox and TUI SDK submodule repositories. Self-hosted jobs use runner Git credentials without prompting when the secret is absent. A manual Rust CI run can select `windows_hosted` to build and test on GitHub-hosted Windows.
+
+Every branch push starts the Rust CI workflow. The macOS, Linux, and Windows groups run independently. Each group starts builds after its checks pass. After a build succeeds, its release steps package and upload the CI artifact from the same runner. Native graphical acceptance uses the resulting package in a dedicated graphical login.
 
 The helper build uses an ad hoc signature by default and verifies the bundle with strict `codesign` checks. For deployments that need a persistent signing identity across updates, install the signing certificate and its private key in the build Mac's keychain and build the helper beside `vanora` with that identity. Keep the bundle identifier and signing identity consistent between releases.
 
