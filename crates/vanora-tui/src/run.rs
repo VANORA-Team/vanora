@@ -397,12 +397,12 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
     cells_moved || read(&tab.app) != before
 }
 
-/// The bytes that move the terminal's hidden cursor onto the editor's caret after a frame.
+/// The bytes that move the terminal's hidden cursor onto the editor's caret before the frame ends.
 ///
 /// The full-screen UI hides the hardware cursor and paints its own block cursor, but an input
 /// method still opens its composition window at the hardware cursor, which a frame leaves after the
 /// last cell it changed. On a frame where only the animated mascot moved, that is the mascot, so
-/// the composition jumped up to it. Parking the cursor on the caret after every frame keeps the
+/// the composition jumped up to it. Parking the cursor on the caret inside each frame keeps the
 /// composition at the text being typed, whatever else the frame repainted. The cursor stays hidden;
 /// only its position moves. A frame with no caret leaves it alone.
 pub(crate) fn park_cursor(caret: Option<(u16, u16)>) -> Vec<u8> {
