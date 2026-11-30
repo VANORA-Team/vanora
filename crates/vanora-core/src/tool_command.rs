@@ -1466,18 +1466,24 @@ async fn retain_desktop_group(session: &LocalCommandSession, tty: bool) {
     // Observe the launcher status without reaping it. Its PID reserves the
     // process group until we terminate the desktop lease's descendants.
     loop {
-        match waitid(
+        // Some Unix platforms expose a non-Send status. Keep only the exit code across the awaits.
+        let exit = waitid(
             WaitId::Pid(pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ) {
-            Ok(Some(status)) => {
-                let code = status.exit_status().or_else(|| {
+        )
+        .map(|result| {
+            result.map(|status| {
+                status.exit_status().or_else(|| {
                     if tty {
                         None
                     } else {
                         status.terminating_signal().map(|signal| 128 + signal)
                     }
-                });
+                })
+            })
+        });
+        match exit {
+            Ok(Some(code)) => {
                 session.record_exit(code).await;
                 end.await;
                 break;
