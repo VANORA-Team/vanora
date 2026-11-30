@@ -30,7 +30,7 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-上面的命令只构建 Agent，不内嵌沙箱运行时。要从源码得到完整的 Linux / Windows 单文件，请使用[沙箱构建命令](docs/sandbox.md#building-from-source)；发行版已经内嵌。Windows 目前仍使用服务后端，需要显式运行 `vanora sandbox install` 配置。
+在 Linux 与 Windows 上，单文件 `vanora` / `vanora.exe` 均直接内置沙箱运行时（详见[沙箱构建说明](docs/sandbox.md#building-from-source)）；Windows 首次启用运行一次 `vanora sandbox install` 即可。
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 

@@ -4,15 +4,15 @@ Vanora runs the agent's shell commands, and the `!` commands you type, in a
 host-level sandbox on Windows and Linux. The sandbox itself lives in the
 separate Sandbox repository. Vanora checks it out as a Git submodule at
 `crates/vanora-sandbox` and uses its `agent_sandbox::Sandbox` API to open
-workspaces, run commands and probe readiness. The library selects the backend
-and owns its runtime. Released Linux and Windows builds embed the runtime in
-the Agent; there is no separate runtime download or executable to place next
-to Vanora.
+workspaces, run commands and probe readiness. On both Linux and Windows,
+`vanora` is a single self-contained executable that dispatches the sandbox
+entry points directly from `main()`—there are no separate helper executables
+to build or ship alongside it.
 
 | Platform | How commands are confined | Installation |
 | --- | --- | --- |
-| Windows | A separate, locked-down local account. A broker service owns its logons, file permissions, firewall filters, desktops and Job objects. `vanora` talks to the service in-process. | `vanora sandbox install` provisions the account and the service through one UAC prompt. |
-| Linux | Fresh unprivileged namespaces per command; the backend prepares its embedded runtime in protected user state. | None. The kernel must allow unprivileged user namespaces. |
+| Windows | A separate, locked-down local account. A broker service owns its logons, file permissions, firewall filters, desktops and Job objects. `vanora` talks to the service in-process. | `vanora sandbox install` provisions the account and the service through one UAC prompt using `vanora.exe` itself. |
+| Linux | Fresh unprivileged namespaces per command, built by `vanora`'s in-binary sandbox runner. | None. The kernel must allow unprivileged user namespaces. |
 | Others | No OS sandbox backend. Restricted shell commands are refused. | |
 
 When the sandbox is enabled but cannot start, Vanora refuses restricted
@@ -67,45 +67,29 @@ can leak through the names a command looks up.
 
 ## Building from source
 
-Use the Sandbox submodule's public build command from the Vanora checkout.
-It needs Python 3.11 or later and builds the runtime for the chosen Rust target.
-The bundle is a build input, not a file to copy alongside the Agent.
-
-On Linux (set `target` and the target linker for a cross build):
+A normal Cargo build of `vanora-cli` builds everything the OS sandbox needs on
+both Linux and Windows, with no extra script or environment variable:
 
 ```sh
-target=$(rustc -vV | sed -n 's/^host: //p')
-export AGENT_SANDBOX_RUNTIME_BUNDLE="$PWD/target/sandbox-runtime.bundle"
-python3 crates/vanora-sandbox/tools/build-runtime.py --target "$target" \
-  --profile release --output "$AGENT_SANDBOX_RUNTIME_BUNDLE"
-cargo build --release --locked -p vanora-cli --features embedded-sandbox-runtime
+cargo build --release --locked -p vanora-cli
 ```
 
-On Windows x64, in PowerShell:
-
-```powershell
-$env:AGENT_SANDBOX_RUNTIME_BUNDLE = Join-Path $PWD 'target/sandbox-runtime.bundle'
-python crates/vanora-sandbox/tools/build-runtime.py --target x86_64-pc-windows-msvc --profile release --output $env:AGENT_SANDBOX_RUNTIME_BUNDLE
-cargo build --release --locked -p vanora-cli --features embedded-sandbox-runtime
-```
-
-The resulting `target/release/vanora` or `target\release\vanora.exe` is the
-only application file to deploy. Use `--profile dev` and omit `--release`
-for a debug build. The Cargo feature makes a missing bundle a build error
-on supported release targets. A plain source build can still exercise the
-UI and unit tests without a bundle, but it cannot prepare an embedded
-runtime. On Windows, the current service backend is unchanged: on a host
-without a provisioned service, run `vanora sandbox install` explicitly if
-you want to provision it. Merely starting Vanora does not request elevation.
-
-Linux prepares its runtime on first use in the sandbox state directory
-(`$XDG_STATE_HOME/vanora/sandbox` or `~/.local/state/vanora/sandbox`). That
-directory must be outside the workspace and any other policy write roots.
-The Agent's location no longer determines the runner location. Install the
-Agent itself outside sandbox-writable folders: a command may replace a
-build left in the writable checkout and affect the next launch. Start the
-installed Agent with the checkout as its working directory. `vanora sandbox
-status` does not unpack the runtime or create a sandbox session.
+- **Linux**: `target/release/vanora` is a single self-contained executable that
+  dispatches the sandbox runner in-binary before spawning any threads (omit
+  `--release` for a debug build). When installed outside writable workspaces,
+  `vanora` executes itself directly with no copy. If launched directly from
+  inside a writable checkout (such as `./target/release/vanora` inside the
+  Vanora repository), Vanora stages a verified copy in the sandbox state
+  directory (`$XDG_STATE_HOME/vanora/sandbox/runtime/<sha256>/linux-sandbox-runner`,
+  default `~/.local/state/vanora/sandbox`) so sandboxed commands cannot
+  overwrite the runner. That state directory must be outside the workspace and
+  any other policy bind roots. `vanora sandbox status` checks readiness without
+  staging or creating a sandbox session.
+- **Windows**: `target\release\vanora.exe` is a single self-contained
+  executable that dispatches the sandbox broker, runner, and provisioner roles
+  in-binary. Place `vanora.exe` outside any sandbox-writable workspace, then
+  run `vanora sandbox install` once to provision the service. Merely starting
+  Vanora does not request elevation.
 
 ## Permissions
 
@@ -233,10 +217,10 @@ the session.
 
 | Subcommand | What it does |
 | --- | --- |
-| `status` (default) | Shows the settings, readiness and detected features. It shows whether the runtime is embedded; on Windows it also shows service state and Git trust. The CLI exits with 1 while the sandbox is unavailable. |
-| `install` | Windows: provisions the account and broker service (UAC) for the current folder from the embedded runtime, starts the service, then grants the tool roots. |
+| `status` (default) | Shows the settings, readiness and detected features. It shows the built-in runtime; on Windows it also shows service state and Git trust. The CLI exits with 1 while the sandbox is unavailable. |
+| `install` | Windows: provisions the account and broker service (UAC) for the current folder using `vanora.exe`, starts the service, then grants the tool roots. |
 | `reinstall` | Windows: provisions everything again from scratch. |
-| `upgrade` | Windows: updates the installed service from the embedded runtime, keeping the account, DPAPI, policy, capability and recovery state. Run it after updating Vanora. |
+| `upgrade` | Windows: updates the installed service from `vanora.exe`, keeping the account, DPAPI, policy, capability and recovery state. Run it after updating Vanora. |
 | `uninstall` | Windows: revokes the tool-root grants, then removes the service and the account (UAC). `sandbox.json` is kept. |
 | `sync` | Windows: grants the sandbox account read/execute on `toolRoots` and revokes roots removed since the last sync. No UAC: you own those folders. |
 | `suggest` | Windows: lists `PATH` folders under your profile that hold tools sandboxed commands cannot reach. `suggest --add` (`/sandbox suggest add`) adds them all and syncs. |
@@ -263,8 +247,8 @@ is unset.
 | `mode` | `workspace-write` | `workspace-write`, `read-only` or `danger-full-access`. The session's sandbox mode chooses the mode in effect; a permission preset expands into it. |
 | `networkAccess` | `false` | Legacy network request, used only when `network` is omitted. `true` requests unrestricted networking, subject to the backend policy. |
 | `network.mode` | unset | Overrides `networkAccess`. Requests `offline`, `proxy-only` (Linux only), or `unrestricted`. If present, `network` must be an object with a valid `mode`, not `null`. |
-| `runnerPath` | | Linux development builds without a bundle only: an explicit trusted runner path (`VANORA_SANDBOX_RUNNER`). Embedded builds ignore it. |
-| `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. |
+| `runnerPath` | | Linux test harnesses only: an explicit trusted runner path (`VANORA_SANDBOX_RUNNER`). The `vanora` binary uses its built-in runner. |
+| `toolRoots` | `[]` | Folders whose tools sandboxed commands may run. `~` expands to the home folder. On Linux the backend reads `toolRoots` from `$VANORA_AGENT_DIR/sandbox.json` (default `~/.vanora/agent/sandbox.json`). |
 | `installRoot` | `C:\ProgramData\Vanora\Sandbox` | Windows: the machine-managed provisioning folder (`VANORA_SANDBOX_INSTALL_ROOT`). Never put it in a source checkout. |
 | `pipeName` | `\\.\pipe\agent-sandbox-control` | Windows: the broker's control pipe (`VANORA_SANDBOX_PIPE`). Commands connect to it too. |
 | `serviceName` | `WindowsAgentSandboxBroker` | Windows: the broker service (`VANORA_SANDBOX_SERVICE`). |
@@ -312,25 +296,19 @@ authorized out-of-sandbox commands are outside the sandbox network policy.
 
 ## Windows service deployment
 
-The current Windows backend connects to a provisioned service. The sandbox
-submodule owns runtime preparation, service installation and upgrades.
-`install` and `upgrade` stage the embedded runtime from a protected local
-user directory, then the installer places the service files in `installRoot`.
-The service uses those protected copies, so replacing `vanora.exe` does not
-upgrade a running service. Use `vanora sandbox upgrade` to keep account,
-policy and recovery state while updating the runtime.
+The current Windows backend connects to a provisioned service. `vanora.exe`
+includes the broker, workload runner, and provisioner roles in-binary:
+`install` and `upgrade` invoke `vanora.exe` elevated through one UAC prompt to
+stage itself into `installRoot` as `sandbox-broker.exe` and
+`sandbox-runner.exe`. The service uses those protected copies, so replacing
+`vanora.exe` does not upgrade a running service. Use `vanora sandbox upgrade`
+to keep account, policy and recovery state while updating the runtime.
 
 Only the explicit provisioning operation requests UAC, not the Agent
-itself. For installation or reinstallation the approved identity must be
-the same Windows account that launched Vanora. The installer verifies the
-source and destination and refuses paths that sandboxed commands could
-modify. No service is installed by `status` or when opening a workspace.
+itself. The installer verifies the source and destination and refuses paths
+that sandboxed commands could modify (keep `vanora.exe` outside writable
+workspaces). No service is installed by `status` or when opening a workspace.
 A standard-user backend that works without a service is not yet available.
-
-The Windows CI smoke test checks packaging, staging and status without
-provisioning. Before promoting a Windows build, test the packaged executable
-on a clean Windows VM: reject one UAC prompt, then explicitly approve
-installation, run a confined workload, upgrade, and uninstall.
 
 ## The shell on Windows
 

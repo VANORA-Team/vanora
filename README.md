@@ -30,7 +30,7 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-The command above builds the Agent without embedding a sandbox runtime. For a self-contained Linux or Windows build, follow the [sandbox build commands](docs/sandbox.md#building-from-source). Published Linux and Windows builds already embed it. The current Windows service backend is provisioned explicitly with `vanora sandbox install`.
+On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). On Windows, provision the service once with `vanora sandbox install`.
 
 Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
 
