@@ -68,19 +68,10 @@ name = "agent-sandbox"
 version = "0.2.0"
 dependencies = [
  "agent-sandbox-core",
- "anyhow",
- "base64 0.22.1",
- "dunce",
  "linux-agent-sandbox",
  "macos-agent-sandbox",
- "regex",
- "serde",
  "serde_json",
- "sha2 0.10.9",
- "tokio",
- "uuid",
  "windows-agent-sandbox",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4730,6 +4721,7 @@ name = "vanora-cli"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "agent-sandbox",
  "anyhow",
  "base64 0.22.1",
  "clap",

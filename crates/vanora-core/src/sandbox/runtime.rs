@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use super::SandboxSettings;
+use super::{SandboxSettings, windows::DEFAULT_PIPE_NAME};
 
 /// Environment overrides shared by provisioning, status, and command execution.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +34,11 @@ impl Overrides {
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
         }
+    }
+
+    pub(super) fn pipe_name(&self, settings: &SandboxSettings) -> String {
+        self.pipe_override(settings)
+            .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_owned())
     }
 
     pub(super) fn pipe_override(&self, settings: &SandboxSettings) -> Option<String> {

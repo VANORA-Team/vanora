@@ -5,26 +5,31 @@
 //! command executor in the parent module only runs commands; it never
 //! installs anything.
 //!
-//! Runtime preparation and service operations are owned by `agent-sandbox`.
+//! Both Linux and Windows ship as a single `vanora` executable with built-in
+//! sandbox dispatch:
+//! - On Windows, `vanora.exe` talks to the broker service in-process and
+//!   dispatches the broker, workload runner, and provisioner roles directly
+//!   from `main()`. `install` invokes `vanora.exe` elevated as the provisioner
+//!   to stage itself into `installRoot` as `sandbox-broker.exe` and
+//!   `sandbox-runner.exe`.
+//! - On Linux, `vanora` dispatches the sandbox runner directly from `main()`
+//!   and requires no installation step.
 
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use agent_sandbox::{Sandbox, SandboxProbe};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value};
 
-pub use agent_sandbox::runtime::{
+pub use super::windows::{
     ProvisionOperation as InstallOperation, ServiceState, ToolRootSuggestion, ToolRootSync,
 };
-use agent_sandbox::runtime::{ServiceManager, is_embedded};
-
 use super::{
-    SandboxExecutorConfig, SandboxPaths, SandboxSettings,
+    SandboxExecutorConfig, SandboxPaths, SandboxSettings, linux_runtime,
     runtime::{self, Overrides},
-    windows,
+    windows::{self, ProvisionPaths},
 };
 use crate::permissions::SandboxMode;
 
@@ -32,6 +37,26 @@ use crate::permissions::SandboxMode;
 /// uninstall can revoke it. The provisioner protects the folder it is in.
 const TOOL_ROOTS_RECORD_FILE: &str = "sandbox-tool-roots.json";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl InstallOperation {
+    /// The operation a subcommand names: `install`, `reinstall` or `upgrade`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "install" => Some(Self::Install),
+            "reinstall" => Some(Self::Reinstall),
+            "upgrade" => Some(Self::Upgrade),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Reinstall => "reinstall",
+            Self::Upgrade => "upgrade",
+        }
+    }
+}
 
 /// What fixes an unavailable sandbox, when a subcommand does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +100,8 @@ pub struct SandboxStatus {
     pub mode: SandboxMode,
     /// The requested network mode, not proof that the host policy grants it.
     pub network_request: agent_sandbox::NetworkMode,
-    pub runtime_embedded: bool,
+    /// Whether the current executable carries built-in sandbox dispatch.
+    pub runtime_builtin: bool,
     /// The broker service, on Windows.
     pub service: Option<(String, ServiceState)>,
     /// What the service and this client support together, such as
@@ -152,16 +178,16 @@ impl SandboxStatus {
                 }
                 .to_owned(),
             ),
+            (
+                "Runtime",
+                if self.runtime_builtin {
+                    "built-in"
+                } else {
+                    "external"
+                }
+                .to_owned(),
+            ),
         ];
-        rows.push((
-            "Runtime",
-            if self.runtime_embedded {
-                "embedded"
-            } else {
-                "not embedded"
-            }
-            .to_owned(),
-        ));
         if let Some((name, state)) = &self.service {
             let state = match state {
                 ServiceState::Running => "running".to_owned(),
@@ -318,10 +344,18 @@ pub fn tool_root_changes(sync: &ToolRootSync) -> Option<String> {
 fn windows_only(what: &str) -> anyhow::Error {
     if cfg!(target_os = "linux") {
         anyhow!(
-            "{what} applies to the Windows sandbox only. On Linux, the embedded runtime needs no installation and reads toolRoots from sandbox.json at every command"
+            "{what} applies to the Windows sandbox only. On Linux, `vanora` runs the sandbox runner in-binary, needs no installation, and reads toolRoots from sandbox.json at every command"
         )
     } else {
         anyhow!("{what} applies to the Windows sandbox only")
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
     }
 }
 
@@ -359,22 +393,54 @@ impl SandboxAdmin {
         &self.settings_file
     }
 
-    fn service_manager(&self) -> ServiceManager {
-        ServiceManager::new(
-            self.overrides
-                .install_root
-                .clone()
-                .or_else(|| self.settings.install_root.clone()),
-            self.overrides
-                .service
-                .clone()
-                .or_else(|| self.settings.service_name.clone()),
-            self.overrides.pipe_override(&self.settings),
-        )
+    fn install_root(&self) -> PathBuf {
+        self.overrides
+            .install_root
+            .clone()
+            .or_else(|| self.settings.install_root.clone())
+            .unwrap_or_else(|| PathBuf::from(windows::DEFAULT_INSTALL_ROOT))
+    }
+
+    fn service_name(&self) -> String {
+        self.overrides
+            .service
+            .clone()
+            .or_else(|| self.settings.service_name.clone())
+            .unwrap_or_else(|| windows::DEFAULT_SERVICE_NAME.to_owned())
+    }
+
+    fn pipe_name(&self) -> String {
+        self.overrides.pipe_name(&self.settings)
     }
 
     fn record_path(&self) -> PathBuf {
         self.paths.agent_dir.join(TOOL_ROOTS_RECORD_FILE)
+    }
+
+    /// The current `vanora.exe` executable path.
+    fn current_executable() -> Result<PathBuf> {
+        let exe = std::env::current_exe().context("cannot locate vanora.exe")?;
+        Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+    }
+
+    /// The current `vanora.exe` path for a step that runs it as administrator:
+    /// refused when sandboxed commands could have replaced it.
+    fn trusted_executable() -> Result<PathBuf> {
+        let exe = Self::current_executable()?;
+        let folder = exe
+            .parent()
+            .context("vanora.exe path has no parent directory")?;
+        let name = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("vanora.exe path has no valid file name")?;
+        if let Some(writer) = windows::programs_writable_by_sandbox(folder, &[name]) {
+            bail!(
+                "refusing to run {} as administrator: {writer}, so sandboxed commands could have replaced it. Place vanora.exe in a folder outside every sandbox workspace",
+                exe.display()
+            );
+        }
+        Ok(exe)
     }
 
     fn tool_root_paths(&self) -> Vec<PathBuf> {
@@ -394,7 +460,7 @@ impl SandboxAdmin {
             enabled: self.settings.enabled,
             mode: self.settings.mode,
             network_request: self.settings.requested_network(),
-            runtime_embedded: is_embedded(),
+            runtime_builtin: cfg!(windows) || linux_runtime::has_builtin_linux_runner(),
             service: None,
             features: Vec::new(),
             tool_roots: self.settings.tool_roots.clone(),
@@ -421,17 +487,17 @@ impl SandboxAdmin {
             status.problem = None;
         } else if status.problem.is_none() {
             match self.probe(workspace).await {
-                Ok(probe) if probe.supports_read_only() => {
+                Ok(true) => {
                     status.features.push("read-only".to_owned());
                 }
-                Ok(_) if status.mode == SandboxMode::ReadOnly => {
+                Ok(false) if status.mode == SandboxMode::ReadOnly => {
                     let repair = status.service.is_some().then_some(Repair::Upgrade);
                     status.problem = Some(Problem::new(
                         "the installed sandbox does not support read-only mode",
                         repair,
                     ));
                 }
-                Ok(_) => {}
+                Ok(false) => {}
                 Err(error) => status.problem = Some(Problem::new(format!("{error:#}"), None)),
             }
             // The folder itself is not opened here: opening records it as a
@@ -445,26 +511,14 @@ impl SandboxAdmin {
     async fn windows_installation_status(&self, workspace: &Path, status: &mut SandboxStatus) {
         status.git_safe_directories =
             super::trusted_git_safe_directories(workspace, &self.settings.git_trusted_folders);
-        let manager = self.service_manager();
-        let Some(state) = manager.status().await else {
-            return;
-        };
-        let service = manager.service_name().to_owned();
+        let service = self.service_name();
+        let state = windows::query_service(&service, &self.install_root()).await;
         status.problem = match &state {
             ServiceState::Running => None,
-            ServiceState::NotInstalled => Some(if status.runtime_embedded {
-                Problem::new(
-                    format!("sandbox service {service} is not installed"),
-                    Some(Repair::Install),
-                )
-            } else {
-                Problem::new(
-                    format!(
-                        "sandbox service {service} is not installed, and this Vanora build does not embed a runtime to install it with"
-                    ),
-                    None,
-                )
-            }),
+            ServiceState::NotInstalled => Some(Problem::new(
+                format!("sandbox service {service} is not installed"),
+                Some(Repair::Install),
+            )),
             ServiceState::Unavailable(reason) | ServiceState::Unknown(reason) => {
                 Some(Problem::new(reason.clone(), None))
             }
@@ -472,26 +526,26 @@ impl SandboxAdmin {
         status.service = Some((service, state));
     }
 
-    async fn probe(&self, workspace: &Path) -> Result<SandboxProbe> {
+    async fn probe(&self, workspace: &Path) -> Result<bool> {
         let config = SandboxExecutorConfig::from_settings(
             std::path::absolute(workspace).context("resolve sandbox workspace")?,
             self.settings.clone(),
             self.settings_file.clone(),
             &self.overrides,
-        )
-        .sdk_config(self.settings.mode)?;
+        );
+        let mode = self.settings.mode;
         tokio::time::timeout(
             PROBE_TIMEOUT,
-            tokio::task::spawn_blocking(move || Sandbox::probe(&config)),
+            tokio::task::spawn_blocking(move || config.probe_sandbox(mode)),
         )
         .await
         .context("sandbox readiness check timed out")?
         .context("sandbox probe task failed")?
-        .map_err(anyhow::Error::new)
     }
 
-    /// Installs, reinstalls or upgrades the Windows sandbox service from the
-    /// embedded runtime. Provisioning requests one UAC prompt.
+    /// Installs, reinstalls or upgrades the Windows broker service from
+    /// `vanora.exe`. Provisioning runs elevated through one UAC prompt;
+    /// `progress` hears each step.
     pub async fn install(
         &self,
         operation: InstallOperation,
@@ -501,16 +555,58 @@ impl SandboxAdmin {
         if !cfg!(windows) {
             return Err(windows_only(&format!("`sandbox {}`", operation.as_str())));
         }
-        let manager = self.service_manager();
+        let workspace = dunce::canonicalize(workspace)
+            .with_context(|| format!("resolve the workspace {}", workspace.display()))?;
+        let exe = Self::trusted_executable()?;
+        if windows::path_is_within(&exe, &workspace) {
+            bail!(
+                "{} is inside this workspace, which sandboxed commands can write; place vanora.exe in a folder outside every sandbox workspace",
+                exe.display()
+            );
+        }
+        let service = self.service_name();
+        let install_root = self.install_root();
+        let pipe = self.pipe_name();
+        let args = windows::provision_args(
+            operation,
+            &ProvisionPaths {
+                broker: &exe,
+                runner: &exe,
+                install_root: &install_root,
+                workspace: &workspace,
+                pipe: &pipe,
+                service: &service,
+            },
+        );
         progress(&format!(
             "Approve the Windows UAC prompt to {} the sandbox service",
             operation.as_str()
         ));
-        manager.install(operation, workspace).await?;
+        let outcome = windows::run_elevated_provisioner(
+            &exe,
+            &args,
+            &windows::start_service_script(&service),
+        )
+        .await?;
+        if outcome.code != Some(0) {
+            bail!(
+                "sandbox service {} failed{}: {}",
+                operation.as_str(),
+                outcome
+                    .code
+                    .map(|code| format!(" with exit code {code}"))
+                    .unwrap_or_default(),
+                if outcome.detail.is_empty() {
+                    "no output"
+                } else {
+                    &outcome.detail
+                }
+            );
+        }
         let tool_roots = if !self.settings.tool_roots.is_empty() || self.record_path().exists() {
             progress("Granting the sandbox access to the tool roots");
             Some(
-                self.sync_tool_roots()
+                self.sync_with(&exe)
                     .await
                     .map_err(|error| format!("{error:#}")),
             )
@@ -519,30 +615,44 @@ impl SandboxAdmin {
         };
         Ok(InstallReport {
             operation,
-            service: manager.service_name().to_owned(),
+            service,
             tool_roots,
         })
     }
 
-    /// Removes the sandbox service and account, revoking tool-root grants.
-    /// Keeps `sandbox.json`.
+    /// Removes the broker service and the sandbox account, revoking their
+    /// tool-root grants first. `sandbox.json` is kept.
     pub async fn uninstall(&self, progress: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
         if !cfg!(windows) {
             return Err(windows_only("`sandbox uninstall`"));
         }
+        let exe = Self::trusted_executable()?;
         progress("Approve the Windows UAC prompt to remove the sandbox service and account");
-        self.service_manager()
-            .uninstall(&self.record_path())
-            .await?;
+        let args = windows::uninstall_args(
+            &self.install_root(),
+            &self.service_name(),
+            &self.record_path(),
+        );
+        let outcome = windows::run_elevated_provisioner(&exe, &args, &[]).await?;
+        if outcome.code != Some(0) {
+            bail!(
+                "sandbox uninstall failed{}: {}",
+                outcome
+                    .code
+                    .map(|code| format!(" with exit code {code}"))
+                    .unwrap_or_default(),
+                if outcome.detail.is_empty() {
+                    "no output"
+                } else {
+                    &outcome.detail
+                }
+            );
+        }
+        remove_if_present(&self.record_path())?;
         Ok(())
     }
 
-    /// Grants the sandbox read/execute on `toolRoots` and revokes removed
-    /// grants. This runs as the user who owns those folders.
-    pub async fn sync_tool_roots(&self) -> Result<ToolRootSync> {
-        if !cfg!(windows) {
-            return Err(windows_only("`sandbox sync`"));
-        }
+    async fn sync_with(&self, provisioner: &Path) -> Result<ToolRootSync> {
         let record = self.record_path();
         let roots = self.tool_root_paths();
         if roots.is_empty() && !record.exists() {
@@ -550,10 +660,21 @@ impl SandboxAdmin {
         }
         std::fs::create_dir_all(&self.paths.agent_dir)
             .with_context(|| format!("create {}", self.paths.agent_dir.display()))?;
-        Ok(self
-            .service_manager()
-            .sync_tool_roots(&record, &roots)
-            .await?)
+        windows::sync_tool_roots(provisioner, &record, &roots).await
+    }
+
+    /// Grants the sandbox account read/execute on `toolRoots` and revokes
+    /// the roots removed since the last sync. No UAC prompt is needed: the
+    /// user owns these folders.
+    pub async fn sync_tool_roots(&self) -> Result<ToolRootSync> {
+        if !cfg!(windows) {
+            return Err(windows_only("`sandbox sync`"));
+        }
+        if self.settings.tool_roots.is_empty() && !self.record_path().exists() {
+            return Ok(ToolRootSync::default());
+        }
+        let exe = Self::current_executable()?;
+        self.sync_with(&exe).await
     }
 
     /// Tool folders on `PATH` under the user profile that sandboxed commands
@@ -562,10 +683,9 @@ impl SandboxAdmin {
         if !cfg!(windows) {
             return Err(windows_only("`sandbox suggest`"));
         }
+        let exe = Self::current_executable()?;
         let configured = self.tool_root_paths();
-        Ok(self
-            .service_manager()
-            .suggest_tool_roots(&self.record_path())
+        Ok(windows::suggest_tool_roots(&exe, &self.record_path())
             .await?
             .into_iter()
             .filter(|suggestion| {
@@ -726,27 +846,19 @@ mod tests {
     fn settings_choose_the_service_and_fall_back_to_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let admin = admin_in(dir.path(), "{}");
-        let service = admin.service_manager();
+        assert_eq!(admin.service_name(), windows::DEFAULT_SERVICE_NAME);
+        assert_eq!(admin.pipe_name(), windows::DEFAULT_PIPE_NAME);
         assert_eq!(
-            service.service_name(),
-            agent_sandbox::runtime::DEFAULT_SERVICE_NAME
-        );
-        assert_eq!(
-            service.pipe_name(),
-            agent_sandbox::runtime::DEFAULT_PIPE_NAME
-        );
-        assert_eq!(
-            service.install_root(),
-            Path::new(agent_sandbox::runtime::DEFAULT_INSTALL_ROOT)
+            admin.install_root(),
+            Path::new(windows::DEFAULT_INSTALL_ROOT)
         );
         let admin = admin_in(
             dir.path(),
             r#"{"serviceName":"Svc","pipeName":"\\\\.\\pipe\\p","installRoot":"D:\\Install"}"#,
         );
-        let service = admin.service_manager();
-        assert_eq!(service.service_name(), "Svc");
-        assert_eq!(service.pipe_name(), r"\\.\pipe\p");
-        assert_eq!(service.install_root(), Path::new(r"D:\Install"));
+        assert_eq!(admin.service_name(), "Svc");
+        assert_eq!(admin.pipe_name(), r"\\.\pipe\p");
+        assert_eq!(admin.install_root(), Path::new(r"D:\Install"));
     }
 
     #[test]
@@ -807,7 +919,7 @@ mod tests {
             enabled: true,
             mode: SandboxMode::WorkspaceWrite,
             network_request: agent_sandbox::NetworkMode::Offline,
-            runtime_embedded: true,
+            runtime_builtin: true,
             service: Some(("Svc".to_owned(), ServiceState::Running)),
             features: vec!["read-only".to_owned()],
             tool_roots: vec!["a|b".to_owned()],
@@ -834,6 +946,7 @@ mod tests {
             markdown.contains("| Service | `Svc` · running |"),
             "{markdown}"
         );
+        assert!(markdown.contains("| Runtime | built-in |"), "{markdown}");
         assert!(markdown.contains("a\\|b"), "{markdown}");
         assert!(
             markdown.contains("Host sandbox checks passed"),
@@ -850,7 +963,6 @@ mod tests {
             text.contains("Run `vanora sandbox install` to fix it."),
             "{text}"
         );
-        assert!(markdown.contains("| Runtime | embedded |"), "{markdown}");
         assert!(text.contains("shell commands are refused"), "{text}");
         assert!(missing.headline().contains("shell commands refused"));
     }
@@ -858,8 +970,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_status_and_executor_reject_a_missing_or_non_executable_runner() -> Result<()> {
-        if is_embedded() {
-            return Ok(()); // Packaged Agents do not use overrides.
+        if linux_runtime::has_builtin_linux_runner() {
+            return Ok(());
         }
         let directory = tempfile::tempdir()?;
         let mut admin = admin_in(directory.path(), "{}");
@@ -901,9 +1013,9 @@ mod tests {
         );
         assert_eq!(
             status.problem.as_ref().and_then(|problem| problem.repair),
-            is_embedded().then_some(Repair::Install)
+            Some(Repair::Install)
         );
-        assert_eq!(status.runtime_embedded, is_embedded());
+        assert!(status.runtime_builtin);
         Ok(())
     }
 

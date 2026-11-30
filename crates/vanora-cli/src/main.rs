@@ -412,8 +412,9 @@ struct ChannelArgs {
     about = "Inspect and manage the OS sandbox that confines shell commands",
     long_about = "Inspect and manage the OS sandbox that confines shell commands. \
                   On Windows, commands run as a separate, locked-down account that a broker \
-                  service manages; `install` explicitly provisions both through one UAC prompt \
-                  using the embedded sandbox runtime. On Linux the embedded runtime needs no installation. \
+                  service manages; `install` provisions both through one UAC prompt using \
+                  vanora.exe's built-in sandbox runtime. \
+                  On Linux, `vanora` runs the sandbox runner in-binary and needs no installation. \
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
@@ -429,7 +430,7 @@ enum SandboxCommand {
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
-    /// Install the Windows sandbox service from the embedded runtime (one UAC prompt).
+    /// Install the Windows sandbox service from vanora.exe (one UAC prompt).
     Install {
         /// The workspace to provision. Defaults to the current folder.
         #[arg(long, value_name = "DIR")]
@@ -441,9 +442,9 @@ enum SandboxCommand {
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
-    /// Upgrade the Windows sandbox service from the embedded runtime, keeping its account and policy.
+    /// Upgrade the installed Windows sandbox service from vanora.exe, keeping its account and policy.
     Upgrade {
-        /// Kept for compatibility. Upgrading does not open a workspace.
+        /// The workspace the installation belongs to. Defaults to the current folder.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
@@ -586,6 +587,27 @@ fn install_tls_crypto_provider() {
 }
 
 fn main() -> ExitCode {
+    // On Linux and Windows, `vanora` itself dispatches the OS sandbox roles
+    // (multicall binary) before any threads are spawned. On Linux this keeps
+    // `unshare(CLONE_NEWUSER)` and `fork()` strictly single-threaded.
+    #[cfg(target_os = "linux")]
+    {
+        if vanora_core::is_linux_sandbox_runner_invocation() {
+            std::process::exit(agent_sandbox::programs::runner::main());
+        }
+        vanora_core::register_builtin_linux_runner();
+    }
+    #[cfg(windows)]
+    if let Some(role) = vanora_core::windows_sandbox_role_invocation() {
+        match role {
+            vanora_core::WindowsSandboxRole::Broker => agent_sandbox::programs::broker::main(),
+            vanora_core::WindowsSandboxRole::Runner => agent_sandbox::programs::runner::main(),
+            vanora_core::WindowsSandboxRole::Provisioner => {
+                agent_sandbox::programs::provisioner::main()
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     install_tls_crypto_provider();
     let cli = thread::Builder::new()
         .name("vanora".into())

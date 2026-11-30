@@ -10,9 +10,14 @@
 //! silently running them without confinement.
 
 pub mod admin;
+mod linux_runtime;
 mod pool;
 mod runtime;
 mod windows;
+
+#[cfg(target_os = "linux")]
+pub use linux_runtime::{is_linux_sandbox_runner_invocation, register_builtin_linux_runner};
+pub use windows::{WindowsSandboxRole, windows_sandbox_role_invocation};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -364,9 +369,10 @@ impl SandboxExecutorConfig {
         settings_file: PathBuf,
         overrides: &Overrides,
     ) -> Self {
-        // A packaged Agent always uses its own embedded runtime. Source
-        // builds may explicitly select a trusted development runner.
-        let runner = if agent_sandbox::runtime::is_embedded() {
+        // On Linux, the `vanora` executable dispatches the sandbox runner
+        // directly from `main()`. Test binaries that do not register the
+        // built-in runner may select an explicit runner override.
+        let runner = if linux_runtime::has_builtin_linux_runner() {
             None
         } else {
             overrides.runner_override(&settings)
@@ -387,6 +393,14 @@ impl SandboxExecutorConfig {
     }
 
     fn sdk_config(&self, mode: SandboxMode) -> Result<SandboxConfig> {
+        self.sdk_config_with_runner(mode, self.runner.as_deref())
+    }
+
+    fn sdk_config_with_runner(
+        &self,
+        mode: SandboxMode,
+        runner: Option<&Path>,
+    ) -> Result<SandboxConfig> {
         if !self.workspace_root.is_absolute() {
             bail!(
                 "sandbox workspace must be an absolute path: {}",
@@ -404,17 +418,26 @@ impl SandboxExecutorConfig {
             );
         }
         let mut config = SandboxConfig::new(sandbox_path(&self.workspace_root))
-            .read_only(mode == SandboxMode::ReadOnly)
-            .settings_file(&self.settings_file);
-        config = if let Some(runner) = &self.runner {
-            config.runner(runner)
-        } else {
-            config.managed_runtime()
-        };
+            .read_only(mode == SandboxMode::ReadOnly);
+        if let Some(runner) = runner {
+            config = config.runner(runner);
+        }
         if let Some(pipe) = &self.settings.pipe_name {
             config = config.broker_pipe(pipe);
         }
         Ok(config)
+    }
+
+    fn probe_sandbox(&self, mode: SandboxMode) -> Result<bool> {
+        let config = self.sdk_config(mode)?;
+        #[cfg(target_os = "linux")]
+        if self.runner.is_none() && linux_runtime::has_builtin_linux_runner() {
+            linux_runtime::probe_builtin(&self.workspace_root, mode == SandboxMode::ReadOnly)
+                .map_err(anyhow::Error::new)?;
+            return Ok(true);
+        }
+        let probe = Sandbox::probe(&config).map_err(anyhow::Error::new)?;
+        Ok(probe.supports_read_only())
     }
 
     fn ensure_enabled(&self) -> Result<()> {
@@ -995,8 +1018,26 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
 }
 
 fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
-    Sandbox::open(config.sdk_config(mode)?)
-        .map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
+    let sdk_config = {
+        #[cfg(target_os = "linux")]
+        if config.runner.is_none() && linux_runtime::has_builtin_linux_runner() {
+            // Validate executor settings before preparing any runner state.
+            let _ = config.sdk_config(mode)?;
+            let runner = linux_runtime::prepare_builtin(
+                &config.workspace_root,
+                mode == SandboxMode::ReadOnly,
+            )
+            .map_err(|error| anyhow::Error::new(SandboxOpenError(error)))?;
+            config.sdk_config_with_runner(mode, Some(&runner))?
+        } else {
+            config.sdk_config(mode)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            config.sdk_config(mode)?
+        }
+    };
+    Sandbox::open(sdk_config).map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
 }
 
 /// Why the sandbox did not open. Reads like any other sandbox error, and

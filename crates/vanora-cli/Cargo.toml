@@ -14,10 +14,10 @@ default = ["bedrock", "vertex"]
 # and Google SDKs for a much faster dev build.
 bedrock = ["vanora-core/bedrock"]
 vertex = ["vanora-core/vertex"]
-embedded-sandbox-runtime = ["vanora-core/embedded-sandbox-runtime"]
 
 [dependencies]
 agent-client-protocol.workspace = true
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
@@ -40,6 +40,12 @@ vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }
 vanora-tui = { path = "../vanora-tui" }
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["windows-programs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }
 
 [dev-dependencies]
 base64.workspace = true
