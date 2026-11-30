@@ -1128,7 +1128,7 @@ fn respond_new_session(
 pub async fn run(
     agent: &mut AgentSession,
     switch_context: SessionSwitchContext,
-    relay: Option<&crate::relay::RelaySession>,
+    relay: Option<&crate::relay::WorkerSession>,
 ) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot {
         startup_scoped_models: agent.scoped_models().to_vec(),
@@ -2170,7 +2170,7 @@ struct CliRunTurnParams<'a> {
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
-    relay: Option<&'a crate::relay::RelaySession>,
+    relay: Option<&'a crate::relay::WorkerSession>,
 }
 
 fn write_session_run_event(

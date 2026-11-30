@@ -27,6 +27,7 @@ use vanora_core::{SessionId, SessionStore, session_rpc::SessionHistoryFormat};
 const TOKEN_ENV: &str = "VANORA_RELAY_ACCESS_TOKEN";
 const SIGNAL_ENV: &str = "VANORA_RELAY_SIGNAL_URL";
 const WORKER_STATE_ENV: &str = "VANORA_RELAY_WORKER_STATE_DIR";
+const DESKTOP_PROFILE_ENV: &str = "VANORA_RELAY_DESKTOP_PROFILE";
 const WORKER_SANDBOX_MODE_ENV: &str = "VANORA_RELAY_WORKER_SANDBOX_MODE";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const RELAY_TOOLS: [&str; 7] = ["read", "grep", "find", "ls", "edit", "write", "bash"];
@@ -416,12 +417,19 @@ struct RelayRpcArgs {
     no_approve: bool,
 }
 
-pub(super) fn worker_state_dir(argv: &[OsString]) -> Option<PathBuf> {
-    // Upstream only supplies these Pi compatibility flags to its RPC worker.
-    if argv.iter().any(|arg| arg == "--no-extensions") {
-        return env::var_os(WORKER_STATE_ENV).map(PathBuf::from);
+pub(super) enum WorkerProfile {
+    Cli(PathBuf),
+    Desktop(PathBuf),
+}
+
+pub(super) fn worker_profile(argv: &[OsString]) -> Option<WorkerProfile> {
+    if !argv.iter().any(|arg| arg == "--no-extensions") {
+        return None;
     }
-    None
+    if let Some(path) = env::var_os(DESKTOP_PROFILE_ENV) {
+        return Some(WorkerProfile::Desktop(path.into()));
+    }
+    env::var_os(WORKER_STATE_ENV).map(|path| WorkerProfile::Cli(path.into()))
 }
 
 fn rpc_cli_args(args: &RelayRpcArgs, configured_sandbox_mode: Option<&str>) -> Result<super::Args> {
@@ -459,7 +467,7 @@ fn rpc_cli_args(args: &RelayRpcArgs, configured_sandbox_mode: Option<&str>) -> R
 
 pub(super) async fn run_rpc(
     argv: Vec<OsString>,
-    state_dir: PathBuf,
+    profile: WorkerProfile,
 ) -> Result<std::process::ExitCode> {
     let args = RelayRpcArgs::try_parse_from(argv)?;
     ensure!(
@@ -478,17 +486,17 @@ pub(super) async fn run_rpc(
     let workspace = env::current_dir()
         .context("read relay workspace")?
         .canonicalize()?;
-    let projection = RelaySession::open(&state_dir, &workspace, args.session.clone())?;
+    let session = WorkerSession::open(profile, &workspace, &args.session)?;
     let configured_sandbox_mode = env::var(WORKER_SANDBOX_MODE_ENV).ok();
     let mut cli = rpc_cli_args(&args, configured_sandbox_mode.as_deref())?;
-    if projection.store.session_path(projection.id).try_exists()? {
-        cli.runtime.session = Some(projection.id.to_string());
+    if session.store().session_path(session.id()).try_exists()? {
+        cli.runtime.session = Some(session.id().to_string());
     }
     cli.runtime.tool_dir = Some(workspace);
     super::run_agent(
         cli,
-        projection.store.clone(),
-        Some((&projection, args.tools.into_iter().collect())),
+        session.store().clone(),
+        Some((&session, args.tools.into_iter().collect())),
     )
     .await
 }
@@ -506,7 +514,7 @@ struct SessionHeader {
 /// The adapter reads Pi v3 records for its mobile transcript. Vanora retains
 /// native history and atomically projects its active message branch for the adapter.
 pub(super) struct RelaySession {
-    pub(super) id: SessionId,
+    id: SessionId,
     path: PathBuf,
     store: SessionStore,
     header: SessionHeader,
@@ -514,14 +522,6 @@ pub(super) struct RelaySession {
 
 impl RelaySession {
     fn open(state_dir: &Path, workspace: &Path, path: PathBuf) -> Result<Self> {
-        let path = path
-            .canonicalize()
-            .context("resolve relay conversation file")?;
-        let directory = state_dir.join("shared").canonicalize()?;
-        ensure!(
-            path.parent() == Some(&directory),
-            "conversation is outside this relay workspace"
-        );
         let file = fs::File::open(&path).context("open relay conversation file")?;
         let mut input = BufReader::new(file);
         let mut first = String::new();
@@ -541,7 +541,9 @@ impl RelaySession {
         let id = header.id;
         let store = SessionStore::from_data_dir(state_dir.join("native"));
         let existing = store.session_path(id).try_exists()?;
-        if !existing {
+        if existing {
+            validate_workspace(&store, id, workspace)?;
+        } else {
             let mut remainder = String::new();
             ensure!(
                 input.read_line(&mut remainder)? == 0,
@@ -562,7 +564,7 @@ impl RelaySession {
         Ok(projection)
     }
 
-    pub(super) fn sync(&self) -> Result<()> {
+    fn sync(&self) -> Result<()> {
         let snapshot = self.store.load_shared(self.id)?;
         let parent = self
             .path
@@ -592,7 +594,87 @@ impl RelaySession {
     }
 }
 
-pub(super) type SessionOptions<'a> = (&'a RelaySession, HashSet<String>);
+pub(super) enum WorkerSession {
+    Native { id: SessionId, store: SessionStore },
+    Projected(RelaySession),
+}
+
+impl WorkerSession {
+    fn open(profile: WorkerProfile, workspace: &Path, path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .context("resolve relay conversation file")?;
+        let parent = path
+            .parent()
+            .context("relay conversation has no parent directory")?;
+        let state_dir = match profile {
+            WorkerProfile::Cli(state_dir) => {
+                ensure!(
+                    parent == state_dir.join("shared").canonicalize()?,
+                    "conversation is outside this relay workspace"
+                );
+                state_dir
+            }
+            WorkerProfile::Desktop(state_dir) => {
+                // Native sessions use <id>.jsonl. Sidecar-created Pi projections
+                // use a timestamp prefix and keep their Rust history in the profile.
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<SessionId>().ok());
+                if let Some(id) = id {
+                    let store = SessionStore::from_sessions_dir(parent);
+                    ensure!(
+                        store.session_path(id) == path,
+                        "invalid native session path"
+                    );
+                    validate_workspace(&store, id, workspace)?;
+                    return Ok(Self::Native { id, store });
+                }
+                state_dir
+            }
+        };
+        Ok(Self::Projected(RelaySession::open(
+            &state_dir, workspace, path,
+        )?))
+    }
+
+    pub(super) fn id(&self) -> SessionId {
+        match self {
+            Self::Native { id, .. } => *id,
+            Self::Projected(session) => session.id,
+        }
+    }
+
+    fn store(&self) -> &SessionStore {
+        match self {
+            Self::Native { store, .. } => store,
+            Self::Projected(session) => &session.store,
+        }
+    }
+
+    pub(super) fn sync(&self) -> Result<()> {
+        match self {
+            Self::Native { .. } => Ok(()),
+            Self::Projected(session) => session.sync(),
+        }
+    }
+}
+
+fn validate_workspace(store: &SessionStore, id: SessionId, workspace: &Path) -> Result<()> {
+    let snapshot = store.load_shared(id)?;
+    let cwd = snapshot
+        .metadata
+        .cwd()
+        .context("relay conversation has no workspace")?;
+    ensure!(
+        cwd.canonicalize()? == workspace,
+        "relay conversation belongs to a different workspace"
+    );
+    Ok(())
+}
+
+pub(super) type SessionOptions<'a> = (&'a WorkerSession, HashSet<String>);
 
 async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]

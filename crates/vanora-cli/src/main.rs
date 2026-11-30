@@ -759,8 +759,8 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    if let Some(state_dir) = relay::worker_state_dir(&argv) {
-        return relay::run_rpc(argv, state_dir).await;
+    if let Some(profile) = relay::worker_profile(&argv) {
+        return relay::run_rpc(argv, profile).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "update") {
@@ -1020,11 +1020,11 @@ async fn run_agent(
         } else {
             AgentSession::resume(config, session_store.clone(), id)?
         }
-    } else if let Some((projection, _)) = &relay {
+    } else if let Some((session, _)) = &relay {
         AgentSession::create_with_id(
             config.with_session_defaults(session_defaults),
             session_store.clone(),
-            projection.id,
+            session.id(),
         )?
     } else {
         AgentSession::create(
@@ -1044,11 +1044,11 @@ async fn run_agent(
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        let projection = relay.map(|(projection, tools)| {
+        let relay_worker = relay.map(|(session, tools)| {
             agent.set_tool_allowlist(tools);
-            projection
+            session
         });
-        rpc::run(&mut agent, switch_context, projection).await?;
+        rpc::run(&mut agent, switch_context, relay_worker).await?;
         return Ok(ExitCode::SUCCESS);
     }
     let interaction_worker = if io::stdin().is_terminal() {
