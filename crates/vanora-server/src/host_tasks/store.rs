@@ -2,21 +2,20 @@
 
 use std::{
     collections::HashSet,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     path::Path,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use fs2::FileExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use vanora_protocol::{
     host_capacity::{HostTaskLoad, HostTaskTiming},
     host_task::{HostTaskRecord, HostTaskStatus},
 };
 
-use crate::sync::mutex_lock;
+use crate::sync::{DatabaseLock, mutex_lock};
 
 pub(super) const DATABASE_NAME: &str = "host-tasks.sqlite";
 
@@ -36,7 +35,7 @@ CREATE INDEX IF NOT EXISTS host_tasks_by_workspace ON host_tasks(workspace, upda
 
 pub(super) struct Store {
     connection: Mutex<Connection>,
-    _runner_lock: File,
+    _runner_lock: DatabaseLock,
 }
 
 pub(super) enum Reservation {
@@ -59,8 +58,7 @@ impl Store {
             .read(true)
             .write(true)
             .open(path.with_extension("sqlite.lock"))?;
-        runner_lock
-            .try_lock_exclusive()
+        let runner_lock = DatabaseLock::try_acquire(runner_lock)
             .context("another Core owns the Host task runner")?;
         let connection = Connection::open(path).context("open Host task database")?;
         connection.busy_timeout(Duration::from_secs(5))?;

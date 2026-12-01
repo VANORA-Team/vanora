@@ -6,14 +6,14 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::sync::DatabaseLock;
 use anyhow::{Context, Result, bail};
-use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use vanora_core::SessionId;
@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS session_request_tombstones (
 /// the shared session directory.
 pub(super) struct RpcRequestStore {
     connection: Mutex<Connection>,
-    _process_lock: File,
+    _process_lock: DatabaseLock,
     database_path: PathBuf,
 }
 
@@ -153,7 +153,7 @@ impl RpcRequestStore {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open RPC request database lock {}", lock_path.display()))?;
-        FileExt::try_lock_exclusive(&process_lock).with_context(|| {
+        let process_lock = DatabaseLock::try_acquire(process_lock).with_context(|| {
             format!(
                 "RPC request database is already open: {}",
                 database_path.display()

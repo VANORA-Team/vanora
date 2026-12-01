@@ -5,15 +5,15 @@
 //! the database stores only their SHA-256 digests.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard, atomic::AtomicI64},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::sync::DatabaseLock;
 use anyhow::{Context, Result, bail};
-use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -118,7 +118,7 @@ pub(crate) struct CreatedSessionGrant {
 pub(crate) struct SessionGrantStore {
     // Keep the connection alive until before the process lock is released.
     connection: Mutex<Connection>,
-    _process_lock: File,
+    _process_lock: DatabaseLock,
     database_path: PathBuf,
     pub(crate) last_pairing_cleanup_ms: AtomicI64,
 }
@@ -147,7 +147,7 @@ impl SessionGrantStore {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("open grants database lock {}", lock_path.display()))?;
-        FileExt::try_lock_exclusive(&process_lock).with_context(|| {
+        let process_lock = DatabaseLock::try_acquire(process_lock).with_context(|| {
             format!(
                 "grants database is already open: {}",
                 database_path.display()
