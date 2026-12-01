@@ -88,6 +88,10 @@ For paste, also pass `--allow-clipboard-write` and enable `clipboardWrite` in th
 
 A successful `computer_use` `status` call includes `executionHost` alongside the session state. This is the operating system hostname of the Vanora process running the desktop grant, including when a registered Host runs a remote task. MCP includes the same field in `structuredContent`.
 
+When an input batch stops partway through, `completedActions` counts the finished actions.
+The `delivery` field describes the action at `failedActionIndex`. A cancellation between two
+actions reports `not_sent` for the next action.
+
 ## Share a local desktop source
 
 In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.

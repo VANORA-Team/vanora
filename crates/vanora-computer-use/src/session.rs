@@ -799,6 +799,7 @@ impl DesktopSession {
         };
 
         for (index, action) in actions.iter().enumerate() {
+            let mut failure_delivery = Delivery::NotSent;
             let failure = check_active(cancelled, deadline).and_then(|()| {
                 let dispatched = match action {
                     PreparedAction::Wait(duration) => return wait(*duration, cancelled, deadline),
@@ -818,12 +819,15 @@ impl DesktopSession {
                                 Delivery::Unknown,
                             ),
                         };
-                        result.delivery = delivery;
+                        failure_delivery = delivery;
                         Err(failure)
                     }
                 }
             });
             if let Err(error) = failure {
+                // On a partial batch this describes the failed action. Earlier
+                // successful input is already accounted for in completed_actions.
+                result.delivery = failure_delivery;
                 result.outcome = if index == 0 {
                     ActionOutcome::Failed
                 } else {
@@ -1265,6 +1269,7 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         inputs: Vec<Point>,
+        cancel_after_click: bool,
         pastes: Vec<String>,
         fail_after_paste_write: bool,
         accessibility_reads: Vec<String>,
@@ -1368,7 +1373,7 @@ mod tests {
             _: &Target,
             geometry: Geometry,
             input: &Input,
-            _: &AtomicBool,
+            cancelled: &AtomicBool,
         ) -> anyhow::Result<()> {
             assert_eq!(geometry.x, -200);
             assert_eq!(geometry.revision, 2);
@@ -1389,6 +1394,9 @@ mod tests {
                 panic!("expected a click");
             };
             calls.inputs.push(*point);
+            if calls.cancel_after_click {
+                cancelled.store(true, Ordering::Release);
+            }
             Ok(())
         }
 
@@ -1867,6 +1875,21 @@ mod tests {
                 completed(desktop.execute(act(&frame, vec![click(3, 4)], false), &cancelled));
             assert_eq!(retry.error.unwrap().code, ErrorCode::FrameStale);
         }
+    }
+
+    #[test]
+    fn cancellation_between_actions_reports_the_next_action_as_unsent() {
+        let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
+        calls.borrow_mut().cancel_after_click = true;
+        let result = completed(desktop.execute(
+            act(&frame, vec![click(1, 2), click(3, 4)], false),
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(result.outcome, ActionOutcome::Partial);
+        assert_eq!(result.completed_actions, 1);
+        assert_eq!(result.failed_action_index, Some(1));
+        assert_eq!(result.delivery, Delivery::NotSent);
+        assert_eq!(result.error.unwrap().code, ErrorCode::Cancelled);
     }
 
     #[test]
