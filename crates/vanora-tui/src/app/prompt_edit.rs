@@ -77,11 +77,7 @@ impl App {
     }
 
     pub(crate) fn expanded_prompt(&self) -> String {
-        let mut expanded = self.prompt.clone();
-        for (id, contents) in &self.prompt_pastes {
-            expanded = replace_paste_marker_id(&expanded, *id, contents);
-        }
-        expanded
+        expand_prompt_pastes(&self.prompt, &self.prompt_pastes)
     }
 
     pub(crate) fn prompt_matches(&self, value: &str) -> bool {
@@ -108,11 +104,14 @@ impl App {
             .map_or(self.prompt.len(), |(byte, _)| byte);
         for marker in prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes) {
             if marker.byte_start < byte && byte < marker.byte_end {
-                return self.prompt_cursor_at_byte(if direction < 0 {
-                    marker.byte_start
-                } else {
-                    marker.byte_end
-                });
+                let nearer_start = byte - marker.byte_start <= marker.byte_end - byte;
+                return self.prompt_cursor_at_byte(
+                    if direction < 0 || (direction == 0 && nearer_start) {
+                        marker.byte_start
+                    } else {
+                        marker.byte_end
+                    },
+                );
             }
         }
         cursor
@@ -331,7 +330,8 @@ impl App {
             return;
         }
         let layout = layout_prompt_input(&self.prompt, self.cursor, hit.width);
-        self.cursor = prompt_grapheme_at(&layout, hit, mouse);
+        let cursor = prompt_grapheme_at(&layout, hit, mouse);
+        self.cursor = self.snap_prompt_cursor_to_paste_marker(cursor, 0);
         self.prompt_vertical_column = None;
         self.last_prompt_edit_was_word = false;
         self.reset_prompt_action();
@@ -599,14 +599,26 @@ impl App {
         }
 
         self.exit_prompt_history_browsing();
-        let killed = self.prompt[byte_start..byte_end].to_owned();
+        let killed = expand_prompt_pastes(&self.prompt[byte_start..byte_end], &self.prompt_pastes);
         let accumulate = self.last_prompt_action == PromptAction::Kill;
         self.record_prompt_atomic_edit();
         self.prompt_kill_ring.kill(&killed, prepend, accumulate);
         let cursor = self.prompt[..byte_start].graphemes(true).count();
         self.prompt.replace_range(byte_start..byte_end, "");
+        self.discard_unused_prompt_pastes();
         self.cursor = cursor;
         self.last_prompt_action = PromptAction::Kill;
+    }
+
+    fn discard_unused_prompt_pastes(&mut self) {
+        if self.prompt_pastes.is_empty() {
+            return;
+        }
+        let used = prompt_paste_marker_spans(&self.prompt, &self.prompt_pastes)
+            .into_iter()
+            .map(|marker| marker.id)
+            .collect::<HashSet<_>>();
+        self.prompt_pastes.retain(|id, _| used.contains(id));
     }
 
     pub(crate) fn yank_prompt_kill(&mut self) {
@@ -620,8 +632,9 @@ impl App {
             .grapheme_indices(true)
             .nth(self.cursor)
             .map_or(self.prompt.len(), |(byte, _)| byte);
-        let byte_end = byte + killed.len();
-        self.prompt.insert_str(byte, &killed);
+        let inserted = self.fold_prompt_paste(killed);
+        let byte_end = byte + inserted.len();
+        self.prompt.insert_str(byte, &inserted);
         self.cursor = self.prompt[..byte_end].graphemes(true).count();
         self.last_prompt_action = PromptAction::Yank;
         self.prompt_yank_byte_range = Some((byte, byte_end));
@@ -637,18 +650,23 @@ impl App {
         let Some((byte_start, byte_end)) = self.prompt_yank_byte_range else {
             return;
         };
-        if self.prompt.get(byte_start..byte_end) != Some(previous.as_str()) {
+        let Some(inserted) = self.prompt.get(byte_start..byte_end) else {
+            return;
+        };
+        if expand_prompt_pastes(inserted, &self.prompt_pastes) != previous {
             return;
         }
 
         self.record_prompt_atomic_edit();
         self.prompt.replace_range(byte_start..byte_end, "");
+        self.discard_unused_prompt_pastes();
         self.prompt_kill_ring.rotate();
         let Some(next) = self.prompt_kill_ring.newest().map(str::to_owned) else {
             return;
         };
-        self.prompt.insert_str(byte_start, &next);
-        let byte_end = byte_start + next.len();
+        let inserted = self.fold_prompt_paste(next);
+        self.prompt.insert_str(byte_start, &inserted);
+        let byte_end = byte_start + inserted.len();
         self.cursor = self.prompt[..byte_end].graphemes(true).count();
         self.last_prompt_action = PromptAction::Yank;
         self.prompt_yank_byte_range = Some((byte_start, byte_end));
@@ -713,6 +731,7 @@ impl App {
             self.record_prompt_atomic_edit();
             self.prompt
                 .replace_range(marker.byte_start..marker.byte_end, "");
+            self.discard_unused_prompt_pastes();
             self.cursor = self.prompt_cursor_at_byte(marker.byte_start);
             return;
         }
@@ -833,21 +852,27 @@ impl App {
             pasted.insert(0, ' ');
         }
 
+        let inserted = self.fold_prompt_paste(pasted);
+        self.prompt.insert_str(byte, &inserted);
+        self.cursor = self.prompt[..byte + inserted.len()].graphemes(true).count();
+    }
+
+    fn fold_prompt_paste(&mut self, pasted: String) -> String {
         let line_count = pasted.split('\n').count();
         let char_count = pasted.encode_utf16().count();
-        if line_count > 10 || char_count > 1000 {
+        // Preserve quoted markers verbatim even if their IDs are allocated by a later paste.
+        if line_count > 10 || char_count > 1000 || pasted.contains("[paste #") {
             let id = self.prompt_paste_counter.saturating_add(1);
             self.prompt_paste_counter = id;
             self.prompt_pastes.insert(id, Arc::from(pasted));
-            pasted = if line_count > 10 {
+            if line_count > 10 {
                 format!("[paste #{id} +{line_count} lines]")
             } else {
                 format!("[paste #{id} {char_count} chars]")
-            };
+            }
+        } else {
+            pasted
         }
-
-        self.prompt.insert_str(byte, &pasted);
-        self.cursor = self.prompt[..byte + pasted.len()].graphemes(true).count();
     }
 
     pub(crate) fn delete_interaction_before_cursor(&mut self) {

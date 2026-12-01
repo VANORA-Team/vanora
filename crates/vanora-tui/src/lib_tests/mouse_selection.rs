@@ -1374,6 +1374,26 @@ fn a_click_on_the_prompt_places_the_cursor_at_its_cell() {
 }
 
 #[test]
+fn typing_after_clicking_a_folded_paste_preserves_its_contents() {
+    let mut app = test_app();
+    let pasted = "a".repeat(1001);
+    app.insert_prompt_paste(&pasted);
+    let editor = EditorInputHit {
+        first_row: 0,
+        rows: 1,
+        padding: 0,
+        width: 80,
+        scroll: 0,
+    };
+    let press = |column| mouse_event(MouseEventKind::Down(MouseButton::Left), 0, column);
+    app.place_prompt_cursor(editor, press(2));
+    app.insert_char('[');
+    app.place_prompt_cursor(editor, press(app.prompt.len() as u16 - 2));
+    app.insert_char(']');
+    assert_eq!(app.expanded_prompt(), format!("[{pasted}]"));
+}
+
+#[test]
 fn editor_mouse_press_and_drag_selects_prompt_text() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(

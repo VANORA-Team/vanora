@@ -429,23 +429,17 @@ pub(crate) fn prompt_paste_marker_spans(
     markers
 }
 
-pub(crate) fn replace_paste_marker_id(text: &str, target_id: u64, contents: &str) -> String {
-    const PREFIX: &str = "[paste #";
+/// Expand only markers in the editor buffer. Pasted contents may themselves quote a marker.
+pub(crate) fn expand_prompt_pastes(text: &str, pastes: &BTreeMap<u64, Arc<str>>) -> String {
+    if pastes.is_empty() {
+        return text.to_owned();
+    }
     let mut output = String::with_capacity(text.len());
     let mut copied_through = 0;
-    let mut search_from = 0;
-    while let Some(offset) = text.get(search_from..).and_then(|tail| tail.find(PREFIX)) {
-        let start = search_from + offset;
-        if let Some((id, _, end)) = parse_prompt_paste_marker(text, start) {
-            if id == target_id {
-                output.push_str(&text[copied_through..start]);
-                output.push_str(contents);
-                copied_through = end;
-            }
-            search_from = end;
-            continue;
-        }
-        search_from = start + PREFIX.len();
+    for marker in prompt_paste_marker_spans(text, pastes) {
+        output.push_str(&text[copied_through..marker.byte_start]);
+        output.push_str(&pastes[&marker.id]);
+        copied_through = marker.byte_end;
     }
     output.push_str(&text[copied_through..]);
     output

@@ -782,6 +782,42 @@ fn ctrl_w_deletes_a_word_and_shift_ctrl_w_closes_the_tab() {
 }
 
 #[test]
+fn quoted_paste_markers_and_killed_blocks_survive_new_drafts() {
+    let mut app = test_app();
+    let quoted = "For example, [paste #2]";
+    let long = "z".repeat(1001);
+    app.insert_prompt_paste(quoted);
+    app.insert_prompt_paste(&long);
+    let original = format!("{quoted}{long}");
+    assert_eq!(app.expanded_prompt(), original);
+
+    app.delete_prompt_to_line_start();
+    assert_eq!(app.prompt_kill_ring.newest(), Some(original.as_str()));
+    assert!(app.prompt_pastes.is_empty());
+    app.undo_prompt();
+    assert_eq!(app.expanded_prompt(), original);
+    app.redo_prompt();
+    assert!(app.prompt_pastes.is_empty());
+    app.set_prompt("prior".to_owned());
+    app.delete_prompt_to_line_start();
+    app.yank_prompt_kill();
+    assert_eq!(app.expanded_prompt(), "prior");
+    app.yank_pop_prompt_kill();
+    assert_eq!(app.expanded_prompt(), original);
+    assert_eq!(app.prompt_pastes.len(), 1);
+    app.yank_pop_prompt_kill();
+    assert_eq!(app.expanded_prompt(), "prior");
+    assert!(app.prompt_pastes.is_empty());
+
+    app.yank_pop_prompt_kill();
+    app.move_prompt_cursor_to_line_start();
+    app.delete_at_cursor();
+    assert!(app.prompt_pastes.is_empty());
+    app.undo_prompt();
+    assert_eq!(app.expanded_prompt(), original);
+}
+
+#[test]
 fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
     let mut app = test_app();
     assert!(route_bracketed_paste(&mut app, "hello\nworld"));
