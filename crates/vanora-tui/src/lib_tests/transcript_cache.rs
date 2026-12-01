@@ -290,12 +290,13 @@ fn clicking_a_thinking_run_flips_it_against_the_global_default() {
         1,
         "a collapsed run is one clickable row"
     );
-    assert_eq!(
-        collapsed_hits.iter().filter(|(run, _)| *run == 1).count(),
-        2,
-        "an expanded run reports its content row and the blank row the previous theme reset \
-             joins it to"
-    );
+    let expanded_content_hits = collapsed_hits
+        .iter()
+        .filter(|(run, _)| *run == 1)
+        .map(|(_, row)| crate::line_text(&rows[*row]))
+        .filter(|row| !row.trim().is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(expanded_content_hits, ["second reasoning"]);
     let label = rows
         .iter()
         .find(|row| {
@@ -356,6 +357,108 @@ fn thinking_rows(
     )
 }
 
+#[test]
+fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
+    init_test_theme();
+    let mut app = test_app();
+    let stream =
+        |app: &mut App, event| app.handle_agent_event(AgentEvent::AssistantStream { event });
+    stream(&mut app, AssistantStreamEvent::Start);
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingStart { content_index: 0 },
+    );
+    for delta in ["**Inspect ", "the layout**", "**Check offsets**"] {
+        stream(
+            &mut app,
+            AssistantStreamEvent::ThinkingDelta {
+                content_index: 0,
+                delta: delta.to_owned(),
+            },
+        );
+    }
+    let (rows, _) = thinking_rows(&app.transcript, false, &HashSet::new());
+    let heading = rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .find(|span| span.content.starts_with("Inspect the layout"))
+        .unwrap();
+    assert!(
+        heading
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC)
+    );
+    assert_eq!(heading.style.fg, theme::fg("thinkingText").fg);
+
+    stream(
+        &mut app,
+        AssistantStreamEvent::ToolCallStart {
+            content_index: 1,
+            id: "call-1".to_owned(),
+            name: "bash".to_owned(),
+            arguments: String::new(),
+        },
+    );
+    stream(
+        &mut app,
+        AssistantStreamEvent::TextStart { content_index: 2 },
+    );
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "The first draft".to_owned(),
+    });
+    let _ = thinking_rows(&app.transcript, false, &HashSet::new());
+    let summary = "**Inspect the layout**\n\n**Check offsets**";
+    for _ in 0..2 {
+        stream(
+            &mut app,
+            AssistantStreamEvent::ThinkingEnd {
+                content_index: 0,
+                content: summary.to_owned(),
+            },
+        );
+    }
+    stream(
+        &mut app,
+        AssistantStreamEvent::TextEnd {
+            content_index: 2,
+            content: "The final reply".to_owned(),
+        },
+    );
+    let (rows, hits) = thinking_rows(&app.transcript, false, &HashSet::new());
+    app.transcript.drop_render_cache();
+    assert_eq!(
+        (rows.clone(), hits),
+        thinking_rows(&app.transcript, false, &HashSet::new())
+    );
+    let plain = rows
+        .iter()
+        .map(crate::line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(plain.matches("Inspect the layout").count(), 1, "{plain}");
+    assert_eq!(plain.matches("Check offsets").count(), 1, "{plain}");
+    assert!(
+        plain.contains("Inspect the layout\n\nCheck offsets"),
+        "{plain}"
+    );
+    assert!(plain.contains("The final reply"), "{plain}");
+    assert!(
+        !plain.contains("The first draft") && !plain.contains("**"),
+        "{plain}"
+    );
+
+    let mut history = Transcript::default();
+    crate::session_transcript::append_thinking_block(&mut history, summary);
+    let (rows, _) = thinking_rows(&history, false, &HashSet::new());
+    let replayed = rows
+        .iter()
+        .map(crate::line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(replayed.trim(), "Inspect the layout\n\nCheck offsets");
+}
+
 /// The ANSI predecessor of `append_transcript_segment`; only this oracle renders strings.
 ///
 /// `thinking` is whether the segment is inside a shown reasoning run: pi renders reasoning
@@ -397,6 +500,9 @@ fn legacy_italicize(lines: &mut [Line<'static>], thinking: bool) {
     }
     for row in lines {
         for span in &mut row.spans {
+            if span.style.fg == theme::fg("text").fg {
+                span.style.fg = theme::fg("thinkingText").fg;
+            }
             span.style = span.style.add_modifier(Modifier::ITALIC);
         }
     }

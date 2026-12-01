@@ -18,6 +18,11 @@ pub(crate) struct StreamingTextContent {
     pub(crate) streamed: String,
 }
 
+pub(crate) struct StreamingThinkingContent {
+    range: std::ops::Range<usize>,
+    open: bool,
+}
+
 /// The delay before the next automatic retry attempt, as the status row counts it down.
 #[derive(Clone, Copy)]
 pub(crate) struct RetryStatus {
@@ -282,6 +287,7 @@ impl App {
             format_token_count(estimated_tokens_after),
             cost_suffix
         );
+        self.finish_streaming_thinking();
         self.finish_assistant_markdown();
         self.transcript.push_str("\n");
         self.transcript.push_theme_style("warning", None, &notice);
@@ -302,6 +308,7 @@ impl App {
                 self.notification_stop_reason = None;
                 self.notification_error = None;
                 self.finish_streaming_thinking();
+                self.streaming_thinking.clear();
                 self.finish_assistant_markdown();
                 self.assistant_needs_spacer = true;
                 self.state = if self.remote_turn_uncertain {
@@ -340,6 +347,7 @@ impl App {
                     && message["display"] == true
                     && let Some(text) = message["content"].as_str()
                 {
+                    self.finish_streaming_thinking();
                     crate::append_runtime_notification(&mut self.transcript, text);
                     self.follow_stream_output();
                 }
@@ -379,6 +387,7 @@ impl App {
                                 })
                             })
                         {
+                            self.finish_streaming_thinking();
                             self.finish_assistant_markdown();
                         }
                         self.transcript.record_message_images(&message);
@@ -390,6 +399,7 @@ impl App {
                 }
             }
             AgentEvent::Warning { message } => {
+                self.finish_streaming_thinking();
                 self.transcript.push_str(&format!(
                     "\n[warning] {}\n",
                     sanitize_terminal_text(&message)
@@ -469,6 +479,7 @@ impl App {
                     .retain(|_, pending| pending.id != id);
                 // pi puts a Spacer above every tool execution. An assistant text block has
                 // paddingY=0, so the spacer is the only blank row between its text and the card.
+                self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
                 self.transcript.record_tool_start(id, name.clone(), input);
                 self.assistant_needs_spacer = true;
@@ -519,6 +530,7 @@ impl App {
                     let duration = duration_ms
                         .map(|duration| format!(" · {duration} ms"))
                         .unwrap_or_default();
+                    self.finish_streaming_thinking();
                     self.transcript.push_str(&format!(
                         "\n[{label}: {}{duration}]\n{}\n",
                         sanitize_terminal_text(&name),
@@ -758,13 +770,11 @@ impl App {
             AssistantStreamEvent::Start => {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
+                self.streaming_thinking.clear();
                 self.finish_assistant_markdown();
                 self.assistant_needs_spacer = true;
             }
-            AssistantStreamEvent::ThinkingStart { content_index } => {
-                self.finish_assistant_markdown();
-                self.start_streaming_thinking(content_index);
-            }
+            AssistantStreamEvent::ThinkingStart { .. } => self.finish_assistant_markdown(),
             AssistantStreamEvent::ThinkingDelta {
                 content_index,
                 delta,
@@ -775,7 +785,7 @@ impl App {
                 content_index,
                 content,
             } => {
-                self.end_streaming_thinking(content_index, Some(&content));
+                self.end_streaming_thinking(content_index, &content);
             }
             AssistantStreamEvent::TextStart { content_index } => {
                 self.finish_streaming_thinking();
@@ -784,7 +794,10 @@ impl App {
             AssistantStreamEvent::TextEnd {
                 content_index,
                 content,
-            } => self.finish_streaming_text_content(content_index, &content),
+            } => {
+                self.finish_streaming_thinking();
+                self.finish_streaming_text_content(content_index, &content);
+            }
             AssistantStreamEvent::ToolCallStart {
                 content_index,
                 id,
@@ -834,10 +847,6 @@ impl App {
             _ => {}
         }
         self.follow_stream_output();
-    }
-
-    fn start_streaming_thinking(&mut self, content_index: usize) {
-        self.streaming_thinking.entry(content_index).or_default();
     }
 
     fn start_assistant_markdown(&mut self) {
@@ -962,64 +971,124 @@ impl App {
         self.finish_assistant_markdown();
     }
 
-    fn open_streaming_thinking(&mut self) {
+    fn open_streaming_thinking(&mut self, content_index: usize) {
+        if self.streaming_thinking.contains_key(&content_index) {
+            return;
+        }
+        self.finish_streaming_thinking();
         self.finish_assistant_markdown();
         self.start_visible_assistant_block();
         self.transcript.begin_theme_style("thinkingText", None);
         self.transcript.begin_thinking();
+        let start = self.transcript.text.len();
+        self.streaming_thinking.insert(
+            content_index,
+            StreamingThinkingContent {
+                range: start..start,
+                open: true,
+            },
+        );
     }
 
     fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
-        self.start_streaming_thinking(content_index);
+        let delta = sanitize_terminal_text(delta);
         if delta.is_empty() {
             return;
+        }
+        self.open_streaming_thinking(content_index);
+        let block = self
+            .streaming_thinking
+            .get_mut(&content_index)
+            .expect("thinking block");
+        if block.open {
+            self.transcript.push_str(&delta);
+            block.range.end = self.transcript.text.len();
+        } else {
+            let end = block.range.end;
+            let delta = Transcript::escape_reserved_markers(&delta);
+            self.rewrite_streaming_thinking(content_index, end..end, &delta);
+        }
+    }
+
+    fn end_streaming_thinking(&mut self, content_index: usize, content: &str) {
+        let content = sanitize_terminal_text(content);
+        let content = content.trim();
+        if !content.is_empty() {
+            self.open_streaming_thinking(content_index);
+            let range = self.streaming_thinking[&content_index].range.clone();
+            let escaped = Transcript::escape_reserved_markers(content);
+            if self.transcript.text[range.clone()] != escaped {
+                self.rewrite_streaming_thinking(content_index, range, &escaped);
+            }
         }
         if self
             .streaming_thinking
             .get(&content_index)
-            .is_some_and(String::is_empty)
+            .is_some_and(|block| block.open)
         {
-            self.open_streaming_thinking();
+            self.finish_streaming_thinking();
         }
-        if let Some(content) = self.streaming_thinking.get_mut(&content_index) {
-            content.push_str(delta);
-        }
-        self.transcript.push_str(&sanitize_terminal_text(delta));
     }
 
-    fn end_streaming_thinking(&mut self, content_index: usize, content: Option<&str>) {
-        let streamed = self.streaming_thinking.remove(&content_index);
-        let streamed = match streamed {
-            Some(streamed) if !streamed.is_empty() => streamed,
-            Some(_) | None => {
-                let Some(content) = content.filter(|content| !content.is_empty()) else {
-                    return;
-                };
-                self.open_streaming_thinking();
-                self.transcript.push_str(&sanitize_terminal_text(content));
-                String::new()
+    /// The final summary can correct earlier text even after a tool or reply opened below it.
+    fn rewrite_streaming_thinking(
+        &mut self,
+        content_index: usize,
+        range: std::ops::Range<usize>,
+        escaped: &str,
+    ) {
+        let old_end = range.end;
+        let new_end = range.start + escaped.len();
+        let start = self.streaming_thinking[&content_index].range.start;
+        self.transcript.replace_escaped_text(range, escaped);
+        self.shift_assistant_stream_offsets(old_end, new_end);
+        self.streaming_thinking
+            .get_mut(&content_index)
+            .expect("thinking block")
+            .range = start..new_end;
+    }
+
+    pub(crate) fn shift_assistant_stream_offsets(&mut self, old_end: usize, new_end: usize) {
+        let shift = |offset: &mut usize| {
+            if *offset >= old_end {
+                *offset = new_end + (*offset - old_end);
             }
         };
-        if !streamed.is_empty()
-            && let Some(content) = content
-            && let Some(suffix) = content.strip_prefix(&streamed)
-        {
-            self.transcript.push_str(&sanitize_terminal_text(suffix));
+        for block in self.streaming_thinking.values_mut() {
+            if block.range.start >= old_end {
+                shift(&mut block.range.start);
+                shift(&mut block.range.end);
+            }
         }
-        if !self.transcript.ends_with('\n') {
-            self.transcript.push('\n');
+        if let Some(start) = &mut self.retry_stream_start_offset {
+            shift(start);
         }
-        self.transcript.end_thinking();
-        self.transcript.end_theme_style();
-        self.assistant_needs_spacer = true;
-        self.finish_assistant_markdown();
+        if let Some(start) = &mut self.assistant_markdown_start {
+            shift(start);
+        }
+        if let Some(streaming) = &mut self.streaming_text_content {
+            shift(&mut streaming.start_offset);
+        }
     }
 
     pub(crate) fn finish_streaming_thinking(&mut self) {
-        let open_blocks = self.streaming_thinking.keys().copied().collect::<Vec<_>>();
-        for content_index in open_blocks {
-            self.end_streaming_thinking(content_index, None);
+        let Some(block) = self
+            .streaming_thinking
+            .values_mut()
+            .find(|block| block.open)
+        else {
+            return;
+        };
+        if self.transcript.text[..block.range.end].ends_with('\n') {
+            block.range.end -= 1;
+        } else {
+            self.transcript.push('\n');
         }
+        // Keep the closing line break outside the editable text.
+        block.open = false;
+        self.transcript.end_thinking();
+        self.transcript.end_theme_style();
+        self.assistant_needs_spacer = true;
     }
 
     /// Claims the next post-navigation transcript re-read, dropping older replies.

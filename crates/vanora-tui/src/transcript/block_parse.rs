@@ -129,6 +129,10 @@ impl Transcript {
                         &state.markdown,
                         state.accumulated_ends_with_newline,
                     );
+                    // An invisible closer can share a block with the prose after the run.
+                    if atom.rows.is_empty() {
+                        atom.thinking_run = None;
+                    }
                     state.markdown = MarkdownLayout::default();
                     state.in_markdown = false;
                     atom.kind = TranscriptBlockKind::Markdown;
@@ -749,8 +753,13 @@ fn append_markdown_chunk(
 /// Appends a piece's rows to the atom, in italics inside a thinking run.
 fn append_piece_rows(atom: &mut TranscriptAtom, mut content: Vec<Line<'static>>, thinking: bool) {
     if thinking {
+        let prose_color = theme::fg("text").fg;
+        let thinking_color = theme::fg("thinkingText").fg;
         for row in &mut content {
             for span in &mut row.spans {
+                if span.style.fg == prose_color {
+                    span.style.fg = thinking_color;
+                }
                 span.style = span.style.add_modifier(Modifier::ITALIC);
             }
         }

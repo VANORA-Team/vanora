@@ -489,7 +489,10 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(history) => self.transcript.replace_history_after_header(history),
+                    Ok(history) => {
+                        self.streaming_thinking.clear();
+                        self.transcript.replace_history_after_header(history);
+                    }
                     Err(error) => {
                         self.status = format!(
                             "Navigated to selected point · transcript refresh failed: {}",
@@ -1356,6 +1359,8 @@ impl App {
                 self.report_clipboard_copy(status, delivery);
             }
             UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
+                let insert_at = self.transcript.history_insert_offset();
+                let previous_len = self.transcript.text.len();
                 if anchor_at.is_some() {
                     self.pending_search_anchor = self
                         .transcript
@@ -1363,6 +1368,8 @@ impl App {
                 } else {
                     self.transcript.merge_history_after_header(history);
                 }
+                let inserted_len = self.transcript.text.len() - previous_len;
+                self.shift_assistant_stream_offsets(insert_at, insert_at + inserted_len);
                 if self.pending_interactions.is_empty() && self.state == RunState::Connecting {
                     self.state = RunState::Editing;
                     self.status = String::new();
@@ -1370,6 +1377,7 @@ impl App {
                 self.follow_stream_output();
             }
             UiEvent::RemoteHistoryReloaded(history) => {
+                self.streaming_thinking.clear();
                 let session_header = self
                     .transcript
                     .find("\n\n")

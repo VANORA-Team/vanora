@@ -44,8 +44,8 @@ pub(crate) struct Transcript {
     pub(crate) text_revision: u64,
     /// The laid-out transcript: blocks, their wrapped rows and the per-block line starts.
     pub(crate) layout: RefCell<Option<TranscriptLayout>>,
-    /// The shortest length [`Transcript::truncate_text`] cut the text back to since the last
-    /// layout, so the next one re-parses the blocks that held the text that is gone.
+    /// The earliest byte rewritten or truncated since the last layout. The next layout re-parses
+    /// the affected blocks from that point.
     pub(crate) truncated_to: std::cell::Cell<Option<usize>>,
     /// Whether a layout at another width is kept while the terminal is being resized; see
     /// [`Transcript::hold_layout_width`].

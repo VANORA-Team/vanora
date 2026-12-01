@@ -272,7 +272,7 @@ pub(crate) struct App {
     /// records such as `!bash` persistence do not paint a user band.
     pub(crate) user_message_open: bool,
     pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
-    pub(crate) streaming_thinking: BTreeMap<usize, String>,
+    pub(crate) streaming_thinking: BTreeMap<usize, StreamingThinkingContent>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
     pub(crate) retry_stream_start_offset: Option<usize>,
     pub(crate) assistant_markdown_open: bool,

@@ -26,6 +26,17 @@ impl Transcript {
             return;
         }
         self.text.truncate(len);
+        self.note_text_rewrite(len);
+    }
+
+    /// Replaces an already escaped piece and reopens the affected render blocks.
+    pub(crate) fn replace_escaped_text(&mut self, range: std::ops::Range<usize>, value: &str) {
+        let start = range.start;
+        self.text.replace_range(range, value);
+        self.note_text_rewrite(start);
+    }
+
+    fn note_text_rewrite(&mut self, len: usize) {
         self.note_text_change();
         let cut = self
             .truncated_to
@@ -140,10 +151,11 @@ impl Transcript {
 
     pub(crate) fn begin_thinking(&mut self) {
         self.text.push_str(THINKING_START_MARKER);
-        self.note_text_change();
+        self.begin_markdown();
     }
 
     pub(crate) fn end_thinking(&mut self) {
+        self.text.push_str(MARKDOWN_END_MARKER);
         self.text.push_str(THINKING_END_MARKER);
         self.note_text_change();
     }
@@ -494,6 +506,12 @@ impl Transcript {
         self.merge_history_after_header_at(history, None);
     }
 
+    pub(crate) fn history_insert_offset(&self) -> usize {
+        self.text
+            .find("\n\n")
+            .map_or(self.text.len(), |index| index + 2)
+    }
+
     /// [`Transcript::merge_history_after_header`], and where byte `anchor` of `history`'s text
     /// lands in this transcript's text once merged.
     ///
@@ -508,11 +526,7 @@ impl Transcript {
         if !self.image_previews_enabled {
             history.clear_image_previews();
         }
-        let insert_at = self
-            .text
-            .find("\n\n")
-            .map(|index| index + 2)
-            .unwrap_or(self.text.len());
+        let insert_at = self.history_insert_offset();
         let history_image_preview_count = history.image_preview_count;
         let mut detail_ids = HashMap::new();
         for (old_id, detail) in history.tool_details {
