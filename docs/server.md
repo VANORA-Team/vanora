@@ -283,9 +283,12 @@ credentials. The mobile Relay's workspace adapter remains scoped to
 sessions. Use the host TUI or a paired TUI to sign in for that workspace.
 
 Enter an API key in the masked input, or open the OAuth URL in your browser.
+Long OAuth URLs wrap inside the login panel. Use the copy shortcut shown there
+to copy the full URL.
 The OAuth callback page follows the browser's light or dark appearance.
 For browser OAuth, paste the final redirect URL or authorization code into
-the prompt if the browser cannot reach the host's loopback callback. For
+the prompt if the browser cannot reach the host's loopback callback. The
+masked field scrolls horizontally as you edit long values. For
 device-code OAuth, use the verification URL and code when the provider
 offers that method. Providers that use credentials from a file or a local
 tool, such as Google Application Default Credentials, resolve them on the

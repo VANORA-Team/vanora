@@ -147,6 +147,14 @@ struct NoticeLine {
     token: &'static str,
 }
 
+impl NoticeLine {
+    fn auth_url(&self) -> Option<&str> {
+        let url = self.text.trim();
+        (self.token == "accent" && (url.starts_with("https://") || url.starts_with("http://")))
+            .then_some(url)
+    }
+}
+
 struct LoginCompletion {
     outcome: Option<LoginOutcome>,
     models: Vec<ModelRecord>,
@@ -1326,18 +1334,13 @@ impl LoginUi {
         let Phase::Running { notices, .. } = &self.phase else {
             return None;
         };
-        notices.iter().rev().find_map(|notice| {
-            let trimmed = notice.text.trim();
-            (notice.token == "accent"
-                && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
-            .then_some(trimmed)
-        })
+        notices.iter().rev().find_map(NoticeLine::auth_url)
     }
 }
 
 /// The login panel rows: every phase opens on the blank row its leading newline painted, and the
 /// trailing newline of its last row leaves one empty row at the end.
-pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
+pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<Vec<Line<'static>>> {
     let login = app.login.as_ref()?;
     let mut lines = vec![text::line(Vec::new())];
     match &login.phase {
@@ -1405,12 +1408,31 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
                 _ => format!("Login to {provider}"),
             };
             lines.push(accent_bold_row(title));
+            let notices_start = lines.len();
+            let mut url_continuations = None;
             for notice in notices {
-                lines.push(styled_row(notice.token, notice.text.as_str()));
+                if let Some(url) = notice
+                    .auth_url()
+                    .filter(|_| crate::display_width(&notice.text) > width)
+                {
+                    // Terminals would detect only part of a URL split across several rows.
+                    let link =
+                        crate::hyperlinks::osc8_label(url, url).unwrap_or_else(|| url.to_owned());
+                    let start = lines.len();
+                    lines.extend(text::wrap_lines(&[styled_row(notice.token, link)], width));
+                    if lines.len() > start + 1 {
+                        url_continuations = Some(start + 1..lines.len());
+                    }
+                } else {
+                    let row = styled_row(notice.token, notice.text.as_str());
+                    lines.extend(text::wrap_lines(&[row], width));
+                }
             }
             lines.push(muted_row(status.as_str()));
+            let prompt_start = lines.len();
             if let Some(active) = prompt {
-                lines.push(text_row(sanitize_single_line(active.prompt.message())));
+                let message = text_row(sanitize_single_line(active.prompt.message()));
+                lines.extend(text::wrap_lines(&[message], width));
                 match &active.prompt {
                     LoginPrompt::Select { options, .. } => {
                         for (index, option) in options.iter().enumerate() {
@@ -1432,9 +1454,25 @@ pub(super) fn render_panel(app: &App) -> Option<Vec<Line<'static>>> {
                                 sanitize_single_line(placeholder)
                             )));
                         }
-                        lines.push(prompt_row(active));
+                        lines.push(prompt_row(active, width));
                     }
                 }
+            }
+            let prompt_rows = lines.len() - prompt_start;
+            // Keep the linked first row and make room for the prompt and copy hint.
+            let overflow = (lines.len() + 1).saturating_sub(max_rows);
+            if overflow > 0
+                && let Some(rows) = url_continuations
+            {
+                let start = rows.end.saturating_sub(overflow).max(rows.start);
+                lines.drain(start..rows.end);
+            }
+            if lines.len() + 1 > max_rows
+                && prompt
+                    .as_ref()
+                    .is_some_and(|active| matches!(active.prompt, LoginPrompt::ManualCode { .. }))
+            {
+                lines[notices_start..].rotate_right(prompt_rows);
             }
         }
     }
@@ -1645,26 +1683,47 @@ fn query_row(query: &LineEditor) -> Line<'static> {
 /// One prompt row: pi's `> ` prompt, the answer at its real cursor, and the reversed block that
 /// marks the edit position. A secret paints one bullet per character, so neither the row nor the
 /// cursor position shows a character of the key.
-fn prompt_row(active: &ActivePrompt) -> Line<'static> {
+fn prompt_row(active: &ActivePrompt, width: usize) -> Line<'static> {
     let mask = active.is_secret();
     let chars = active.chars.as_slice();
     let cursor = active.cursor.min(chars.len());
-    let mut spans = vec![text::span(super::theme::fg("muted"), "> ")];
+    let prefix = if width > 2 { "> " } else { "" };
+    let input_width = width.saturating_sub(prefix.len());
+    let at = chars.get(cursor).map_or(' ', |ch| prompt_glyph(*ch, mask));
+    let at = text::clip_text(&at.to_string(), input_width);
+    let at = if crate::display_width(&at) == 0 {
+        " ".to_owned()
+    } else {
+        at
+    };
+    let mut available = input_width.saturating_sub(crate::display_width(&at));
     let before = chars[..cursor]
         .iter()
         .map(|ch| prompt_glyph(*ch, mask))
         .collect::<String>();
-    if !before.is_empty() {
-        spans.push(text::span(super::theme::fg("text"), before));
+    let mut start = before.len();
+    for (index, grapheme) in before.grapheme_indices(true).rev() {
+        let Some(remaining) = available.checked_sub(crate::grapheme_width(grapheme)) else {
+            break;
+        };
+        available = remaining;
+        start = index;
     }
-    let at = chars.get(cursor).map_or(' ', |ch| prompt_glyph(*ch, mask));
-    spans.push(cursor_span(at.to_string()));
+    let mut spans = vec![text::span(super::theme::fg("muted"), prefix)];
+    if start < before.len() {
+        spans.push(text::span(
+            super::theme::fg("text"),
+            before[start..].to_owned(),
+        ));
+    }
+    spans.push(cursor_span(at));
     let after = chars
         .get(cursor + 1..)
         .unwrap_or_default()
         .iter()
         .map(|ch| prompt_glyph(*ch, mask))
         .collect::<String>();
+    let after = text::clip_text(&after, available);
     if !after.is_empty() {
         spans.push(text::span(super::theme::fg("text"), after));
     }
@@ -1852,7 +1911,8 @@ mod tests {
             worker: None,
             auth_url: None,
         });
-        let panel = text::to_ansi(&render_panel(&app).expect("running login has a panel"));
+        let panel =
+            text::to_ansi(&render_panel(&app, 80, usize::MAX).expect("running login has a panel"));
         assert!(!panel.contains("sk-super-secret"));
         assert!(panel.contains("•••••••••••••••"));
         assert!(panel.contains("Enter OpenAI API key"));
@@ -2554,7 +2614,8 @@ mod tests {
         let mut cases = 0;
         for (label, app) in fixtures {
             let legacy = legacy_render_panel(&app).expect("the fixture opens a login panel");
-            let panel = render_panel(&app).expect("the fixture opens a login panel");
+            let panel = render_panel(&app, usize::MAX, usize::MAX)
+                .expect("the fixture opens a login panel");
             for width in PANEL_WIDTHS {
                 equivalence::assert_same_rows(
                     &format!("login {label} width {width}"),
@@ -2577,7 +2638,7 @@ mod tests {
     }
 
     fn panel_rows(app: &App) -> Vec<String> {
-        render_panel(app)
+        render_panel(app, 80, usize::MAX)
             .expect("the fixture opens a login panel")
             .iter()
             .map(row_text)
@@ -2902,7 +2963,7 @@ mod tests {
             status: "Waiting for authentication…".to_owned(),
         });
         app.login.as_mut().expect("login").provider = "GitHub Copilot".to_owned();
-        let panel = render_panel(&app).expect("the running login has a panel");
+        let panel = render_panel(&app, 80, usize::MAX).expect("the running login has a panel");
         let title = panel
             .iter()
             .find(|line| row_text(line) == "Login to GitHub Copilot")
@@ -2948,6 +3009,108 @@ mod tests {
     }
 
     #[test]
+    fn the_login_frame_wraps_long_oauth_urls_and_keeps_the_full_link_target() {
+        init_theme();
+        let url = format!(
+            "https://example.com/oauth/authorize?state={}&redirect_uri=https%3A%2F%2Fexample.com",
+            "abc123".repeat(20)
+        );
+        let mut app = login_app(Phase::Running {
+            prompt: None,
+            notices: notice_rows(
+                LoginNotice::AuthUrl {
+                    url: url.clone(),
+                    instructions: None,
+                },
+                "Ctrl+X",
+            ),
+            status: "Waiting for authorization".to_owned(),
+        });
+        for width in [40, 80] {
+            let backend = ratatui::backend::TestBackend::new(width, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let mut frame = terminal.get_frame();
+            let drawn = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+            let buffer = frame.buffer_mut();
+            assert!(drawn.hyperlinks.len() > 1);
+            let visible_url = drawn
+                .hyperlinks
+                .iter()
+                .map(|link| {
+                    assert_eq!(link.url, url);
+                    let cell = &buffer[(link.start_col, link.row)];
+                    crate::line_text(&Line::from(cell.symbol()))
+                })
+                .collect::<String>();
+            assert_eq!(visible_url, url);
+        }
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(handle_key_with_copier(&mut app, ctrl_x, |copied| {
+            assert_eq!(copied, url);
+            "Copied sign-in URL".to_owned()
+        }));
+        assert_eq!(app.status, "Copied sign-in URL");
+    }
+
+    #[tokio::test]
+    async fn a_short_login_frame_keeps_long_callback_input_masked_and_editable() {
+        init_theme();
+        let authorize = format!("https://example.com/authorize?state={}", "x".repeat(800));
+        let callback = format!(
+            "http://localhost:1455/auth/callback?code={}&state=example-state",
+            "abcd".repeat(50)
+        );
+        let mut app = login_app(Phase::Running {
+            prompt: Some(ActivePrompt::new(
+                7,
+                LoginPrompt::ManualCode {
+                    message: "Paste the final redirect URL from your browser".to_owned(),
+                    placeholder: None,
+                },
+            )),
+            notices: notice_rows(
+                LoginNotice::AuthUrl {
+                    url: authorize.clone(),
+                    instructions: None,
+                },
+                "Ctrl+X",
+            ),
+            status: "Waiting for input…".to_owned(),
+        });
+        let (_events, events) = mpsc::unbounded_channel();
+        let (inputs, mut answers) = mpsc::unbounded_channel();
+        app.login.as_mut().unwrap().worker = Some(LoginWorker {
+            operation: AuthOperation::Login,
+            cancel: CancellationToken::new(),
+            task: tokio::spawn(std::future::pending()),
+            events,
+            inputs,
+        });
+
+        assert!(handle_paste(&mut app, &callback));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 14)).unwrap();
+        let mut frame = terminal.get_frame();
+        let drawn = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+        assert_eq!(drawn.hyperlinks[0].url, authorize);
+        let buffer = frame.buffer_mut();
+        assert!((0..14).any(|row| (1..40).any(|column| {
+            let cursor = &buffer[(column, row)];
+            cursor.symbol() == " "
+                && cursor.modifier.contains(Modifier::REVERSED)
+                && buffer[(column - 1, row)].symbol() == "•"
+        })));
+
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        let answer = answers.try_recv().unwrap();
+        assert_eq!(answer.id, 7);
+        assert_eq!(answer.value, callback);
+    }
+
+    #[test]
     fn masked_prompt_marks_the_real_edit_position() {
         init_theme();
         let mut active = ActivePrompt::new(1, LoginPrompt::secret("Enter key"));
@@ -2955,7 +3118,7 @@ mod tests {
             active.insert(ch);
         }
         active.cursor = 3;
-        let row = prompt_row(&active);
+        let row = prompt_row(&active, 80);
         let spans = row
             .spans
             .iter()
@@ -2969,7 +3132,7 @@ mod tests {
         assert!(!row_text(&row).contains("sk-"));
 
         active.cursor = active.chars.len();
-        let row = prompt_row(&active);
+        let row = prompt_row(&active, 80);
         assert_eq!(row_text(&row), "> ••••••••• ");
         assert!(
             row.spans

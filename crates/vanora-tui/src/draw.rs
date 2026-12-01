@@ -1153,7 +1153,8 @@ pub(crate) fn draw(
     // The rows come out of the transcript window, which keeps at least one row of history.
     let (dock_overlay, dock_picker_rows) =
         if base_lines.is_none() && !todos_body && !info_body && !goal_body {
-            widgets::overlays::transcript_dock(app, overlay_width, output_width)
+            let dock_room = pending_start_row.saturating_sub(transcript_start + 1);
+            widgets::overlays::transcript_dock(app, overlay_width, output_width, dock_room)
         } else {
             (Vec::new(), widgets::overlays::DockPickerRows::default())
         };
@@ -1364,7 +1365,14 @@ pub(crate) fn draw(
             line.spans
                 .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
         }
-        paint_line(frame, dock_overlay_start_row.saturating_add(offset), line);
+        let row = dock_overlay_start_row.saturating_add(offset);
+        line_hyperlink_hits(
+            &line,
+            row as u16,
+            content_width,
+            &mut conversation.hyperlinks,
+        );
+        paint_line(frame, row, line);
     }
     for (offset, line) in plan_lines.into_iter().enumerate() {
         let mut line = line;

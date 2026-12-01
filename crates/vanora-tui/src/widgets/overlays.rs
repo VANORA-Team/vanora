@@ -37,7 +37,7 @@ use crate::{
 /// already keeps the pickers closed.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut lines = transcript_document(app, width);
-    push_dock_blocks(&mut lines, app, picker_inner_width(width));
+    push_dock_blocks(&mut lines, app, picker_inner_width(width), usize::MAX);
     lines
 }
 
@@ -71,14 +71,10 @@ pub(crate) fn transcript_dock(
     app: &App,
     width: u16,
     output_width: usize,
+    max_rows: usize,
 ) -> (Vec<Line<'static>>, DockPickerRows) {
-    dock_rows(app, width, output_width)
-}
-
-/// Builds the dock rows and their mouse hits from the live picker state.
-fn dock_rows(app: &App, width: u16, output_width: usize) -> (Vec<Line<'static>>, DockPickerRows) {
     let mut lines = Vec::new();
-    let rows = push_dock_blocks(&mut lines, app, picker_inner_width(width));
+    let rows = push_dock_blocks(&mut lines, app, picker_inner_width(width), max_rows);
     wrap_dock_rows(&lines, rows, output_width)
 }
 
@@ -221,7 +217,12 @@ fn live_bash(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Appends the rows the dock pins above the editor, recording the rows a mouse event can hit.
-fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> DockPickerRows {
+fn push_dock_blocks(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    width: u16,
+    max_rows: usize,
+) -> DockPickerRows {
     let mut rows = DockPickerRows::default();
     push_picker_block(
         lines,
@@ -375,7 +376,8 @@ fn push_dock_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) -> Do
         lines,
         block(undo_dialog_block(app, width).framed(width).rows),
     );
-    push_block(lines, login_panel(app, width));
+    let login_rows = max_rows.saturating_sub(lines.len().saturating_sub(1));
+    push_block(lines, login_panel(app, width, login_rows));
     push_block(lines, crate::hosts::render_picker(app, width));
     push_block(lines, crate::host_tasks::render(app, width));
     push_block(
@@ -3152,8 +3154,10 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
 /// The login panel rows framed like every docked picker: a rounded box around the content. The
 /// leading separator row and trailing blank row the panel carries stay outside the frame, and an
 /// empty panel gets no frame.
-fn login_panel(app: &App, width: u16) -> Vec<Line<'static>> {
-    let Some(mut panel) = login::render_panel(app) else {
+fn login_panel(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static>> {
+    // The frame adds two borders and the dock drops the first separator row.
+    let Some(mut panel) = login::render_panel(app, usize::from(width), max_rows.saturating_sub(1))
+    else {
         return Vec::new();
     };
     let last = panel.len().saturating_sub(1);
@@ -4016,10 +4020,10 @@ mod tests {
                 .insert(0, streaming_call("call", "bash", "{}"));
         });
 
-        let first = rows_text(&transcript_dock(&app, 80, 80).0);
-        let second = rows_text(&transcript_dock(&app, 80, 80).0);
+        let first = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
+        let second = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_eq!(first, second, "the same picker state paints the same dock");
-        let wider = rows_text(&transcript_dock(&app, 120, 120).0);
+        let wider = rows_text(&transcript_dock(&app, 120, 120, usize::MAX).0);
         assert_ne!(first, wider, "a width change changes the wrapped dock rows");
 
         let first = rows_text(&transcript_document(&app, 80));
@@ -4034,22 +4038,22 @@ mod tests {
         let changed = rows_text(&transcript_document(&app, 80));
         assert_ne!(first, changed, "a tool-call delta rebuilds the document");
 
-        let before = rows_text(&transcript_dock(&app, 80, 80).0);
+        let before = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         app.model_picker.as_mut().expect("the picker").selected = 1;
-        let after = rows_text(&transcript_dock(&app, 80, 80).0);
+        let after = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_ne!(before, after, "a selection change repaints the dock");
     }
 
     #[test]
     fn the_login_panel_rows_follow_the_login_selection() {
         let mut app = app_with(crate::login::open_test_auth_type_panel);
-        let first = rows_text(&transcript_dock(&app, 80, 80).0);
-        let second = rows_text(&transcript_dock(&app, 80, 80).0);
+        let first = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
+        let second = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_eq!(first, second, "the same login state paints the same dock");
 
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         assert!(crate::login::handle_key(&mut app, down));
-        let changed = rows_text(&transcript_dock(&app, 80, 80).0);
+        let changed = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_ne!(first, changed, "a login selection change repaints the dock");
     }
 
@@ -4059,11 +4063,12 @@ mod tests {
         let width = 80u16;
         let border = "─".repeat(usize::from(width));
         let app = app_with(crate::login::open_test_auth_type_panel);
-        let (rows, hits) = transcript_dock(&app, width, usize::from(width));
+        let (rows, hits) = transcript_dock(&app, width, usize::from(width), usize::MAX);
         let panel = picker_panel_rows(&rows, &hits, None, &border);
-        let unframed = crate::login::render_panel(&app).expect("the fixture opens a login panel");
+        let unframed = crate::login::render_panel(&app, usize::from(width), usize::MAX)
+            .expect("the fixture opens a login panel");
         assert_eq!(
-            login_panel(&app, width).len(),
+            login_panel(&app, width, usize::MAX).len(),
             unframed.len() + 2,
             "the frame adds one border above and one below the panel rows"
         );
@@ -4096,7 +4101,7 @@ mod tests {
 
         let closed = test_app();
         assert!(
-            login_panel(&closed, width).is_empty(),
+            login_panel(&closed, width, usize::MAX).is_empty(),
             "a closed login panel paints no frame"
         );
     }
@@ -4108,10 +4113,10 @@ mod tests {
                 Some(app.model_picker_with(model_items(3), LineEditor::default(), 0));
             app.current_model_value = Some("test-provider/model-0".to_owned());
         });
-        let before = rows_text(&transcript_dock(&app, 80, 80).0);
+        let before = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
 
         app.current_model_value = Some("test-provider/model-1".to_owned());
-        let after = rows_text(&transcript_dock(&app, 80, 80).0);
+        let after = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_ne!(before, after, "the check mark follows the current model");
     }
 
@@ -4346,7 +4351,7 @@ mod tests {
         ];
 
         for (label, target, app, title) in cases {
-            let (rows, hits) = transcript_dock(&app, width, usize::from(width));
+            let (rows, hits) = transcript_dock(&app, width, usize::from(width), usize::MAX);
             let panel = picker_panel_rows(&rows, &hits, target, &border);
             assert_eq!(
                 row_text(&rows[panel.start]),
@@ -6368,7 +6373,7 @@ mod tests {
             settings_path: PathBuf::from("/work/vanora/settings.json"),
             selected: 0,
         });
-        let (_, hits) = transcript_dock(&warnings_app, 60, 60);
+        let (_, hits) = transcript_dock(&warnings_app, 60, 60, usize::MAX);
         assert!(
             hits.items
                 .iter()
@@ -6384,7 +6389,7 @@ mod tests {
             stage: ModelThinkingStage::Models,
             selected: 0,
         });
-        let (_, hits) = transcript_dock(&thinking_app, 60, 60);
+        let (_, hits) = transcript_dock(&thinking_app, 60, 60, usize::MAX);
         assert!(
             hits.items
                 .iter()
@@ -6397,7 +6402,7 @@ mod tests {
             target: EntryId::new(),
             selected: 0,
         });
-        let (_, hits) = transcript_dock(&summary_app, 60, 60);
+        let (_, hits) = transcript_dock(&summary_app, 60, 60, usize::MAX);
         assert!(
             hits.items
                 .iter()
