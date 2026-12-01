@@ -416,6 +416,11 @@ In the TUI, press **Ctrl+S** in the `/thinking` picker to save the highlighted
 level as the default. Press **Enter** to apply the highlighted level to the
 current session.
 
+Manual and automatic compaction use the context window resolved for the active
+request model, including models discovered with a Vanora API credential.
+Automatic compaction triggers when estimated usage exceeds that window minus
+`reserveTokens`.
+
 `compaction.modelOverrides` sets per-model reserve and keep-recent token limits
 keyed by `provider/modelId`. Each entry may set `reserveTokens`,
 `keepRecentTokens`, or both; an absent field falls back to the global

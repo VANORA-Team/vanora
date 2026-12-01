@@ -15,7 +15,8 @@ use crate::codemode;
 use crate::export_html;
 use crate::model;
 use crate::model_selection::{
-    model_info_value, persisted_session_settings, persisted_thinking_selection,
+    model_info_value, model_record_for_identity, persisted_session_settings,
+    persisted_thinking_selection,
 };
 use crate::session_history;
 use crate::{
@@ -1001,6 +1002,7 @@ fn project_session(
         .as_ref()
         .map(|selection| {
             model_info_value(
+                model_record_for_identity(&selection.provider, &selection.model_id)?.as_ref(),
                 &selection.provider,
                 &selection.model_id,
                 selection.api.as_deref(),

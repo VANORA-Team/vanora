@@ -601,28 +601,22 @@ fn is_recoverable_length(
     let Some(usage) = usage else {
         return false;
     };
-    let (provider_id, _, model_id) = provider.history_identity();
-    crate::model_catalog::find_model(provider_id, model_id).is_some_and(|model| {
-        let output_limit = request_options
-            .max_tokens
-            .map(u64::from)
-            .map_or(model.max_output_tokens, |requested| {
-                requested.min(model.max_output_tokens)
-            });
-        usage.output_tokens < output_limit
-    })
+    let model_limit = provider.max_output_tokens();
+    let output_limit = request_options
+        .max_tokens
+        .map(u64::from)
+        .map_or(model_limit, |requested| requested.min(model_limit));
+    usage.output_tokens < output_limit
 }
 
 fn reported_context_usage_exceeds_window(provider: &ProviderClient, usage: &ProviderUsage) -> bool {
-    let (provider_id, _, model_id) = provider.history_identity();
-    crate::model_catalog::find_model(provider_id, model_id).is_some_and(|model| {
-        model.context_window > 0
-            && usage
-                .input_tokens
-                .saturating_add(usage.cache_read_tokens)
-                .saturating_add(usage.cache_write_tokens)
-                > model.context_window
-    })
+    let context_window = provider.context_window();
+    context_window > 0
+        && usage
+            .input_tokens
+            .saturating_add(usage.cache_read_tokens)
+            .saturating_add(usage.cache_write_tokens)
+            > context_window
 }
 
 /// How often a response that is still streaming reports the context usage it adds to.

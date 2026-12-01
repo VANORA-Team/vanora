@@ -242,17 +242,12 @@ pub fn persisted_model_selection(
 }
 
 pub(crate) fn model_info_value(
+    model: Option<&ModelRecord>,
     provider: &str,
     model_id: &str,
     api_override: Option<&str>,
     credential_type: Option<&str>,
 ) -> Result<Value> {
-    let model_config = ModelConfig::load_default_shared()?;
-    let model = model_config
-        .chat_models(provider)?
-        .into_iter()
-        .find(|model| model.id == model_id)
-        .or_else(|| model_catalog::find_model(provider, model_id));
     let mut value = match model {
         Some(model) => model.to_pi_model_value()?,
         None => serde_json::json!({
@@ -792,7 +787,13 @@ pub(crate) async fn apply_pending_switches(
             None
         } else {
             Some(model_info_with_speed(
-                model_info_value(provider_id, model_id, Some(api), credential_type.as_deref())?,
+                model_info_value(
+                    provider.model_record(),
+                    provider_id,
+                    model_id,
+                    Some(api),
+                    credential_type.as_deref(),
+                )?,
                 request_options.model_speed,
             ))
         }

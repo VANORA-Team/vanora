@@ -728,6 +728,71 @@ module.exports = function (vanora) {
     }
 
     #[tokio::test]
+    async fn compaction_uses_the_request_models_window_outside_the_global_catalog() -> Result<()> {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+        use crate::model::Message;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("models.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "providers": { "private-fixture": {
+                    "api": "anthropic-messages",
+                    "baseUrl": "http://127.0.0.1:9",
+                    "models": [{ "id": "private-model", "contextWindow": 512, "maxTokens": 64 }]
+                }}
+            }))?,
+        )?;
+        let mut config = run_config(directory.path());
+        config.provider = ModelConfig::load(Some(path))?
+            .provider_kind("private-fixture")?
+            .expect("private fixture provider");
+        config.api = None;
+        config.model = "private-model".to_owned();
+        let transport = MockTransport::with_responses(
+            ["Manual checkpoint", "Automatic checkpoint", "Done"]
+                .map(|text| MockResponse::new(200, anthropic_text_response(text)))
+                .into(),
+        );
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.compaction_settings = agent::CompactionSettings {
+            reserve_tokens: 64,
+            keep_recent_tokens: 1,
+        };
+        assert_eq!(session.context_usage().unwrap()["contextWindow"], 512);
+        assert_eq!(session.model_info()?["contextWindow"], 512);
+        session.messages = vec![
+            Message::User("Earlier turn".to_owned()),
+            Message::User("Keep this turn".to_owned()),
+        ];
+        let manual = session.compact(None).await?;
+        assert_eq!(manual.summary.as_deref(), Some("Manual checkpoint"));
+        assert!(manual.tokens_before < 448);
+
+        let mut automatic = None;
+        session
+            .prompt("Continue. ".repeat(256), &mut |event| {
+                if let AgentEvent::CompactionEnd {
+                    reason: CompactionReason::Threshold,
+                    result: Some(result),
+                    ..
+                } = event
+                {
+                    automatic = Some(result);
+                }
+                Ok(())
+            })
+            .await?;
+        let automatic = automatic.expect("threshold compaction");
+        assert_eq!(automatic.summary.as_deref(), Some("Automatic checkpoint"));
+        assert!(automatic.tokens_before > 448);
+        assert_eq!(transport.request_count(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_run_reports_its_context_usage_before_the_response() {
         use crate::classifier::test_support::{MockResponse, MockTransport};
 
@@ -3042,7 +3107,9 @@ module.exports = function (vanora) {
 
     #[test]
     fn model_info_adds_the_credential_kind_only_when_it_is_known() {
+        let model = model_record_for_identity("openai", "gpt-4o-mini").unwrap();
         let known = model_info_value(
+            model.as_ref(),
             "openai",
             "gpt-4o-mini",
             Some("openai-responses"),
@@ -3053,8 +3120,14 @@ module.exports = function (vanora) {
         assert_eq!(known["api"], "openai-responses");
         assert_eq!(known["credentialType"], "oauth");
 
-        let unknown =
-            model_info_value("openai", "gpt-4o-mini", Some("openai-responses"), None).unwrap();
+        let unknown = model_info_value(
+            model.as_ref(),
+            "openai",
+            "gpt-4o-mini",
+            Some("openai-responses"),
+            None,
+        )
+        .unwrap();
         assert_eq!(unknown["id"], "gpt-4o-mini");
         assert!(unknown.get("credentialType").is_none());
     }

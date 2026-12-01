@@ -722,7 +722,9 @@ impl AgentSession {
             .name
             .clone();
         let (provider, _api, model_id) = self.provider.history_identity();
-        let model = crate::model_catalog::find_model(provider, model_id)
+        let model = self
+            .provider
+            .model_record()
             .map(|record| {
                 serde_json::json!({
                     "provider": record.provider,
@@ -956,7 +958,7 @@ impl AgentSession {
     /// before the checkpoint, so `tokens` and `percent` stay `null` until a
     /// later assistant response reports usage, matching Pi's `getContextUsage`.
     pub fn context_usage(&self) -> Option<Value> {
-        let context_window = self.current_model_record().ok().flatten()?.context_window;
+        let context_window = self.provider.context_window();
         if context_window == 0 {
             return None;
         }

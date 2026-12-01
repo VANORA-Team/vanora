@@ -52,7 +52,7 @@ use serde_json::Value;
 use crate::{
     AssistantStreamEvent, ConstrainedSampling, ProviderUsage, ProviderUsageCost, StrictSampling,
     model::{Completion, Message, ToolSpec},
-    model_catalog::{ModelCost, find_model},
+    model_catalog::{ModelCost, ModelRecord, find_model},
     provider::{
         anthropic::AnthropicProvider,
         azure_responses::{
@@ -277,15 +277,10 @@ pub(crate) struct ProviderClient {
     model_cost: Option<ModelCost>,
     dynamic_oauth: Option<DynamicOAuthSource>,
     vanora_plan_auth: Option<vanora_api::PlanAuth>,
-    model_reasoning: bool,
-    model_thinking_level_map: Option<BTreeMap<String, Option<String>>>,
-    model_image_resize: Option<crate::model_catalog::ModelImageResizeOptions>,
+    /// The request model resolved with this client's configuration and credential.
+    model_record: Option<std::sync::Arc<ModelRecord>>,
     model_sampling_params: Option<SamplingParams>,
     model_sampling_params_by_thinking_level: Option<BTreeMap<String, SamplingParams>>,
-    /// Catalog context window of the request model; 0 means unknown.
-    model_context_window: u64,
-    /// Catalog output ceiling of the request model; 0 means unknown.
-    model_max_output_tokens: u64,
     /// Whether the resolved model accepts mid-conversation system messages.
     supports_mid_convo_system_messages: bool,
     provider_id: String,
@@ -473,17 +468,6 @@ impl ProviderClient {
                 || !cost.tiers.is_empty();
             (kind.id() != vanora_api::ID || has_rates).then(|| cost.clone())
         });
-        let model_reasoning = model_record
-            .as_ref()
-            .is_some_and(|record| record.capabilities.reasoning);
-        let model_thinking_level_map = model_record
-            .as_ref()
-            .and_then(|record| record.thinking_level_map.clone());
-        let model_image_resize = model_record
-            .as_ref()
-            .and_then(|record| record.input_limits.as_ref())
-            .and_then(|limits| limits.images.as_ref())
-            .and_then(|images| images.resize.clone());
         let model_sampling_params = model_record
             .as_ref()
             .and_then(|record| sampling_params_from_value(record.extra.get("samplingParams")));
@@ -502,14 +486,6 @@ impl ProviderClient {
                         .collect()
                 })
         });
-        let model_context_window = model_record
-            .as_ref()
-            .map(|record| record.context_window)
-            .unwrap_or_default();
-        let model_max_output_tokens = model_record
-            .as_ref()
-            .map(|record| record.max_output_tokens)
-            .unwrap_or_default();
         let supports_mid_convo_system_messages = model_record
             .as_ref()
             .and_then(|record| record.compat.as_ref())
@@ -630,7 +606,7 @@ impl ProviderClient {
                     compat: model_record
                         .as_ref()
                         .and_then(|record| record.compat.clone()),
-                    model_record,
+                    model_record: model_record.clone(),
                 })
             }
             ChatApi::GoogleGenerativeAi => {
@@ -689,13 +665,9 @@ impl ProviderClient {
             model_cost,
             dynamic_oauth,
             vanora_plan_auth,
-            model_reasoning,
-            model_thinking_level_map,
-            model_image_resize,
+            model_record: model_record.map(std::sync::Arc::new),
             model_sampling_params,
             model_sampling_params_by_thinking_level,
-            model_context_window,
-            model_max_output_tokens,
             supports_mid_convo_system_messages,
             provider_id: kind.id().to_owned(),
             api,
@@ -717,12 +689,16 @@ impl ProviderClient {
         let available = LEVELS
             .into_iter()
             .filter(|level| {
-                if !self.model_reasoning && *level != "off" {
+                if *level != "off"
+                    && !self
+                        .model_record()
+                        .is_some_and(|m| m.capabilities.reasoning)
+                {
                     return false;
                 }
                 let mapped = self
-                    .model_thinking_level_map
-                    .as_ref()
+                    .model_record()
+                    .and_then(|record| record.thinking_level_map.as_ref())
                     .and_then(|mapping| mapping.get(*level));
                 if mapped.is_some_and(Option::is_none) {
                     return false;
@@ -1125,15 +1101,32 @@ impl ProviderClient {
         (&self.provider_id, self.api.as_str(), &self.model)
     }
 
+    pub(crate) fn model_record(&self) -> Option<&ModelRecord> {
+        self.model_record.as_deref()
+    }
+
     /// Catalog context window of the request model; 0 when it is unknown.
     pub(crate) fn context_window(&self) -> u64 {
-        self.model_context_window
+        self.model_record()
+            .map_or(0, |record| record.context_window)
+    }
+
+    /// Catalog output ceiling of the request model; 0 when it is unknown.
+    pub(crate) fn max_output_tokens(&self) -> u64 {
+        self.model_record()
+            .map_or(0, |record| record.max_output_tokens)
     }
 
     pub(crate) fn model_image_resize(
         &self,
     ) -> Option<&crate::model_catalog::ModelImageResizeOptions> {
-        self.model_image_resize.as_ref()
+        self.model_record()?
+            .input_limits
+            .as_ref()?
+            .images
+            .as_ref()?
+            .resize
+            .as_ref()
     }
 
     async fn resolve_dynamic_oauth_token(&self) -> Result<Option<String>> {
@@ -1285,18 +1278,20 @@ impl ProviderClient {
         }
         // Pi's `buildBaseOptions` defaults `maxTokens` to the model's ceiling and
         // fits it into the context window. Pi Messages preserves the caller's value.
+        let context_window = self.context_window();
+        let max_output_tokens = self.max_output_tokens();
         if self.api != ChatApi::PiMessages
-            && (effective_options.max_tokens.is_some() || self.model_max_output_tokens > 0)
+            && (effective_options.max_tokens.is_some() || max_output_tokens > 0)
         {
-            let context_tokens = if self.model_context_window > 0 {
+            let context_tokens = if context_window > 0 {
                 estimate::estimate_context_tokens(model, system, tools)
             } else {
                 0
             };
             if let Some(max_tokens) = estimate::resolve_base_max_tokens(
-                self.model_context_window,
+                context_window,
                 context_tokens,
-                self.model_max_output_tokens,
+                max_output_tokens,
                 effective_options.max_tokens.map(u64::from),
             ) {
                 effective_options.max_tokens = Some(u32::try_from(max_tokens).unwrap_or(u32::MAX));

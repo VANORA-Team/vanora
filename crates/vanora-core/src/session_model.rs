@@ -449,7 +449,13 @@ impl AgentSession {
     pub fn model_info(&self) -> Result<Value> {
         let (provider, api, model) = self.provider.history_identity();
         Ok(model_info_with_speed(
-            model_info_value(provider, model, Some(api), self.credential_type.as_deref())?,
+            model_info_value(
+                self.provider.model_record(),
+                provider,
+                model,
+                Some(api),
+                self.credential_type.as_deref(),
+            )?,
             self.request_options.model_speed,
         ))
     }

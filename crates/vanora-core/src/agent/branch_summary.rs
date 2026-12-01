@@ -246,11 +246,10 @@ pub(crate) async fn generate_branch_summary(
         });
     }
 
-    let (provider_id, _, model_id) = provider.history_identity();
-    let context_window = crate::model_catalog::find_model(provider_id, model_id)
-        .map(|model| model.context_window)
-        .filter(|window| *window > 0)
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let context_window = match provider.context_window() {
+        0 => DEFAULT_CONTEXT_WINDOW,
+        window => window,
+    };
     let token_budget = context_window.saturating_sub(BRANCH_SUMMARY_RESERVE_TOKENS);
 
     let mut selected = Vec::new();

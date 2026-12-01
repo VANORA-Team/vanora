@@ -16,7 +16,6 @@ use crate::{
         CodexServerCompactionCheckpoint, Message, PiAssistantContent,
         codex_server_compaction_checkpoint, codex_server_compaction_checkpoint_message,
     },
-    model_catalog,
     provider::ProviderClient,
 };
 use serde::{Deserialize, Serialize};
@@ -278,14 +277,7 @@ where
     let custom_instructions =
         custom_instructions.filter(|instructions| !instructions.trim().is_empty());
     let identity = provider.history_identity();
-    let (provider_id, _, model_id) = identity;
-    let Some(model) = model_catalog::find_model(provider_id, model_id) else {
-        if force {
-            anyhow::bail!("the selected model does not have a known context window");
-        }
-        return Ok(CompactionOutcome::Unchanged);
-    };
-    let context_window = model.context_window;
+    let context_window = provider.context_window();
     if context_window == 0 {
         if force {
             anyhow::bail!("the selected model does not have a known context window");
