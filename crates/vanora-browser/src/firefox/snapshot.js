@@ -30,7 +30,7 @@
             ? element.value : "";
         return (labelled || element.getAttribute("aria-label") || labels || element.alt ||
             element.innerText || value || element.getAttribute("placeholder") || element.title || "")
-            .trim().slice(0, 300);
+            .trim().slice(0, 300).toWellFormed();
     };
     const nodes = [];
     const elements = [];
@@ -41,12 +41,12 @@
         const element = candidates[i];
         if (!visible(element) || element.getAttribute("aria-hidden") === "true") continue;
         nodes.push(element);
-        elements.push({ role: role(element), name: name(element) });
+        elements.push({ role: role(element).toWellFormed(), name: name(element) });
     }
     return [JSON.stringify({
-        title: document.title.slice(0, 512),
+        title: document.title.slice(0, 512).toWellFormed(),
         url: location.href,
-        text: (document.body?.innerText || "").slice(0, 24_000),
+        text: (document.body?.innerText || "").slice(0, 24_000).toWellFormed(),
         elements
     }), document, ...nodes];
 }

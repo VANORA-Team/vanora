@@ -65,6 +65,16 @@ window.addEventListener("scroll", () => {{
 }});
 </script>"##
                     );
+                    let page = if request.starts_with("GET /unicode ") {
+                        // Both snapshot text limits and the Firefox title limit split a surrogate pair.
+                        format!(
+                            "<meta charset=utf-8><title>{}😀</title><body>a{}",
+                            "t".repeat(511),
+                            "😀".repeat(12_000)
+                        )
+                    } else {
+                        page
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         page.len(),
@@ -267,6 +277,14 @@ async fn workflow(engine: Engine) {
         .unwrap_err();
     assert_eq!(stale.code, ErrorCode::TargetChanged);
     assert_eq!(stale.delivery, Delivery::NotSent);
+
+    let unicode = open(&mut browser, format!("{}/unicode", site.url)).await;
+    assert!(
+        snapshot(&mut browser, &unicode)
+            .await
+            .text
+            .starts_with("a😀")
+    );
 
     browser
         .execute(Request::Close {

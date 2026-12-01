@@ -17,6 +17,9 @@ reference error. After a delivery error of `unknown`, inspect the page before
 choosing what to do next. Vanora does not replay a write after losing its
 acknowledgement.
 
+If a browser command is cancelled while awaiting its reply, Vanora retires
+that connection before sending another command.
+
 Screenshots reach an image-capable model as image input. Browser snapshots
 and pixels are temporary observations. The persisted tool results contain
 operation metadata.

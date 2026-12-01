@@ -506,7 +506,7 @@ impl Chromium {
             .evaluate(
                 &session,
                 &document,
-                "(document.body?.innerText || '').slice(0, 16384)",
+                "(document.body?.innerText || '').slice(0, 16384).toWellFormed()",
                 ErrorCode::TargetChanged,
             )
             .await?;

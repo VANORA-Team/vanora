@@ -75,6 +75,7 @@ impl Firefox {
 
     pub(crate) async fn stop(&mut self) -> Result<(), Failure> {
         self.observations.clear();
+        self.bidi.close().await;
         self.driver.stop().await
     }
 
@@ -284,7 +285,7 @@ impl Firefox {
         let result = self
             .script(
                 context,
-                "() => JSON.stringify({url: location.href, title: document.title.slice(0, 512)})",
+                "() => JSON.stringify({url: location.href, title: document.title.slice(0, 512).toWellFormed()})",
                 vec![],
             )
             .await?;
