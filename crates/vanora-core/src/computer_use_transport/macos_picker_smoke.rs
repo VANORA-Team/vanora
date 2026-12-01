@@ -22,8 +22,10 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
         "requires a macOS graphical login"
     );
     let (binary, mut args, title) = installed_fixture()?;
-    let native_helper =
-        binary.with_file_name("VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos");
+    let native_helper = binary
+        .canonicalize()
+        .context("resolve the installed Vanora executable")?
+        .with_file_name("vanora-computer-use");
     let mut probe = Command::new(native_helper)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -45,7 +47,7 @@ async fn installed_macos_picker_observes_and_revokes_one_source() -> Result<()> 
     assert_eq!(permissions["result"]["nativePicker"], true);
     ensure!(
         permissions["result"]["screen"] == false,
-        "turn off Screen Recording for Vanora Desktop before running this test"
+        "turn off Screen Recording for Vanora before running this test"
     );
 
     let fixture_binary = env::var_os("VANORA_MACOS_DESKTOP_FIXTURE")

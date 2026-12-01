@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+# Installer passes the target volume as its third argument.
+volume=${3%/}
+for path in Applications usr usr/local usr/local/bin; do
+    directory="$volume/$path"
+    if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
+        echo "Cannot install Vanora because $directory is not a regular directory." >&2
+        exit 1
+    fi
+done
+app="$volume/Applications/Vanora.app"
+command_path="$volume/usr/local/bin/vanora"
+if [ -e "$app" ] || [ -L "$app" ]; then
+    if [ -L "$app" ] || [ ! -d "$app" ] ||
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" != com.vanora.desktop-helper ]; then
+        echo "Move the existing $app before installing Vanora." >&2
+        exit 1
+    fi
+fi
+if [ -e "$command_path" ] || [ -L "$command_path" ]; then
+    if [ ! -L "$command_path" ] || [ "$(/usr/bin/readlink "$command_path")" != /Applications/Vanora.app/Contents/MacOS/vanora ]; then
+        echo "Move the existing $command_path before installing Vanora." >&2
+        exit 1
+    fi
+fi

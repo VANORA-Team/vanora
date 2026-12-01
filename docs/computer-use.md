@@ -94,7 +94,7 @@ In the local TUI, add a `personalDesktop` entry to the same user configuration. 
 
 With `clipboardWrite` enabled for the personal desktop, giving the model control and letting it replace clipboard text are two separate prompts. The clipboard write permission applies to that desktop grant. An action may report `clipboard_changed` if the clipboard was modified but the paste shortcut could not be confirmed. Check the new screenshot before retrying.
 
-On macOS, approve observation in Vanora and choose one window or display in the system sharing picker. Desktop helper protocol v8 and a matching `VanoraDesktop.app` enable this flow without a separate Screen Recording grant. The chosen source provides screenshots. Dismiss the picker to cancel, or use the macOS menu bar sharing control to end an active grant. Control and configured test desktops use the Screen Recording permission in System Settings. [Apple ScreenCaptureKit source selection](https://developer.apple.com/videos/play/wwdc2023/10053/?time=1521)
+On macOS, approve observation in Vanora and choose one window or display in the system sharing picker. Desktop helper protocol v8 and the helper built into `Vanora.app` support capturing the chosen source without a separate Screen Recording grant. Dismiss the picker to cancel, or use the macOS menu bar sharing control to end sharing. For control and configured test desktops, grant Screen Recording in System Settings. Mouse and keyboard input also require Accessibility. [Apple ScreenCaptureKit source selection](https://developer.apple.com/videos/play/wwdc2023/10053/?time=345)
 
 On Windows, approve the request in Vanora and choose the source in the system's Windows Graphics Capture dialog. This requires desktop helper protocol v5. Control requires a display whose identity the system provides to Vanora. A picked window or a source with an opaque identity supports observation. Dismissing the dialog cancels the request. A configured test desktop uses its existing authorization and can open without the interactive dialog. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
 
@@ -108,7 +108,7 @@ In an interactive session with file writes enabled, ask Vanora to save the lates
 | --- | --- |
 | Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
 | Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Paste also requires clipboard access from the portal. Install `gst-launch-1.0` and the GStreamer `pipewiresrc`, `videoconvert`, `videoflip`, `pngenc`, and `fdsink` elements for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
-| macOS | A macOS 14 or later graphical login and the signed `VanoraDesktop.app` beside `vanora`. Extract both from the macOS CI archive for your architecture, or build the helper from source. For configured test desktops and local control, grant the helper Screen Recording. For input, also grant Accessibility in System Settings. |
+| macOS | An unlocked graphical login on macOS 14 or later. Install the package for your architecture and run `vanora` from Terminal. Grant **Vanora** Screen Recording for configured test desktops and local control. For input, also grant Vanora Accessibility. |
 | Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
 
 On Windows, keyboard input, paste, and wheel input that may follow focus require the foreground window to fit entirely within the shared display.
@@ -125,7 +125,7 @@ On macOS, the current desktop grant ends when the helper detects a lock, login-s
 
 The macOS helper verifies the focused window through Accessibility before sending keyboard input or pasting. It dispatches keyboard events to the application it verified and releases a held key in that same application. For a display grant, the focused window must fit entirely within the selected display. If the helper cannot confirm the focus or its scope, it returns `target_unsafe`. [Quartz events](https://developer.apple.com/documentation/coregraphics/cgevent)
 
-On macOS and Windows, the `accessibility` action reads control roles, labels, and visible static text in the authorized window. For a display grant, the focused window must fit entirely within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots provide the pixels and coordinate frame for visual verification and pointer input. On macOS, grant Accessibility to the bundled helper to enable this action. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
+On macOS and Windows, the `accessibility` action reads control roles, labels, and visible static text in the authorized window. For a display grant, the focused window must fit entirely within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots provide the pixels and coordinate frame for visual verification and pointer input. On macOS, grant Vanora Accessibility to enable this action. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
 
 When a control grant returns an `invokable` list in its accessibility snapshot, use `invoke` with the `desktopSessionId`, `snapshotId`, and an `elementId` from that list. The reference expires after 60 seconds or when a new snapshot, input operation, target change, or failed full screenshot invalidates it. A failed full screenshot also clears the previous accessibility tree from the next model request. The model can request a fresh tree from an accessible source. An invocation consumes the snapshot and returns a fresh screenshot when available. On macOS, the current bundled helper supports the default press action for eligible buttons, checkboxes, and radio buttons in the focused authorized window. On Windows, eligible visible controls in the foreground window use the native UI Automation Invoke pattern. [Windows UI Automation Invoke](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke)
 
@@ -137,29 +137,35 @@ Run `vanora computer-use status` on the execution host to check the selected bac
 
 ### macOS packaging and signing
 
-The macOS CI jobs produce `vanora-aarch64-apple-darwin.tar.gz` and `vanora-x86_64-apple-darwin.tar.gz`. CI extracts each archive, verifies that the CLI and helper match its architecture, and checks the extracted helper's signature.
+Open `vanora-aarch64-apple-darwin.pkg` on Apple Silicon or `vanora-x86_64-apple-darwin.pkg` on Intel. The installer places `Vanora.app` in `/Applications` and links `/usr/local/bin/vanora` to the CLI inside it. Run `vanora` in Terminal.
+
+If a previous manual installation occupies `/usr/local/bin/vanora`, move that entry aside before installing. In `computer-use.json`, use `/usr/local/bin/vanora` as the absolute `helper` path with `["computer-use", "helper"]` as its arguments.
+
+The CLI starts a private executable inside `Vanora.app` when it needs desktop access. To grant permissions manually, open System Settings → Privacy & Security, choose the permission, and select `/Applications/Vanora.app`.
 
 For private submodules, configure the Actions secret `VANORA_CI_REPOSITORIES_TOKEN` with read access to this repository and its Sandbox and TUI SDK submodule repositories. Self-hosted jobs use runner Git credentials without prompting when the secret is absent. A manual Rust CI run can select `windows_hosted` to build and test on GitHub-hosted Windows.
 
 Every branch push starts the Rust CI workflow. The macOS, Linux, and Windows groups run independently. Each group starts builds after its checks pass. After a build succeeds, its release steps package and upload the CI artifact from the same runner. Native graphical acceptance uses the resulting package in a dedicated graphical login.
 
-The helper build uses an ad hoc signature by default and verifies the bundle with strict `codesign` checks. For deployments that need a persistent signing identity across updates, install the signing certificate and its private key in the build Mac's keychain and build the helper beside `vanora` with that identity. Keep the bundle identifier and signing identity consistent between releases.
+To build the installer locally, run the following commands on a Mac from the repository root.
 
 ```bash
-VANORA_MACOS_HELPER_SIGNING_IDENTITY='Developer ID Application: Your Team (TEAMID)' \
-  bash crates/vanora-computer-use/src/macos/build-helper.sh /path/to/install
+cargo build --release --locked --package vanora-cli
+bash crates/vanora-computer-use/src/macos/build-installer.sh target/release/vanora target/Vanora.pkg
 ```
 
-CI accepts the same identity as an Actions variable when the runner's keychain already contains the certificate and private key.
+Local and CI builds default to an ad hoc app signature and an unsigned installer. For signed builds, set `VANORA_MACOS_HELPER_SIGNING_IDENTITY` to a Developer ID Application identity for the app and `VANORA_MACOS_INSTALLER_SIGNING_IDENTITY` to a Developer ID Installer identity for the package. CI reads these values from Actions variables. Install the corresponding certificates and private keys in the build Mac's keychain. Keep the app's bundle identifier and signing identity consistent across releases so macOS can recognize it when checking permissions.
+
+For public distribution, submit the signed package to Apple's notary service. Gatekeeper checks downloaded installers for a Developer ID signature and notarization. [Apple's macOS distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 ## Verification
 
 `cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise window capture and input, including scaled and cropped frame coordinates and rejection of an old frame after resizing.
 
-From a dedicated graphical test login, run the smoke script for the unpacked release. On macOS, grant Screen Recording and Accessibility to `VanoraDesktop.app` before running the script. The macOS script verifies the bundle signature and checks the CLI's diagnostic in a temporary installation without the bundle. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
+From a dedicated graphical test login, run the smoke script against the installed release. On macOS, grant **Vanora** Screen Recording and Accessibility for the capture and input tests. The macOS script verifies signing and checks the CLI's diagnostic for a missing helper. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
 
 ```sh
-bash crates/vanora-computer-use/src/macos/smoke.sh /path/to/install
+bash crates/vanora-computer-use/src/macos/smoke.sh /Applications/Vanora.app
 ```
 
 ```powershell
@@ -174,9 +180,9 @@ The macOS smoke cancels a native key hold after the fixture reports key-down, ch
 
 Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Windows script to verify that the unpacked CLI and helper paste exact Unicode into a native editor and capture its repaint. This opt-in test replaces the test desktop's current clipboard with fixture text.
 
-On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for `Vanora Desktop`. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
+On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for Vanora. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
 
-To verify macOS source-scoped observation, turn off Screen Recording for `Vanora Desktop` and run the macOS smoke script with `--verify-native-picker` by itself. Dismiss the first picker, share the fixture window, and stop sharing from the menu bar. Share the same window again when prompted. The test checks the fixture pixels and input rejection, then closes the fixture window while keeping its application running and checks that the installed CLI revokes the grant.
+To verify macOS source-scoped observation, turn off Screen Recording for Vanora and run the macOS smoke script with `--verify-native-picker` by itself. Dismiss the first picker, share the fixture window, and stop sharing from the menu bar. Share the same window again when prompted. The test checks the fixture pixels and input rejection, then closes the fixture window while keeping its application running and checks that the installed CLI revokes the grant.
 
 For a negative-origin macOS display, arrange a display to the left of or above the primary display and add `--verify-negative-origin`. The fixture verifies its Quartz origin and actual backing scale, then checks input coordinates against the scaled screenshot and a crop.
 

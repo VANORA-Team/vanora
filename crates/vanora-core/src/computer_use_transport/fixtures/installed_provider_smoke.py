@@ -376,7 +376,7 @@ def run(args):
             for key in list(child_env):
                 if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
                     del child_env[key]
-            # Use the helper bundle shipped beside the unpacked macOS executable.
+            # Exercise the macOS helper installed with Vanora.
             child_env.pop("VANORA_MACOS_DESKTOP_HELPER", None)
             if config_override is not None:
                 child_env[CONFIG_PATH_ENV] = str(config_override)

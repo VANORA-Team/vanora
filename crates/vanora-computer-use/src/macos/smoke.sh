@@ -2,14 +2,17 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s <installation directory containing vanora and the authorized VanoraDesktop.app> [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
-  printf '       %s <installation directory> --verify-native-picker\n' "$0" >&2
+  printf 'Usage: %s [path to Vanora.app] [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
+  printf '       %s [path to Vanora.app] --verify-native-picker\n' "$0" >&2
+  printf 'The default installation is /Applications/Vanora.app.\n' >&2
   exit 2
 }
 
-[[ $# -ge 1 && ${1:-} != --* ]] || usage
-installation=$1
-shift
+installation=/Applications/Vanora.app
+if [[ $# -gt 0 && $1 != --* ]]; then
+  installation=$1
+  shift
+fi
 verify_revocation=false
 verify_clipboard=false
 native_picker=false
@@ -42,19 +45,18 @@ fi
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
-bundle_dir=$(cd -- "$installation" && pwd)
-vanora="$bundle_dir/vanora"
-bundle="$bundle_dir/VanoraDesktop.app"
-helper="$bundle/Contents/MacOS/vanora-desktop-macos"
+installation=$(cd -- "$installation" && pwd -P)
+vanora="$installation/Contents/MacOS/vanora"
+helper="$installation/Contents/MacOS/vanora-computer-use"
 if [[ ! -x $vanora ]]; then
-  printf '%s is unavailable. Extract the release archive before running the desktop smoke test.\n' "$vanora" >&2
+  printf '%s is unavailable. Install the macOS release before running the desktop smoke test.\n' "$vanora" >&2
   exit 1
 fi
 if [[ ! -x $helper ]]; then
-  printf '%s is unavailable. Build it with build-helper.sh and grant it Screen Recording and Accessibility.\n' "$helper" >&2
+  printf '%s is unavailable. Reinstall the complete Vanora.app before running the desktop smoke test.\n' "$helper" >&2
   exit 1
 fi
-codesign --verify --strict "$bundle"
+codesign --verify --deep --strict "$installation"
 
 temporary=$(mktemp -d)
 fixture_pid=
@@ -80,7 +82,7 @@ cleanup() {
   stop_fixture
   rm -rf -- "$temporary"
   if $revocation_started; then
-    printf 'Restore Accessibility and Screen Recording for Vanora Desktop in System Settings.\n' >&2
+    printf 'Restore Accessibility and Screen Recording for Vanora in System Settings.\n' >&2
   fi
 }
 trap cleanup EXIT
@@ -88,19 +90,22 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# A real copy gives current_exe a sibling path where the helper is absent.
-mkdir "$temporary/without-helper"
-cp -p "$vanora" "$temporary/without-helper/vanora"
+# A copy makes current_exe resolve inside the incomplete bundle.
+incomplete="$temporary/incomplete/Vanora.app/Contents/MacOS"
+mkdir -p "$incomplete"
+cp -p "$vanora" "$incomplete/vanora"
 status=0
-env -u VANORA_MACOS_DESKTOP_HELPER "$temporary/without-helper/vanora" computer-use status \
+env -u VANORA_MACOS_DESKTOP_HELPER "$incomplete/vanora" computer-use status \
   > "$temporary/missing-helper.out" 2> "$temporary/missing-helper.err" || status=$?
 if [[ $status != 1 || -s $temporary/missing-helper.out ]] ||
-  ! grep -Fq 'Install VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos beside Vanora' \
+  ! grep -Fq 'Install the complete Vanora.app' \
     "$temporary/missing-helper.err"; then
-  printf 'The installed CLI did not diagnose a missing macOS helper bundle.\n' >&2
+  printf 'The installed CLI did not diagnose the missing vanora-computer-use executable.\n' >&2
   cat "$temporary/missing-helper.err" >&2
   exit 1
 fi
+ln -s "$vanora" "$temporary/vanora"
+vanora="$temporary/vanora"
 env -u VANORA_MACOS_DESKTOP_HELPER "$vanora" computer-use status
 
 fixture="$temporary/vanora-desktop-fixture"

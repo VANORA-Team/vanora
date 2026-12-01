@@ -3,7 +3,7 @@
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ use crate::{
     Input, Point, Target, target_ids::TargetIds,
 };
 
-const BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
+const LEGACY_BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
 const REQUIRES_UNLOCKED_DESKTOP: &str = "A logged-in, unlocked macOS desktop is required";
 const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,23 +36,46 @@ const NATIVE_SELECTION_TIMEOUT: Duration = Duration::from_secs(115);
 const NATIVE_SELECTION_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) fn connect() -> Result<Box<dyn Backend>> {
-    let path = match env::var_os("VANORA_MACOS_DESKTOP_HELPER") {
-        Some(path) => PathBuf::from(path),
-        None => env::current_exe()?
-            .with_file_name("VanoraDesktop.app")
-            .join("Contents/MacOS/vanora-desktop-macos"),
+    let path = if let Some(path) = env::var_os("VANORA_MACOS_DESKTOP_HELPER") {
+        let path = PathBuf::from(path);
+        ensure!(
+            path.is_absolute(),
+            "VANORA_MACOS_DESKTOP_HELPER must be an absolute executable path"
+        );
+        ensure!(
+            path.is_file(),
+            "VANORA_MACOS_DESKTOP_HELPER does not point to a file at {}",
+            path.display()
+        );
+        path
+    } else {
+        // A PATH symlink can live outside the app that owns the helper.
+        let executable = env::current_exe()?
+            .canonicalize()
+            .context("resolve the installed Vanora executable")?;
+        let path = installed_helper(&executable);
+        ensure!(
+            path.is_file(),
+            "Install the complete Vanora.app to use its Contents/MacOS/vanora-computer-use helper, or set VANORA_MACOS_DESKTOP_HELPER to the helper's absolute executable path."
+        );
+        path
     };
-    ensure!(
-        path.is_absolute(),
-        "VANORA_MACOS_DESKTOP_HELPER must be an absolute executable path"
-    );
-    ensure!(
-        path.is_file(),
-        "Install {BUNDLE_EXECUTABLE} beside Vanora or configure its absolute executable path with VANORA_MACOS_DESKTOP_HELPER"
-    );
     Ok(Box::new(MacDesktop::from_helper(Helper::spawn(
         &mut Command::new(path),
     )?)?))
+}
+
+fn installed_helper(executable: &Path) -> PathBuf {
+    if executable.ends_with("Contents/MacOS/vanora")
+        && let Some(bundle) = executable.ancestors().nth(3)
+        && bundle
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return executable.with_file_name("vanora-computer-use");
+    }
+    // Standalone installations shipped the helper beside the CLI.
+    executable.with_file_name(LEGACY_BUNDLE_EXECUTABLE)
 }
 
 struct MacDesktop {
@@ -628,7 +651,7 @@ impl MacDesktop {
         );
         ensure!(
             permissions.screen || permissions.native_picker,
-            "Grant Screen Recording to the Vanora desktop helper and restart it"
+            "Grant Screen Recording to Vanora and restart the computer-use session"
         );
         Ok(Self {
             helper,
@@ -925,6 +948,26 @@ mod tests {
         ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
         SessionState, TypeMethod,
     };
+
+    #[test]
+    fn helper_location_follows_the_installed_cli_layout() {
+        let bundle = Path::new("/Applications/Vanora (beta).app");
+        assert_eq!(
+            installed_helper(&bundle.join("Contents/MacOS/vanora")),
+            bundle.join("Contents/MacOS/vanora-computer-use")
+        );
+        for executable in [
+            "/opt/vanora/bin/vanora",
+            "/opt/Contents/MacOS/vanora",
+            "/opt/Other.app/Contents/MacOS/other",
+        ] {
+            let executable = Path::new(executable);
+            assert_eq!(
+                installed_helper(executable),
+                executable.with_file_name(LEGACY_BUNDLE_EXECUTABLE)
+            );
+        }
+    }
 
     #[test]
     fn native_picker_without_screen_recording_uses_only_its_opaque_capture() -> Result<()> {
@@ -1967,7 +2010,7 @@ IFS= read -r lost_reply
 
         let mut observe = open(Access::Observe, "macos-revocation-observe")?;
         eprintln!(
-            "In System Settings → Privacy & Security → Accessibility, turn off Vanora Desktop. Leave Screen Recording enabled."
+            "In System Settings → Privacy & Security → Accessibility, turn off Vanora. Leave Screen Recording enabled."
         );
         await_native_revocation(&mut control, "requires Accessibility")?;
         assert!(matches!(
@@ -1976,7 +2019,7 @@ IFS= read -r lost_reply
         ));
 
         eprintln!(
-            "The control grant closed and observation still works. Turn off Vanora Desktop under Screen Recording (Screen & System Audio Recording on newer macOS)."
+            "The control grant closed and observation still works. Turn off Vanora under Screen Recording (Screen & System Audio Recording on newer macOS)."
         );
         await_native_revocation(&mut observe, "Screen Recording access was revoked")?;
         for desktop in [&mut control, &mut observe] {

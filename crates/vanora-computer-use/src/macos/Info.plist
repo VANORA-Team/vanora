@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>Vanora Desktop</string>
+    <string>Vanora</string>
     <key>CFBundleExecutable</key>
-    <string>vanora-desktop-macos</string>
+    <string>vanora-computer-use</string>
     <key>CFBundleIdentifier</key>
     <string>com.vanora.desktop-helper</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Vanora Desktop</string>
+    <string>Vanora</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

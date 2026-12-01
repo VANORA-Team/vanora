@@ -93,38 +93,57 @@ jobs:
           cargo build --release --locked
           --package vanora-cli --target ${{ matrix.target }}
 
-      - name: Build and verify signed macOS desktop helper
+      - name: Release · Build macOS installer
         env:
-          VANORA_MACOS_HELPER_ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
           VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
-        run: bash crates/vanora-computer-use/src/macos/build-helper.sh "target/${{ matrix.target }}/release"
+          VANORA_MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_INSTALLER_SIGNING_IDENTITY }}
+        run: |
+          bash crates/vanora-computer-use/src/macos/build-installer.sh \
+            "target/$TARGET/release/vanora" "target/vanora-${TARGET}.pkg"
 
-      - name: Release · Package and verify macOS archive
+      - name: Release · Install and verify macOS package
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          archive="target/vanora-${TARGET}.tar.gz"
-          tar -czf "$archive" -C "target/$TARGET/release" vanora VanoraDesktop.app
-          installed=$(mktemp -d)
-          trap 'rm -rf -- "$installed"' EXIT
-          tar -xzf "$archive" -C "$installed"
-          for executable in vanora VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos; do
-            reported=$(xcrun lipo -archs "$installed/$executable")
-            read -r actual extra <<< "$reported"
-            if [[ $actual != "$ARCH" || -n $extra ]]; then
-              printf '%s has architecture %s, expected %s\n' "$executable" "$reported" "$ARCH" >&2
+          package="target/vanora-${TARGET}.pkg"
+          packaged_apps=$(pkgutil --payload-files "$package" | sed -En 's|^(\./)?(.*\.app)/?$|\2|p')
+          test "$packaged_apps" = Applications/Vanora.app
+          sudo /usr/sbin/installer -pkg "$package" -target /
+          # Exercise the upgrade path against the just-installed app and command link.
+          sudo /usr/sbin/installer -pkg "$package" -target /
+          app=/Applications/Vanora.app
+          cli="$app/Contents/MacOS/vanora"
+          test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = vanora-computer-use
+          test "$(readlink /usr/local/bin/vanora)" = "$cli"
+          /usr/local/bin/vanora --version
+          for executable in "$cli" "$app/Contents/MacOS/vanora-computer-use"; do
+            actual=$(xcrun lipo -archs "$executable")
+            if [[ $actual != "$ARCH" ]]; then
+              printf '%s has architecture %s, expected %s\n' "$executable" "$actual" "$ARCH" >&2
               exit 1
             fi
           done
-          codesign --verify --strict "$installed/VanoraDesktop.app"
+          codesign --verify --deep --strict "$app"
 
-      - name: Release · Upload macOS archive
+      - name: Verify the installed terminal command reaches macOS computer use
+        run: |
+          if ! probe=$(env -u VANORA_MACOS_DESKTOP_HELPER /usr/local/bin/vanora computer-use status 2>&1); then
+            case "$probe" in
+              "vanora: A logged-in, unlocked macOS desktop is required" | \
+              "vanora: Grant Screen Recording to Vanora and restart the computer-use session") ;;
+              *) printf '%s\n' "$probe" >&2; exit 1 ;;
+            esac
+          fi
+          printf '%s\n' "$probe"
+
+      - name: Release · Upload macOS installer
         uses: actions/upload-artifact@v4
         with:
           name: vanora-${{ matrix.target }}
-          path: target/vanora-${{ matrix.target }}.tar.gz
+          path: target/vanora-${{ matrix.target }}.pkg
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
