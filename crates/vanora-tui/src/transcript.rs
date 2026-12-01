@@ -28,6 +28,10 @@ pub(crate) struct Transcript {
     pub(crate) next_bash_id: u64,
     pub(crate) call_detail_ids: HashMap<String, u64>,
     pub(crate) next_detail_id: u64,
+    /// Maps background `bash` `sessionId`s to their shell command text for `write_stdin` titles.
+    pub(crate) process_commands: HashMap<String, String>,
+    /// Deduplicates `TurnEnd(aborted)` and `AgentCancelled` within the same interrupted turn.
+    pub(crate) interrupted_notice_shown: bool,
     pub(crate) image_preview_count: usize,
     /// The rendered inline image previews, indexed by the marker that places them in `text`.
     pub(crate) inline_previews: Vec<Vec<Line<'static>>>,
@@ -71,6 +75,8 @@ impl Default for Transcript {
             next_bash_id: 0,
             call_detail_ids: HashMap::new(),
             next_detail_id: 0,
+            process_commands: HashMap::new(),
+            interrupted_notice_shown: false,
             image_preview_count: 0,
             inline_previews: Vec::new(),
             image_previews_enabled: true,

@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct ToolCallDetails {
     pub(crate) name: String,
     pub(crate) input: Value,
+    pub(crate) session_command: Option<String>,
     pub(crate) output: Option<String>,
     /// The `\n` bytes in `output`, kept as the deltas arrive so the tail trim does not recount the
     /// output on every one of them.
@@ -266,6 +267,46 @@ pub(crate) fn tool_title_segments(
     };
     match detail.name.as_str() {
         "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "write_stdin" => {
+            let terminate = detail
+                .input
+                .get("terminate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_chars = detail
+                .input
+                .get("chars")
+                .and_then(Value::as_str)
+                .is_some_and(|chars| !chars.is_empty());
+            let action = if terminate {
+                "bash (stop)"
+            } else if has_chars {
+                "bash (stdin)"
+            } else {
+                "bash (output)"
+            };
+            let mut segments = vec![name(action)];
+            if let Some(command) = detail
+                .session_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "toolOutput",
+                    bold: false,
+                    text: format!(
+                        " · {}",
+                        compact_tool_summary(&shorten_paths_in_text(
+                            command,
+                            workspace_root,
+                            home.as_deref()
+                        ))
+                    ),
+                });
+            }
+            segments
+        }
         "agent" => {
             let mut segments = vec![name("agent")];
             if let Some(summary) = agent_call_summary(&detail.input) {

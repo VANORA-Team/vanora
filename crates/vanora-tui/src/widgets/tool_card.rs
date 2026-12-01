@@ -31,24 +31,148 @@ struct CardStyle {
     icon_token: &'static str,
 }
 
+fn detail_runs_in_background(detail: &ToolCallDetails) -> bool {
+    if !detail.finished || detail.is_error {
+        return false;
+    }
+    let Some(details) = detail.result_details.as_ref() else {
+        return false;
+    };
+    let status = details.get("status").and_then(Value::as_str);
+    match detail.name.as_str() {
+        "bash" | "write_stdin" => status == Some("running"),
+        "agent" => {
+            details.get("taskId").is_some()
+                && matches!(status, None | Some("running") | Some("cancelling"))
+        }
+        "workflow" => {
+            details.get("run_id").is_some()
+                && matches!(status, None | Some("running") | Some("queued"))
+        }
+        _ => status == Some("running"),
+    }
+}
+
+fn detail_was_cancelled(detail: &ToolCallDetails) -> bool {
+    detail.finished
+        && !detail.is_error
+        && detail
+            .result_details
+            .as_ref()
+            .and_then(|details| details.get("status"))
+            .and_then(Value::as_str)
+            == Some("cancelled")
+}
+
+fn clean_card_output(detail: &ToolCallDetails) -> Cow<'_, str> {
+    let Some(output) = detail.output.as_deref() else {
+        return Cow::Borrowed("");
+    };
+    match detail.name.as_str() {
+        "bash" | "write_stdin" => {
+            if let Some((prefix, _)) = output.split_once("\n\nProcess running with session ID ") {
+                return Cow::Borrowed(prefix);
+            }
+            if let Some(rest) = output.strip_prefix("Process running with session ID ")
+                && rest
+                    .lines()
+                    .next()
+                    .is_some_and(|line| !line.trim().is_empty())
+            {
+                return Cow::Borrowed("(running in background)");
+            }
+            if detail.name == "write_stdin"
+                && let Some(prefix) = output.strip_suffix("\n\nProcess exited with code 0")
+            {
+                if prefix == "(no new output)" {
+                    return Cow::Borrowed("Exited with code 0");
+                }
+                return Cow::Borrowed(prefix);
+            }
+            Cow::Borrowed(output)
+        }
+        "agent"
+            if (output.starts_with("Started background subagent task ")
+                || output.starts_with("Resumed background subagent task "))
+                && detail
+                    .result_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("taskId").is_some()) =>
+        {
+            let status = detail
+                .result_details
+                .as_ref()
+                .and_then(|details| details.get("status"))
+                .and_then(Value::as_str);
+            let headline = match status {
+                Some("completed") => "Completed in background · view in /sidebar",
+                Some("failed") => "Failed in background · view in /sidebar",
+                Some("cancelled") => "Stopped",
+                Some("interrupted") => "Interrupted",
+                _ => "Running in background · view in /sidebar",
+            };
+            if let Some((_, warning)) = output.split_once("\n\n") {
+                Cow::Owned(format!("{headline}\n\n{warning}"))
+            } else {
+                Cow::Borrowed(headline)
+            }
+        }
+        "workflow"
+            if output.starts_with("Started workflow ")
+                && detail
+                    .result_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("run_id").is_some()) =>
+        {
+            let status = detail
+                .result_details
+                .as_ref()
+                .and_then(|details| details.get("status"))
+                .and_then(Value::as_str);
+            Cow::Borrowed(match status {
+                Some("completed") => "Completed · view in /sidebar",
+                Some("failed") => "Failed · view in /sidebar",
+                Some("cancelled") => "Stopped",
+                Some("queued") => "Queued · view in /sidebar",
+                _ => "Running in background · view in /sidebar",
+            })
+        }
+        _ => Cow::Borrowed(output),
+    }
+}
+
 impl CardStyle {
     fn of(detail: &ToolCallDetails) -> Self {
-        match (detail.finished, detail.is_error) {
-            (false, _) => Self {
+        if !detail.finished {
+            Self {
                 border: "accent",
                 icon: "◌",
                 icon_token: "accent",
-            },
-            (true, true) => Self {
+            }
+        } else if detail_runs_in_background(detail) {
+            Self {
+                border: "accent",
+                icon: "●",
+                icon_token: "accent",
+            }
+        } else if detail.is_error {
+            Self {
                 border: "error",
                 icon: "✗",
                 icon_token: "error",
-            },
-            (true, false) => Self {
+            }
+        } else if detail_was_cancelled(detail) {
+            Self {
+                border: "borderMuted",
+                icon: "■",
+                icon_token: "warning",
+            }
+        } else {
+            Self {
                 border: "borderMuted",
                 icon: "✓",
                 icon_token: "success",
-            },
+            }
         }
     }
 
@@ -276,7 +400,11 @@ fn viewport(
     let max = total - height;
     // A command's output is read from its end, the way its collapsed preview showed it.
     let start = offset
-        .unwrap_or(if detail.name == "bash" { max } else { 0 })
+        .unwrap_or(if matches!(detail.name.as_str(), "bash" | "write_stdin") {
+            max
+        } else {
+            0
+        })
         .min(max);
     let geometry = ViewportGeometry { height, max, start };
     let window = rows
@@ -373,7 +501,8 @@ fn collapsed(
     } else {
         "toolOutput"
     });
-    let output_preview = detail.output.as_deref().unwrap_or_default();
+    let cleaned_output = clean_card_output(detail);
+    let output_preview = cleaned_output.as_ref();
     let output_lines = output_preview.lines().collect::<Vec<_>>();
     let remaining_lines = output_lines.len().saturating_sub(3);
     let generic_preview = || {
@@ -403,7 +532,7 @@ fn collapsed(
                 )
             },
         )
-    } else if detail.name == "bash" {
+    } else if detail.name == "bash" || detail.name == "write_stdin" {
         let (preview, notice) =
             collapsed_bash_preview(output_preview, width, tool_details_key, output_style);
         (notice, preview, None)
@@ -496,16 +625,21 @@ fn expanded(
     card: &CardStyle,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let title = vec![
-        text::span(
+    let mut title = if detail.name == "write_stdin" {
+        collapsed_title(detail, None, card)
+    } else {
+        vec![text::span(
             card.row("toolTitle")
                 .add_modifier(ratatui::style::Modifier::BOLD),
             sanitize_single_line(&detail.name),
-        ),
-        // The hide button is a control, not part of the card's text: a selection skips it and a
-        // copy leaves it out.
-        text::span(text::decoration(card.row("muted")), " · − Hide details"),
-    ];
+        )]
+    };
+    // The hide button is a control, not part of the card's text: a selection skips it and a
+    // copy leaves it out.
+    title.push(text::span(
+        text::decoration(card.row("muted")),
+        " · − Hide details",
+    ));
     let body = expanded_body(detail, card);
     frame_card(title, body, bash_timer(detail), card, focused, width)
 }
@@ -523,7 +657,8 @@ fn expanded_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static
         rows.newline();
         rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
         rows.newline();
-        if let Some(output) = detail.output.as_deref() {
+        let cleaned = clean_card_output(detail);
+        if detail.output.is_some() {
             let (label, label_color) = if detail.is_error {
                 ("tool error", "error")
             } else {
@@ -536,7 +671,7 @@ fn expanded_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static
             rows.newline();
             rows.push_styled(
                 card.row(output_color(detail)),
-                &sanitize_terminal_text(output),
+                &sanitize_terminal_text(&cleaned),
             );
             rows.newline();
         }
@@ -821,9 +956,12 @@ fn format_tool_duration(duration_ms: u64) -> String {
     format!("{}h {}m {remainder}s", minutes / 60, minutes % 60)
 }
 
-/// pi's bash timing line: `Elapsed 4.2s` while the command streams, `Took 4.2s` once it ends. Only
-/// bash carries one; every other tool reports no duration.
+/// pi's bash timing line: `Elapsed 4.2s` while the command streams, `Took 4.2s` once it ends, or
+/// `Running in background` while a background process, agent or workflow is still active.
 fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
+    if detail_runs_in_background(detail) {
+        return Some("Running in background".to_owned());
+    }
     if detail.name != "bash" {
         return None;
     }
@@ -835,8 +973,9 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 10] = [
+const RESULT_FIRST_TOOLS: [&str; 11] = [
     "bash",
+    "write_stdin",
     "read",
     "edit",
     "write",
@@ -902,7 +1041,7 @@ fn shows_result_only(name: &str) -> bool {
 fn output_color(detail: &ToolCallDetails) -> &'static str {
     // Pi paints bash output in the normal tool-output colour even when the command failed; the
     // error card background carries the failure. Other tools paint the failing text in `error`.
-    if detail.is_error && detail.name != "bash" {
+    if detail.is_error && detail.name != "bash" && detail.name != "write_stdin" {
         "error"
     } else {
         "toolOutput"
@@ -912,6 +1051,7 @@ fn output_color(detail: &ToolCallDetails) -> &'static str {
 /// The expanded body of a result-first tool: its result instead of the input arguments.
 fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut Rows) {
     let output_style = card.row(output_color(detail));
+    let cleaned = clean_card_output(detail);
     let push_output = |rows: &mut Rows, output: &str| {
         if output.is_empty() {
             return;
@@ -925,7 +1065,7 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
                 rows.push_lines(lines);
                 rows.newline();
             }
-            None => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+            None => push_output(rows, &cleaned),
         },
         "read" => {
             let path = detail.input.get("path").and_then(Value::as_str);
@@ -942,7 +1082,7 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
             let has_diff = detail.result_details.as_ref().is_some_and(has_edit_diff)
                 || detail.preview_details.as_ref().is_some_and(has_edit_diff);
             if !has_diff {
-                push_output(rows, detail.output.as_deref().unwrap_or_default());
+                push_output(rows, &cleaned);
             }
         }
         "write" if !detail.is_error => match write_content_lines(detail) {
@@ -952,9 +1092,9 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
                     rows.newline();
                 }
             }
-            None => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+            None => push_output(rows, &cleaned),
         },
-        _ => push_output(rows, detail.output.as_deref().unwrap_or_default()),
+        _ => push_output(rows, &cleaned),
     }
 }
 
@@ -1678,14 +1818,38 @@ fn tool_result_detail_rows(
         }
     }
 
-    if raw_fallback
-        && lines.is_empty()
-        && !details.as_object().is_some_and(serde_json::Map::is_empty)
-    {
-        let details = serde_json::to_string_pretty(details).unwrap_or_else(|_| "{}".to_owned());
-        // The pretty JSON spans rows; the brackets stay around the whole blob.
-        for row in format!("[Tool details: {}]", sanitize_terminal_text(&details)).split('\n') {
-            lines.push(text::line(vec![text::plain(row.to_owned())]));
+    if raw_fallback && lines.is_empty() {
+        const INTERNAL_DETAIL_KEYS: [&str; 11] = [
+            "sessionId",
+            "status",
+            "exitCode",
+            "timedOut",
+            "completionNotification",
+            "taskId",
+            "run_id",
+            "steps",
+            "truncation",
+            "fullOutputPath",
+            "fullOutputError",
+        ];
+        let fallback_value = match details.as_object() {
+            Some(map) => {
+                let filtered = map
+                    .iter()
+                    .filter(|(key, _)| !INTERNAL_DETAIL_KEYS.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<serde_json::Map<_, _>>();
+                (!filtered.is_empty()).then_some(Value::Object(filtered))
+            }
+            None => Some(details.clone()),
+        };
+        if let Some(fallback_value) = fallback_value {
+            let details =
+                serde_json::to_string_pretty(&fallback_value).unwrap_or_else(|_| "{}".to_owned());
+            // The pretty JSON spans rows; the brackets stay around the whole blob.
+            for row in format!("[Tool details: {}]", sanitize_terminal_text(&details)).split('\n') {
+                lines.push(text::line(vec![text::plain(row.to_owned())]));
+            }
         }
     }
     lines
@@ -3034,6 +3198,7 @@ mod tests {
         ToolCallDetails {
             name: name.to_owned(),
             input,
+            session_command: None,
             output: None,
             output_newlines: 0,
             preview_details: None,
@@ -3223,5 +3388,133 @@ mod tests {
         let rows = lines.iter().map(text::copy_row_text).collect::<Vec<_>>();
         let copied = text::copied_text(rows.iter().map(|row| (row.as_str(), row.clone())));
         assert_eq!(copied.trim_end(), "bash\na\nb", "{copied:?}");
+    }
+
+    #[test]
+    fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title() {
+        init_test_theme();
+        let mut transcript = crate::Transcript::default();
+        transcript.record_tool_start(
+            "call-bg".to_owned(),
+            "bash".to_owned(),
+            json!({"command": "cargo test --workspace"}),
+        );
+        transcript.record_tool_end(
+            "call-bg",
+            "compiling...\n\nProcess running with session ID cmd-99-0. An exit notification will arrive in this session."
+                .to_owned(),
+            false,
+            Some(10_000),
+            Some(json!({"sessionId": "cmd-99-0", "status": "running", "completionNotification": true})),
+        );
+
+        let bg_detail = transcript.tool_details.values().next().unwrap();
+        let rendered = render(bg_detail, false, false, 70, None, "Ctrl+O");
+        assert!(
+            texts(&rendered)[0].starts_with("╭─ ● "),
+            "background running bash must use ● instead of ✓: {:?}",
+            texts(&rendered)
+        );
+        let rows = card_texts(&rendered);
+        assert_eq!(rows[0], "$ cargo test --workspace");
+        assert_eq!(rows[1], "compiling...");
+        assert_eq!(rows.last().unwrap(), "Running in background");
+
+        transcript.record_tool_start(
+            "call-poll".to_owned(),
+            "write_stdin".to_owned(),
+            json!({"sessionId": "cmd-99-0"}),
+        );
+        transcript.record_tool_end(
+            "call-poll",
+            "test failed\n\nProcess exited with code 101".to_owned(),
+            true,
+            None,
+            Some(json!({"sessionId": "cmd-99-0", "status": "exited", "exitCode": 101})),
+        );
+
+        let poll_detail = transcript.tool_details.get(&2).unwrap();
+        let poll_collapsed = card_texts(&render(poll_detail, false, false, 70, None, "Ctrl+O"));
+        assert_eq!(poll_collapsed[0], "bash (output) · cargo test --workspace");
+        assert!(
+            !poll_collapsed.iter().any(|row| row.contains("cmd-99-0")),
+            "{poll_collapsed:?}"
+        );
+        let poll_expanded = card_texts(&render(poll_detail, true, false, 70, None, "Ctrl+O"));
+        assert!(
+            !poll_expanded
+                .iter()
+                .any(|row| row.contains("[Tool details:")),
+            "internal process metadata must not dump raw JSON: {poll_expanded:?}"
+        );
+
+        let settled_bg = transcript.tool_details.get(&1).unwrap();
+        let settled_lines = render(settled_bg, false, false, 70, None, "Ctrl+O");
+        assert!(
+            texts(&settled_lines)[0].starts_with("╭─ ✗ "),
+            "settled non-zero background bash card must flip to ✗: {:?}",
+            texts(&settled_lines)
+        );
+        assert!(
+            !transcript.sync_background_processes(&[vanora_core::BackgroundProcessSnapshot {
+                session_id: "cmd-99-0".to_owned(),
+                command: "cargo test --workspace".to_owned(),
+                working_directory: "/tmp".to_owned(),
+                status: vanora_core::BackgroundProcessStatus::Exited,
+                exit_code: Some(101),
+                timed_out: false,
+                started_at_ms: 1,
+                ended_at_ms: Some(2),
+                output_preview: "test failed".to_owned(),
+            }])
+        );
+    }
+
+    #[test]
+    fn runtime_notifications_suppress_internal_wakeups_and_dedup_interrupted_notice() {
+        let mut transcript = crate::Transcript::default();
+        assert!(!crate::append_runtime_notification(
+            &mut transcript,
+            "Background process finished:\n{\"sessionId\":\"cmd-1\",\"exitCode\":0}"
+        ));
+        assert!(!crate::append_runtime_notification(
+            &mut transcript,
+            "Background subagent task 1234 is completed. Use task_get to collect its result."
+        ));
+        assert!(!crate::append_runtime_notification(
+            &mut transcript,
+            "Workflow wf-1234 finished."
+        ));
+        assert!(transcript.text.is_empty());
+
+        assert!(crate::append_runtime_notification(
+            &mut transcript,
+            "[Team message from reviewer (550e8400-e29b-41d4-a716-446655440000)]\nLooks good!"
+        ));
+        assert!(
+            !transcript.text.contains("[runtime]"),
+            "{}",
+            transcript.text
+        );
+        assert!(
+            !transcript
+                .text
+                .contains("550e8400-e29b-41d4-a716-446655440000"),
+            "{}",
+            transcript.text
+        );
+        assert!(
+            transcript.text.contains("Team message from reviewer")
+                && transcript.text.contains("Looks good!"),
+            "{}",
+            transcript.text
+        );
+
+        assert!(crate::append_interrupted_notice(
+            &mut transcript,
+            Some("Operation aborted")
+        ));
+        assert!(!crate::append_interrupted_notice(&mut transcript, None));
+        assert_eq!(transcript.text.matches("■ Interrupted").count(), 1);
     }
 }

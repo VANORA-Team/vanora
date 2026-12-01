@@ -176,6 +176,11 @@ impl Transcript {
     }
 
     pub(crate) fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
+        self.interrupted_notice_shown = false;
+        let session_command = (name == "write_stdin")
+            .then(|| input.get("sessionId").and_then(Value::as_str))
+            .flatten()
+            .and_then(|session_id| self.process_commands.get(session_id).cloned());
         let detail_id = self
             .call_detail_ids
             .get(&call_id)
@@ -188,6 +193,7 @@ impl Transcript {
                     ToolCallDetails {
                         name: name.clone(),
                         input: input.clone(),
+                        session_command: session_command.clone(),
                         output: None,
                         output_newlines: 0,
                         preview_details: None,
@@ -225,6 +231,9 @@ impl Transcript {
         if let Some(detail) = self.tool_details.get_mut(&detail_id) {
             detail.name = name;
             detail.input = input;
+            if session_command.is_some() {
+                detail.session_command = session_command;
+            }
         }
         self.note_detail_change(detail_id);
     }
@@ -255,32 +264,289 @@ impl Transcript {
         let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
             return false;
         };
-        let Some(detail) = self.tool_details.get_mut(&detail_id) else {
-            return false;
-        };
-        detail.output_newlines = output.bytes().filter(|byte| *byte == b'\n').count();
-        detail.output = Some(output);
-        if detail.name == "edit" {
-            if is_error {
-                // A failed write never applied the previewed diff.
+        let (bash_session, write_stdin_settlement) = {
+            let Some(detail) = self.tool_details.get_mut(&detail_id) else {
+                return false;
+            };
+            detail.output_newlines = output.bytes().filter(|byte| *byte == b'\n').count();
+            detail.output = Some(output);
+            if detail.name == "edit" {
+                if is_error {
+                    // A failed write never applied the previewed diff.
+                    detail.preview_details = None;
+                } else if result_details
+                    .as_ref()
+                    .is_some_and(|details| details.get("diff").and_then(Value::as_str).is_some())
+                {
+                    detail.preview_details = result_details.clone();
+                }
+                detail.result_details = None;
+            } else {
                 detail.preview_details = None;
-            } else if result_details
-                .as_ref()
-                .is_some_and(|details| details.get("diff").and_then(Value::as_str).is_some())
-            {
-                detail.preview_details = result_details;
+                detail.result_details = result_details.clone();
             }
-            detail.result_details = None;
-        } else {
-            detail.preview_details = None;
-            detail.result_details = result_details;
-        }
-        detail.finished = true;
-        detail.output_truncated = false;
-        detail.is_error = is_error;
-        detail.duration_ms = duration_ms;
+            if detail.name == "write_stdin" && detail.session_command.is_none() {
+                detail.session_command = detail
+                    .input
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.process_commands.get(id).cloned());
+            }
+            detail.finished = true;
+            detail.output_truncated = false;
+            detail.is_error = is_error;
+            detail.duration_ms = duration_ms;
+
+            let bash_session = (detail.name == "bash")
+                .then(|| {
+                    let session_id = result_details
+                        .as_ref()?
+                        .get("sessionId")
+                        .and_then(Value::as_str)?;
+                    let command = detail.input.get("command").and_then(Value::as_str)?;
+                    Some((session_id.to_owned(), command.to_owned()))
+                })
+                .flatten();
+            let write_stdin_settlement = (detail.name == "write_stdin")
+                .then(|| {
+                    let details = result_details.as_ref()?;
+                    if details.get("status").and_then(Value::as_str) != Some("exited") {
+                        return None;
+                    }
+                    let session_id = details.get("sessionId").and_then(Value::as_str)?.to_owned();
+                    let exit_code = details.get("exitCode").and_then(Value::as_i64);
+                    let timed_out = details
+                        .get("timedOut")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let terminate = detail
+                        .input
+                        .get("terminate")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some((
+                        session_id,
+                        exit_code,
+                        timed_out,
+                        timed_out || (!terminate && exit_code != Some(0)),
+                    ))
+                })
+                .flatten();
+            (bash_session, write_stdin_settlement)
+        };
         self.note_detail_change(detail_id);
+
+        if let Some((session_id, command)) = bash_session {
+            self.process_commands
+                .insert(session_id.clone(), command.clone());
+            let mut touched = Vec::new();
+            for (&other_id, other) in &mut self.tool_details {
+                if other.name == "write_stdin"
+                    && other.session_command.is_none()
+                    && other.input.get("sessionId").and_then(Value::as_str)
+                        == Some(session_id.as_str())
+                {
+                    other.session_command = Some(command.clone());
+                    touched.push(other_id);
+                }
+            }
+            for other_id in touched {
+                self.note_detail_change(other_id);
+            }
+        }
+
+        if let Some((session_id, exit_code, timed_out, failed)) = write_stdin_settlement {
+            self.settle_bash_card(&session_id, exit_code, timed_out, failed, None);
+        }
         true
+    }
+
+    fn settle_bash_card(
+        &mut self,
+        session_id: &str,
+        exit_code: Option<i64>,
+        timed_out: bool,
+        failed: bool,
+        preview_output: Option<&str>,
+    ) -> bool {
+        let mut touched = Vec::new();
+        for (&detail_id, detail) in &mut self.tool_details {
+            if detail.name != "bash" || !detail.finished {
+                continue;
+            }
+            let Some(details) = detail.result_details.as_mut() else {
+                continue;
+            };
+            if details.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+                continue;
+            }
+            let mut changed = false;
+            if details.get("status").and_then(Value::as_str) != Some("exited") {
+                details["status"] = serde_json::json!("exited");
+                changed = true;
+            }
+            let exit_value = match exit_code {
+                Some(code) => serde_json::json!(code),
+                None => Value::Null,
+            };
+            if details.get("exitCode") != Some(&exit_value) {
+                details["exitCode"] = exit_value;
+                changed = true;
+            }
+            if timed_out && details.get("timedOut").and_then(Value::as_bool) != Some(true) {
+                details["timedOut"] = serde_json::json!(true);
+                changed = true;
+            }
+            if detail.is_error != failed {
+                detail.is_error = failed;
+                changed = true;
+            }
+            if let Some(preview) = preview_output.filter(|text| !text.trim().is_empty()) {
+                let current = detail.output.as_deref().unwrap_or_default();
+                let placeholder =
+                    current.trim().is_empty() || current.starts_with("(no output yet)");
+                if placeholder {
+                    detail.output_newlines = preview.bytes().filter(|byte| *byte == b'\n').count();
+                    detail.output = Some(preview.to_owned());
+                    changed = true;
+                }
+            }
+            if changed {
+                touched.push(detail_id);
+            }
+        }
+        let any = !touched.is_empty();
+        for detail_id in touched {
+            self.note_detail_change(detail_id);
+        }
+        any
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn sync_background_processes(
+        &mut self,
+        processes: &[vanora_core::BackgroundProcessSnapshot],
+    ) -> bool {
+        let mut changed = false;
+        for process in processes {
+            if !self.process_commands.contains_key(&process.session_id)
+                && !process.command.is_empty()
+            {
+                self.process_commands
+                    .insert(process.session_id.clone(), process.command.clone());
+            }
+            if !process.is_running() {
+                changed |= self.settle_bash_card(
+                    &process.session_id,
+                    process.exit_code.map(i64::from),
+                    process.timed_out,
+                    process.is_failed(),
+                    Some(&process.output_preview),
+                );
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn sync_subagent_runs(
+        &mut self,
+        runs: &[vanora_core::BackgroundSubagentSnapshot],
+    ) -> bool {
+        let mut touched = Vec::new();
+        for (&detail_id, detail) in &mut self.tool_details {
+            if detail.name != "agent" || !detail.finished {
+                continue;
+            }
+            let Some(details) = detail.result_details.as_mut() else {
+                continue;
+            };
+            let Some(task_id) = details
+                .get("taskId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(run) = runs.iter().find(|run| run.task_id == task_id) else {
+                continue;
+            };
+            let status_str = match run.status {
+                vanora_core::BackgroundSubagentStatus::Running => "running",
+                vanora_core::BackgroundSubagentStatus::Cancelling => "cancelling",
+                vanora_core::BackgroundSubagentStatus::Completed => "completed",
+                vanora_core::BackgroundSubagentStatus::Failed => "failed",
+                vanora_core::BackgroundSubagentStatus::Cancelled => "cancelled",
+                vanora_core::BackgroundSubagentStatus::Interrupted => "interrupted",
+            };
+            let mut changed = false;
+            if details.get("status").and_then(Value::as_str) != Some(status_str) {
+                details["status"] = serde_json::json!(status_str);
+                changed = true;
+            }
+            let failed = run.status == vanora_core::BackgroundSubagentStatus::Failed;
+            if detail.is_error != failed {
+                detail.is_error = failed;
+                changed = true;
+            }
+            if changed {
+                touched.push(detail_id);
+            }
+        }
+        let any = !touched.is_empty();
+        for detail_id in touched {
+            self.note_detail_change(detail_id);
+        }
+        any
+    }
+
+    pub(crate) fn sync_workflow_runs(&mut self, runs: &[vanora_core::WorkflowRunSnapshot]) -> bool {
+        let mut touched = Vec::new();
+        for (&detail_id, detail) in &mut self.tool_details {
+            if detail.name != "workflow" || !detail.finished {
+                continue;
+            }
+            let Some(details) = detail.result_details.as_mut() else {
+                continue;
+            };
+            let Some(run_id) = details
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(workflow) = runs.iter().find(|workflow| workflow.id == run_id) else {
+                continue;
+            };
+            let status_str = if workflow.queued {
+                "queued"
+            } else if workflow.running {
+                "running"
+            } else if workflow.cancelled {
+                "cancelled"
+            } else if workflow.failed {
+                "failed"
+            } else {
+                "completed"
+            };
+            let mut changed = false;
+            if details.get("status").and_then(Value::as_str) != Some(status_str) {
+                details["status"] = serde_json::json!(status_str);
+                changed = true;
+            }
+            if detail.is_error != workflow.failed {
+                detail.is_error = workflow.failed;
+                changed = true;
+            }
+            if changed {
+                touched.push(detail_id);
+            }
+        }
+        let any = !touched.is_empty();
+        for detail_id in touched {
+            self.note_detail_change(detail_id);
+        }
+        any
     }
 
     pub(crate) fn record_tool_output(
@@ -540,6 +806,7 @@ impl Transcript {
                 self.call_detail_ids.insert(call_id, *new_id);
             }
         }
+        self.process_commands.extend(history.process_commands);
         let preview_offset = self.inline_previews.len();
         let history_preview_count = history.inline_previews.len();
         self.inline_previews.extend(history.inline_previews);
@@ -646,6 +913,7 @@ pub(crate) fn append_user_transcript_message(
     text: &str,
     image_marker: &str,
 ) {
+    transcript.interrupted_notice_shown = false;
     if !transcript.is_empty() {
         transcript.separate_message();
     }
@@ -665,13 +933,86 @@ pub(crate) fn append_user_transcript_message(
     transcript.end_theme_style();
 }
 
-pub(crate) fn append_runtime_notification(transcript: &mut Transcript, text: &str) {
+/// Whether `text` is an internal model-wakeup notification whose status is already reflected by
+/// background tool cards and `/sidebar`.
+pub(crate) fn is_internal_runtime_notification(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Background process finished:")
+        || trimmed.starts_with("Background subagent task ")
+        || trimmed.starts_with("Workflow ")
+        || trimmed.starts_with("A user-approved Host task has finished")
+}
+
+fn clean_team_notification_header(header: &str) -> String {
+    let inner = header
+        .trim()
+        .strip_prefix('[')
+        .unwrap_or(header)
+        .strip_suffix(']')
+        .unwrap_or(header)
+        .trim();
+    if let Some((prefix, paren)) = inner.rsplit_once(" (")
+        && let Some(candidate) = paren.strip_suffix(')')
+        && uuid::Uuid::parse_str(candidate).is_ok()
+    {
+        return crate::sanitize_single_line(prefix);
+    }
+    crate::sanitize_single_line(inner)
+}
+
+pub(crate) fn append_runtime_notification(transcript: &mut Transcript, text: &str) -> bool {
+    if text.trim().is_empty() || is_internal_runtime_notification(text) {
+        return false;
+    }
+    transcript.interrupted_notice_shown = false;
     transcript.separate_message();
-    transcript.push_theme_style("customMessageLabel", None, "[runtime] ");
-    transcript.push_theme_style(
-        "customMessageText",
-        None,
-        &crate::sanitize_terminal_text(text),
-    );
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[Team message")
+        && let Some(close) = trimmed.find(']')
+    {
+        let header = clean_team_notification_header(&trimmed[..=close]);
+        let body = trimmed[close + 1..].trim();
+        transcript.push_theme_style("customMessageLabel", None, &format!("◆ {header}"));
+        if !body.is_empty() {
+            transcript.push_str("\n");
+            transcript.push_theme_style(
+                "customMessageText",
+                None,
+                &crate::sanitize_terminal_text(body),
+            );
+        }
+    } else {
+        transcript.push_theme_style(
+            "customMessageText",
+            None,
+            &crate::sanitize_terminal_text(text.trim_end()),
+        );
+    }
     transcript.push_str("\n");
+    true
+}
+
+pub(crate) fn append_interrupted_notice(transcript: &mut Transcript, detail: Option<&str>) -> bool {
+    if transcript.interrupted_notice_shown {
+        return false;
+    }
+    transcript.interrupted_notice_shown = true;
+    transcript.separate_message();
+    transcript.push_theme_style("warning", None, "■ Interrupted");
+    if let Some(detail) = detail.map(crate::sanitize_single_line).filter(|text| {
+        let lower = text.trim().to_ascii_lowercase();
+        !lower.is_empty()
+            && !matches!(
+                lower.as_str(),
+                "operation aborted"
+                    | "request aborted"
+                    | "aborted"
+                    | "cancelled"
+                    | "command aborted"
+            )
+    }) {
+        transcript.push_theme_style("dim", None, &format!(" · {}", detail.trim()));
+    }
+    transcript.push_str("\n");
+    true
 }

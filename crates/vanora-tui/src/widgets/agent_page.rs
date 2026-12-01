@@ -562,6 +562,7 @@ fn tool_rows(
     let detail = ToolCallDetails {
         name: call.name.clone(),
         input: call.input.clone(),
+        session_command: None,
         output: call.output.clone(),
         output_newlines: call.output.as_deref().map_or(0, |output| {
             output.bytes().filter(|byte| *byte == b'\n').count()

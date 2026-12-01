@@ -1705,7 +1705,7 @@ pub(crate) fn receive(
             let mut row = *row;
             let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
             let status = row.status();
-            let mut message = format!("Host task {} · {} · {status}", row.id(), row.host);
+            let mut message = format!("Host task · {} · {status}", row.host);
             if let Some(error) = &row.error {
                 message.push_str(" · ");
                 message.push_str(error);
@@ -1935,23 +1935,35 @@ fn announce_completion(tab: &mut Tab, row: &TaskRow) {
         .as_deref()
         .or(record.error.as_deref())
         .unwrap_or("");
-    let status = format!(
-        "\n[Host task {} · {} · {}]\n{}{}\n",
-        row.id(),
-        row.host,
-        row.status(),
-        sanitize_terminal_text(details),
-        if record.changes_available {
-            "\nReview files with /host-task."
-        } else {
-            ""
-        },
-    );
+    let header_token = match record.status {
+        vanora_protocol::host_task::HostTaskStatus::Failed => "error",
+        vanora_protocol::host_task::HostTaskStatus::Cancelled => "warning",
+        _ => "accent",
+    };
+    tab.app.finish_streaming_thinking();
     tab.app.finish_assistant_markdown();
-    tab.app.transcript.push_str(&status);
+    tab.app.transcript.separate_message();
+    tab.app.transcript.push_theme_style(
+        header_token,
+        None,
+        &format!("◆ Host task · {} · {}", row.host, row.status()),
+    );
+    let body = sanitize_terminal_text(details.trim());
+    if !body.is_empty() {
+        tab.app.transcript.push('\n');
+        tab.app.transcript.push_str(&body);
+    }
+    if record.changes_available {
+        tab.app.transcript.push('\n');
+        tab.app
+            .transcript
+            .push_theme_style("muted", None, "Review files with /host-task.");
+    }
+    tab.app.transcript.push('\n');
+    tab.app.follow_stream_output();
     report(
         &mut tab.app,
-        &format!("Host task {} · {}", row.id(), row.status()),
+        &format!("Host task · {} · {}", row.host, row.status()),
     );
 }
 
@@ -2331,7 +2343,6 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
                     }
                 ),
             ));
-            detail.push(format!("Task ID  {}", approval.id));
             detail.push(format!(
                 "Checkout  {}",
                 checkout_path(&approval.target.workspace, &approval.id)

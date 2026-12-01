@@ -325,6 +325,7 @@ impl App {
             AgentEvent::MessageStart { message } => {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
+                        self.transcript.interrupted_notice_shown = false;
                         self.painted_submitted_prompt = false;
                         self.user_message_open = false;
                         self.retry_stream_start_offset = Some(self.transcript.text.len());
@@ -334,6 +335,7 @@ impl App {
                     // of the turn that reads it, so the count starts again with that turn. A goal's
                     // continuation is a developer message and leaves the count running.
                     Some("user") => {
+                        self.transcript.interrupted_notice_shown = false;
                         self.turns_since_message = usize::from(self.turn_open);
                         self.user_message_open = true;
                     }
@@ -346,10 +348,12 @@ impl App {
                     && message["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
                     && message["display"] == true
                     && let Some(text) = message["content"].as_str()
+                    && !crate::is_internal_runtime_notification(text)
                 {
                     self.finish_streaming_thinking();
-                    crate::append_runtime_notification(&mut self.transcript, text);
-                    self.follow_stream_output();
+                    if crate::append_runtime_notification(&mut self.transcript, text) {
+                        self.follow_stream_output();
+                    }
                 }
                 match message.get("role").and_then(Value::as_str) {
                     Some("user") => self.handle_user_message_end(&message, user_started),
@@ -637,16 +641,19 @@ impl App {
                     }
                 }
                 if let Some(message) = error_message {
-                    let label = if stop_reason.as_deref() == Some("aborted") {
-                        "request aborted"
+                    if stop_reason.as_deref() == Some("aborted") {
+                        crate::append_interrupted_notice(&mut self.transcript, Some(&message));
+                        self.status = "Interrupted · enter another prompt".to_owned();
                     } else {
-                        "provider error"
-                    };
-                    self.transcript.push_str(&format!(
-                        "\n[{label}] {}\n",
-                        sanitize_terminal_text(&message)
-                    ));
-                    self.status = format!("Turn {turn} failed");
+                        self.transcript.separate_message();
+                        self.transcript.push_theme_style(
+                            "error",
+                            None,
+                            &format!("✗ Provider error · {}", sanitize_terminal_text(&message)),
+                        );
+                        self.transcript.push('\n');
+                        self.status = format!("Turn {turn} failed");
+                    }
                     self.follow_stream_output();
                 } else {
                     let status = if tool_calls == 0 {
@@ -688,7 +695,7 @@ impl App {
                 self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
-                self.transcript.push_str("\n[interrupted]\n");
+                crate::append_interrupted_notice(&mut self.transcript, None);
                 self.status = "Interrupted · finishing current turn…".to_owned();
                 self.follow_stream_output();
             }

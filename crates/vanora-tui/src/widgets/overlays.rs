@@ -793,9 +793,14 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
         // The model has written the whole call; the card paints it as it will run, until the
         // runtime starts it and the transcript takes the card over.
         let input = crate::partial_tool_input(&call.arguments);
+        let session_command = (call.name == "write_stdin")
+            .then(|| input.get("sessionId").and_then(serde_json::Value::as_str))
+            .flatten()
+            .and_then(|id| app.transcript.process_commands.get(id).cloned());
         let detail = ToolCallDetails {
             name: call.name.clone(),
             input,
+            session_command,
             output: None,
             output_newlines: 0,
             preview_details: app.show_streaming_tool_details.then(|| {

@@ -782,9 +782,14 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             reason,
             prefix_rule,
         } => {
+            let session_command = (tool_name == "write_stdin")
+                .then(|| input.get("sessionId").and_then(serde_json::Value::as_str))
+                .flatten()
+                .and_then(|id| app.transcript.process_commands.get(id).cloned());
             let detail = crate::ToolCallDetails {
                 name: tool_name.clone(),
                 input: input.clone(),
+                session_command,
                 output: None,
                 output_newlines: 0,
                 preview_details: None,

@@ -34,6 +34,7 @@ fn bash_detail(command: &str) -> ToolCallDetails {
     ToolCallDetails {
         name: "bash".to_owned(),
         input: json!({ "command": command }),
+        session_command: None,
         output: None,
         output_newlines: 0,
         preview_details: None,
@@ -57,6 +58,7 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
     ToolCallDetails {
         name: name.to_owned(),
         input,
+        session_command: None,
         output: None,
         output_newlines: 0,
         preview_details: None,

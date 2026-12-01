@@ -142,7 +142,10 @@ impl App {
                 self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
-            UiEvent::WorkflowRuns(runs) => self.workflow_runs = runs,
+            UiEvent::WorkflowRuns(runs) => {
+                self.transcript.sync_workflow_runs(&runs);
+                self.workflow_runs = runs;
+            }
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }
@@ -193,6 +196,7 @@ impl App {
                 {
                     self.stop_armed = None;
                 }
+                self.transcript.sync_subagent_runs(&runs);
                 self.subagent_runs = runs;
                 self.prune_agent_histories();
             }

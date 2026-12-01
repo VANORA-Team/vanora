@@ -121,6 +121,7 @@ pub(crate) fn transcript_from_entries<'a>(
                 let Some(payload) = payload else {
                     continue;
                 };
+                transcript.interrupted_notice_shown = false;
                 append_assistant_content(&mut transcript, payload);
                 if let Some(calls) = payload
                     .get("tool_calls")
@@ -145,8 +146,12 @@ pub(crate) fn transcript_from_entries<'a>(
                     .and_then(serde_json::Value::as_str)
                     == Some("aborted")
                 {
-                    transcript.separate_message();
-                    transcript.push_str("[interrupted]\n");
+                    append_interrupted_notice(
+                        &mut transcript,
+                        payload
+                            .get("error_message")
+                            .and_then(serde_json::Value::as_str),
+                    );
                 }
             }
             "tool_result" => {
