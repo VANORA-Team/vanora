@@ -982,7 +982,7 @@ fn bug_report_block(app: &App, width: u16) -> PickerBlock {
     let mut rows = PickerBlock::new([
         header_row("Send a private report to Vanora support?"),
         muted_row(text::clip_text(
-            "Includes Vanora version, platform, and available model error diagnostics.",
+            "Includes the version, platform, and available session and model error metadata.",
             columns,
         )),
         muted_row(text::clip_text(

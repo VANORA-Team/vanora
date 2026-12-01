@@ -17,9 +17,12 @@ with Core owner access. The upload limit is 4 MiB.
 ## Report a bug
 
 Enter `/bug [description]` in the TUI. Choose whether to include the current
-conversation, then send the private report to Vanora support. Diagnostics
-include the version, platform, and available model errors. Including the
-conversation adds its redacted messages and text tool output.
+conversation, then send the private report to Vanora support. The report
+includes your description, the Vanora version, platform and architecture,
+and available session and model metadata such as message counts, stop reasons,
+and HTTP status codes. Vanora omits environment variable names and values and
+raw provider error text. Including the conversation adds its messages and text
+tool output with recognizable credentials redacted.
 
 Vanora attributes the report to your local Vanora sign-in or personal API key
 when available. Signed-out reports are anonymous. After a successful submission,

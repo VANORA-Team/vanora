@@ -75,7 +75,7 @@ async fn upload(
         if reason != Some("error") && diagnostics.is_none_or(Vec::is_empty) {
             continue;
         }
-        // Provider diagnostic details may contain raw request or response bodies.
+        // Provider error messages and diagnostic details can contain credentials or request data.
         let diagnostics = diagnostics
             .into_iter()
             .flatten()
@@ -93,7 +93,6 @@ async fn upload(
             "provider": response_field("provider"),
             "model": response_field("model"),
             "stopReason": reason.map(|text| redact(text, key)),
-            "errorMessage": response_field("errorMessage"),
             "diagnostics": diagnostics,
         });
         let size = serde_json::to_vec(&failure)?.len() + 1;
@@ -117,10 +116,6 @@ async fn upload(
             "version": env!("CARGO_PKG_VERSION"),
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
-            "vanoraEnvironmentVariables": std::env::vars_os()
-                .filter_map(|(name, _)| name.into_string().ok())
-                .filter(|name| name.starts_with("VANORA_"))
-                .collect::<std::collections::BTreeSet<_>>(),
         },
         "session": {
             "id": session_id, "included": include_session, "summaryIncluded": false,
@@ -236,7 +231,7 @@ mod tests {
             "payload": {
                 "text": "private model answer",
                 "replay": {"provider":"fixture", "model":"model", "api":"fixture", "stopReason":"error",
-                    "errorMessage":"timed out with password=fixture-password",
+                    "errorMessage":"request for fixture@example.invalid failed with opaque-fixture-credential",
                     "diagnostics":[{"type":"failure","details":{"status":502,"body":"private response body"}}]},
             },
         }))?;
@@ -279,9 +274,15 @@ mod tests {
                 for name in ["report.json", "diagnostics.json"] {
                     assert!(body.contains(&format!("name=\"{name}\"; filename=\"{name}\"")));
                 }
+                assert!(body.contains("\"model\":\"model\""));
                 assert!(body.contains("\"status\":502"));
                 assert!(body.contains("\"stopReason\":\"error\""));
+                assert!(body.contains("Reproduction password=[redacted]"));
                 assert!(!body.contains("fixture-password"));
+                assert!(!body.contains("\"vanoraEnvironmentVariables\""));
+                assert!(!body.contains("\"errorMessage\""));
+                assert!(!body.contains("fixture@example.invalid"));
+                assert!(!body.contains("opaque-fixture-credential"));
                 assert!(!body.contains("private response body"));
                 assert_eq!(
                     body.contains("name=\"session.jsonl\"; filename=\"session.jsonl\""),
@@ -297,7 +298,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let description = "Reproduction";
+        let description = "Reproduction password=fixture-password";
         assert_eq!(
             upload(&endpoint, None, Some(&snapshot), description, false).await?,
             "receipt"
