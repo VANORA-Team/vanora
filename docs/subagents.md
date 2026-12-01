@@ -287,8 +287,9 @@ go when their task record is pruned. Both background runs and runs a turn waits
 on (`background: false`) are persisted so a run interrupted by `Esc` or a
 restart keeps its task ID, history, and resumable checkpoint.
 
-The **agents sidebar** opens on the right of a terminal at least 100 columns
-wide while a subagent or workflow is active. Once all of that work ends, it
+The **agents sidebar** (`/sidebar` or `Ctrl-B`) opens on the right of a
+terminal at least 100 columns wide while a subagent, background workflow, or
+background shell process is active. Once all of that work ends, it
 automatically closes unless you opened it manually or are still using it. It
 lists the work the session orchestrates in sections, each with a count:
 
@@ -331,12 +332,13 @@ lists the work the session orchestrates in sections, each with a count:
 ╰──────────────────────────────────────╯
 ```
 
-**Running** lists the runs and workflow cells still going, newest first. A run
-with several agents opens into a row per agent and counts how many are done; a
-working agent shows what it does now under its name. A workflow cell lists the
-runs its script started under it. The cells are read again while one of them
-runs, about once a second, and as soon as the agent's `workflow` tool starts,
-waits on or stops one, also in the middle of a turn.
+**Running** lists the runs, workflow runs, and background `bash` processes still
+going, newest first. A run with several agents opens into a row per agent and
+counts how many are done; a working agent shows what it does now under its name.
+A workflow run lists the runs its script started under it, and a background
+shell process shows its latest output line. Workflow runs and background
+processes are refreshed about once a second while active, and immediately when
+`workflow`, `bash`, or `write_stdin` starts, updates, or stops one.
 
 Each agent (a run of one, or one agent of a run of several) leads with a
 chevron that opens its **conversation preview** in place: `Space` on the
@@ -378,8 +380,8 @@ opened, not steered or stopped; a team session is messaged, not stopped.
 | `[` / `]` | — | The previous / next agent in the sidebar |
 | `s` | Steer the selected run or team session: the prompt shows `Steer …`; type and submit | Same |
 | `f` | Queue a follow-up for when the run's agents, or the team session, would stop | Same |
-| `x` `x` | Stop the run (the second press within three seconds confirms) | Same |
-| `r` | Refresh the workflow cells and the team | Same on a workflow's page; read a team session again on its page |
+| `x` `x` | Stop the selected run, active workflow, or background process (the second press within three seconds confirms) | Same |
+| `r` | Refresh workflows, background processes, and the team | Same on a workflow or process page; read a team session again on its page |
 | `Esc` | Give the keys back to the prompt | Let go of the focused entry, then go up a page, then back to the sidebar |
 
 A click selects an entry and a second click opens it; a click on an agent's

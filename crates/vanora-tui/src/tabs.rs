@@ -655,10 +655,10 @@ pub(crate) fn dispatch_worker_event_with_notification(
     let Some(outcome) = notification_outcome else {
         return;
     };
-    let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
         return;
     };
-    let Some(prompt) = tab.app.notification_prompt.as_deref() else {
+    let Some(prompt) = tab.app.notification_prompt.take() else {
         return;
     };
     let outcome = if matches!(outcome, TaskCompletionOutcome::Completed)
@@ -685,7 +685,7 @@ pub(crate) fn dispatch_worker_event_with_notification(
     vanora_core::notify_task_completion(
         tab.app.task_completion_notification_mode,
         background,
-        Some(prompt),
+        Some(prompt.as_str()),
         tab.app.notification_assistant_text.as_deref(),
         error,
         outcome,

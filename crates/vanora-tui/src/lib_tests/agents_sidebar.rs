@@ -1634,3 +1634,71 @@ fn team_labels_and_panel_hide_internal_ids() {
         );
     }
 }
+
+#[test]
+fn background_processes_show_in_sidebar_open_process_page_and_confirm_stop() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::WorkflowRuns(vec![WorkflowRunSnapshot {
+        id: "wf-1".to_owned(),
+        title: Some("Deploy pipeline".to_owned()),
+        queued: false,
+        running: true,
+        failed: false,
+        cancelled: false,
+        output: "## phase: verify\nall checks green".to_owned(),
+        started_at_ms: NOW - 5_000,
+        elapsed_ms: 5_000,
+    }]));
+    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
+        BackgroundProcessSnapshot {
+            session_id: "7".to_owned(),
+            command: "npm run dev -- --port 3000".to_owned(),
+            working_directory: "/workspace/app".to_owned(),
+            status: BackgroundProcessStatus::Running,
+            exit_code: None,
+            timed_out: false,
+            started_at_ms: NOW - 12_000,
+            ended_at_ms: None,
+            output_preview: "vite v6 ready in 120ms\nLocal: http://localhost:3000/\n".to_owned(),
+        },
+    ]));
+    assert!(crate::subagent_sidebar_visible(&app, 120));
+    let title = crate::line_text(&crate::widgets::agents::sidebar_title(&app));
+    assert!(title.contains("1 shell"), "{title}");
+
+    let rows = texts(&crate::widgets::agents::sidebar_rows(&app, 52, NOW)).join("\n");
+    assert!(rows.contains("bash: npm run dev -- --port 3000"), "{rows}");
+    assert!(
+        rows.contains("↳ Local: http://localhost:3000/"),
+        "running process shows its latest output line: {rows}"
+    );
+
+    // Double-pressing `x` stops an active workflow and a running background process.
+    let wf_key = AgentKey::Workflow("wf-1".to_owned());
+    assert!(app.request_subagent_stop(&wf_key).is_none());
+    assert!(app.status.contains("Press x again"), "{}", app.status);
+    assert!(matches!(
+        app.request_subagent_stop(&wf_key),
+        Some(Action::Subagent(SessionSettingRequest::StopWorkflow { ref run_id })) if run_id == "wf-1"
+    ));
+
+    let proc_key = AgentKey::Process("7".to_owned());
+    app.open_agent(proc_key.clone());
+    let page = crate::widgets::agent_page::agent_page(&app, &proc_key, 80, NOW)
+        .lines
+        .iter()
+        .map(crate::line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(page.contains("npm run dev -- --port 3000"), "{page}");
+    assert!(page.contains("in /workspace/app"), "{page}");
+    assert!(page.contains("Local: http://localhost:3000/"), "{page}");
+    assert!(page.contains("x stop process"), "{page}");
+
+    assert!(app.request_subagent_stop(&proc_key).is_none());
+    assert!(matches!(
+        app.request_subagent_stop(&proc_key),
+        Some(Action::Subagent(SessionSettingRequest::StopProcess { ref session_id })) if session_id == "7"
+    ));
+}

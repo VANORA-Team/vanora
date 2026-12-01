@@ -253,6 +253,9 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         | SessionSettingRequest::RecordSideQuestion(_)
                         | SessionSettingRequest::RecordSessionTitle(_) => {}
                         SessionSettingRequest::Workflows
+                        | SessionSettingRequest::StopWorkflow { .. }
+                        | SessionSettingRequest::Processes
+                        | SessionSettingRequest::StopProcess { .. }
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamJoin { .. }
                         | SessionSettingRequest::TeamLeave
@@ -570,6 +573,15 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
         },
         SessionSettingRequest::TeamLeave => RpcCommand::LeaveTeam { id },
         SessionSettingRequest::Workflows => RpcCommand::GetWorkflows { id },
+        SessionSettingRequest::StopWorkflow { run_id } => RpcCommand::StopWorkflow {
+            id,
+            run_id: run_id.clone(),
+        },
+        SessionSettingRequest::Processes => RpcCommand::GetProcesses { id },
+        SessionSettingRequest::StopProcess { session_id } => RpcCommand::StopProcess {
+            id,
+            session_id: session_id.clone(),
+        },
         SessionSettingRequest::TeamMessage {
             session,
             message,
@@ -626,9 +638,15 @@ fn remote_runtime_event(
         SessionSettingRequest::Workflows => {
             remote_response_data::<Vec<WorkflowRunSnapshot>>(response).map(UiEvent::WorkflowRuns)
         }
+        SessionSettingRequest::Processes => {
+            remote_response_data::<Vec<BackgroundProcessSnapshot>>(response)
+                .map(UiEvent::BackgroundProcesses)
+        }
         SessionSettingRequest::TeamMessage { .. }
         | SessionSettingRequest::SubagentMessage { .. }
-        | SessionSettingRequest::StopSubagent { .. } => {
+        | SessionSettingRequest::StopSubagent { .. }
+        | SessionSettingRequest::StopWorkflow { .. }
+        | SessionSettingRequest::StopProcess { .. } => {
             remote_response_data::<vanora_protocol::SessionMessageReply>(response)
                 .map(|reply| UiEvent::SessionMessageResult(reply.message))
         }
@@ -1058,6 +1076,9 @@ pub(crate) async fn run_remote_session_connection(
                         | SessionSettingRequest::RecordSideQuestion(_)
                         | SessionSettingRequest::RecordSessionTitle(_) => {}
                         request @ (SessionSettingRequest::Workflows
+                        | SessionSettingRequest::StopWorkflow { .. }
+                        | SessionSettingRequest::Processes
+                        | SessionSettingRequest::StopProcess { .. }
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamJoin { .. }
                         | SessionSettingRequest::TeamLeave
@@ -2606,6 +2627,9 @@ pub(crate) async fn run_remote_session_connection(
                         if matches!(response.command.as_str(),
                             vanora_protocol::COMMAND_GET_TEAM
                             | vanora_protocol::COMMAND_GET_WORKFLOWS
+                            | vanora_protocol::COMMAND_STOP_WORKFLOW
+                            | vanora_protocol::COMMAND_GET_PROCESSES
+                            | vanora_protocol::COMMAND_STOP_PROCESS
                             | vanora_protocol::COMMAND_SEND_TEAM_MESSAGE
                             | vanora_protocol::COMMAND_SEND_SUBAGENT_MESSAGE
                             | vanora_protocol::COMMAND_STOP_SUBAGENT
@@ -3482,8 +3506,15 @@ pub(crate) fn handle_remote_record(
                     }
                     // Keep shared session observers informed without treating
                     // another client's settlement as this client's result.
+                    let automatic = event
+                        .get("automatic")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
                     event_tx
-                        .send((tab_id, UiEvent::RemoteObservedSettlement { success }))
+                        .send((
+                            tab_id,
+                            UiEvent::RemoteObservedSettlement { success, automatic },
+                        ))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                     return Ok(());
                 }
@@ -3743,6 +3774,18 @@ pub(crate) fn local_subagent_request(
             Ok(snapshot) => format!("The subagent run is {}", run_status_label(snapshot.status)),
             Err(error) => format!("Stopping the subagent failed: {error:#}"),
         },
+        SessionSettingRequest::StopWorkflow { run_id } => match control.stop_workflow(&run_id) {
+            Ok(true) => "Workflow cancelled.".to_owned(),
+            Ok(false) => "The workflow has already finished.".to_owned(),
+            Err(error) => format!("Stopping the workflow failed: {error:#}"),
+        },
+        SessionSettingRequest::StopProcess { session_id } => {
+            match control.stop_process(&session_id) {
+                Ok(true) => format!("Background process {session_id} terminated."),
+                Ok(false) => format!("Background process {session_id} is no longer running."),
+                Err(error) => format!("Stopping the background process failed: {error:#}"),
+            }
+        }
         _ => return None,
     })
 }
@@ -3824,8 +3867,20 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     loop {
         let run = tokio::select! {
             changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
+                if changed.is_err() {
                     return Ok(());
+                }
+                match *cancel_rx.borrow_and_update() {
+                    CancelCommand::Shutdown => return Ok(()),
+                    CancelCommand::User => {
+                        deferred_settings.retain(|request| {
+                            !matches!(request, SessionSettingRequest::Prompt(_))
+                        });
+                        event_tx
+                            .send((tab_id, UiEvent::Interrupted))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
+                    CancelCommand::Idle => {}
                 }
                 None
             },
@@ -3908,6 +3963,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .send((tab_id, UiEvent::WorkflowRuns(runs)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
+                        SessionSettingRequest::Processes => {
+                            let processes = session.background_processes();
+                            event_tx
+                                .send((tab_id, UiEvent::BackgroundProcesses(processes)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::Team => {
                             let snapshot = session.team_snapshot();
                             event_tx
@@ -3944,7 +4005,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         request @ (SessionSettingRequest::SubagentMessage { .. }
-                        | SessionSettingRequest::StopSubagent { .. }) => {
+                        | SessionSettingRequest::StopSubagent { .. }
+                        | SessionSettingRequest::StopWorkflow { .. }
+                        | SessionSettingRequest::StopProcess { .. }) => {
                             if let Some(result) = local_subagent_request(&subagent_control, request) {
                                 event_tx
                                     .send((tab_id, UiEvent::SessionMessageResult(result)))
@@ -4236,6 +4299,12 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 tokio::select! {
                                     biased;
                                     result = &mut bash_future => break result,
+                                    changed = runs.receiver.changed(), if runs.open && !runs.pending => {
+                                        runs.changed(changed);
+                                    }
+                                    () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
+                                        runs.send(tab_id, &event_tx)?;
+                                    }
                                     request = setting_rx.recv(), if setting_channel_open => {
                                         handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
                                     }
@@ -4449,6 +4518,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         let cancellation = CancellationToken::new();
         let prompt_queue = session.queue_handle();
         let permission_control = session.begin_live_permissions();
+        let is_automatic_run = matches!(run, SessionRun::Goal | SessionRun::Background(_));
         let mut prompt_future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
         > = match run {
@@ -4623,9 +4693,15 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
 
         match outcome {
             PromptOutcome::Finished(Ok(())) => {
-                event_tx
-                    .send((tab_id, UiEvent::PromptFinished { error: None }))
-                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                let prompt_waiting = is_automatic_run
+                    && deferred_settings
+                        .iter()
+                        .any(|request| matches!(request, SessionSettingRequest::Prompt(_)));
+                if !prompt_waiting {
+                    event_tx
+                        .send((tab_id, UiEvent::PromptFinished { error: None }))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
             }
             PromptOutcome::Finished(Err(error)) => {
                 let message = format!("{error:#}");

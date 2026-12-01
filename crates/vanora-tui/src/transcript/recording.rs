@@ -422,7 +422,6 @@ impl Transcript {
         any
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sync_background_processes(
         &mut self,
         processes: &[vanora_core::BackgroundProcessSnapshot],

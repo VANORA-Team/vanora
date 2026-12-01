@@ -268,6 +268,7 @@ pub(crate) struct App {
     /// Set when this tab painted an idle prompt on submit and is still waiting for the runtime's
     /// matching user message event.
     pub(crate) painted_submitted_prompt: bool,
+    pub(crate) painted_submitted_prompt_text: Option<String>,
     /// Set between a user `MessageStart` and its `MessageEnd`, so synthetic bare `MessageEnd`
     /// records such as `!bash` persistence do not paint a user band.
     pub(crate) user_message_open: bool,
@@ -465,9 +466,11 @@ pub(crate) struct App {
     pub(crate) branch_summary_skip_prompt: bool,
     pub(crate) subagent_runs: Vec<BackgroundSubagentSnapshot>,
     pub(crate) workflow_runs: Vec<WorkflowRunSnapshot>,
+    pub(crate) background_processes: Vec<BackgroundProcessSnapshot>,
     /// Workflow launch calls that may not have published a run yet.
     pub(crate) workflow_launches: HashSet<String>,
     pub(crate) unread_subagent_runs: HashSet<String>,
+    pub(crate) unread_processes: HashSet<String>,
     pub(crate) sidebar_dismissed: bool,
     /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
     pub(crate) sidebar_forced: bool,
@@ -496,12 +499,18 @@ pub(crate) struct App {
     /// The workflow cells runs named that the tab already refreshed the cell list for, so a run
     /// from a cell the session no longer lists does not refresh it again and again.
     pub(crate) requested_run_origins: HashSet<String>,
-    /// The workflow cells should be listed again: the agent's workflow tool ran.
+    /// The workflow runs should be listed again: the agent's workflow tool ran.
     pub(crate) workflows_stale: bool,
-    /// When the workflow cells were last asked for.
+    /// When the workflow runs were last asked for.
     pub(crate) workflows_requested_at: Option<Instant>,
+    /// The background shell processes should be listed again.
+    pub(crate) processes_stale: bool,
+    /// When the background shell processes were last asked for.
+    pub(crate) processes_requested_at: Option<Instant>,
     /// The team sessions should be listed again.
     pub(crate) team_stale: bool,
+    /// When the team sessions were last asked for.
+    pub(crate) team_requested_at: Option<Instant>,
     /// What the tab has read of each team session's conversation, by session ID.
     pub(crate) team_histories: HashMap<String, TeamHistoryRead>,
     /// The agents whose conversation the sidebar shows inline under them, by run and index.
@@ -706,6 +715,7 @@ impl App {
             turns_since_message: 0,
             turn_open: false,
             painted_submitted_prompt: false,
+            painted_submitted_prompt_text: None,
             user_message_open: false,
             streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
@@ -822,8 +832,10 @@ impl App {
             branch_summary_skip_prompt: false,
             subagent_runs: Vec::new(),
             workflow_runs: Vec::new(),
+            background_processes: Vec::new(),
             workflow_launches: HashSet::new(),
             unread_subagent_runs: HashSet::new(),
+            unread_processes: HashSet::new(),
             sidebar_dismissed: false,
             sidebar_forced: false,
             sidebar_focused: false,
@@ -839,7 +851,10 @@ impl App {
             requested_run_origins: HashSet::new(),
             workflows_stale: false,
             workflows_requested_at: None,
+            processes_stale: false,
+            processes_requested_at: None,
             team_stale: false,
+            team_requested_at: None,
             team_histories: HashMap::new(),
             sidebar_preview_scroll_from_bottom: 0,
             sidebar_previews: HashSet::new(),

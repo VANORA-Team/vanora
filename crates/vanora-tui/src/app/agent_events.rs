@@ -516,6 +516,25 @@ impl App {
                 if name == "workflow" {
                     self.workflow_launches.remove(&id);
                     self.workflows_stale = true;
+                } else if matches!(name.as_str(), "bash" | "write_stdin") {
+                    self.processes_stale = true;
+                    if name == "bash"
+                        && details
+                            .as_ref()
+                            .and_then(|value| value.get("status"))
+                            .and_then(Value::as_str)
+                            == Some("running")
+                    {
+                        self.sidebar_dismissed = false;
+                    }
+                } else if name == "agent"
+                    && details
+                        .as_ref()
+                        .and_then(|value| value.get("taskId"))
+                        .and_then(Value::as_str)
+                        .is_some()
+                {
+                    self.sidebar_dismissed = false;
                 }
                 self.streaming_tool_calls
                     .retain(|_, pending| pending.id != id);
@@ -690,6 +709,7 @@ impl App {
                 self.working_since = None;
                 self.turn_open = false;
                 self.painted_submitted_prompt = false;
+                self.painted_submitted_prompt_text = None;
                 self.user_message_open = false;
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
@@ -715,6 +735,7 @@ impl App {
             return;
         }
         if std::mem::take(&mut self.painted_submitted_prompt) {
+            self.painted_submitted_prompt_text = None;
             self.transcript.record_message_images(message);
             return;
         }
@@ -735,6 +756,15 @@ impl App {
             }
             _ => (None, 0),
         };
+        if self
+            .painted_submitted_prompt_text
+            .as_deref()
+            .is_some_and(|expected| expected == text.as_deref().unwrap_or_default())
+        {
+            self.painted_submitted_prompt_text = None;
+            self.transcript.record_message_images(message);
+            return;
+        }
         if text.is_some() || image_count > 0 {
             self.finish_streaming_thinking();
             self.finish_assistant_markdown();

@@ -27,6 +27,7 @@ impl App {
             self.turns_since_message = 0;
             self.turn_open = false;
             self.painted_submitted_prompt = false;
+            self.painted_submitted_prompt_text = None;
             self.user_message_open = false;
         }
     }
@@ -142,10 +143,8 @@ impl App {
                 self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
-            UiEvent::WorkflowRuns(runs) => {
-                self.transcript.sync_workflow_runs(&runs);
-                self.workflow_runs = runs;
-            }
+            UiEvent::WorkflowRuns(runs) => self.apply_workflow_runs(runs),
+            UiEvent::BackgroundProcesses(processes) => self.apply_background_processes(processes),
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }
@@ -1270,12 +1269,7 @@ impl App {
                 }) {
                     return;
                 }
-                if matches!(
-                    self.state,
-                    RunState::Running | RunState::AwaitingInteraction
-                ) || ((request.remote_id().is_some() || request.is_deferred())
-                    && self.state != RunState::Unavailable)
-                {
+                if self.state != RunState::Unavailable {
                     let index = if request.is_deferred() {
                         self.pending_interactions.len()
                     } else {
@@ -1468,12 +1462,18 @@ impl App {
                     "Pass ended · awaiting session settlement".to_owned()
                 };
             }
-            UiEvent::RemoteObservedSettlement { success } => {
+            UiEvent::RemoteObservedSettlement { success, automatic } => {
                 if self.pending_remote_prompt.is_none() {
                     self.remote_turn_uncertain = false;
                     if self.pending_interactions.is_empty() {
                         self.state = RunState::Editing;
-                        let status = if success {
+                        let status = if automatic {
+                            if success {
+                                Self::completed_status()
+                            } else {
+                                "Background turn failed · enter another prompt".to_owned()
+                            }
+                        } else if success {
                             "Shared session idle · another client completed a prompt".to_owned()
                         } else {
                             "Shared session idle · another client prompt failed".to_owned()
@@ -1727,9 +1727,7 @@ impl App {
             }
         }
         if matches!(self.state, RunState::Editing | RunState::Running)
-            && self
-                .current_interaction()
-                .is_some_and(UiInteractionRequest::is_deferred)
+            && self.current_interaction().is_some()
         {
             self.update_interaction_status();
         }

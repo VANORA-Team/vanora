@@ -153,6 +153,10 @@ pub(crate) fn agent_page(app: &App, key: &AgentKey, width: usize, now_ms: u64) -
             Some(workflow) => workflow_page(&mut page, app, workflow, now_ms),
             None => page.note("This workflow run is no longer listed.", "muted"),
         },
+        AgentKey::Process(id) => match app.background_process(id) {
+            Some(process) => process_page(&mut page, process, now_ms),
+            None => page.note("This background process is no longer listed.", "muted"),
+        },
         AgentKey::Team(id) => match app.team_session(id) {
             Some(session) => team_page(&mut page, app, session, now_ms),
             None => page.note("This team session is no longer registered.", "muted"),
@@ -882,7 +886,66 @@ fn workflow_page(page: &mut Page, app: &App, workflow: &WorkflowRunSnapshot, now
     page.gap();
     page.line(text::line(vec![text::span(
         theme::fg("dim"),
-        "n/p pick a run · enter read what it did · r refresh",
+        if workflow.is_active() {
+            "n/p pick a run · enter read what it did · x stop · r refresh"
+        } else {
+            "n/p pick a run · enter read what it did · r refresh"
+        },
+    )]));
+}
+
+/// A background shell process started by `bash`: its command, status, working directory, and
+/// buffered output tail.
+fn process_page(page: &mut Page, process: &crate::BackgroundProcessSnapshot, now_ms: u64) {
+    let (glyph, color, state) = match process.status {
+        crate::BackgroundProcessStatus::Running => ("●", "accent", "running".to_owned()),
+        crate::BackgroundProcessStatus::Exited if process.timed_out => {
+            ("✗", "error", "timed out".to_owned())
+        }
+        crate::BackgroundProcessStatus::Exited => match process.exit_code {
+            Some(0) | None => ("✓", "success", "exited (0)".to_owned()),
+            Some(code) => ("✗", "error", format!("exited ({code})")),
+        },
+    };
+    page.line(title_line(glyph, color, &crate::process_title(process)));
+    let mut facts = vec!["background shell".to_owned(), state];
+    facts.push(
+        elapsed(Some(process.started_at_ms), process.ended_at_ms, now_ms)
+            .unwrap_or_else(|| format_elapsed(process.elapsed_ms(now_ms) / 1_000)),
+    );
+    page.line(muted_line(facts.join(" · ")));
+    if !process.working_directory.trim().is_empty() {
+        page.line(muted_line(format!("in {}", process.working_directory)));
+    }
+    page.section("Command", "accent");
+    let width = page.width;
+    page.rows(text_rows(&process.command, theme::fg("text"), 2, width));
+    page.section("Output", "accent");
+    if process.output_preview.trim().is_empty() {
+        page.note(
+            if process.is_running() {
+                "  (no output yet)"
+            } else {
+                "  (no output)"
+            },
+            "dim",
+        );
+    } else {
+        page.rows(text_rows(
+            process.output_preview.trim_end(),
+            theme::fg("text"),
+            2,
+            width,
+        ));
+    }
+    page.gap();
+    page.line(text::line(vec![text::span(
+        theme::fg("dim"),
+        if process.is_running() {
+            "x stop process · r refresh · esc back"
+        } else {
+            "r refresh · esc back"
+        },
     )]));
 }
 

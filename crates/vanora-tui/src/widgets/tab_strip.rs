@@ -27,20 +27,23 @@ pub(crate) fn frame_is_animated(tabs: &[Tab], active_tab: usize, _width: usize) 
     let Some(active) = tabs.get(active_tab) else {
         return false;
     };
-    matches!(
-        active.app.state,
-        RunState::Running | RunState::Cancelling | RunState::Connecting | RunState::Uncertain
-    )
+    active.app.bash_running
+        || matches!(
+            active.app.state,
+            RunState::Running | RunState::Cancelling | RunState::Connecting | RunState::Uncertain
+        )
 }
 
 /// Whether the tab is running, waiting for a reply, failed, or idle.
 pub(crate) fn tab_activity(tab: &Tab) -> TabActivity {
     if tab.app.current_interaction().is_some() || tab.app.host_tasks.awaiting_reply_on().is_some() {
         TabActivity::Waiting
-    } else if matches!(
-        tab.app.state,
-        RunState::Connecting | RunState::Running | RunState::Cancelling
-    ) {
+    } else if tab.app.bash_running
+        || matches!(
+            tab.app.state,
+            RunState::Connecting | RunState::Running | RunState::Cancelling
+        )
+    {
         TabActivity::Running
     } else if matches!(tab.app.state, RunState::Uncertain | RunState::Unavailable) {
         TabActivity::Error

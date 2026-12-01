@@ -515,26 +515,102 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
 
 /// The background run summary the band shows when the sidebar is not on screen.
 fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segment> {
-    if sidebar_visible || app.subagent_runs.is_empty() {
+    if sidebar_visible
+        || (app.subagent_runs.is_empty()
+            && app.workflow_runs.is_empty()
+            && app.background_processes.is_empty())
+    {
         return None;
     }
-    let running = app
+    let top_runs = app
         .subagent_runs
+        .iter()
+        .filter(|run| crate::run_workflow(app, run).is_none())
+        .collect::<Vec<_>>();
+    let running = top_runs
         .iter()
         .filter(|run| !crate::subagent_run_terminal(run.status))
-        .count();
-    let completed = app
-        .subagent_runs
+        .count()
+        + app
+            .workflow_runs
+            .iter()
+            .filter(|run| run.is_active())
+            .count()
+        + app
+            .background_processes
+            .iter()
+            .filter(|process| process.is_running())
+            .count();
+    let completed = top_runs
         .iter()
         .filter(|run| run.status == crate::BackgroundSubagentStatus::Completed)
-        .count();
+        .count()
+        + app
+            .workflow_runs
+            .iter()
+            .filter(|run| !run.is_active() && !run.failed && !run.cancelled)
+            .count()
+        + app
+            .background_processes
+            .iter()
+            .filter(|process| !process.is_running() && !process.is_failed())
+            .count();
+    let failed = top_runs
+        .iter()
+        .filter(|run| run.status == crate::BackgroundSubagentStatus::Failed)
+        .count()
+        + app
+            .workflow_runs
+            .iter()
+            .filter(|run| !run.is_active() && run.failed)
+            .count()
+        + app
+            .background_processes
+            .iter()
+            .filter(|process| !process.is_running() && process.is_failed())
+            .count();
+    let stopped = top_runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.status,
+                crate::BackgroundSubagentStatus::Cancelled
+                    | crate::BackgroundSubagentStatus::Interrupted
+            )
+        })
+        .count()
+        + app
+            .workflow_runs
+            .iter()
+            .filter(|run| !run.is_active() && run.cancelled)
+            .count();
+    let mut parts = Vec::new();
+    if running > 0 || (completed > 0 && failed == 0 && stopped == 0) {
+        parts.push(format!("{running} running"));
+    }
+    if completed > 0 || parts.is_empty() && failed == 0 && stopped == 0 {
+        parts.push(format!("{completed} done"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if stopped > 0 {
+        parts.push(format!("{stopped} stopped"));
+    }
+    let icon_color = if running > 0 {
+        "accent"
+    } else if failed > 0 {
+        "error"
+    } else {
+        "accent"
+    };
     Some(Segment::new(
         SegmentKind::Runs,
         vec![
-            text::span(surface.patch(theme::fg("accent")), RUNS_ICON),
+            text::span(surface.patch(theme::fg(icon_color)), RUNS_ICON),
             text::span(
                 surface.patch(theme::fg("muted")),
-                format!(" {running} running · {completed} done"),
+                format!(" {}", parts.join(" · ")),
             ),
         ],
     ))

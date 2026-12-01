@@ -362,6 +362,60 @@ fn push_item_rows(
                 push_run_rows(rows, app, run, selected, width, now_ms, "   ", compact);
             }
         }
+        crate::MenuItem::Process(process) => {
+            let key = AgentKey::Process(process.session_id.clone());
+            let unread = app.unread_processes.contains(&process.session_id);
+            let (glyph, color) = if process.is_running() {
+                ("●", "accent")
+            } else if process.is_failed() {
+                ("✗", "error")
+            } else {
+                ("✓", "success")
+            };
+            let title_style = if process.is_running() || unread {
+                theme::fg("text")
+            } else {
+                theme::fg("muted")
+            };
+            let right = elapsed(Some(process.started_at_ms), process.ended_at_ms, now_ms)
+                .unwrap_or_else(|| format_elapsed(process.elapsed_ms(now_ms) / 1_000));
+            let right = if unread {
+                Some(text::span(
+                    theme::fg("accent").add_modifier(Modifier::BOLD),
+                    format!("• {right}").trim_end().to_owned(),
+                ))
+            } else {
+                Some(text::span(theme::fg("dim"), right))
+            };
+            rows.push(SidebarRow {
+                line: spread(
+                    text::span(theme::fg("dim"), "   "),
+                    vec![
+                        text::span(theme::fg(color), format!("{glyph} ")),
+                        text::span(
+                            title_style,
+                            sanitize_single_line(&crate::process_title(process)),
+                        ),
+                    ],
+                    right,
+                    width,
+                    selected == Some(&key),
+                ),
+                key: Some(key.clone()),
+                toggle: None,
+            });
+            if process.is_running()
+                && !compact
+                && let Some(last_line) = process
+                    .output_preview
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            {
+                push_detail_row(rows, "   ", last_line, width, &key);
+            }
+        }
     }
 }
 
@@ -1028,7 +1082,21 @@ pub(crate) fn sidebar_title(app: &App) -> Line<'static> {
             format!(" · {working} working"),
         ));
     }
-    let unread = app.unread_subagent_runs.len();
+    let shells = app
+        .background_processes
+        .iter()
+        .filter(|process| process.is_running())
+        .count();
+    if shells > 0 {
+        spans.push(text::span(
+            theme::fg("muted"),
+            format!(
+                " · {shells} {}",
+                if shells == 1 { "shell" } else { "shells" }
+            ),
+        ));
+    }
+    let unread = app.unread_subagent_runs.len() + app.unread_processes.len();
     if unread > 0 {
         spans.push(text::span(theme::fg("accent"), format!(" · {unread} new")));
     }

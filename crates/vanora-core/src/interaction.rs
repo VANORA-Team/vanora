@@ -192,7 +192,7 @@ impl InteractionClient {
 
     /// Scope an interaction client to a background subagent or workflow run so
     /// foreground turn completion does not discard its pending approvals.
-    pub(crate) fn for_background(&self) -> Self {
+    pub fn for_background(&self) -> Self {
         let mut client = self.blocking_only();
         client.background = true;
         client

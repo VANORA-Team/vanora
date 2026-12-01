@@ -444,10 +444,14 @@ impl App {
             }
         }
         self.reset_interaction_input();
+        let idle = self.working_since.is_none()
+            && self.pending_remote_prompt.is_none()
+            && !self.manual_compaction_pending
+            && !self.bash_running;
         if self.pending_interactions.is_empty() {
             self.state = if self.remote_turn_uncertain {
                 RunState::Uncertain
-            } else if deferred && self.working_since.is_none() {
+            } else if idle {
                 RunState::Editing
             } else {
                 RunState::Running
@@ -458,6 +462,8 @@ impl App {
                 // The answers show in the conversation once the agent reads them, which a busy
                 // turn does only after its current step.
                 "Answers sent · they show here once the agent reads them".to_owned()
+            } else if idle {
+                "Interaction answered · enter another prompt".to_owned()
             } else {
                 "Continuing agent…".to_owned()
             };
@@ -484,12 +490,15 @@ impl App {
 
     pub(crate) fn finish_turn_interactions(&mut self) {
         self.host_tasks.finish_proposal();
-        let keep_draft = self
-            .current_interaction()
-            .is_some_and(UiInteractionRequest::is_deferred);
+        let keep = |request: &UiInteractionRequest| {
+            request.is_deferred()
+                || request.remote_id().is_some()
+                || (request.is_background() && request.is_pending())
+        };
+        let keep_draft = self.current_interaction().is_some_and(keep);
         let mut pending = std::mem::take(&mut self.pending_interactions);
         while let Some(request) = pending.pop_front() {
-            if request.is_deferred() {
+            if keep(&request) {
                 self.pending_interactions.push_back(request);
             } else {
                 deny_or_drop_interaction(request);
@@ -669,21 +678,24 @@ impl App {
     }
 
     fn remove_pending_interaction(&mut self, index: usize) {
-        let deferred = self
-            .pending_interactions
-            .remove(index)
-            .is_some_and(|request| request.is_deferred());
+        let _ = self.pending_interactions.remove(index);
+        let idle = self.working_since.is_none()
+            && self.pending_remote_prompt.is_none()
+            && !self.manual_compaction_pending
+            && !self.bash_running;
         if self.pending_interactions.is_empty() {
             if self.state == RunState::AwaitingInteraction {
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
-                } else if deferred && self.working_since.is_none() {
+                } else if idle {
                     RunState::Editing
                 } else {
                     RunState::Running
                 };
                 self.status = if self.remote_turn_uncertain {
                     "Turn state uncertain · Ctrl+C to abort/recover".to_owned()
+                } else if idle {
+                    "Interaction resolved · enter another prompt".to_owned()
                 } else {
                     "Continuing agent…".to_owned()
                 };

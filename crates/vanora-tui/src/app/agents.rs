@@ -20,8 +20,10 @@ pub(crate) enum AgentKey {
     Run(String),
     /// One agent of a run with several, by its index in the run.
     Step { task_id: String, index: usize },
-    /// A background workflow cell.
+    /// A background workflow run.
     Workflow(String),
+    /// A background shell process started by `bash`.
+    Process(String),
     /// Another session registered with the team, by its session ID.
     Team(String),
 }
@@ -31,7 +33,7 @@ impl AgentKey {
     pub(crate) fn task_id(&self) -> Option<&str> {
         match self {
             Self::Run(task_id) | Self::Step { task_id, .. } => Some(task_id),
-            Self::Workflow(_) | Self::Team(_) => None,
+            Self::Workflow(_) | Self::Process(_) | Self::Team(_) => None,
         }
     }
 }
@@ -330,11 +332,36 @@ pub(crate) fn workflow_child_runs<'a>(
         .collect()
 }
 
-/// One entry of the sidebar's menu: a run on its own, or a workflow run with the runs its script
-/// started.
+/// The background shell processes in sidebar order, newest first.
+pub(crate) fn ordered_processes(
+    processes: &[BackgroundProcessSnapshot],
+) -> Vec<&BackgroundProcessSnapshot> {
+    let mut ordered = processes.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        right
+            .started_at_ms
+            .cmp(&left.started_at_ms)
+            .then_with(|| right.session_id.cmp(&left.session_id))
+    });
+    ordered
+}
+
+/// A background shell process's human-readable label.
+pub(crate) fn process_title(process: &BackgroundProcessSnapshot) -> String {
+    let label = crate::task_label(&process.command);
+    if label.is_empty() {
+        format!("bash ({})", process.session_id)
+    } else {
+        format!("bash: {label}")
+    }
+}
+
+/// One entry of the sidebar's menu: a run on its own, a workflow run with the runs its script
+/// started, or a background shell process.
 pub(crate) enum MenuItem<'a> {
     Run(&'a BackgroundSubagentSnapshot),
     Workflow(&'a WorkflowRunSnapshot, Vec<&'a BackgroundSubagentSnapshot>),
+    Process(&'a BackgroundProcessSnapshot),
 }
 
 /// What the sidebar lists, by section: the work still going, then the team, then what finished.
@@ -373,6 +400,14 @@ pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
             menu.finished.push(item);
         }
     }
+    for process in ordered_processes(&app.background_processes) {
+        let item = MenuItem::Process(process);
+        if process.is_running() {
+            menu.running.push(item);
+        } else {
+            menu.finished.push(item);
+        }
+    }
     menu
 }
 
@@ -396,6 +431,7 @@ fn push_item_keys(keys: &mut Vec<AgentKey>, item: &MenuItem<'_>) {
                 push_run(keys, run);
             }
         }
+        MenuItem::Process(process) => keys.push(AgentKey::Process(process.session_id.clone())),
     }
 }
 
@@ -516,12 +552,75 @@ pub(crate) fn team_task_dependency_label(
 /// goes, at message boundaries.
 const TEAM_HISTORY_POLL: Duration = Duration::from_secs(3);
 
-/// How often the sidebar lists the workflow cells again while one of them runs.
+/// How often the sidebar lists the workflow runs again while one of them runs.
 const WORKFLOW_POLL: Duration = Duration::from_secs(1);
+
+/// How often the sidebar lists background shell processes while one of them runs.
+const PROCESS_POLL: Duration = Duration::from_secs(1);
+
+/// How often the sidebar refreshes team sessions and board tasks while joined to a team.
+const TEAM_POLL: Duration = Duration::from_secs(3);
 
 impl App {
     pub(crate) fn subagent_run(&self, task_id: &str) -> Option<&BackgroundSubagentSnapshot> {
         self.subagent_runs.iter().find(|run| run.task_id == task_id)
+    }
+
+    pub(crate) fn background_process(
+        &self,
+        session_id: &str,
+    ) -> Option<&BackgroundProcessSnapshot> {
+        self.background_processes
+            .iter()
+            .find(|process| process.session_id == session_id)
+    }
+
+    pub(crate) fn apply_workflow_runs(&mut self, runs: Vec<WorkflowRunSnapshot>) {
+        if let Some((armed, _)) = &self.stop_armed
+            && let Some(run_id) = armed.strip_prefix("wf:")
+            && !runs.iter().any(|run| run.id == run_id && run.is_active())
+        {
+            self.stop_armed = None;
+        }
+        self.transcript.sync_workflow_runs(&runs);
+        self.workflow_runs = runs;
+    }
+
+    pub(crate) fn apply_background_processes(&mut self, processes: Vec<BackgroundProcessSnapshot>) {
+        let was_running = self
+            .background_processes
+            .iter()
+            .filter(|process| process.is_running())
+            .map(|process| process.session_id.clone())
+            .collect::<HashSet<_>>();
+        for process in &processes {
+            if !process.is_running() && was_running.contains(&process.session_id) {
+                let viewing = self.agent_view.as_ref()
+                    == Some(&AgentKey::Process(process.session_id.clone()));
+                if !viewing {
+                    self.unread_processes.insert(process.session_id.clone());
+                }
+                self.status = format!(
+                    "Background {} {}",
+                    sanitize_single_line(&process_title(process)),
+                    if process.is_failed() {
+                        "failed"
+                    } else {
+                        "finished"
+                    }
+                );
+            }
+        }
+        if let Some((armed, _)) = &self.stop_armed
+            && let Some(session_id) = armed.strip_prefix("proc:")
+            && !processes
+                .iter()
+                .any(|process| process.session_id == session_id && process.is_running())
+        {
+            self.stop_armed = None;
+        }
+        self.transcript.sync_background_processes(&processes);
+        self.background_processes = processes;
     }
 
     /// Whether `key` still names an entry.
@@ -532,6 +631,7 @@ impl App {
                 .subagent_run(task_id)
                 .is_some_and(|run| *index < run.steps.len()),
             AgentKey::Workflow(id) => self.workflow_runs.iter().any(|run| &run.id == id),
+            AgentKey::Process(id) => self.background_process(id).is_some(),
             AgentKey::Team(id) => self.team_sessions.iter().any(|session| &session.id == id),
         }
     }
@@ -580,6 +680,8 @@ impl App {
     pub(crate) fn select_agent(&mut self, key: AgentKey) {
         if let Some(task_id) = key.task_id() {
             self.unread_subagent_runs.remove(task_id);
+        } else if let AgentKey::Process(session_id) = &key {
+            self.unread_processes.remove(session_id);
         }
         // The agent page follows the selection, so stepping through agents keeps it open.
         if self.agent_view.is_some() && self.agent_view.as_ref() != Some(&key) {
@@ -590,8 +692,8 @@ impl App {
         self.sidebar_selection = Some(key);
     }
 
-    /// Give the sidebar the keys, opening it when it was closed, and refresh the workflow cells
-    /// and the team sessions it lists.
+    /// Give the sidebar the keys, opening it when it was closed, and refresh the workflow runs,
+    /// background processes, and team sessions it lists.
     pub(crate) fn focus_agents(&mut self) -> Option<Action> {
         self.sidebar_dismissed = false;
         self.sidebar_forced = true;
@@ -600,6 +702,7 @@ impl App {
             self.sidebar_selection = self.selected_agent();
         }
         self.status = agents_status(self);
+        self.processes_stale = true;
         self.team_stale = true;
         Some(Action::Subagent(SessionSettingRequest::Workflows))
     }
@@ -662,7 +765,7 @@ impl App {
                     PageEntry::Run(task_id.clone()),
                 ))
             }
-            AgentKey::Workflow(_) | AgentKey::Team(_) => None,
+            AgentKey::Workflow(_) | AgentKey::Process(_) | AgentKey::Team(_) => None,
         }
     }
 
@@ -690,7 +793,7 @@ impl App {
                 (run.steps.len() == 1).then(|| (task_id.clone(), 0))
             }
             AgentKey::Step { task_id, index } => Some((task_id.clone(), *index)),
-            AgentKey::Workflow(_) | AgentKey::Team(_) => None,
+            AgentKey::Workflow(_) | AgentKey::Process(_) | AgentKey::Team(_) => None,
         }
     }
 
@@ -712,7 +815,7 @@ impl App {
                 .subagent_run(task_id)
                 .is_some_and(|run| *index < run.steps.len())
                 .then(|| (task_id.clone(), *index)),
-            AgentKey::Workflow(_) | AgentKey::Team(_) => None,
+            AgentKey::Workflow(_) | AgentKey::Process(_) | AgentKey::Team(_) => None,
         }
     }
 
@@ -844,9 +947,36 @@ impl App {
         !self.workflow_launches.is_empty() || self.workflow_runs.iter().any(|run| run.is_active())
     }
 
-    /// Whether the sidebar should list the team sessions again, once.
-    pub(crate) fn team_due(&mut self) -> bool {
-        std::mem::take(&mut self.team_stale)
+    pub(crate) fn has_active_processes(&self) -> bool {
+        self.background_processes
+            .iter()
+            .any(BackgroundProcessSnapshot::is_running)
+    }
+
+    /// Whether the sidebar should list background shell processes again now.
+    pub(crate) fn processes_due(&mut self, now: Instant) -> bool {
+        let polled = self.has_active_processes()
+            && self
+                .processes_requested_at
+                .is_none_or(|at| now.duration_since(at) >= PROCESS_POLL);
+        let due = std::mem::take(&mut self.processes_stale) || polled;
+        if due {
+            self.processes_requested_at = Some(now);
+        }
+        due
+    }
+
+    /// Whether the sidebar should list the team sessions again now.
+    pub(crate) fn team_due(&mut self, now: Instant) -> bool {
+        let polled = (self.team_name.is_some() || self.show_team)
+            && self
+                .team_requested_at
+                .is_none_or(|at| now.duration_since(at) >= TEAM_POLL);
+        let due = std::mem::take(&mut self.team_stale) || polled;
+        if due {
+            self.team_requested_at = Some(now);
+        }
+        due
     }
 
     /// The read of a team session's conversation the open page needs now, if any: its first
@@ -1104,44 +1234,97 @@ impl App {
         };
     }
 
-    /// Stop the run `key` belongs to on the second press of the stop key within
-    /// [`STOP_CONFIRM_WINDOW`]; the first press says what a second one does.
+    /// Stop the run, workflow, or background process `key` belongs to on the second press of the
+    /// stop key within [`STOP_CONFIRM_WINDOW`]; the first press says what a second one does.
     pub(crate) fn request_subagent_stop(&mut self, key: &AgentKey) -> Option<Action> {
-        let Some(run) = key.task_id().and_then(|task_id| self.subagent_run(task_id)) else {
-            self.status = match key {
-                AgentKey::Workflow(_) => {
-                    "Workflows stop through the agent: ask it to cancel the workflow".to_owned()
-                }
-                AgentKey::Team(_) => {
-                    "A team session runs on its own: message it with s or f".to_owned()
-                }
-                _ => "Select a subagent run to stop it".to_owned(),
-            };
-            return None;
+        let confirm = |app: &mut App, armed_key: String, label: &str| -> bool {
+            let now = Instant::now();
+            let confirmed = app.stop_armed.as_ref().is_some_and(|(armed, at)| {
+                armed == &armed_key && now.duration_since(*at) <= STOP_CONFIRM_WINDOW
+            });
+            if confirmed {
+                app.stop_armed = None;
+                app.status = format!("Stopping {label}…");
+                true
+            } else {
+                app.stop_armed = Some((armed_key, now));
+                app.status = format!("Press x again to stop {label}");
+                false
+            }
         };
-        if !run_is_active(run.status) {
-            self.status = format!(
-                "The subagent run is already {}",
-                crate::run_status_label(run.status)
-            );
-            return None;
+
+        match key {
+            AgentKey::Workflow(run_id) => {
+                let Some(workflow) = self.workflow_runs.iter().find(|run| &run.id == run_id) else {
+                    self.status = "This workflow run is no longer listed".to_owned();
+                    return None;
+                };
+                if !workflow.is_active() {
+                    let state = if workflow.cancelled {
+                        "cancelled"
+                    } else if workflow.failed {
+                        "failed"
+                    } else {
+                        "finished"
+                    };
+                    self.status = format!("The workflow is already {state}");
+                    return None;
+                }
+                let label = workflow_title(self, workflow);
+                let run_id = run_id.clone();
+                if !confirm(self, format!("wf:{run_id}"), &label) {
+                    return None;
+                }
+                self.workflows_stale = true;
+                Some(Action::Subagent(SessionSettingRequest::StopWorkflow {
+                    run_id,
+                }))
+            }
+            AgentKey::Process(session_id) => {
+                let Some(process) = self.background_process(session_id) else {
+                    self.status = "This background process is no longer listed".to_owned();
+                    return None;
+                };
+                if !process.is_running() {
+                    self.status = "The background process has already exited".to_owned();
+                    return None;
+                }
+                let label = process_title(process);
+                let session_id = session_id.clone();
+                if !confirm(self, format!("proc:{session_id}"), &label) {
+                    return None;
+                }
+                self.processes_stale = true;
+                Some(Action::Subagent(SessionSettingRequest::StopProcess {
+                    session_id,
+                }))
+            }
+            AgentKey::Team(_) => {
+                self.status = "A team session runs on its own: message it with s or f".to_owned();
+                None
+            }
+            AgentKey::Run(_) | AgentKey::Step { .. } => {
+                let Some(run) = key.task_id().and_then(|task_id| self.subagent_run(task_id)) else {
+                    self.status = "Select a subagent run to stop it".to_owned();
+                    return None;
+                };
+                if !run_is_active(run.status) {
+                    self.status = format!(
+                        "The subagent run is already {}",
+                        crate::run_status_label(run.status)
+                    );
+                    return None;
+                }
+                let task_id = run.task_id.clone();
+                let label = run_title(run);
+                if !confirm(self, task_id.clone(), &label) {
+                    return None;
+                }
+                Some(Action::Subagent(SessionSettingRequest::StopSubagent {
+                    task_id,
+                }))
+            }
         }
-        let task_id = run.task_id.clone();
-        let label = run_title(run);
-        let now = Instant::now();
-        let confirmed = self.stop_armed.as_ref().is_some_and(|(armed, at)| {
-            armed == &task_id && now.duration_since(*at) <= STOP_CONFIRM_WINDOW
-        });
-        if !confirmed {
-            self.stop_armed = Some((task_id, now));
-            self.status = format!("Press x again to stop {label}");
-            return None;
-        }
-        self.stop_armed = None;
-        self.status = format!("Stopping {label}…");
-        Some(Action::Subagent(SessionSettingRequest::StopSubagent {
-            task_id,
-        }))
     }
 
     /// A click on the sidebar entry `key`: it selects the entry and focuses the sidebar, and a
@@ -1209,9 +1392,10 @@ impl App {
                     return self.request_subagent_stop(&key).unwrap_or(Action::None);
                 }
             }
-            // The list reads the workflows and the team again.
+            // The list reads the workflows, background processes, and the team again.
             KeyCode::Char('r') => {
-                self.status = "Refreshing workflows and the team…".to_owned();
+                self.status = "Refreshing workflows, processes, and the team…".to_owned();
+                self.processes_stale = true;
                 self.team_stale = true;
                 return Action::Subagent(SessionSettingRequest::Workflows);
             }
@@ -1273,6 +1457,10 @@ impl App {
                 self.status = "Refreshing workflows…".to_owned();
                 return Action::Subagent(SessionSettingRequest::Workflows);
             }
+            KeyCode::Char('r') if matches!(view, AgentKey::Process(_)) => {
+                self.status = "Refreshing background processes…".to_owned();
+                return Action::Subagent(SessionSettingRequest::Processes);
+            }
             // A team session's page reads its conversation again at once.
             KeyCode::Char('r') if matches!(view, AgentKey::Team(_)) => {
                 if let AgentKey::Team(id) = &view
@@ -1316,7 +1504,25 @@ pub(crate) fn entry_hints(app: &App, key: Option<&AgentKey>, on_page: bool) -> V
             }
         }
         Some(AgentKey::Team(_)) => hints.extend(["s steer", "f follow up", "r reload"]),
-        Some(AgentKey::Workflow(_)) => hints.push("r refresh"),
+        Some(AgentKey::Workflow(id)) => {
+            if app
+                .workflow_runs
+                .iter()
+                .any(|run| &run.id == id && run.is_active())
+            {
+                hints.push("x stop");
+            }
+            hints.push("r refresh");
+        }
+        Some(AgentKey::Process(id)) => {
+            if app
+                .background_process(id)
+                .is_some_and(BackgroundProcessSnapshot::is_running)
+            {
+                hints.push("x stop");
+            }
+            hints.push("r refresh");
+        }
         None => hints.clear(),
     }
     if on_page {

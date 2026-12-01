@@ -96,6 +96,7 @@ pub(crate) enum UiEvent {
     },
     Agent(AgentEvent),
     WorkflowRuns(Vec<WorkflowRunSnapshot>),
+    BackgroundProcesses(Vec<BackgroundProcessSnapshot>),
     SessionMessageResult(String),
     SessionRuntimeError(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
@@ -382,6 +383,7 @@ pub(crate) enum UiEvent {
     RemotePassEnded,
     RemoteObservedSettlement {
         success: bool,
+        automatic: bool,
     },
     RemotePromptSucceeded,
     RemotePromptRecovered,
@@ -471,6 +473,20 @@ impl UiInteractionRequest {
         match self {
             Self::Local(request) => request.is_deferred(),
             Self::Remote { deferred, .. } => *deferred,
+        }
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        match self {
+            Self::Local(request) => request.is_background(),
+            Self::Remote { .. } => false,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        match self {
+            Self::Local(request) => request.is_pending(),
+            Self::Remote { .. } => true,
         }
     }
 
@@ -732,8 +748,18 @@ pub(crate) enum SessionSettingRequest {
     Plan(serde_json::Value),
     /// Apply a user-requested permission preset through the owning session.
     PermissionPreset(PermissionPreset),
-    /// Return the current workflow cells to the requesting tab.
+    /// Return the current workflow runs to the requesting tab.
     Workflows,
+    /// Stop a running background workflow run.
+    StopWorkflow {
+        run_id: String,
+    },
+    /// Return the current background shell processes to the requesting tab.
+    Processes,
+    /// Terminate a running background shell process.
+    StopProcess {
+        session_id: String,
+    },
     /// Steer a running subagent run, or queue a follow-up for it.
     SubagentMessage {
         task_id: String,

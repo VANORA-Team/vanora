@@ -966,3 +966,133 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
         "another provider's account has a plan of its own, or none"
     );
 }
+
+#[tokio::test]
+async fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
+    let (client, mut rx) = vanora_core::interaction::InteractionClient::channel();
+    let background_client = client.for_background();
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
+
+    let response_task = tokio::spawn(async move {
+        background_client
+            .request(InteractionKind::Permission {
+                tool_name: "bash".to_owned(),
+                input: json!({"command": "cargo check"}),
+                reason: Some("background worker check".to_owned()),
+                prefix_rule: None,
+            })
+            .await
+    });
+    let InteractionEvent::Request(request) = rx.recv().await.expect("interaction requested") else {
+        panic!("expected request event");
+    };
+    assert!(request.is_background());
+    app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Local(request)));
+    assert_eq!(app.state, RunState::AwaitingInteraction);
+
+    // Finishing the foreground turn must not auto-deny the background subagent's approval.
+    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
+    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    assert_eq!(app.state, RunState::AwaitingInteraction);
+    assert_eq!(app.pending_interactions.len(), 1);
+
+    // Answering while the foreground session is idle returns cleanly to `RunState::Editing`.
+    let remote = app.respond_to_interaction(InteractionResponse::Permission(
+        PermissionDecision::AllowOnce,
+    ));
+    assert!(remote.is_none());
+    assert_eq!(app.state, RunState::Editing);
+    let outcome = response_task
+        .await
+        .expect("join")
+        .expect("interaction response");
+    assert_eq!(
+        outcome,
+        InteractionResponse::Permission(PermissionDecision::AllowOnce)
+    );
+}
+
+#[test]
+fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
+    widgets::init_test_theme();
+    let mut app = test_app();
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::RemoteObservedSettlement {
+        success: true,
+        automatic: true,
+    });
+    assert_eq!(app.state, RunState::Editing);
+    assert_eq!(app.status, App::completed_status());
+    assert!(!app.status.contains("another client"), "{}", app.status);
+
+    app.workflow_runs.push(WorkflowRunSnapshot {
+        id: "wf-failed".to_owned(),
+        title: Some("Checks".to_owned()),
+        queued: false,
+        running: false,
+        failed: true,
+        cancelled: false,
+        output: String::new(),
+        started_at_ms: 1_000,
+        elapsed_ms: 2_000,
+    });
+    app.background_processes.push(BackgroundProcessSnapshot {
+        session_id: "1".to_owned(),
+        command: "pytest".to_owned(),
+        working_directory: "/tmp".to_owned(),
+        status: BackgroundProcessStatus::Exited,
+        exit_code: Some(0),
+        timed_out: false,
+        started_at_ms: 1_000,
+        ended_at_ms: Some(2_000),
+        output_preview: String::new(),
+    });
+    let band = widgets::status_line::status_band_layout(
+        &app,
+        &widgets::status_line::BandContext {
+            root: None,
+            git_branch: None,
+            sidebar_visible: false,
+            working_row: false,
+        },
+        140,
+    );
+    let rendered = crate::line_text(&band.line);
+    assert!(rendered.contains("1 done · 1 failed"), "{rendered}");
+}
+
+#[test]
+fn submitted_prompt_is_not_duplicated_after_an_intervening_background_pass() {
+    let mut app = test_app();
+    crate::run::append_submitted_prompt(&mut app.transcript, "ship the fix", "");
+    app.painted_submitted_prompt = true;
+    app.painted_submitted_prompt_text = Some("ship the fix".to_owned());
+    app.state = RunState::Running;
+
+    // A background wakeup pass runs before the queued user prompt is consumed.
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    app.handle_agent_event(AgentEvent::TurnEnd {
+        turn: 1,
+        tool_calls: 0,
+        usage: None,
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: None,
+        tool_results: Vec::new(),
+    });
+    app.handle_agent_event(AgentEvent::AgentEnd);
+
+    // Next, the user's submitted prompt starts its pass and must not be painted twice.
+    app.handle_agent_event(AgentEvent::AgentStart);
+    let user_msg = json!({"role": "user", "content": "ship the fix"});
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: user_msg.clone(),
+    });
+    app.handle_agent_event(AgentEvent::MessageEnd { message: user_msg });
+    assert_eq!(app.transcript.text.matches("ship the fix").count(), 1);
+}

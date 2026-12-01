@@ -273,7 +273,12 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
                 return;
             }
             SessionSettingRequest::Workflows => {
-                tab.app.workflow_runs = control.workflow_runs();
+                tab.app.apply_workflow_runs(control.workflow_runs());
+                return;
+            }
+            SessionSettingRequest::Processes => {
+                tab.app
+                    .apply_background_processes(control.background_processes());
                 return;
             }
             SessionSettingRequest::Team => {
@@ -312,9 +317,22 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
                 return;
             }
             request @ (SessionSettingRequest::SubagentMessage { .. }
-            | SessionSettingRequest::StopSubagent { .. }) => {
+            | SessionSettingRequest::StopSubagent { .. }
+            | SessionSettingRequest::StopWorkflow { .. }
+            | SessionSettingRequest::StopProcess { .. }) => {
+                let refresh_workflows =
+                    matches!(request, SessionSettingRequest::StopWorkflow { .. });
+                let refresh_processes =
+                    matches!(request, SessionSettingRequest::StopProcess { .. });
                 if let Some(status) = crate::workers::local_subagent_request(&control, request) {
                     tab.app.status = status;
+                }
+                if refresh_workflows {
+                    tab.app.apply_workflow_runs(control.workflow_runs());
+                }
+                if refresh_processes {
+                    tab.app
+                        .apply_background_processes(control.background_processes());
                 }
                 return;
             }
@@ -356,6 +374,7 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
             agent,
             team,
             app.workflow_runs.len(),
+            app.background_processes.len(),
             app.team_sessions.len(),
         )
     };
@@ -390,10 +409,29 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
                 })
         });
     }
-    if tab.app.team_due() {
+    let mut processes_moved = false;
+    if tab.app.processes_due(now) {
+        let processes_before = local.then(|| tab.app.background_processes.clone());
+        let now_ms = crate::widgets::agents::now_ms();
+        send_subagent_request(tab, SessionSettingRequest::Processes);
+        processes_moved = processes_before.is_some_and(|before| {
+            before.len() != tab.app.background_processes.len()
+                || before
+                    .iter()
+                    .zip(&tab.app.background_processes)
+                    .any(|(old, new)| {
+                        old.status != new.status
+                            || old.exit_code != new.exit_code
+                            || old.timed_out != new.timed_out
+                            || old.output_preview.len() != new.output_preview.len()
+                            || old.elapsed_ms(now_ms) / 1_000 != new.elapsed_ms(now_ms) / 1_000
+                    })
+        });
+    }
+    if tab.app.team_due(now) {
         send_subagent_request(tab, SessionSettingRequest::Team);
     }
-    workflows_moved || read(&tab.app) != before
+    workflows_moved || processes_moved || read(&tab.app) != before
 }
 
 /// The bytes that move the terminal's hidden cursor onto the editor's caret before the frame ends.
@@ -1514,6 +1552,9 @@ async fn run_with_args(
                         *result,
                     );
                 } else if let UiEvent::Interaction(request) = event {
+                    let is_background_tab = tabs
+                        .get(active_tab)
+                        .is_none_or(|active| active.id != tab_id);
                     if matches!(request.kind(), InteractionKind::HostCoordination { .. }) {
                         host_tasks::coordinate(tab_id, request, &mut tabs, &hosts, &event_tx);
                     } else {
@@ -1521,16 +1562,19 @@ async fn run_with_args(
                             &mut tabs,
                             tab_id,
                             UiEvent::Interaction(request),
-                            !terminal_io.is_terminal_focused(),
+                            is_background_tab || !terminal_io.is_terminal_focused(),
                             &event_tx,
                         );
                     }
                 } else {
+                    let is_background_tab = tabs
+                        .get(active_tab)
+                        .is_none_or(|active| active.id != tab_id);
                     dispatch_worker_event_with_notification(
                         &mut tabs,
                         tab_id,
                         event,
-                        !terminal_io.is_terminal_focused(),
+                        is_background_tab || !terminal_io.is_terminal_focused(),
                         &event_tx,
                     );
                 }
@@ -1557,6 +1601,7 @@ async fn run_with_args(
             let login_open = tab.app.login.is_some() || crate::im_setup::is_animating(&tab.app);
             login::poll(&mut tab.app);
             if tab.app.state == RunState::Editing
+                && !tab.app.bash_running
                 && !tab.app.has_pending_session_operation()
                 && tab.app.current_interaction().is_none()
                 && let Some(model) = tab.app.pending_login_model.take()
@@ -1567,6 +1612,7 @@ async fn run_with_args(
             // A model chosen while the agent worked takes over once the run has ended. The editor
             // holds its next prompt while the switch is pending, so that prompt runs on it.
             if tab.app.state == RunState::Editing
+                && !tab.app.bash_running
                 && !tab.app.has_pending_session_operation()
                 && let Some(next) = tab.app.next_run_model.take()
             {
@@ -1576,6 +1622,7 @@ async fn run_with_args(
             // A thinking level chosen while the agent worked follows the model, which it may
             // depend on, once that switch is through.
             if tab.app.state == RunState::Editing
+                && !tab.app.bash_running
                 && !tab.app.has_pending_session_operation()
                 && tab.app.next_run_model.is_none()
                 && let Some(selection) = tab.app.next_run_thinking.take()
@@ -1677,11 +1724,14 @@ async fn run_with_args(
             }
         }
         for (tab_id, event) in unresolved_agent_settings {
+            let is_background_tab = tabs
+                .get(active_tab)
+                .is_none_or(|active| active.id != tab_id);
             dispatch_worker_event_with_notification(
                 &mut tabs,
                 tab_id,
                 event,
-                !terminal_io.is_terminal_focused(),
+                is_background_tab || !terminal_io.is_terminal_focused(),
                 &event_tx,
             );
             // These settings events are generated here rather than received from a
@@ -2071,6 +2121,10 @@ async fn run_with_args(
                                 tabs[active_tab].app.follow_output();
                             } else if outcome == SubmissionOutcome::Blocked {
                                 clear_submitted_command(&mut tabs[active_tab].app, submitted);
+                            } else if tabs[active_tab].app.bash_running {
+                                tabs[active_tab].app.status =
+                                    "Wait for the running bash command to finish before submitting"
+                                        .to_owned();
                             } else if tabs[active_tab].app.has_pending_session_operation() {
                                 tabs[active_tab].app.status =
                                     "Wait for the current session operation to finish before submitting"
@@ -2125,6 +2179,8 @@ async fn run_with_args(
                                         &attached,
                                     );
                                     tabs[active_tab].app.painted_submitted_prompt = true;
+                                    tabs[active_tab].app.painted_submitted_prompt_text =
+                                        Some(prompt.to_owned());
                                     tabs[active_tab].app.pending_images.clear();
                                     tabs[active_tab].app.pending_image_source_bytes = 0;
                                     if !prompt.is_empty()
@@ -4020,6 +4076,19 @@ async fn run_with_args(
         }
         // Terminal input wakes the loop through its own channel, so an idle loop sleeps until the
         // next thing that changes the screen: a frame deadline, a spinner tick, or an input event.
+        let sidebar_timers_active = {
+            let active_app = &tabs[active_tab].app;
+            (crate::subagent_sidebar_visible(active_app, width)
+                || active_app.sidebar_focused
+                || active_app.show_team)
+                && (active_app.has_active_workflows()
+                    || active_app.has_active_processes()
+                    || active_app.team_name.is_some()
+                    || active_app
+                        .subagent_runs
+                        .iter()
+                        .any(|run| !crate::subagent_run_terminal(run.status)))
+        };
         let wake_at = if dirty {
             clock.deadline(Instant::now())
         } else if tabs[active_tab].app.transcript_autoscroll.is_some()
@@ -4034,6 +4103,8 @@ async fn run_with_args(
             usize::from(width.max(1)),
         ) {
             Instant::now() + TICK
+        } else if sidebar_timers_active {
+            Instant::now() + Duration::from_secs(1)
         } else {
             Instant::now() + IDLE_WAIT
         };
@@ -4065,7 +4136,7 @@ async fn run_with_args(
                 // The frame deadline can wake the loop every 16 ms during an input
                 // burst, so the spinner keeps its own 50 ms cadence.
                 let now = Instant::now();
-                if mascot_due.is_some_and(|due| now >= due) {
+                if sidebar_timers_active || mascot_due.is_some_and(|due| now >= due) {
                     dirty = true;
                 }
                 if now.saturating_duration_since(last_animation) >= TICK
@@ -4112,20 +4183,27 @@ async fn run_with_args(
                             *result,
                         );
                     } else if let UiEvent::Interaction(request) = event {
+                        let is_background_tab =
+                            tabs.get(active_tab).is_none_or(|active| active.id != tab_id);
                         if matches!(request.kind(), InteractionKind::HostCoordination { .. }) {
                             host_tasks::coordinate(tab_id, request, &mut tabs, &hosts, &event_tx);
                         } else {
                             dispatch_worker_event_with_notification(
-                                &mut tabs, tab_id, UiEvent::Interaction(request),
-                                !terminal_io.is_terminal_focused(), &event_tx,
+                                &mut tabs,
+                                tab_id,
+                                UiEvent::Interaction(request),
+                                is_background_tab || !terminal_io.is_terminal_focused(),
+                                &event_tx,
                             );
                         }
                     } else {
+                        let is_background_tab =
+                            tabs.get(active_tab).is_none_or(|active| active.id != tab_id);
                         dispatch_worker_event_with_notification(
                             &mut tabs,
                             tab_id,
                             event,
-                            !terminal_io.is_terminal_focused(),
+                            is_background_tab || !terminal_io.is_terminal_focused(),
                             &event_tx,
                         );
                     }
