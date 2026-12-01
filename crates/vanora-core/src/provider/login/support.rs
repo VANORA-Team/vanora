@@ -4,7 +4,7 @@
 use std::{
     future::Future,
     process::Stdio,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::oneshot,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -221,20 +221,30 @@ async fn send(
     request: reqwest::RequestBuilder,
     cancel: &CancellationToken,
 ) -> Result<(u16, Value)> {
-    let response = tokio::select! {
+    let mut response = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Login cancelled"),
         response = request.send() => response.context("send OAuth request")?,
     };
     let status = response.status().as_u16();
-    let text = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => bail!("Login cancelled"),
-        text = response.text() => text.context("read OAuth response")?,
-    };
-    if text.len() > MAX_HTTP_BODY_BYTES {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_HTTP_BODY_BYTES as u64)
+    {
         bail!("OAuth response body exceeds 1 MiB");
     }
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("Login cancelled"),
+        chunk = response.chunk() => chunk.context("read OAuth response")?,
+    } {
+        if chunk.len() > MAX_HTTP_BODY_BYTES - body.len() {
+            bail!("OAuth response body exceeds 1 MiB");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&body);
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
@@ -642,8 +652,15 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<DevicePoll<T>>>,
 {
-    let deadline =
-        Instant::now() + Duration::from_secs_f64(expires_in_seconds.unwrap_or(900.0).max(1.0));
+    let lifetime = Duration::try_from_secs_f64(
+        expires_in_seconds
+            .unwrap_or(DEVICE_LOGIN_TIMEOUT.as_secs_f64())
+            .max(1.0),
+    )
+    .context("device authorization expiry is out of range")?;
+    let deadline = Instant::now()
+        .checked_add(lifetime)
+        .context("device authorization expiry is out of range")?;
     let mut interval = Duration::from_millis(
         interval_seconds
             .filter(|value| value.is_finite() && *value > 0.0)
@@ -665,7 +682,13 @@ where
         if Instant::now() >= deadline {
             bail!("{timeout_message}");
         }
-        match poll().await? {
+        let result = tokio::select! {
+            biased;
+            _ = interaction.cancellation().cancelled() => bail!("Login cancelled"),
+            _ = tokio::time::sleep_until(deadline) => break,
+            result = poll() => result?,
+        };
+        match result {
             DevicePoll::Complete(value) => return Ok(value),
             DevicePoll::Failed(message) => bail!("{message}"),
             DevicePoll::Pending => {}

@@ -48,6 +48,25 @@ fn quiet_interaction() -> LoginInteraction {
     interaction(Vec::new(), Arc::new(Mutex::new(Vec::new())))
 }
 
+#[tokio::test]
+async fn device_poll_rejects_unrepresentable_expiry_before_polling() {
+    let result = super::support::poll_device::<(), _, _>(
+        &quiet_interaction(),
+        None,
+        Some(f64::MAX),
+        false,
+        "login expired",
+        std::future::pending,
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("expiry is out of range")
+    );
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
