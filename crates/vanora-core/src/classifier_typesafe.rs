@@ -18,6 +18,7 @@ use crate::classifier::{
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+    retry_delay_from_seconds,
 };
 
 struct ClassifierError {
@@ -617,13 +618,11 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
         .get("retry-after-ms")
         .and_then(|value| parse_finite_float_prefix(value))
     {
-        return Some(Duration::from_secs_f64(
-            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
-        ));
+        return Some(retry_delay_from_seconds(millis / 1000.0));
     }
     headers.get("retry-after").and_then(|value| {
         parse_finite_float_prefix(value)
-            .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
+            .map(retry_delay_from_seconds)
             .or_else(|| parse_http_date_delay(value))
     })
 }
@@ -649,7 +648,12 @@ fn parse_http_date_delay(value: &str) -> Option<Duration> {
     let hour = clock.next()?.parse::<i64>().ok()?;
     let minute = clock.next()?.parse::<i64>().ok()?;
     let second = clock.next()?.parse::<i64>().ok()?;
-    if clock.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    if clock.next().is_some()
+        || !(1601..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
     {
         return None;
     }

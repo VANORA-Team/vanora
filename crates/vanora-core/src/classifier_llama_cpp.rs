@@ -27,6 +27,7 @@ use crate::classifier::{
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+    retry_delay_from_seconds,
 };
 
 const LABEL: &str = "llama.cpp";
@@ -379,16 +380,14 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
         .map(String::as_str)
         .and_then(parse_finite_float)
     {
-        return Some(Duration::from_secs_f64(
-            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
-        ));
+        return Some(retry_delay_from_seconds(millis / 1000.0));
     }
     headers
         .get("retry-after")
         .map(String::as_str)
         .and_then(|value| {
             parse_finite_float(value)
-                .map(|seconds| Duration::from_secs_f64(seconds.max(0.0).min(u64::MAX as f64 - 1.0)))
+                .map(retry_delay_from_seconds)
                 .or_else(|| parse_http_date_delay(value))
         })
 }
@@ -553,6 +552,7 @@ fn http_date_delay(year: i64, month: i64, day: i64, time: &str) -> Option<Durati
     let minute = clock.next()?.parse::<i64>().ok()?;
     let second = clock.next()?.parse::<i64>().ok()?;
     if clock.next().is_some()
+        || !(1601..=9999).contains(&year)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)

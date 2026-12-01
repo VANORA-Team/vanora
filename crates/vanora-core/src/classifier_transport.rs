@@ -10,6 +10,11 @@ use crate::{
     ClassifierModel, ClassifierOptions, ProviderHttpMethod, ProviderHttpRequest, ProviderResponse,
 };
 
+/// Keep an out-of-range Retry-After value above any configured retry limit.
+pub(crate) fn retry_delay_from_seconds(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX)
+}
+
 /// Classifier payload after its per-logical-request hook has run and JSON is encoded.
 #[derive(Clone, Debug)]
 pub(crate) struct ClassifierPreparedPayload {
@@ -440,6 +445,13 @@ mod tests {
             &prepared,
         )
         .await
+    }
+
+    #[test]
+    fn retry_delays_saturate_at_the_duration_limit() {
+        assert_eq!(retry_delay_from_seconds(f64::MAX), Duration::MAX);
+        assert_eq!(retry_delay_from_seconds(-1.0), Duration::ZERO);
+        assert_eq!(retry_delay_from_seconds(0.125), Duration::from_millis(125));
     }
 
     #[tokio::test]

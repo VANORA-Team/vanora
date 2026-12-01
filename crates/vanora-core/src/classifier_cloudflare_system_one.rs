@@ -18,6 +18,7 @@ use crate::classifier::{
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+    retry_delay_from_seconds,
 };
 
 const LABEL: &str = "Cloudflare Workers AI";
@@ -645,15 +646,11 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
         .map(String::as_str)
         .and_then(parse_finite_f64)
     {
-        return Some(Duration::from_secs_f64(
-            (millis.max(0.0) / 1000.0).min(u64::MAX as f64 - 1.0),
-        ));
+        return Some(retry_delay_from_seconds(millis / 1000.0));
     }
     let value = headers.get("retry-after")?;
     if let Some(seconds) = parse_finite_f64(value) {
-        Some(Duration::from_secs_f64(
-            seconds.max(0.0).min(u64::MAX as f64 - 1.0),
-        ))
+        Some(retry_delay_from_seconds(seconds))
     } else {
         parse_http_date_delay(value)
     }
