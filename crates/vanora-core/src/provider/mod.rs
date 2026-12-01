@@ -80,7 +80,9 @@ pub use credentials::{
     load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,
     resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
 };
-pub(crate) use credentials::{resolve_pi_credential_token_with_env, stored_credential_type};
+pub(crate) use credentials::{
+    resolve_pi_credential_token_with_env, resolve_vanora_search_credential, stored_credential_type,
+};
 pub(crate) use default_model::configured_chat_models_with_auth_policy;
 pub use default_model::{
     ConfiguredProviderModels, configured_chat_models, configured_chat_models_for_provider,

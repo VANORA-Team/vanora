@@ -180,6 +180,35 @@ pub async fn resolve_provider_auth(
     Ok(auth)
 }
 
+/// Resolve a Vanora gateway Bearer credential for standalone tool endpoints
+/// without fetching `/v1/config` model catalogs.
+pub(crate) async fn resolve_vanora_search_credential(
+    allow_generic_api_key: bool,
+) -> Result<Option<String>> {
+    let provider = if let Ok(config) = crate::ModelConfig::load_default_shared()
+        && let Some(provider) = config.provider_kind(super::vanora_api::ID)?
+    {
+        provider
+    } else {
+        super::vanora_api::ID.parse::<ProviderKind>()?
+    };
+    let empty_snapshot = StoredAuthSnapshot::default();
+    let snapshot = vanora_auth_path().is_err().then_some(&empty_snapshot);
+    let auth = resolve_provider_auth_sources(
+        provider,
+        None,
+        None,
+        allow_generic_api_key,
+        AuthResolutionMode::Resolve,
+        snapshot,
+    )
+    .await?;
+    Ok(auth
+        .configured
+        .then_some(auth.api_key)
+        .filter(|key| !key.trim().is_empty()))
+}
+
 /// Check provider auth locally without refreshing expired OAuth tokens or
 /// fetching remote model catalogs over the network.
 ///

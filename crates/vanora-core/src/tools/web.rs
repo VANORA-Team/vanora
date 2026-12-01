@@ -16,6 +16,9 @@ use serde_json::Value;
 use crate::CancellationToken;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SEARCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VANORA_QUERY_CHARS: usize = 8_000;
+const VANORA_SEARCH_ENDPOINT: &str = "https://vanora.dev/v1/alpha/search";
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const CACHE_CAPACITY: usize = 32;
 
@@ -275,6 +278,7 @@ fn html_to_text(html: &str) -> String {
 /// A search backend normalized to the shape this tool returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SearchProvider {
+    Vanora,
     Custom,
     Tavily,
     Exa,
@@ -284,8 +288,10 @@ enum SearchProvider {
 }
 
 impl SearchProvider {
-    /// The providers `random` may pick from. The custom backend is left out: an
-    /// operator who sets `VANORA_SEARCH_URL` already pinned their backend.
+    /// The providers `random` may pick from. Both `custom` and `vanora` stay
+    /// out: `VANORA_SEARCH_URL` pins an operator endpoint, and Vanora's first-party
+    /// gateway is billed against the user's Vanora account rather than rotated
+    /// across third-party vendor keys.
     const RANDOM_POOL: [Self; 5] = [
         Self::Tavily,
         Self::Exa,
@@ -298,6 +304,7 @@ impl SearchProvider {
     fn from_name(name: &str) -> Result<Option<Self>> {
         match name.trim().to_ascii_lowercase().as_str() {
             "random" => Ok(None),
+            "vanora" => Ok(Some(Self::Vanora)),
             "custom" => Ok(Some(Self::Custom)),
             "tavily" => Ok(Some(Self::Tavily)),
             "exa" => Ok(Some(Self::Exa)),
@@ -305,13 +312,14 @@ impl SearchProvider {
             "parallel" => Ok(Some(Self::Parallel)),
             "tinyfish" => Ok(Some(Self::TinyFish)),
             _ => bail!(
-                "unknown VANORA_SEARCH_PROVIDER; use tavily, exa, firecrawl, parallel, tinyfish, custom, random, or disabled"
+                "unknown VANORA_SEARCH_PROVIDER; use vanora, tavily, exa, firecrawl, parallel, tinyfish, custom, random, or disabled"
             ),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            Self::Vanora => "vanora",
             Self::Custom => "custom",
             Self::Tavily => "tavily",
             Self::Exa => "exa",
@@ -322,9 +330,11 @@ impl SearchProvider {
     }
 
     /// The environment variable holding the API key. The custom backend reads
-    /// its key at send time because a key is optional there.
+    /// its key at send time because a key is optional there, and `vanora` also
+    /// resolves stored `~/.vanora/auth.json` credentials on the async path.
     fn key_var(self) -> &'static str {
         match self {
+            Self::Vanora => "VANORA_DEV_API_KEY",
             Self::Custom => "VANORA_SEARCH_API_KEY",
             Self::Tavily => "TAVILY_API_KEY",
             Self::Exa => "EXA_API_KEY",
@@ -348,6 +358,7 @@ impl SearchProvider {
     /// differently, so every normalization lives in this one function.
     fn parse_hits(self, value: &Value) -> Result<Vec<SearchHit>> {
         match self {
+            Self::Vanora => parse_vanora(value),
             Self::Custom => {
                 parse_results(value, "custom", |result| hit_from(result, "snippet", &[]))
             }
@@ -464,6 +475,23 @@ fn parse_tinyfish(value: &Value) -> Result<Vec<SearchHit>> {
     Ok(hits.into_iter().map(|(_, hit)| hit).collect())
 }
 
+/// Reads a Vanora `/v1/alpha/search` response. `results` is optional when no
+/// hits match (`output: "No search results."`), so an omitted or null `results`
+/// alongside a string `output` normalizes to an empty list while malformed
+/// payloads still fail.
+fn parse_vanora(value: &Value) -> Result<Vec<SearchHit>> {
+    match value.get("results") {
+        Some(Value::Array(results)) => Ok(results
+            .iter()
+            .map(|result| hit_from(result, "snippet", &[]))
+            .collect()),
+        None | Some(Value::Null) if value.get("output").is_some_and(Value::is_string) => {
+            Ok(Vec::new())
+        }
+        _ => bail!("vanora response is missing a `results` array"),
+    }
+}
+
 /// The outcome of one request to one backend.
 enum SearchAttempt {
     Ok(Vec<SearchHit>),
@@ -474,10 +502,22 @@ enum SearchAttempt {
 
 /// How the configured providers share the work.
 enum Route {
-    /// One provider: chosen explicitly, or implied by the legacy variables.
-    Single(SearchProvider),
+    /// One provider: chosen explicitly, or implied by configured credentials.
+    Single {
+        provider: SearchProvider,
+        vanora: VanoraAuthSource,
+    },
     /// Load-balancing across the providers whose keys are configured.
     Random,
+}
+
+enum VanoraAuthSource {
+    NotVanora,
+    /// `VANORA_SEARCH_PROVIDER=vanora`: resolve lazily after cooldown checks,
+    /// allowing `VANORA_API_KEY` as a generic fallback.
+    Explicit,
+    /// Implicitly selected because Vanora credentials were already resolved.
+    PreResolved(String),
 }
 
 /// In-memory routing state shared by direct and scripted calls in one session.
@@ -590,12 +630,12 @@ async fn read_search_body(
     let too_large = || {
         anyhow::anyhow!(
             "web_search response exceeds {} MiB",
-            MAX_BYTES / (1024 * 1024)
+            MAX_SEARCH_BYTES / (1024 * 1024)
         )
     };
     if response
         .content_length()
-        .is_some_and(|len| len > MAX_BYTES as u64)
+        .is_some_and(|len| len > MAX_SEARCH_BYTES as u64)
     {
         return Err(too_large());
     }
@@ -608,7 +648,7 @@ async fn read_search_body(
     } {
         // Do not retain reqwest errors, which can include the URL (and query).
         let chunk = chunk.map_err(|_| anyhow::anyhow!("read web_search response failed"))?;
-        if chunk.len() > MAX_BYTES - body.len() {
+        if chunk.len() > MAX_SEARCH_BYTES - body.len() {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
@@ -634,6 +674,30 @@ fn bearer_header(key: &str) -> Result<HeaderValue> {
     sensitive_header(&format!("Bearer {key}"))
 }
 
+fn build_vanora_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    query: &str,
+    limit: u64,
+    credential: &str,
+) -> Result<reqwest::RequestBuilder> {
+    if query.chars().count() > MAX_VANORA_QUERY_CHARS {
+        bail!("web_search query exceeds {MAX_VANORA_QUERY_CHARS} characters");
+    }
+    if credential.trim().is_empty() {
+        bail!(
+            "web_search provider vanora requires Vanora credentials; sign in with /login vanora or set VANORA_DEV_API_KEY"
+        );
+    }
+    Ok(client
+        .post(endpoint)
+        .header(AUTHORIZATION, bearer_header(credential)?)
+        .json(&serde_json::json!({
+            "commands": {"search_query": [{"q": query}]},
+            "settings": {"max_results": limit},
+        })))
+}
+
 /// Builds the request for one provider. Each body follows its vendor's
 /// documented search schema, and they are not interchangeable.
 fn build_request(
@@ -643,7 +707,17 @@ fn build_request(
     limit: u64,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<reqwest::RequestBuilder> {
+    if provider == SearchProvider::Vanora {
+        return build_vanora_request(
+            client,
+            VANORA_SEARCH_ENDPOINT,
+            query,
+            limit,
+            &api_key(provider, env)?,
+        );
+    }
     let endpoint = match provider {
+        SearchProvider::Vanora => unreachable!(),
         SearchProvider::Custom => env("VANORA_SEARCH_URL")
             .context("web_search backend is not configured; set VANORA_SEARCH_URL")?,
         SearchProvider::Tavily => "https://api.tavily.com/search".to_owned(),
@@ -653,6 +727,7 @@ fn build_request(
         SearchProvider::TinyFish => "https://api.search.tinyfish.ai/".to_owned(),
     };
     let request = match provider {
+        SearchProvider::Vanora => unreachable!(),
         SearchProvider::Custom => {
             let mut request = client
                 .post(endpoint)
@@ -693,16 +768,12 @@ fn build_request(
     Ok(request)
 }
 
-/// Sends one request and normalizes the response.
-async fn attempt(
-    client: &reqwest::Client,
+async fn send_search_request(
     provider: SearchProvider,
-    query: &str,
-    limit: u64,
+    request: Result<reqwest::RequestBuilder>,
     cancellation: &CancellationToken,
 ) -> SearchAttempt {
-    let env = |name: &str| std::env::var(name).ok();
-    let request = match build_request(client, provider, query, limit, &env) {
+    let request = match request {
         Ok(request) => request,
         Err(error) => return SearchAttempt::Failed(error),
     };
@@ -722,6 +793,23 @@ async fn attempt(
         Ok(outcome) => outcome,
         Err(error) => SearchAttempt::Failed(error),
     }
+}
+
+/// Sends one request and normalizes the response.
+async fn attempt(
+    client: &reqwest::Client,
+    provider: SearchProvider,
+    query: &str,
+    limit: u64,
+    env: &(dyn Fn(&str) -> Option<String> + Sync + Send),
+    cancellation: &CancellationToken,
+) -> SearchAttempt {
+    send_search_request(
+        provider,
+        build_request(client, provider, query, limit, env),
+        cancellation,
+    )
+    .await
 }
 
 async fn classify_response(
@@ -901,6 +989,30 @@ pub(crate) async fn search(
     cancellation: &CancellationToken,
     session: &SearchSession,
 ) -> Result<String> {
+    let env = |name: &str| std::env::var(name).ok();
+    search_with(
+        input,
+        cancellation,
+        session,
+        &env,
+        VANORA_SEARCH_ENDPOINT,
+        crate::provider::resolve_vanora_search_credential,
+    )
+    .await
+}
+
+async fn search_with<R, Fut>(
+    input: &Value,
+    cancellation: &CancellationToken,
+    session: &SearchSession,
+    env: &(dyn Fn(&str) -> Option<String> + Sync + Send),
+    vanora_endpoint: &str,
+    mut resolve_vanora: R,
+) -> Result<String>
+where
+    R: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
     check_search_ready(session, cancellation)?;
     let query = crate::permissions::web_search_query(input)
         .context("web_search requires a non-empty string `query`")?;
@@ -909,22 +1021,64 @@ pub(crate) async fn search(
         .and_then(Value::as_u64)
         .unwrap_or(8)
         .clamp(1, 20);
-    let env = |name: &str| std::env::var(name).ok();
     let route = match env("VANORA_SEARCH_PROVIDER") {
         Some(selection) => match SearchProvider::from_name(&selection)? {
-            Some(provider) => Route::Single(provider),
+            Some(provider) => Route::Single {
+                provider,
+                vanora: if provider == SearchProvider::Vanora {
+                    VanoraAuthSource::Explicit
+                } else {
+                    VanoraAuthSource::NotVanora
+                },
+            },
             None => Route::Random,
         },
-        // Without the selector the new keys are ignored entirely and a
-        // configured VANORA_SEARCH_URL remains the backend.
-        None => Route::Single(SearchProvider::Custom),
-    };
-    let client = search_client(matches!(route, Route::Single(SearchProvider::Custom)))?;
-    match route {
-        Route::Single(provider) => {
-            search_selected(&client, provider, query, limit, cancellation, session).await
+        // Without the selector, third-party vendor keys stay ignored, a
+        // configured VANORA_SEARCH_URL wins first, and Vanora API credentials
+        // serve as the default backend when present.
+        None if SearchProvider::Custom.available(env) => Route::Single {
+            provider: SearchProvider::Custom,
+            vanora: VanoraAuthSource::NotVanora,
+        },
+        None => {
+            let credential = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("web_search cancelled"),
+                resolved = resolve_vanora(false) => resolved?,
+            }
+            .context(
+                "web_search backend is not configured; sign in with /login vanora, set VANORA_DEV_API_KEY, or set VANORA_SEARCH_URL",
+            )?;
+            Route::Single {
+                provider: SearchProvider::Vanora,
+                vanora: VanoraAuthSource::PreResolved(credential),
+            }
         }
-        Route::Random => search_rotating(&client, query, limit, cancellation, session, &env).await,
+    };
+    let client = search_client(matches!(
+        route,
+        Route::Single {
+            provider: SearchProvider::Custom,
+            ..
+        }
+    ))?;
+    match route {
+        Route::Single { provider, vanora } => {
+            search_selected(
+                &client,
+                provider,
+                vanora,
+                query,
+                limit,
+                cancellation,
+                session,
+                env,
+                vanora_endpoint,
+                resolve_vanora,
+            )
+            .await
+        }
+        Route::Random => search_rotating(&client, query, limit, cancellation, session, env).await,
     }
 }
 
@@ -962,19 +1116,57 @@ fn rate_limit_error(provider: SearchProvider, wait: Duration) -> anyhow::Error {
 
 /// Runs one explicitly selected provider. A rate limit on an explicit choice is
 /// reported instead of rotated, because the operator asked for that backend.
-async fn search_selected(
+#[allow(clippy::too_many_arguments)]
+async fn search_selected<R, Fut>(
     client: &reqwest::Client,
     provider: SearchProvider,
+    vanora: VanoraAuthSource,
     query: &str,
     limit: u64,
     cancellation: &CancellationToken,
     session: &SearchSession,
-) -> Result<String> {
+    env: &(dyn Fn(&str) -> Option<String> + Sync + Send),
+    vanora_endpoint: &str,
+    mut resolve_vanora: R,
+) -> Result<String>
+where
+    R: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
     check_search_ready(session, cancellation)?;
     if let Some(wait) = session.parked_for(provider, Instant::now()) {
         return Err(rate_limit_error(provider, wait));
     }
-    match attempt(client, provider, query, limit, cancellation).await {
+    let outcome = match vanora {
+        VanoraAuthSource::NotVanora => {
+            attempt(client, provider, query, limit, env, cancellation).await
+        }
+        VanoraAuthSource::Explicit => {
+            let credential = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("web_search cancelled"),
+                resolved = resolve_vanora(true) => resolved?,
+            }
+            .context(
+                "web_search provider vanora requires Vanora credentials; sign in with /login vanora or set VANORA_DEV_API_KEY",
+            )?;
+            send_search_request(
+                provider,
+                build_vanora_request(client, vanora_endpoint, query, limit, &credential),
+                cancellation,
+            )
+            .await
+        }
+        VanoraAuthSource::PreResolved(credential) => {
+            send_search_request(
+                provider,
+                build_vanora_request(client, vanora_endpoint, query, limit, &credential),
+                cancellation,
+            )
+            .await
+        }
+    };
+    match outcome {
         SearchAttempt::Ok(hits) => Ok(render_hits(provider, &hits, limit)),
         SearchAttempt::RateLimited(until) => {
             session.park(provider, until);
@@ -1014,7 +1206,7 @@ async fn search_rotating(
         .unwrap_or_else(|| rotation_start(query, available.len()));
     available.rotate_left(start);
     try_rotating_providers(available, limit, cancellation, session, |provider| {
-        attempt(client, provider, query, limit, cancellation)
+        attempt(client, provider, query, limit, env, cancellation)
     })
     .await
 }
@@ -1273,6 +1465,10 @@ mod tests {
     #[test]
     fn reads_the_provider_selector() {
         assert_eq!(
+            SearchProvider::from_name("vanora").unwrap(),
+            Some(SearchProvider::Vanora)
+        );
+        assert_eq!(
             SearchProvider::from_name("tavily").unwrap(),
             Some(SearchProvider::Tavily)
         );
@@ -1282,6 +1478,63 @@ mod tests {
         );
         assert_eq!(SearchProvider::from_name("random").unwrap(), None);
         assert!(SearchProvider::from_name("bing").is_err());
+    }
+
+    #[test]
+    fn parses_vanora_alpha_search_hits_and_empty_outputs() {
+        let value = serde_json::json!({
+            "output": "Vanora Docs\nhttps://vanora.dev/docs\nUnified gateway docs.",
+            "encrypted_output": null,
+            "results": [{
+                "type": "text_result",
+                "ref_id": "https://vanora.dev/docs",
+                "title": "Vanora Docs",
+                "url": "https://vanora.dev/docs",
+                "snippet": "Unified gateway docs."
+            }]
+        });
+        let hits = SearchProvider::Vanora.parse_hits(&value).expect("parse");
+        assert_eq!(
+            hits,
+            vec![hit(
+                "Vanora Docs",
+                "https://vanora.dev/docs",
+                "Unified gateway docs."
+            )]
+        );
+
+        let omitted = serde_json::json!({
+            "output": "No search results.",
+            "encrypted_output": null
+        });
+        assert!(
+            SearchProvider::Vanora
+                .parse_hits(&omitted)
+                .unwrap()
+                .is_empty()
+        );
+
+        let null_results = serde_json::json!({
+            "output": "No search results.",
+            "results": null
+        });
+        assert!(
+            SearchProvider::Vanora
+                .parse_hits(&null_results)
+                .unwrap()
+                .is_empty()
+        );
+
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"error": {"message": "bad"}}),
+            serde_json::json!({"output": "No search results.", "results": "invalid"}),
+        ] {
+            assert!(
+                SearchProvider::Vanora.parse_hits(&malformed).is_err(),
+                "{malformed}"
+            );
+        }
     }
 
     async fn mock_search_response(raw: String) -> reqwest::Response {
@@ -1309,7 +1562,7 @@ mod tests {
     async fn classifies_429_before_an_oversized_body() {
         let response = mock_search_response(format!(
             "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nRetry-After: 30\r\n\r\n",
-            MAX_BYTES + 1,
+            MAX_SEARCH_BYTES + 1,
         ))
         .await;
         let now = Instant::now();
@@ -1401,7 +1654,29 @@ mod tests {
             body(&legacy),
             serde_json::json!({"query": "sample query", "limit": 4})
         );
+        let vanora = build(SearchProvider::Vanora);
+        assert_eq!(vanora.url().as_str(), "https://vanora.dev/v1/alpha/search");
+        assert_eq!(vanora.method(), reqwest::Method::POST);
+        assert_eq!(
+            body(&vanora),
+            serde_json::json!({
+                "commands": {"search_query": [{"q": "sample query"}]},
+                "settings": {"max_results": 4}
+            })
+        );
+        let oversized_query = "a".repeat(MAX_VANORA_QUERY_CHARS + 1);
+        assert!(
+            build_vanora_request(
+                &client,
+                VANORA_SEARCH_ENDPOINT,
+                &oversized_query,
+                4,
+                "sample-secret",
+            )
+            .is_err()
+        );
         for request in [
+            vanora,
             parallel,
             exa,
             tinyfish,
@@ -1578,5 +1853,181 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn routes_default_and_explicit_vanora_searches_offline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(response_raw: String) -> (String, tokio::task::JoinHandle<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0_u8; 4096];
+                let mut total = 0;
+                loop {
+                    let read = socket.read(&mut buf[total..]).await.unwrap();
+                    assert_ne!(read, 0, "unexpected EOF before HTTP body");
+                    total += read;
+                    let text = String::from_utf8_lossy(&buf[..total]);
+                    if let Some((headers, rest)) = text.split_once("\r\n\r\n") {
+                        let expected = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|len| len.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if rest.len() >= expected {
+                            socket.write_all(response_raw.as_bytes()).await.unwrap();
+                            return text.into_owned();
+                        }
+                    }
+                }
+            });
+            (format!("http://{addr}/v1/alpha/search"), handle)
+        }
+
+        let cancellation = CancellationToken::new();
+        let session = SearchSession::with_env_disabled_for_test(false);
+        let input = serde_json::json!({"query": "vanora alpha search", "limit": 3});
+
+        // 1. Unset VANORA_SEARCH_PROVIDER + unset VANORA_SEARCH_URL + Vanora auth => Vanora.
+        let body = serde_json::json!({
+            "output": "Alpha\nhttps://vanora.dev/docs\nUnified search.",
+            "encrypted_output": null,
+            "results": [{
+                "type": "text_result",
+                "ref_id": "https://vanora.dev/docs",
+                "title": "Alpha",
+                "url": "https://vanora.dev/docs",
+                "snippet": "Unified search."
+            }]
+        })
+        .to_string();
+        let (endpoint, handle) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let mut allow_generic_flags = Vec::new();
+        let empty_env = |_: &str| None;
+        let rendered = search_with(
+            &input,
+            &cancellation,
+            &session,
+            &empty_env,
+            &endpoint,
+            |allow_generic| {
+                allow_generic_flags.push(allow_generic);
+                std::future::ready(Ok(Some("vanora-oauth-token".to_owned())))
+            },
+        )
+        .await
+        .unwrap();
+        let raw_request = handle.await.unwrap();
+        assert_eq!(allow_generic_flags, [false]);
+        assert!(raw_request.starts_with("POST /v1/alpha/search HTTP/1.1\r\n"));
+        assert!(
+            raw_request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer vanora-oauth-token\r\n")
+        );
+        assert!(rendered.starts_with("Results from vanora:\n1. Alpha\n"));
+
+        // 2. VANORA_SEARCH_URL takes precedence when VANORA_SEARCH_PROVIDER is unset.
+        let custom_body = serde_json::json!({
+            "results": [{"title": "Custom", "url": "https://custom.example", "snippet": "Pinned"}]
+        })
+        .to_string();
+        let (custom_url, custom_handle) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{custom_body}",
+            custom_body.len()
+        ))
+        .await;
+        let custom_env = |name: &str| (name == "VANORA_SEARCH_URL").then(|| custom_url.clone());
+        let custom_rendered = search_with(
+            &input,
+            &cancellation,
+            &session,
+            &custom_env,
+            "http://127.0.0.1:1/unused",
+            |_| -> std::future::Ready<Result<Option<String>>> {
+                panic!("VANORA_SEARCH_URL must win without resolving Vanora credentials")
+            },
+        )
+        .await
+        .unwrap();
+        custom_handle.await.unwrap();
+        assert!(custom_rendered.starts_with("Results from custom:\n1. Custom\n"));
+
+        // 3. Explicit VANORA_SEARCH_PROVIDER=vanora passes allow_generic=true and honors cooldowns.
+        let explicit_env =
+            |name: &str| (name == "VANORA_SEARCH_PROVIDER").then(|| "vanora".to_owned());
+        let (throttled_endpoint, throttled_handle) = serve_once(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\n\r\n"
+                .to_owned(),
+        )
+        .await;
+        let mut explicit_flags = Vec::new();
+        let throttle_err = search_with(
+            &input,
+            &cancellation,
+            &session,
+            &explicit_env,
+            &throttled_endpoint,
+            |allow_generic| {
+                explicit_flags.push(allow_generic);
+                std::future::ready(Ok(Some("generic-key".to_owned())))
+            },
+        )
+        .await
+        .unwrap_err();
+        throttled_handle.await.unwrap();
+        assert_eq!(explicit_flags, [true]);
+        assert!(
+            throttle_err
+                .to_string()
+                .contains("web_search provider vanora is rate limited")
+        );
+
+        // Cooldown rejects before attempting credential resolution again.
+        let parked_err = search_with(
+            &input,
+            &cancellation,
+            &session,
+            &explicit_env,
+            "http://127.0.0.1:1/unused",
+            |_| -> std::future::Ready<Result<Option<String>>> {
+                panic!("parked provider must fail before resolving credentials")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            parked_err
+                .to_string()
+                .contains("web_search provider vanora is rate limited")
+        );
+
+        // 4. Unconfigured default route fails clearly.
+        let fresh_session = SearchSession::with_env_disabled_for_test(false);
+        let unconfigured = search_with(
+            &input,
+            &cancellation,
+            &fresh_session,
+            &empty_env,
+            VANORA_SEARCH_ENDPOINT,
+            |_| std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            unconfigured
+                .to_string()
+                .contains("web_search backend is not configured")
+        );
     }
 }

@@ -557,6 +557,7 @@ every hit to a title, URL, and snippet.
 
 | Provider | Credential |
 | --- | --- |
+| `vanora` | Vanora sign-in (`/login vanora`), `VANORA_DEV_API_KEY`, or `VANORA_API_KEY` when `VANORA_SEARCH_PROVIDER=vanora` |
 | `tavily` | `TAVILY_API_KEY` |
 | `exa` | `EXA_API_KEY` |
 | `firecrawl` | `FIRECRAWL_API_KEY` |
@@ -564,7 +565,8 @@ every hit to a title, URL, and snippet.
 | `tinyfish` | `TINYFISH_API_KEY` |
 | `custom` | `VANORA_SEARCH_API_KEY` (optional) |
 
-`random` chooses among the vendors with configured keys and keeps using the
+`random` chooses among the third-party vendors with configured keys (`tavily`,
+`exa`, `firecrawl`, `parallel`, `tinyfish`) and keeps using the
 successful provider for that live session, including its CodeMode and workflow
 calls. It sends the query to another provider only after an HTTP 429 or TinyFish's
 exact `error.code` of `RATE_LIMIT_EXCEEDED`. Other failures and cancellation stop
@@ -574,10 +576,12 @@ If every available provider is cooling down, the search fails without waiting.
 Provider selection and cooldowns are not saved to session files. Vendor requests
 do not follow redirects.
 
-Without `VANORA_SEARCH_PROVIDER`, vendor keys are ignored. The existing custom
-backend selected by `VANORA_SEARCH_URL` still posts `{"query", "limit"}` and reads
-`{"results":[{"title","url","snippet"}]}`, with `VANORA_SEARCH_API_KEY` as an
-optional bearer token.
+Without `VANORA_SEARCH_PROVIDER`, third-party vendor keys are ignored. If
+`VANORA_SEARCH_URL` is set, the custom backend posts `{"query", "limit"}` and
+reads `{"results":[{"title","url","snippet"}]}`, with `VANORA_SEARCH_API_KEY` as
+an optional bearer token. Otherwise, `web_search` uses Vanora API Alpha Search
+(`POST https://vanora.dev/v1/alpha/search`) when Vanora credentials (`/login vanora`
+or `VANORA_DEV_API_KEY`) are configured.
 
 **Query privacy:** `web_search` is read-only with respect to local files, but
 it sends the query to an external service. In `random` mode that may be more
