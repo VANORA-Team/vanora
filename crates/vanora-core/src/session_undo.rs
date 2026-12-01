@@ -3,7 +3,9 @@
 use crate::{
     AgentSession, CancellationToken, EntryId, SessionId, SessionSnapshot, SessionStore, model,
     persistence::{Persistence, append_session_entry},
-    undo_snapshot::{Capture, FileVersion, GitPosition, WorkspaceSnapshots, sync_directory},
+    undo_snapshot::{
+        Capture, FileVersion, GitPosition, WorkspaceLock, WorkspaceSnapshots, sync_directory,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -83,7 +85,7 @@ pub(crate) struct WorkspaceRecorder {
 }
 
 struct Recording {
-    lock: Option<File>,
+    lock: Option<WorkspaceLock>,
     before: Option<Capture>,
 }
 
@@ -1203,10 +1205,8 @@ mod tests {
             confirmation: Some(confirmation),
             conversation_only: false,
         };
-        assert!(matches!(
-            fixture.restore(UndoDirection::Undo, options)?,
-            UndoReply::Applied { .. }
-        ));
+        let reply = fixture.restore(UndoDirection::Undo, options)?;
+        assert!(matches!(reply, UndoReply::Applied { .. }), "{reply:?}");
         assert_eq!(git(&fixture.root, &["rev-parse", "HEAD"])?, head);
         assert_eq!(git(&fixture.root, &["ls-files", "--stage"])?, index);
         assert_eq!(

@@ -29,6 +29,15 @@ pub(crate) struct WorkspaceSnapshots {
     pub(crate) key: String,
 }
 
+pub(crate) struct WorkspaceLock(File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // A concurrently spawned process can still hold a duplicate descriptor until exec.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Capture {
     tree: String,
@@ -117,16 +126,16 @@ impl WorkspaceSnapshots {
     }
 
     #[cfg(test)]
-    pub(crate) fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<WorkspaceLock> {
         let lock = self.open_lock()?;
         fs2::FileExt::lock_exclusive(&lock).context("lock workspace snapshots")?;
-        Ok(lock)
+        Ok(WorkspaceLock(lock))
     }
 
-    pub(crate) fn try_lock(&self) -> Result<Option<File>> {
+    pub(crate) fn try_lock(&self) -> Result<Option<WorkspaceLock>> {
         let lock = self.open_lock()?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => Ok(Some(lock)),
+            Ok(()) => Ok(Some(WorkspaceLock(lock))),
             Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error).context("lock workspace snapshots"),
         }
@@ -1022,6 +1031,19 @@ mod tests {
         let workspace = WorkspaceSnapshots::discover(repo.path().to_path_buf(), storage.path())?
             .context("workspace snapshots")?;
         Ok((repo, storage, workspace))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_the_workspace_lock_allows_another_restore_with_a_duplicate_fd_open() -> Result<()>
+    {
+        let (_repo, _storage, workspace) = init_git_workspace()?;
+        let lock = workspace.try_lock()?.context("initial workspace lock")?;
+        let _inherited = lock.0.try_clone()?;
+        assert!(workspace.try_lock()?.is_none());
+        drop(lock);
+        assert!(workspace.try_lock()?.is_some());
+        Ok(())
     }
 
     #[cfg(unix)]
