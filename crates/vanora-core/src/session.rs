@@ -1140,10 +1140,12 @@ impl AgentSession {
         {
             return None;
         }
+        let name = self.session_name_control_handle();
         Some(crate::SessionTitleSource {
             provider: self.provider.clone(),
             request_options: self.request_options.clone(),
-            name: self.session_name_control_handle(),
+            session_id: name.session_id(),
+            name,
         })
     }
 

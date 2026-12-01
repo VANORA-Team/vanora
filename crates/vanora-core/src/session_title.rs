@@ -36,6 +36,7 @@ pub struct SessionTitleSource {
     pub(crate) provider: ProviderClient,
     pub(crate) request_options: ProviderRequestOptions,
     pub(crate) name: SessionNameHandle,
+    pub(crate) session_id: vanora_session::SessionId,
 }
 
 /// A title the model gave a session.
@@ -50,6 +51,11 @@ pub struct SessionTitle {
 }
 
 impl SessionTitleSource {
+    /// Identify the conversation whose first message is being titled.
+    pub fn session_id(&self) -> vanora_session::SessionId {
+        self.session_id
+    }
+
     /// Asks the model for a title of `first_message`. `None` means `cancellation` stopped the
     /// request first, or the reply held no usable title.
     pub async fn generate(
@@ -105,11 +111,7 @@ impl SessionTitleSource {
     /// Names the session `title`, unless the reader named it while the title was written.
     /// Returns whether it did.
     pub fn apply(&self, title: &SessionTitle) -> Result<bool> {
-        if self.name.get().is_some() {
-            return Ok(false);
-        }
-        self.name.set(&title.title)?;
-        Ok(true)
+        self.name.set_if_unnamed(self.session_id, &title.title)
     }
 }
 

@@ -123,6 +123,14 @@ pub(crate) struct SessionNameState {
 }
 
 impl SessionNameHandle {
+    /// Identify the current conversation, including an in-memory conversation without a file.
+    pub fn session_id(&self) -> SessionId {
+        self.read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+    }
+
     /// Return the current display name, if one is set.
     pub fn get(&self) -> Option<String> {
         self.state
@@ -135,6 +143,14 @@ impl SessionNameHandle {
     /// Set the display name. Empty or whitespace-only names are rejected,
     /// matching Pi's RPC behavior.
     pub fn set(&self, name: &str) -> Result<()> {
+        self.update(name, None).map(|_| ())
+    }
+
+    pub(crate) fn set_if_unnamed(&self, session_id: SessionId, name: &str) -> Result<bool> {
+        self.update(name, Some(session_id))
+    }
+
+    fn update(&self, name: &str, unnamed_session: Option<SessionId>) -> Result<bool> {
         let name = name.trim();
         if name.is_empty() {
             anyhow::bail!("Session name cannot be empty");
@@ -148,16 +164,28 @@ impl SessionNameHandle {
             .read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((store, id)) = &state.persistence
-            && store.session_path(*id).exists()
+        if let Some(expected) = unnamed_session
+            && (snapshot.id != expected || state.name.is_some())
         {
-            store.set_display_name(*id, name.to_owned())?;
+            return Ok(false);
         }
+        let mut existing = None;
+        if let Some((store, id)) = &state.persistence
+            && store.session_path(*id).try_exists()?
+        {
+            if unnamed_session.is_some() {
+                existing = store.set_display_name_if_unnamed(*id, name)?;
+            } else {
+                store.set_display_name(*id, name)?;
+            }
+        }
+        let changed = existing.is_none();
+        let name = existing.unwrap_or_else(|| name.to_owned());
         if let Some(metadata) = snapshot.metadata.0.as_object_mut() {
-            metadata.insert("name".to_owned(), Value::String(name.to_owned()));
+            metadata.insert("name".to_owned(), Value::String(name.clone()));
         }
-        state.name = Some(name.to_owned());
-        Ok(())
+        state.name = Some(name);
+        Ok(changed)
     }
 }
 

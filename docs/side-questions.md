@@ -111,8 +111,11 @@ wait for it. The request carries only the message (its first 2,000 characters)
 and a few instructions: no tools, no conversation, and no reasoning effort. The
 tab reads the start of your message as its title until the answer arrives, then
 takes the model's title, and the session keeps it as its name, as if you had
-set it with `/rename`. A name you set before the answer arrives stays, and a
+set it with `/rename`. The title belongs to the conversation that requested it.
+If the tab starts another conversation first, the new conversation keeps its
+own name and usage totals. A name you set before the answer arrives stays, and a
 request that fails or takes longer than a minute leaves the session unnamed.
-The request's tokens are recorded beside the conversation once the session is
-idle, so they count toward its usage and spend. Like `/btw`, this runs in local
+Once the original session is idle, Vanora records the title request's tokens in
+its usage and spend. Closing the tab or switching it to another conversation
+before then discards the pending usage record. Like `/btw`, this runs in local
 sessions only.

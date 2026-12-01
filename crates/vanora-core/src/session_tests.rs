@@ -3178,5 +3178,26 @@ module.exports = function (vanora) {
         other.set_session_name("Mine").unwrap();
         assert!(!source.apply(&title).unwrap());
         assert_eq!(other.session_name().as_deref(), Some("Mine"));
+
+        let mut replaced = AgentSession::new(run_config(directory.path())).unwrap();
+        let source = replaced.session_title_source().unwrap();
+        replaced.new_session(None).unwrap();
+        assert!(!source.apply(&title).unwrap());
+        assert_eq!(replaced.session_name(), None);
+
+        let store = SessionStore::project(directory.path());
+        let saved = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let source = saved.session_title_source().unwrap();
+        saved.persist_pending_for_test().unwrap();
+        let id = saved.session_id().unwrap();
+        SessionStore::project(directory.path())
+            .set_display_name(id, "From another window")
+            .unwrap();
+        assert!(!source.apply(&title).unwrap());
+        assert_eq!(saved.session_name().as_deref(), Some("From another window"));
+        assert_eq!(
+            store.load(id).unwrap().display_name(),
+            Some("From another window")
+        );
     }
 }
