@@ -4,8 +4,10 @@ use std::{io, path::Path, time::Duration};
 
 use tokio::process::{Child, Command};
 
+use crate::profile::Profile;
+
 #[cfg(unix)]
-use std::{os::unix::process::CommandExt, process::Stdio};
+use std::{io::Write, os::fd::AsRawFd, process::Stdio};
 #[cfg(unix)]
 use tokio::process::ChildStdin;
 
@@ -29,7 +31,7 @@ pub(super) struct Process {
     #[cfg(unix)]
     lifeline: Option<ChildStdin>,
     #[cfg(unix)]
-    group: i32,
+    cleanup: Child,
     #[cfg(windows)]
     job: Option<windows::Job>,
 }
@@ -54,20 +56,26 @@ impl Process {
         }
     }
 
-    pub(super) fn spawn(
-        command: &mut Command,
-        #[cfg(windows)] owner: &std::fs::File,
-    ) -> io::Result<Self> {
+    pub(super) fn spawn(mut command: Command, profile: &mut Profile) -> io::Result<Self> {
         command.kill_on_drop(true);
 
         #[cfg(unix)]
         {
-            command.as_std_mut().process_group(0);
+            let (cleanup, writer) = start_profile_cleanup(profile)?;
+            command.process_group(0);
+            // The group guardian keeps a writer even if Firefox closes inherited FDs.
+            // F_DUPFD chooses an unused descriptor above shell redirects and leaves the
+            // duplicate inheritable. The controller's copy retains its original CLOEXEC.
+            // SAFETY: fcntl is async-signal-safe and the closure owns the live pipe writer.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD, 10) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             let mut child = command.spawn()?;
-            let group = child
-                .id()
-                .and_then(|id| i32::try_from(id).ok())
-                .ok_or_else(|| io::Error::other("geckodriver guardian has no process group"))?;
             let lifeline = child
                 .stdin
                 .take()
@@ -75,13 +83,13 @@ impl Process {
             Ok(Self {
                 child,
                 lifeline: Some(lifeline),
-                group,
+                cleanup,
             })
         }
 
         #[cfg(windows)]
         {
-            let (child, job) = windows::spawn(command, owner)?;
+            let (child, job) = windows::spawn(&mut command, profile.owner())?;
             Ok(Self {
                 child,
                 job: Some(job),
@@ -97,11 +105,11 @@ impl Process {
         }
     }
 
-    pub(super) fn force_stop(&mut self) {
+    fn force_stop(&mut self) {
         #[cfg(unix)]
-        {
-            // SAFETY: only used when the owned process group has failed to shut down.
-            unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        if let Some(group) = self.child.id().and_then(|id| i32::try_from(id).ok()) {
+            // SAFETY: Tokio drops the PID on reap. Until then the child owns this group ID.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
         }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
@@ -120,16 +128,64 @@ impl Process {
     pub(super) async fn stop(&mut self) -> io::Result<()> {
         self.request_shutdown();
         let deadline = Duration::from_secs(3);
-        if let Ok(status) = tokio::time::timeout(deadline, self.child.wait()).await {
-            status?;
-            return Ok(());
+        match tokio::time::timeout(deadline, self.child.wait()).await {
+            Ok(result) => {
+                result?;
+            }
+            Err(_) => {
+                self.force_stop();
+                tokio::time::timeout(deadline, self.child.wait())
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "geckodriver did not exit")
+                    })??;
+            }
         }
-        self.force_stop();
-        tokio::time::timeout(deadline, self.child.wait())
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "geckodriver did not exit"))??;
+        #[cfg(unix)]
+        {
+            let status = tokio::time::timeout(deadline, self.cleanup.wait())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Firefox profile reaper is still running",
+                    )
+                })??;
+            if !status.success() {
+                return Err(io::Error::other("could not remove the Firefox profile"));
+            }
+        }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn start_profile_cleanup(profile: &mut Profile) -> io::Result<(Child, io::PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    let path = profile.path().canonicalize()?;
+    // The reaper stays outside the browser group, so SIGKILL cannot interrupt
+    // deletion. Its working directory pins the original profile's identity.
+    let cleanup = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"while IFS= read -r ignored; do :; done
+if [ "$1" -ef . ]; then exec /bin/rm -rf -- "$1"; fi"#,
+            "vanora-firefox-cleanup",
+        ])
+        .arg(&path)
+        .current_dir(&path)
+        .process_group(0)
+        .stdin(reader)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let owner_pid = cleanup
+        .id()
+        .ok_or_else(|| io::Error::other("Firefox profile reaper has no PID"))?;
+    profile.owner().write_all(&owner_pid.to_le_bytes())?;
+    profile.leave_cleanup_to_reaper();
+
+    Ok((cleanup, writer))
 }
 
 impl Drop for Process {
@@ -148,6 +204,8 @@ mod windows {
     };
 
     use tokio::process::{Child, Command};
+
+    use crate::profile::Profile;
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         System::{
@@ -269,9 +327,10 @@ mod tests {
 
     #[tokio::test]
     async fn early_exit_closes_stdout_and_stderr_immediately_without_hanging() {
+        let mut profile = Profile::create(vanora_protocol::browser::Engine::Firefox).unwrap();
         let mut command = Process::command(Path::new("/bin/false"));
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut process = Process::spawn(&mut command).unwrap();
+        let mut process = Process::spawn(command, &mut profile).unwrap();
         let mut stdout = process.child.stdout.take().unwrap();
         let mut stderr = process.child.stderr.take().unwrap();
 
@@ -289,6 +348,11 @@ mod tests {
         .await
         .expect("watchdog must not hold stdout or stderr pipes open");
         assert!(started.elapsed() < Duration::from_secs(2));
-        let _ = process.stop().await;
+        process.child.wait().await.unwrap();
+        let path = profile.path().to_owned();
+        drop(profile);
+        assert!(path.exists(), "the guardian still holds the profile");
+        process.stop().await.unwrap();
+        assert!(!path.exists(), "cleanup follows the guardian's exit");
     }
 }

@@ -1,7 +1,5 @@
 //! Bootstraps a locally owned Firefox BiDi session through geckodriver.
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -11,20 +9,15 @@ use std::{
 
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
-#[cfg(unix)]
-use tempfile::TempDir as ManagedProfile;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::ChildStdout,
     task::JoinHandle,
 };
 use url::{Host, Url};
-#[cfg(windows)]
-use vanora_protocol::browser::Engine;
-use vanora_protocol::browser::{ErrorCode, Failure, LaunchOptions};
+use vanora_protocol::browser::{Engine, ErrorCode, Failure, LaunchOptions};
 
-#[cfg(windows)]
-use crate::profile::Profile as ManagedProfile;
+use crate::profile::Profile;
 
 use super::process::Process;
 
@@ -35,7 +28,7 @@ const MAX_HTTP_RESPONSE: usize = 128 * 1024;
 
 pub(super) struct Driver {
     process: Process,
-    profile: Option<ManagedProfile>,
+    profile: Option<Profile>,
     drain: Option<JoinHandle<()>>,
     client: Client,
     http: Url,
@@ -50,14 +43,7 @@ pub(super) struct Started {
 
 impl Driver {
     pub(super) async fn start(options: &LaunchOptions) -> Result<Started, Failure> {
-        #[cfg(unix)]
-        let profile = tempfile::Builder::new()
-            .prefix("vanora-firefox-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(|err| launch_error(format!("create Firefox profile directory: {err}")))?;
-        #[cfg(windows)]
-        let profile = ManagedProfile::create(Engine::Firefox)
+        let mut profile = Profile::create(Engine::Firefox)
             .map_err(|err| launch_error(format!("create Firefox profile directory: {err}")))?;
         let binary = options
             .driver_path
@@ -71,31 +57,38 @@ impl Driver {
         #[cfg(not(unix))]
         let profile_path = profile.path().to_owned();
         let downloads = profile_path.join("downloads");
-        let mut process = Process::spawn(
-            Process::command(binary)
-                .args([
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "0",
-                    "--websocket-port",
-                    "0",
-                    "--profile-root",
-                ])
-                .arg(&profile_path)
-                .env_remove("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS")
-                .env_remove("MOZ_MARIONETTE")
-                .env_remove("MOZ_HEADLESS")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null()),
-            #[cfg(windows)]
-            profile.owner(),
-        )
-        .map_err(|err| {
+        let mut command = Process::command(binary);
+        command
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--websocket-port",
+                "0",
+                "--profile-root",
+            ])
+            .arg(&profile_path)
+            .env_remove("MOZ_REMOTE_ALLOW_SYSTEM_ACCESS")
+            .env_remove("MOZ_MARIONETTE")
+            .env_remove("MOZ_HEADLESS")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = Process::spawn(command, &mut profile).map_err(|err| {
             launch_error(format!(
                 "start geckodriver (install it or configure its executable): {err}"
             ))
         })?;
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| launch_error("geckodriver startup stream is missing"))?;
+        let mut reader = BufReader::new(stdout);
+        let address = tokio::time::timeout(READY_TIMEOUT, ready_address(&mut reader))
+            .await
+            .map_err(|_| launch_error("timed out waiting for geckodriver to listen"))?
+            .map_err(|err| launch_error(format!("read geckodriver startup: {err}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -109,16 +102,6 @@ impl Driver {
         #[cfg(not(unix))]
         std::fs::create_dir(&downloads)
             .map_err(|err| launch_error(format!("create Firefox downloads directory: {err}")))?;
-        let stdout = process
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| launch_error("geckodriver startup stream is missing"))?;
-        let mut reader = BufReader::new(stdout);
-        let address = tokio::time::timeout(READY_TIMEOUT, ready_address(&mut reader))
-            .await
-            .map_err(|_| launch_error("timed out waiting for geckodriver to listen"))?
-            .map_err(|err| launch_error(format!("read geckodriver startup: {err}")))?;
         let drain = tokio::spawn(async move {
             let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
         });
@@ -201,10 +184,12 @@ impl Driver {
                 .await
                 .is_err()
         {
-            self.process.force_stop();
             drain.abort();
         }
         stopped.map_err(|err| Failure::new(ErrorCode::Disconnected, err.to_string()))?;
+        #[cfg(unix)]
+        drop(self.profile.take());
+        #[cfg(windows)]
         if let Some(profile) = self.profile.take() {
             profile.close().map_err(|err| {
                 Failure::new(
@@ -256,7 +241,7 @@ impl Drop for Driver {
         if let Some(drain) = self.drain.take() {
             drain.abort();
         }
-        // Process closes the guardian's lifetime pipe before the temporary profile drops.
+        // Dropping Process also triggers cleanup if shutdown was interrupted.
     }
 }
 
@@ -518,13 +503,13 @@ mod tests {
             snapshot_id: 0,
         };
         assert!(browser.is_running());
-        let session = format!("session/{}", browser.driver.session);
-        browser
+        let session = browser
             .driver
-            .http_request(Method::DELETE, &session, None, STOP_TIMEOUT)
-            .await
+            .http
+            .join(&format!("session/{}", browser.driver.session))
             .unwrap();
-        assert!(browser.driver.is_running());
+        let request = browser.driver.client.delete(session).timeout(STOP_TIMEOUT);
+        let delete = tokio::spawn(async move { request.send().await?.error_for_status() });
         tokio::time::timeout(Duration::from_secs(5), async {
             while browser.is_running() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -532,6 +517,8 @@ mod tests {
         })
         .await
         .expect("an idle Firefox socket close is reflected in status");
+        delete.await.unwrap().unwrap();
+        assert!(browser.driver.is_running());
         browser.stop().await.unwrap();
     }
 

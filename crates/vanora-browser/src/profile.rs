@@ -32,6 +32,14 @@ impl Profile {
         self.directory.as_ref().expect("managed profile").path()
     }
 
+    #[cfg(unix)]
+    pub(super) fn leave_cleanup_to_reaper(&mut self) {
+        self.directory
+            .as_mut()
+            .expect("managed profile")
+            .disable_cleanup(true);
+    }
+
     pub(super) fn close(mut self) -> io::Result<()> {
         #[cfg(windows)]
         {

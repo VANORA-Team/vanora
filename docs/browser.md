@@ -3,7 +3,10 @@
 The `browser` tool operates a managed browser owned by its session. A browser
 must already be running; the tool does not launch one, and the TUI no longer
 provides a launcher. Managed Chromium and Firefox instances use temporary
-profiles, separate from your everyday browser profile.
+profiles, separate from your everyday browser profile. On Unix, a Firefox
+controller that exits releases a pipe to stop its browser process group.
+A separate process then removes the private profile. The next Firefox
+launch also reclaims abandoned profiles from interrupted startups.
 
 ## Agent workflow
 
