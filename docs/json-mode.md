@@ -81,9 +81,10 @@ default). It matches a case-insensitive literal phrase in user messages,
 assistant replies, compaction summaries, and session names. Each JSONL result
 contains `sessionId`, `entryId`, `sessionName`, `createdAtMs`, `role`, and
 `snippet`. `role` is `user`, `assistant`, `compaction`, or `title` for a
-session found by its name; a `title` result points at the session's newest
-entry and is dated by it. The query returns up to 30 results, newest entry
-first. Sessions without a recorded working directory are skipped.
+session found by its name. A `title` result points to the newest entry with
+searchable text and uses that entry's timestamp. A named session needs at least
+one such entry to appear in the results. The query returns up to 30 results,
+newest entry first. Sessions without a recorded working directory are skipped.
 
 A search visits recently modified files first and ranks matches by the times
 recorded in the entries. This also handles restored files with older filesystem
