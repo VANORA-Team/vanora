@@ -158,3 +158,7 @@ All 13 crates (`11` workspace members + `2` submodules) use exact dependency pin
 ## Docs & License
 
 Full feature guides live in [`docs/`](docs/). Workspace conventions and CI verification commands (`cargo fmt`, `clippy`, `test`) are documented in [AGENTS.md](AGENTS.md). Released under [GPL-3.0-or-later](LICENSE).
+
+## Acknowledgments
+
+Vanora takes inspiration from [Pi](https://github.com/earendil-works/pi) and adapts parts of its implementation. Thanks to Pi's authors and contributors. See the [third-party notices](THIRD_PARTY_NOTICES.md) for source attribution and license text.

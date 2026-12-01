@@ -158,3 +158,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 ## 文档与开源协议
 
 各特性完整文档位于 [`docs/`](docs/)。工作区开发规范与 CI 验证命令（`cargo fmt`、`clippy`、`test`）见 [AGENTS.md](AGENTS.md)。本项目基于 [GPL-3.0-or-later](LICENSE) 开源。
+
+## 致谢
+
+Vanora 的设计参考了 [Pi](https://github.com/earendil-works/pi)，并移植了部分实现。感谢 Pi 的作者和贡献者。相关代码和素材的来源及许可证原文见[第三方声明](THIRD_PARTY_NOTICES.md)。

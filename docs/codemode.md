@@ -120,8 +120,9 @@ accounting is preserved.
 
 ## Current scope
 
-This is a focused port of Pi's CodeMode behavior, not its extension UI. It
-supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
+This port focuses on the runtime behavior of
+[Pi CodeMode](https://github.com/earendil-works/pi/blob/v1.7.0/packages/codemode/README.md).
+It supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
 `describeTool`, `describeNamespace`, text/console/return output, `image()`,
 `exit()`, `models.classify`/`models.generateImages`, timeout and resource
 limits, conversation-scoped `store()`/`load()`, the `codemode.mode` / `inlineBudget`
