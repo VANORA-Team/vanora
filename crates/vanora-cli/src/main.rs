@@ -2637,6 +2637,7 @@ const MAX_PROMPT_IMAGES: usize = 16;
 fn has_supported_image_signature(prefix: &[u8]) -> bool {
     prefix.starts_with(b"\x89PNG\r\n\x1a\n")
         || prefix.starts_with(&[0xff, 0xd8, 0xff])
+        || (prefix.starts_with(b"BM") && prefix.get(6..10) == Some(&[0; 4]))
         || prefix.starts_with(b"GIF87a")
         || prefix.starts_with(b"GIF89a")
         || (prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP")
@@ -2739,46 +2740,42 @@ fn prepare_prompt_input(
             );
         }
 
-        match String::from_utf8(bytes) {
-            Ok(contents) => {
-                let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-                if contents.len() as u64 > MAX_AT_FILE_TEXT_BYTES {
-                    bail!(
-                        "@{} exceeds the {} MiB text file limit",
-                        path.display(),
-                        MAX_AT_FILE_TEXT_BYTES / (1024 * 1024)
-                    );
-                }
-                total_text_bytes = total_text_bytes.saturating_add(contents.len() as u64);
-                if total_text_bytes > MAX_AT_FILE_TOTAL_TEXT_BYTES {
-                    bail!(
-                        "@file text attachments exceed the {} MiB combined limit",
-                        MAX_AT_FILE_TOTAL_TEXT_BYTES / (1024 * 1024)
-                    );
-                }
-                file_text.reserve(contents.len() + 64);
-                let _ = writeln!(file_text, "<file name=\"{}\">", path.display());
-                file_text.push_str(contents);
-                file_text.push_str("\n</file>\n");
+        // A small uncompressed image can consist entirely of valid UTF-8 bytes.
+        // Printable text mentioning a format signature still belongs in the text attachment.
+        if let Ok(contents) = std::str::from_utf8(&bytes)
+            && !(looks_like_image && bytes.contains(&0))
+        {
+            let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+            if contents.len() as u64 > MAX_AT_FILE_TEXT_BYTES {
+                bail!(
+                    "@{} exceeds the {} MiB text file limit",
+                    path.display(),
+                    MAX_AT_FILE_TEXT_BYTES / (1024 * 1024)
+                );
             }
-            Err(error) => {
-                let bytes = error.into_bytes();
-                match RawImageContent::from_image_bytes(&bytes) {
-                    Ok(image) => {
-                        if images.len() >= MAX_PROMPT_IMAGES {
-                            bail!(
-                                "at most {MAX_PROMPT_IMAGES} images may be attached to one prompt"
-                            );
-                        }
-                        let _ = writeln!(file_text, "<file name=\"{}\"></file>", path.display());
-                        images.push(image);
-                    }
-                    Err(_) => bail!(
-                        "@{} is neither UTF-8 text nor a supported image",
-                        path.display()
-                    ),
-                }
+            total_text_bytes = total_text_bytes.saturating_add(contents.len() as u64);
+            if total_text_bytes > MAX_AT_FILE_TOTAL_TEXT_BYTES {
+                bail!(
+                    "@file text attachments exceed the {} MiB combined limit",
+                    MAX_AT_FILE_TOTAL_TEXT_BYTES / (1024 * 1024)
+                );
             }
+            file_text.reserve(contents.len() + 64);
+            let _ = writeln!(file_text, "<file name=\"{}\">", path.display());
+            file_text.push_str(contents);
+            file_text.push_str("\n</file>\n");
+        } else {
+            let image = RawImageContent::from_image_bytes(&bytes).with_context(|| {
+                format!(
+                    "@{} is neither UTF-8 text nor a supported image",
+                    path.display()
+                )
+            })?;
+            if images.len() >= MAX_PROMPT_IMAGES {
+                bail!("at most {MAX_PROMPT_IMAGES} images may be attached to one prompt");
+            }
+            let _ = writeln!(file_text, "<file name=\"{}\"></file>", path.display());
+            images.push(image);
         }
     }
 
@@ -2852,13 +2849,16 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
                     path.display()
                 )
             })?;
+        let expected_name = format!("{id}.jsonl");
+        ensure!(
+            path.file_name() == Some(std::ffi::OsStr::new(&expected_name)),
+            "session file {} must be named {expected_name}",
+            path.display()
+        );
         let sessions_dir = path
             .parent()
             .context("session file path has no parent directory")?;
-        let data_dir = sessions_dir
-            .parent()
-            .context("session file must live inside a sessions directory")?;
-        let store = SessionStore::from_data_dir(data_dir);
+        let store = SessionStore::from_sessions_dir(sessions_dir);
         return Ok(SessionSelection { store, id });
     }
 
@@ -2869,11 +2869,12 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
         });
     }
 
+    let prefix = selection.to_ascii_lowercase();
     let matches = store
         .list_session_ids()
         .context("list saved sessions")?
         .into_iter()
-        .filter(|id| id.to_string().starts_with(selection))
+        .filter(|id| id.to_string().starts_with(&prefix))
         .collect::<Vec<_>>();
     match matches.as_slice() {
         [id] => Ok(SessionSelection {
@@ -3522,6 +3523,27 @@ mod tests {
         );
         assert_eq!(stdout, b"later answer\n");
         assert_eq!(stderr, b"rate limited\n");
+    }
+
+    #[test]
+    fn at_file_recognizes_a_utf8_compatible_bitmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("black.bmp");
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1))
+            .write_to(&mut encoded, image::ImageFormat::Bmp)
+            .unwrap();
+        let bytes = encoded.into_inner();
+        assert!(std::str::from_utf8(&bytes).is_ok());
+        assert!(has_supported_image_signature(&bytes[..16]));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut images = Vec::new();
+        let input =
+            prepare_prompt_input(vec![format!("@{}", path.display())], &mut images, true).unwrap();
+        assert_eq!(images[0].mime_type(), "image/bmp");
+        assert_eq!(images[0].as_bytes(), bytes);
+        assert!(!input.initial.unwrap().contains('\0'));
     }
 
     #[test]

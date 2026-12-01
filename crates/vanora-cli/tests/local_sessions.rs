@@ -781,14 +781,9 @@ fn resolves_sessions_by_unique_prefix_and_file_path() {
     let store = project.store();
     let session = create_session(&store, Some("Resolve fixture"));
     let full_id = session.id.to_string();
-    let prefix = &full_id[..8];
-    let path = store
-        .sessions_dir()
-        .join(format!("{full_id}.jsonl"))
-        .to_string_lossy()
-        .into_owned();
+    let prefix = full_id[..8].to_ascii_uppercase();
 
-    let by_prefix = project.offline_output(&["--export", prefix]);
+    let by_prefix = project.offline_output(&["--export", &prefix]);
     let stdout = successful_stdout(by_prefix);
     assert!(stdout.starts_with("Exported to: "), "{stdout}");
     assert!(
@@ -798,15 +793,31 @@ fn resolves_sessions_by_unique_prefix_and_file_path() {
             .is_file()
     );
 
-    let by_path = project.offline_output(&["--export", &path]);
+    let archive = SessionStore::from_sessions_dir(project.0.join("archived-sessions"));
+    let snapshot = create_session(&archive, Some("Archived elsewhere"));
+    let path = archive
+        .sessions_dir()
+        .join(format!("{}.jsonl", snapshot.id));
+    let by_path = project.offline_output(&["--export", path.to_str().unwrap()]);
     let stdout = successful_stdout(by_path);
     assert!(stdout.starts_with("Exported to: "), "{stdout}");
+    let html = project
+        .0
+        .join(format!("vanora-session-{}.html", snapshot.id));
     assert!(
-        project
-            .0
-            .join(format!("vanora-session-{full_id}.html"))
-            .is_file()
+        fs::read_to_string(html)
+            .unwrap()
+            .contains("Archived elsewhere")
     );
+
+    let alternate = archive.sessions_dir().join(format!(
+        "{}.jsonl",
+        snapshot.id.to_string().replace('-', "")
+    ));
+    fs::write(&alternate, "not the archived session").unwrap();
+    let result = project.offline_output(&["--export", alternate.to_str().unwrap()]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be named"));
 }
 
 #[tokio::test]
