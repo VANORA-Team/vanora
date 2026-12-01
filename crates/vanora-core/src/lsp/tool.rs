@@ -12,7 +12,7 @@ use crate::CancellationToken;
 use crate::lsp::approval::StartGate;
 use crate::lsp::position::PositionEncoding;
 use crate::lsp::protocol::{Diagnostic, Position, Range};
-use crate::lsp::server::{ServerHandle, WorkspaceLsp};
+use crate::lsp::server::WorkspaceLsp;
 use crate::lsp::uri::uri_to_path;
 use crate::tool_fs::{ToolPath, ToolWorkspace};
 use crate::tools::ensure_target_not_protected;
@@ -134,14 +134,14 @@ pub(crate) async fn execute_navigation(
     match operation {
         Operation::Definition => {
             let position = position_from_input(&input, &text, server.encoding())?;
-            let value = request_navigation(
-                &server,
-                "textDocument/definition",
-                json!({"textDocument": {"uri": uri}, "position": position}),
-                timeout,
-                cancellation,
-            )
-            .await?;
+            let value = server
+                .request(
+                    "textDocument/definition",
+                    json!({"textDocument": {"uri": uri}, "position": position}),
+                    timeout,
+                    cancellation,
+                )
+                .await?;
             let locations = dedupe_locations(parse_locations(&value)?);
             Ok(format_locations(
                 &locations,
@@ -153,8 +153,7 @@ pub(crate) async fn execute_navigation(
         }
         Operation::References => {
             let position = position_from_input(&input, &text, server.encoding())?;
-            let value = request_navigation(
-                &server,
+            let value = server.request(
                 "textDocument/references",
                 json!({
                     "textDocument": {"uri": uri},
@@ -176,25 +175,25 @@ pub(crate) async fn execute_navigation(
         }
         Operation::Hover => {
             let position = position_from_input(&input, &text, server.encoding())?;
-            let value = request_navigation(
-                &server,
-                "textDocument/hover",
-                json!({"textDocument": {"uri": uri}, "position": position}),
-                timeout,
-                cancellation,
-            )
-            .await?;
+            let value = server
+                .request(
+                    "textDocument/hover",
+                    json!({"textDocument": {"uri": uri}, "position": position}),
+                    timeout,
+                    cancellation,
+                )
+                .await?;
             Ok(render_hover(&value))
         }
         Operation::DocumentSymbols => {
-            let value = request_navigation(
-                &server,
-                "textDocument/documentSymbol",
-                json!({"textDocument": {"uri": uri}}),
-                timeout,
-                cancellation,
-            )
-            .await?;
+            let value = server
+                .request(
+                    "textDocument/documentSymbol",
+                    json!({"textDocument": {"uri": uri}}),
+                    timeout,
+                    cancellation,
+                )
+                .await?;
             Ok(render_document_symbols(
                 &value,
                 &text,
@@ -210,14 +209,14 @@ pub(crate) async fn execute_navigation(
                 .map(str::trim)
                 .filter(|query| !query.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("workspace_symbols requires a non-empty `query`"))?;
-            let value = request_navigation(
-                &server,
-                "workspace/symbol",
-                json!({"query": query}),
-                timeout,
-                cancellation,
-            )
-            .await?;
+            let value = server
+                .request(
+                    "workspace/symbol",
+                    json!({"query": query}),
+                    timeout,
+                    cancellation,
+                )
+                .await?;
             Ok(render_workspace_symbols(
                 &value,
                 workspace,
@@ -327,38 +326,6 @@ fn display_file(workspace: &ToolWorkspace, path: &Path) -> String {
         &workspace.root,
         &ToolPath::new(path.to_string_lossy().into_owned()),
     )
-}
-
-async fn request_navigation(
-    server: &ServerHandle,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-    cancellation: &CancellationToken,
-) -> Result<Value> {
-    let mut attempt = 0u32;
-    loop {
-        let value = server
-            .request(method, params.clone(), timeout, cancellation)
-            .await?;
-        if !empty_result(&value) || attempt >= 5 || !server.is_warming_up() {
-            return Ok(value);
-        }
-        attempt += 1;
-        let delay = Duration::from_millis(200 * u64::from(attempt));
-        tokio::select! {
-            _ = cancellation.cancelled() => bail!("Operation aborted"),
-            _ = tokio::time::sleep(delay) => {}
-        }
-    }
-}
-
-fn empty_result(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::Array(items) => items.is_empty(),
-        _ => false,
-    }
 }
 
 fn resolve_timeout(lsp: &WorkspaceLsp, override_ms: Option<u64>) -> Result<Duration> {

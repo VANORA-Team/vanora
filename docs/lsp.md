@@ -144,12 +144,16 @@ Documents use full synchronization: the first request for a file sends
 `textDocument/didOpen` with the current UTF-8 contents, and later changes send
 an incremented `textDocument/didChange` with the complete text.
 
-rust-analyzer and clangd report indexing, loading, and preamble progress
-through `$/progress`. While such progress is active the tools wait instead of
-treating empty navigation results as missing symbols. An index that does not
-finish within the request timeout fails with a retryable error. Servers that
-report no such progress get a one-second grace period, and empty navigation
-results during the first fifteen seconds are retried a few times.
+rust-analyzer and clangd report workspace loading, indexing, and checking
+through `$/progress`. The tools wait for these phases to finish and for 250 ms
+of quiet after the last one. If work remains when the request timeout expires,
+the tool returns a retryable error. Servers that report no such progress get
+a one-second grace period.
+
+The client retries navigation and diagnostic queries when the server returns
+`ContentModified` (`-32801`). It also retries empty navigation results while
+the server is warming up in its first fifteen seconds. Each query can make up
+to five additional attempts within its original request deadline.
 
 Diagnostics use `textDocument/diagnostic` when the server advertises
 `diagnosticProvider`. The client sends the previous `resultId` and reuses an

@@ -28,6 +28,8 @@ use crate::lsp::uri::path_to_uri;
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const DIAGNOSTIC_QUIET: Duration = Duration::from_millis(250);
+const PROGRESS_QUIET: Duration = Duration::from_millis(250);
+const CONTENT_MODIFIED: i64 = -32801;
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 async fn wait_for_io<T>(
@@ -70,6 +72,23 @@ struct ProgressEntry {
     blocking: bool,
 }
 
+#[derive(Default)]
+struct Progress {
+    entries: HashMap<String, ProgressEntry>,
+    last_blocking_end: Option<Instant>,
+}
+
+impl Progress {
+    fn is_blocking(&self) -> bool {
+        self.entries.values().any(|entry| entry.blocking)
+    }
+}
+
+struct ResponseError {
+    code: Option<i64>,
+    message: String,
+}
+
 struct PulledDiagnostics {
     result_id: Option<String>,
     items: Vec<Diagnostic>,
@@ -80,7 +99,7 @@ pub(crate) struct ServerHandle {
     root: PathBuf,
     config: LspServerConfig,
     writer: AsyncMutex<Box<dyn AsyncWrite + Unpin + Send>>,
-    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, ResponseError>>>>,
     next_id: AtomicI64,
     alive: AtomicBool,
     capabilities: OnceLock<ServerCapabilities>,
@@ -88,10 +107,8 @@ pub(crate) struct ServerHandle {
     documents: AsyncMutex<HashMap<String, DocumentState>>,
     published: Mutex<HashMap<String, PublishedDiagnostics>>,
     pulled: Mutex<HashMap<String, PulledDiagnostics>>,
-    progress: Mutex<HashMap<String, ProgressEntry>>,
-    saw_blocking_progress: AtomicBool,
-    blocking_ready: AtomicBool,
-    grace_done: AtomicBool,
+    progress: Mutex<Progress>,
+    first_ready_wait: OnceLock<Instant>,
     progress_notify: tokio::sync::Notify,
     started_at: Instant,
     stderr: Mutex<String>,
@@ -142,9 +159,18 @@ impl Drop for FrameWrite<'_> {
 
 fn blocking_progress(title: &str, message: &str) -> bool {
     let text = format!("{title} {message}").to_ascii_lowercase();
-    ["index", "loading", "prep", "analyz", "scan"]
-        .iter()
-        .any(|keyword| text.contains(keyword))
+    [
+        "index",
+        "loading",
+        "prep",
+        "analyz",
+        "scan",
+        "fetching",
+        "building",
+        "cargo check",
+    ]
+    .iter()
+    .any(|keyword| text.contains(keyword))
 }
 
 impl ServerHandle {
@@ -235,10 +261,8 @@ impl ServerHandle {
             documents: AsyncMutex::new(HashMap::new()),
             published: Mutex::new(HashMap::new()),
             pulled: Mutex::new(HashMap::new()),
-            progress: Mutex::new(HashMap::new()),
-            saw_blocking_progress: AtomicBool::new(false),
-            blocking_ready: AtomicBool::new(false),
-            grace_done: AtomicBool::new(false),
+            progress: Mutex::new(Progress::default()),
+            first_ready_wait: OnceLock::new(),
             progress_notify: tokio::sync::Notify::new(),
             started_at: Instant::now(),
             stderr: Mutex::new(String::new()),
@@ -387,6 +411,58 @@ impl ServerHandle {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
+        let navigation = matches!(
+            method,
+            "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/hover"
+                | "textDocument/documentSymbol"
+                | "workspace/symbol"
+        );
+        let read_only = navigation || method == "textDocument/diagnostic";
+        let mut retries = 0;
+        loop {
+            let reply = self
+                .request_once(method, &params, deadline, timeout, cancellation)
+                .await?;
+            let retry = match &reply {
+                Ok(value) => {
+                    navigation
+                        && (value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+                        && self.is_warming_up()
+                }
+                Err(error) => read_only && error.code == Some(CONTENT_MODIFIED),
+            };
+            let delay = Duration::from_millis(200 * (retries + 1));
+            if !retry || retries >= 5 || deadline.saturating_duration_since(Instant::now()) <= delay
+            {
+                return reply.map_err(|error| {
+                    anyhow::anyhow!(
+                        "`{method}` failed on LSP server `{}`: {}{}",
+                        self.id,
+                        error.message,
+                        self.stderr_hint()
+                    )
+                });
+            }
+            retries += 1;
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    async fn request_once(
+        &self,
+        method: &str,
+        params: &Value,
+        deadline: Instant,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Result<Value, ResponseError>> {
         if !self.is_alive() {
             bail!(
                 "LSP server `{}` is not running{}",
@@ -395,7 +471,6 @@ impl ServerHandle {
             );
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + timeout;
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, sender);
         let _pending = PendingRequest { server: self, id };
@@ -432,14 +507,7 @@ impl ServerHandle {
                     self.stderr_hint()
                 );
             }
-            Some(Ok(Ok(Err(message)))) => {
-                bail!(
-                    "`{method}` failed on LSP server `{}`: {message}{}",
-                    self.id,
-                    self.stderr_hint()
-                );
-            }
-            Some(Ok(Ok(Ok(value)))) => Ok(value),
+            Some(Ok(Ok(reply))) => Ok(reply),
         }
     }
 
@@ -500,7 +568,10 @@ impl ServerHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, sender) in pending.drain() {
-            let _ = sender.send(Err(reason.to_owned()));
+            let _ = sender.send(Err(ResponseError {
+                code: None,
+                message: reason.to_owned(),
+            }));
         }
     }
 
@@ -567,7 +638,10 @@ impl ServerHandle {
                     return;
                 };
                 let result = if let Some(error) = message.get("error") {
-                    Err(error_message(error))
+                    Err(ResponseError {
+                        code: error.get("code").and_then(Value::as_i64),
+                        message: error_message(error),
+                    })
                 } else {
                     Ok(message.get("result").cloned().unwrap_or(Value::Null))
                 };
@@ -667,6 +741,10 @@ impl ServerHandle {
                     return;
                 };
                 let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+                let mut progress = self
+                    .progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match kind {
                     "begin" => {
                         let title = value
@@ -680,65 +758,46 @@ impl ServerHandle {
                             .unwrap_or("")
                             .to_owned();
                         let blocking = blocking_progress(&title, &message);
-                        self.progress
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(
-                                token,
-                                ProgressEntry {
-                                    title,
-                                    message,
-                                    blocking,
-                                },
-                            );
-                        if blocking {
-                            self.saw_blocking_progress.store(true, Ordering::SeqCst);
-                            self.blocking_ready.store(false, Ordering::SeqCst);
-                        }
-                        self.progress_notify.notify_waiters();
+                        progress.entries.insert(
+                            token,
+                            ProgressEntry {
+                                title,
+                                message,
+                                blocking,
+                            },
+                        );
                     }
                     "report" => {
                         let reported_message = value
                             .get("message")
                             .and_then(Value::as_str)
                             .map(str::to_owned);
-                        let mut progress = self
-                            .progress
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let entry = progress.entry(token).or_insert_with(|| ProgressEntry {
-                            title: String::new(),
-                            message: String::new(),
-                            blocking: false,
-                        });
+                        let entry =
+                            progress
+                                .entries
+                                .entry(token)
+                                .or_insert_with(|| ProgressEntry {
+                                    title: String::new(),
+                                    message: String::new(),
+                                    blocking: false,
+                                });
                         if let Some(message) = reported_message {
                             entry.message = message;
                         }
                         if blocking_progress(&entry.title, &entry.message) {
                             entry.blocking = true;
                         }
-                        if entry.blocking {
-                            self.saw_blocking_progress.store(true, Ordering::SeqCst);
-                            self.blocking_ready.store(false, Ordering::SeqCst);
-                        }
-                        drop(progress);
-                        self.progress_notify.notify_waiters();
                     }
                     "end" => {
-                        let mut progress = self
-                            .progress
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let removed = progress.remove(&token);
-                        let still_blocking = progress.values().any(|entry| entry.blocking);
-                        drop(progress);
-                        if removed.is_some_and(|entry| entry.blocking) && !still_blocking {
-                            self.blocking_ready.store(true, Ordering::SeqCst);
+                        let removed = progress.entries.remove(&token);
+                        if removed.is_some_and(|entry| entry.blocking) && !progress.is_blocking() {
+                            progress.last_blocking_end = Some(Instant::now());
                         }
-                        self.progress_notify.notify_waiters();
                     }
-                    _ => {}
+                    _ => return,
                 }
+                drop(progress);
+                self.progress_notify.notify_waiters();
             }
             "window/showMessage" => {
                 let message = params
@@ -819,26 +878,25 @@ impl ServerHandle {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        if !self.saw_blocking_progress.load(Ordering::SeqCst)
-            && !self.grace_done.swap(true, Ordering::SeqCst)
-        {
-            let grace_deadline = Instant::now() + Duration::from_millis(1_000).min(timeout);
-            while Instant::now() < grace_deadline {
-                if self.saw_blocking_progress.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::select! {
-                    _ = cancellation.cancelled() => bail!("Operation aborted"),
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                }
-            }
-            if !self.saw_blocking_progress.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-        }
         let deadline = Instant::now() + timeout;
+        let grace = *self.first_ready_wait.get_or_init(Instant::now) + Duration::from_secs(1);
         loop {
-            if !self.has_blocking_progress() {
+            let notified = self.progress_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let ready_at = {
+                let progress = self.progress.lock().unwrap();
+                if progress.is_blocking() {
+                    None
+                } else {
+                    // A server can end one progress token just before starting the next phase.
+                    Some(match progress.last_blocking_end {
+                        Some(end) => end + PROGRESS_QUIET,
+                        None => grace.min(deadline),
+                    })
+                }
+            };
+            if ready_at.is_some_and(|when| when <= Instant::now()) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -851,22 +909,15 @@ impl ServerHandle {
             }
             tokio::select! {
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
-                _ = self.progress_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = notified => {}
+                _ = tokio::time::sleep_until(ready_at.unwrap_or(deadline).min(deadline).into()) => {}
             }
         }
     }
 
-    fn has_blocking_progress(&self) -> bool {
-        self.progress
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|entry| entry.blocking)
-    }
-
-    pub(crate) fn is_warming_up(&self) -> bool {
-        !self.blocking_ready.load(Ordering::SeqCst)
+    fn is_warming_up(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        (progress.last_blocking_end.is_none() || progress.is_blocking())
             && self.started_at.elapsed() < Duration::from_secs(15)
     }
 
@@ -1561,6 +1612,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retries_content_modified_only_on_read_queries_and_within_the_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let (events, mut requests) = mpsc::unbounded_channel();
+        let handle = connect(root.path(), json!({}), move |reader, mut writer| {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(reader);
+                let mut definition_count = 0;
+                while let Some(message) = read_message(&mut reader).await.unwrap() {
+                    let Some(id) = message.get("id").cloned() else {
+                        continue;
+                    };
+                    let method = message["method"].as_str().unwrap();
+                    if method == "initialize" {
+                        respond_initialize(&mut writer, id, json!({})).await;
+                        continue;
+                    }
+                    events.send(method.to_owned()).unwrap();
+                    let response = match method {
+                        "textDocument/definition" => {
+                            definition_count += 1;
+                            if definition_count == 1 {
+                                response_error(id, CONTENT_MODIFIED, "workspace changed")
+                            } else {
+                                response_result(id, json!([{"uri": "file:///a.rs"}]))
+                            }
+                        }
+                        "textDocument/hover" => response_error(id, -32601, "unsupported"),
+                        _ => response_error(id, CONTENT_MODIFIED, "workspace changed"),
+                    };
+                    write_message(&mut writer, &response).await.unwrap();
+                }
+            })
+        })
+        .await;
+        let token = CancellationToken::new();
+        let timeout = Duration::from_secs(2);
+        let value = handle
+            .request("textDocument/definition", json!({}), timeout, &token)
+            .await
+            .unwrap();
+        assert_eq!(value[0]["uri"], "file:///a.rs");
+
+        for (method, budget, expected) in [
+            ("textDocument/rename", timeout, "workspace changed"),
+            ("textDocument/hover", timeout, "unsupported"),
+            (
+                "textDocument/diagnostic",
+                Duration::from_millis(100),
+                "workspace changed",
+            ),
+        ] {
+            let error = handle
+                .request(method, json!({}), budget, &token)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+        let mut observed = Vec::new();
+        while let Ok(method) = requests.try_recv() {
+            observed.push(method);
+        }
+        assert_eq!(
+            observed,
+            [
+                "textDocument/definition",
+                "textDocument/definition",
+                "textDocument/rename",
+                "textDocument/hover",
+                "textDocument/diagnostic"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_report_ready_between_workspace_loading_and_checking() {
+        let root = tempfile::tempdir().unwrap();
+        let handle = ServerHandle::new(
+            server_config(root.path()),
+            root.path().to_owned(),
+            Box::new(tokio::io::sink()),
+            None,
+        );
+        let progress = |token: &str, value: Value| {
+            handle.handle_notification(
+                "$/progress",
+                Some(&json!({ "token": token, "value": value })),
+            );
+        };
+        progress("fetch", json!({"kind": "begin", "title": "Fetching"}));
+        assert!(handle.progress.lock().unwrap().is_blocking());
+        progress("fetch", json!({"kind": "end"}));
+        let token = CancellationToken::new();
+        let ready = handle.wait_until_ready(Duration::from_secs(2), &token);
+        tokio::pin!(ready);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut ready)
+                .await
+                .is_err()
+        );
+        progress("check", json!({"kind": "begin", "title": "cargo check"}));
+        assert!(
+            tokio::time::timeout(PROGRESS_QUIET, &mut ready)
+                .await
+                .is_err()
+        );
+        progress("check", json!({"kind": "end"}));
+        ready.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn waits_for_indexing_progress() {
         let root = tempfile::tempdir().unwrap();
         let (client, server) = duplex();
@@ -1603,12 +1764,12 @@ mod tests {
         .unwrap();
         begun_rx.await.unwrap();
         for _ in 0..100 {
-            if handle.saw_blocking_progress.load(Ordering::SeqCst) {
+            if handle.progress.lock().unwrap().is_blocking() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(handle.saw_blocking_progress.load(Ordering::SeqCst));
+        assert!(handle.progress.lock().unwrap().is_blocking());
         let error = handle
             .wait_until_ready(Duration::from_millis(100), &CancellationToken::new())
             .await
@@ -1716,19 +1877,19 @@ mod tests {
             Some(&json!({"token": "t1", "value": {"kind": "end"}})),
         );
         assert!(
-            handle.has_blocking_progress(),
+            handle.progress.lock().unwrap().is_blocking(),
             "t2 must keep server blocking after t1 ends"
         );
         assert!(
             handle.is_warming_up(),
-            "blocking_ready must remain false while t2 is still active"
+            "the server must remain busy while t2 is still active"
         );
 
         handle.handle_notification(
             "$/progress",
             Some(&json!({"token": "t2", "value": {"kind": "end"}})),
         );
-        assert!(!handle.has_blocking_progress());
+        assert!(!handle.progress.lock().unwrap().is_blocking());
         assert!(!handle.is_warming_up());
         drop(handle);
     }
