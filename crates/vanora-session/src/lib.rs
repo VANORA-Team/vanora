@@ -1383,6 +1383,7 @@ impl SessionStore {
                 .map_err(|source| SessionError::io(entry.path(), source))?;
             if file_type.is_file()
                 && let Some(id) = session_id_from_path(&entry.path())
+                && entry.path() == self.session_path(id)
             {
                 ids.push(id);
             }
@@ -1531,16 +1532,38 @@ impl SessionStore {
         id: SessionId,
         name: impl Into<String>,
     ) -> Result<(), SessionError> {
+        self.update_display_name(id, name.into(), false).map(|_| ())
+    }
+
+    /// Name an unnamed session, returning its existing name if another writer already set one.
+    pub fn set_display_name_if_unnamed(
+        &self,
+        id: SessionId,
+        name: impl Into<String>,
+    ) -> Result<Option<String>, SessionError> {
+        self.update_display_name(id, name.into(), true)
+    }
+
+    fn update_display_name(
+        &self,
+        id: SessionId,
+        name: String,
+        only_if_unnamed: bool,
+    ) -> Result<Option<String>, SessionError> {
         let _lock = self.lock(id, LockKind::Exclusive)?;
         let mut snapshot = self.load_unlocked(id)?;
+        if only_if_unnamed && let Some(existing) = snapshot.display_name() {
+            return Ok(Some(existing.to_owned()));
+        }
         let on_disk = OnDiskSessionState::capture(&snapshot);
         let metadata = snapshot
             .metadata
             .0
             .as_object_mut()
             .ok_or(SessionError::MetadataNotObject(id))?;
-        metadata.insert("name".into(), Value::String(name.into()));
-        self.persist_with_on_disk(&snapshot, Some(&on_disk))
+        metadata.insert("name".into(), Value::String(name));
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        Ok(None)
     }
 
     /// Remove `metadata.name`, returning whether the field was present.
@@ -1863,22 +1886,15 @@ impl SessionStore {
         snapshot: &mut Option<SessionSnapshot>,
         mut on_complete_line: impl FnMut(&str),
     ) -> Result<u64, SessionError> {
-        let mut line = String::new();
+        let mut buffer = Vec::new();
         let mut complete = 0u64;
-        loop {
-            line.clear();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
-            if read == 0 {
-                break;
-            }
-            if let RecordLine::TornTail = validator.apply(snapshot, &line, path, expected_id)? {
+        while let Some(line) = read_record_line(&mut reader, &mut buffer, path)? {
+            if let RecordLine::TornTail = validator.apply(snapshot, line, path, expected_id)? {
                 break;
             }
             if line.ends_with('\n') {
-                complete = complete.saturating_add(read as u64);
-                on_complete_line(&line);
+                complete = complete.saturating_add(line.len() as u64);
+                on_complete_line(line);
             }
         }
         Ok(complete)
@@ -2102,6 +2118,30 @@ fn session_id_from_path(path: &Path) -> Option<SessionId> {
         .strip_suffix(".jsonl")?
         .parse()
         .ok()
+}
+
+/// A crash can split a multibyte character in the last JSONL record.
+fn read_record_line<'a>(
+    reader: &mut impl BufRead,
+    buffer: &'a mut Vec<u8>,
+    path: &Path,
+) -> Result<Option<&'a str>, SessionError> {
+    buffer.clear();
+    if reader
+        .read_until(b'\n', buffer)
+        .map_err(|source| SessionError::io(path.to_path_buf(), source))?
+        == 0
+    {
+        return Ok(None);
+    }
+    match std::str::from_utf8(buffer) {
+        Ok(line) => Ok(Some(line)),
+        Err(_) if !buffer.ends_with(b"\n") => Ok(None),
+        Err(error) => Err(SessionError::io(
+            path.to_path_buf(),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        )),
+    }
 }
 
 fn scan_session_metadata(path: &Path, expected_id: SessionId) -> Option<SessionMetadata> {
@@ -3176,6 +3216,42 @@ mod tests {
         let snapshot = store.load(session.id).unwrap();
         assert_eq!(snapshot.entries.len(), 3);
         assert_eq!(snapshot.active_leaf, Some(snapshot.entries[2].id));
+    }
+
+    #[test]
+    fn listings_ignore_files_with_an_alias_spelling_of_a_session_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let path = store.session_path(session.id);
+        fs::copy(
+            &path,
+            path.with_file_name(format!("{}.jsonl", session.id.0.simple())),
+        )
+        .unwrap();
+        assert_eq!(store.list_session_ids().unwrap(), [session.id]);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn torn_multibyte_tail_can_be_listed_resumed_and_repaired() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let session = store.create(SessionMetadata::empty()).unwrap();
+        let path = store.session_path(session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"entry\",\"text\":\"\xe4\xb8")
+            .unwrap();
+        drop(file);
+        assert_eq!(store.load_shared(session.id).unwrap().as_ref(), &session);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        let entry = store.append(session.id, "message", json!("saved")).unwrap();
+        assert_eq!(store.load(session.id).unwrap().active_leaf, Some(entry.id));
+
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(b"\xe4\xb8\n").unwrap();
+        assert!(store.load(session.id).is_err());
+        assert!(store.session_summary(session.id).is_err());
     }
 
     #[test]

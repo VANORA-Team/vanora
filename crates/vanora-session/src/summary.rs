@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     EntryId, SESSION_SCHEMA_VERSION, SessionError, SessionId, SessionSummary, normalize_preview,
-    truncate_preview,
+    read_record_line, truncate_preview,
 };
 
 /// One JSONL record with only the fields a summary reads.
@@ -136,7 +136,7 @@ pub(crate) fn read_summary(
     path: &Path,
     expected_id: SessionId,
 ) -> Result<SessionSummary, SessionError> {
-    let mut line = String::new();
+    let mut buffer = Vec::new();
     let mut line_number = 0usize;
     let mut header: Option<(u64, Value)> = None;
     let mut entries: Vec<EntrySummary> = Vec::new();
@@ -144,19 +144,12 @@ pub(crate) fn read_summary(
     let mut active_leaf = None;
     let mut saw_head = false;
 
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
-        if read == 0 {
-            break;
-        }
+    while let Some(line) = read_record_line(&mut reader, &mut buffer, path)? {
         line_number += 1;
         if line.trim().is_empty() {
             continue;
         }
-        let record: SummaryRecord = match serde_json::from_str(&line) {
+        let record: SummaryRecord = match serde_json::from_str(line) {
             Ok(record) => record,
             Err(_) if !line.ends_with('\n') => break,
             Err(source) => {
