@@ -204,8 +204,6 @@ mod windows {
     };
 
     use tokio::process::{Child, Command};
-
-    use crate::profile::Profile;
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
         System::{
