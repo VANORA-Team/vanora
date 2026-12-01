@@ -28,10 +28,10 @@ use vanora_core::{
 use vanora_protocol::provider_auth::ProviderAuthEvent;
 
 use super::{
-    App, PromptAutocompleteItem, RemoteModelCatalog, clear_submitted_command, input::LineEditor,
-    input::autocomplete_fuzzy_score, keymap, normalize_bracketed_paste,
-    prompt_model_autocomplete_item, remote_model_catalog, sanitize_single_line,
-    sanitize_terminal_text, widgets::text,
+    App, PickerMouseHits, PickerMouseTarget, PromptAutocompleteItem, RemoteModelCatalog,
+    clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score, keymap,
+    normalize_bracketed_paste, prompt_model_autocomplete_item, remote_model_catalog,
+    sanitize_single_line, sanitize_terminal_text, widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -1102,8 +1102,8 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
     }
 }
 
-pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
-    handle_key_with_copier(app, key, |url| {
+pub(super) fn handle_key(app: &mut App, key: KeyEvent, hits: &PickerMouseHits) -> bool {
+    handle_key_with_copier(app, key, hits, |url| {
         crate::commands::copy_text_to_clipboard("sign-in URL", url)
     })
 }
@@ -1111,6 +1111,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 fn handle_key_with_copier(
     app: &mut App,
     key: KeyEvent,
+    hits: &PickerMouseHits,
     copy_url: impl FnOnce(&str) -> String,
 ) -> bool {
     // Ctrl+C belongs to the app: the login panel must not make the exit gesture unreachable.
@@ -1167,11 +1168,18 @@ fn handle_key_with_copier(
         } => {
             let visible = filtered_provider_indices(items, &query.query);
             let last = visible.len().saturating_sub(1);
+            let page_size = || {
+                hits.items
+                    .iter()
+                    .filter(|(_, row)| row.target == PickerMouseTarget::Login)
+                    .count()
+                    .max(1)
+            };
             match key.code {
                 KeyCode::Up => *selected = selected.saturating_sub(1),
                 KeyCode::Down => *selected = (*selected + 1).min(last),
-                KeyCode::PageUp => *selected = selected.saturating_sub(PROVIDER_VISIBLE),
-                KeyCode::PageDown => *selected = (*selected + PROVIDER_VISIBLE).min(last),
+                KeyCode::PageUp => *selected = selected.saturating_sub(page_size()),
+                KeyCode::PageDown => *selected = (*selected + page_size()).min(last),
                 KeyCode::Enter => {
                     if let Some(item) = visible.get(*selected).and_then(|index| items.get(*index)) {
                         let provider_id = item.id.clone();
@@ -1326,6 +1334,40 @@ fn send_answer(
 }
 
 impl LoginUi {
+    pub(crate) fn picker_len(&self) -> Option<usize> {
+        match &self.phase {
+            Phase::AuthType { options, .. } => Some(options.len()),
+            Phase::Providers { items, query, .. } => {
+                Some(filtered_provider_indices(items, &query.query).len())
+            }
+            Phase::Running {
+                prompt:
+                    Some(ActivePrompt {
+                        prompt: LoginPrompt::Select { options, .. },
+                        ..
+                    }),
+                ..
+            } => Some(options.len()),
+            Phase::Running { .. } => None,
+        }
+    }
+
+    pub(crate) fn picker_selection(&mut self) -> Option<&mut usize> {
+        match &mut self.phase {
+            Phase::AuthType { selected, .. } | Phase::Providers { selected, .. } => Some(selected),
+            Phase::Running {
+                prompt:
+                    Some(ActivePrompt {
+                        prompt: LoginPrompt::Select { .. },
+                        selected,
+                        ..
+                    }),
+                ..
+            } => Some(selected),
+            Phase::Running { .. } => None,
+        }
+    }
+
     /// The sign-in authorization URL displayed in the running login panel, if any.
     fn active_auth_url(&self) -> Option<&str> {
         if let Some(url) = self.auth_url.as_deref() {
@@ -1338,25 +1380,39 @@ impl LoginUi {
     }
 }
 
+pub(super) struct LoginPanel {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) items: Vec<(usize, usize)>,
+    pub(crate) selected_row: Option<usize>,
+}
+
 /// The login panel rows: every phase opens on the blank row its leading newline painted, and the
 /// trailing newline of its last row leaves one empty row at the end.
-pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<Vec<Line<'static>>> {
+pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<LoginPanel> {
     let login = app.login.as_ref()?;
     let mut lines = vec![text::line(Vec::new())];
+    let mut item_rows = Vec::new();
+    let mut selected_row = None;
     match &login.phase {
         Phase::AuthType {
             options, selected, ..
         } => {
             lines.push(accent_bold_row("Login"));
+            let show_descriptions = max_rows.saturating_sub(3) >= options.len() * 2;
             for (index, option) in options.iter().enumerate() {
                 let marker = if index == *selected { "›" } else { " " };
                 let row = format!("{marker} {}", option.label);
+                item_rows.push((lines.len(), index));
                 lines.push(if index == *selected {
+                    selected_row = Some(lines.len());
                     text_row(row)
                 } else {
                     muted_row(row)
                 });
-                lines.push(muted_row(format!("    {}", option.description)));
+                if show_descriptions {
+                    item_rows.push((lines.len(), index));
+                    lines.push(muted_row(format!("    {}", option.description)));
+                }
             }
         }
         Phase::Providers {
@@ -1385,6 +1441,10 @@ pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<V
                     .skip(start)
                     .take(PROVIDER_VISIBLE)
                 {
+                    if position == *selected {
+                        selected_row = Some(lines.len());
+                    }
+                    item_rows.push((lines.len(), position));
                     lines.push(provider_row(&items[*index], *mode, position == *selected));
                 }
                 if start > 0 || visible.len() > PROVIDER_VISIBLE {
@@ -1474,10 +1534,25 @@ pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<V
             {
                 lines[notices_start..].rotate_right(prompt_rows);
             }
+            if let Some(ActivePrompt {
+                prompt: LoginPrompt::Select { options, .. },
+                selected,
+                ..
+            }) = prompt
+            {
+                // The choices still end the panel after any URL rows have been removed.
+                let start = lines.len() - options.len();
+                item_rows.extend((0..options.len()).map(|index| (start + index, index)));
+                selected_row = (*selected < options.len()).then(|| start + *selected);
+            }
         }
     }
     lines.push(text::line(Vec::new()));
-    Some(lines)
+    Some(LoginPanel {
+        lines,
+        items: item_rows,
+        selected_row,
+    })
 }
 
 /// A login panel title: the accent colour in bold, as pi renders every selector title.
@@ -1847,6 +1922,10 @@ mod tests {
         wrap_text,
     };
 
+    fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+        super::handle_key(app, key, &PickerMouseHits::default())
+    }
+
     /// The theme is process-wide and set once, so these tests take the same built-in theme as
     /// every other test instead of racing them to it.
     fn init_theme() {
@@ -1911,8 +1990,11 @@ mod tests {
             worker: None,
             auth_url: None,
         });
-        let panel =
-            text::to_ansi(&render_panel(&app, 80, usize::MAX).expect("running login has a panel"));
+        let panel = text::to_ansi(
+            &render_panel(&app, 80, usize::MAX)
+                .expect("running login has a panel")
+                .lines,
+        );
         assert!(!panel.contains("sk-super-secret"));
         assert!(panel.contains("•••••••••••••••"));
         assert!(panel.contains("Enter OpenAI API key"));
@@ -2619,7 +2701,7 @@ mod tests {
             for width in PANEL_WIDTHS {
                 equivalence::assert_same_rows(
                     &format!("login {label} width {width}"),
-                    &text::wrap_ansi(&text::to_ansi(&panel), width),
+                    &text::wrap_ansi(&text::to_ansi(&panel.lines), width),
                     &wrap_text(&legacy, width),
                     width as u16,
                 );
@@ -2640,6 +2722,7 @@ mod tests {
     fn panel_rows(app: &App) -> Vec<String> {
         render_panel(app, 80, usize::MAX)
             .expect("the fixture opens a login panel")
+            .lines
             .iter()
             .map(row_text)
             .collect()
@@ -2965,6 +3048,7 @@ mod tests {
         app.login.as_mut().expect("login").provider = "GitHub Copilot".to_owned();
         let panel = render_panel(&app, 80, usize::MAX).expect("the running login has a panel");
         let title = panel
+            .lines
             .iter()
             .find(|line| row_text(line) == "Login to GitHub Copilot")
             .expect("the title row names the provider");
@@ -3009,6 +3093,94 @@ mod tests {
     }
 
     #[test]
+    fn a_short_provider_picker_follows_navigation_and_hit_tests_the_visible_rows() {
+        use crate::input::{PickerMouseEvent, handle_picker_mouse};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        init_theme();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for mode in [LoginMode::Login, LoginMode::Logout] {
+            let items = (0..18)
+                .map(|index| LoginProviderInfo {
+                    name: format!("Provider {index:02}"),
+                    id: format!("provider-{index:02}"),
+                    ..provider_item("", stored_status(LoginAuthType::OAuth))
+                })
+                .collect();
+            let mut app = login_app(Phase::Providers {
+                mode,
+                items,
+                selected: 0,
+                query: LineEditor::default(),
+            });
+            let height = 13;
+            let backend = ratatui::backend::TestBackend::new(64, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let mut render = |app: &App, selected| {
+                let mut frame = terminal.get_frame();
+                let drawn = crate::draw(app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+                let (row, _) = drawn
+                    .picker
+                    .items
+                    .iter()
+                    .find(|(_, hit)| hit.target == PickerMouseTarget::Login && hit.item == selected)
+                    .expect("the selected provider has a painted row");
+                let buffer = frame.buffer_mut();
+                let text = (0..64)
+                    .map(|column| buffer[(column, *row)].symbol())
+                    .collect::<String>();
+                assert!(
+                    text.contains(&format!("→ Provider {selected:02}")),
+                    "{text}"
+                );
+                drawn.picker
+            };
+            let mut hits = render(&app, 0);
+            let page = hits.items.len();
+            assert!((2..10).contains(&page));
+            assert!(super::handle_key(&mut app, key(KeyCode::PageDown), &hits));
+            for selected in page..18 {
+                hits = render(&app, selected);
+                if selected < 17 {
+                    assert!(super::handle_key(&mut app, key(KeyCode::Down), &hits));
+                }
+            }
+            let mouse = |kind, row| MouseEvent {
+                kind,
+                row,
+                column: 2,
+                modifiers: KeyModifiers::NONE,
+            };
+            let PickerMouseEvent::Key(scroll) = handle_picker_mouse(
+                &mut app,
+                &hits,
+                mouse(MouseEventKind::ScrollUp, hits.panels[0].first),
+            ) else {
+                panic!("the provider picker should consume the wheel");
+            };
+            assert!(super::handle_key(&mut app, scroll, &hits));
+            hits = render(&app, 16);
+            let (row, item) = hits.items.iter().find(|(_, hit)| hit.item != 16).unwrap();
+            let click = mouse(MouseEventKind::Down(MouseButton::Left), *row);
+            assert!(matches!(
+                handle_picker_mouse(&mut app, &hits, click),
+                PickerMouseEvent::Handled
+            ));
+            let selected = item.item;
+            hits = render(&app, selected);
+            let (row, _) = hits
+                .items
+                .iter()
+                .find(|(_, hit)| hit.item == selected)
+                .unwrap();
+            assert!(matches!(
+                handle_picker_mouse(&mut app, &hits, mouse(MouseEventKind::Down(MouseButton::Left), *row)),
+                PickerMouseEvent::Key(event) if event.code == KeyCode::Enter
+            ));
+        }
+    }
+
+    #[test]
     fn the_login_frame_wraps_long_oauth_urls_and_keeps_the_full_link_target() {
         init_theme();
         let url = format!(
@@ -3045,10 +3217,15 @@ mod tests {
             assert_eq!(visible_url, url);
         }
         let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-        assert!(handle_key_with_copier(&mut app, ctrl_x, |copied| {
-            assert_eq!(copied, url);
-            "Copied sign-in URL".to_owned()
-        }));
+        assert!(handle_key_with_copier(
+            &mut app,
+            ctrl_x,
+            &PickerMouseHits::default(),
+            |copied| {
+                assert_eq!(copied, url);
+                "Copied sign-in URL".to_owned()
+            }
+        ));
         assert_eq!(app.status, "Copied sign-in URL");
     }
 
@@ -3163,10 +3340,15 @@ mod tests {
         });
         let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
         let mut copied = None;
-        assert!(handle_key_with_copier(&mut app, ctrl_x, |text| {
-            copied = Some(text.to_owned());
-            "Copied sign-in URL to the system clipboard".to_owned()
-        }));
+        assert!(handle_key_with_copier(
+            &mut app,
+            ctrl_x,
+            &PickerMouseHits::default(),
+            |text| {
+                copied = Some(text.to_owned());
+                "Copied sign-in URL to the system clipboard".to_owned()
+            }
+        ));
         assert_eq!(copied.as_deref(), Some(url));
         assert_eq!(app.status, "Copied sign-in URL to the system clipboard");
         assert!(app.login.is_some(), "copying the URL keeps login open");
@@ -3186,10 +3368,15 @@ mod tests {
             ));
         }
         let mut copied_with_prompt = None;
-        assert!(handle_key_with_copier(&mut app, ctrl_x, |text| {
-            copied_with_prompt = Some(text.to_owned());
-            "Copied sign-in URL".to_owned()
-        }));
+        assert!(handle_key_with_copier(
+            &mut app,
+            ctrl_x,
+            &PickerMouseHits::default(),
+            |text| {
+                copied_with_prompt = Some(text.to_owned());
+                "Copied sign-in URL".to_owned()
+            }
+        ));
         assert_eq!(copied_with_prompt.as_deref(), Some(url));
 
         // Without an OAuth URL notice, Ctrl+X does not invoke copy.
@@ -3199,10 +3386,15 @@ mod tests {
             status: "Waiting".to_owned(),
         });
         let mut invoked = false;
-        assert!(handle_key_with_copier(&mut without_url, ctrl_x, |_| {
-            invoked = true;
-            String::new()
-        }));
+        assert!(handle_key_with_copier(
+            &mut without_url,
+            ctrl_x,
+            &PickerMouseHits::default(),
+            |_| {
+                invoked = true;
+                String::new()
+            }
+        ));
         assert!(!invoked);
     }
 }

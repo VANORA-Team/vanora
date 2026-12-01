@@ -6,6 +6,40 @@ use tokio::{
 use vanora_protocol::host_task::HostTaskFile;
 
 #[test]
+fn a_short_host_task_picker_keeps_the_selected_destination_visible() {
+    crate::widgets::init_test_theme();
+    let temporary = tempfile::tempdir().unwrap();
+    let draft = Draft {
+        id: "task".to_owned(),
+        origin: Origin {
+            host: "local".to_owned(),
+            session: "session".to_owned(),
+            source: Source::Local(temporary.path().to_owned()),
+        },
+        target: None,
+        reason: None,
+        task: "build".to_owned(),
+        working_directory: String::new(),
+        requester: None,
+    };
+    let targets = (0..10)
+        .map(|index| Target {
+            host: "host".to_owned(),
+            workspace: format!("/workspace-{index}"),
+            purpose: None,
+        })
+        .collect();
+    let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+    app.host_tasks.panel = Some(Panel::Targets {
+        draft,
+        targets,
+        selected: 9,
+    });
+    let rows = render(&app, 64, 4);
+    assert_eq!(crate::line_text(&rows[3]), "› host · /workspace-9");
+}
+
+#[test]
 fn checkout_preview_uses_the_target_hosts_path_syntax() {
     assert_eq!(
         checkout_path(r"C:\Work\test", "task"),

@@ -2237,7 +2237,7 @@ fn move_scroll(row: &mut usize, key: KeyCode) {
     };
 }
 
-pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
+pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static>> {
     use crate::widgets::text;
     let Some(panel) = app.host_tasks.panel.as_ref() else {
         return Vec::new();
@@ -2256,6 +2256,7 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
         )
     };
     let mut output = vec![Line::default(), row("accent", "── Host tasks ──")];
+    let visible = max_rows.saturating_sub(output.len()).clamp(1, 7);
     let mut detail = Vec::new();
     let mut scroll = None;
     let footer = match panel {
@@ -2269,8 +2270,8 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
             for (index, target) in targets
                 .iter()
                 .enumerate()
-                .skip(selected.saturating_sub(6))
-                .take(7)
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
             {
                 output.push(choose(
                     index == *selected,
@@ -2296,14 +2297,18 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
             "Enter continue · Empty uses workspace root · Ctrl+U clear · Esc cancel"
         }
         Panel::Version { selected, .. } => {
-            output.push(choose(
-                *selected == 0,
+            let options = [
                 "Match files in the source workspace",
-            ));
-            output.push(choose(
-                *selected == 1,
                 "Use files prepared on the destination Host",
-            ));
+            ];
+            for (index, option) in options
+                .into_iter()
+                .enumerate()
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
+            {
+                output.push(choose(index == *selected, option));
+            }
             "↑/↓ select version source · Enter check version · Esc cancel"
         }
         Panel::Confirm {
@@ -2361,8 +2366,8 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
                 .records
                 .iter()
                 .enumerate()
-                .skip(selected.saturating_sub(6))
-                .take(7)
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
             {
                 let status = if app.host_tasks.waiting.contains_key(key) {
                     "needs a reply"
@@ -2448,10 +2453,19 @@ pub(crate) fn render(app: &App, width: u16) -> Vec<Line<'static>> {
             .iter()
             .map(|line| Line::raw(sanitize_single_line(line)))
             .collect();
-        let lines = text::wrap_lines(&raw, width);
-        let max = 11;
-        let first = first.min(lines.len().saturating_sub(max));
-        output.extend(lines.into_iter().skip(first).take(max));
+        let mut lines = text::wrap_lines(&raw, width);
+        if !lines.is_empty() {
+            // Let context that no longer fits above the details scroll with them.
+            let pinned = max_rows.saturating_sub(1).max(2);
+            if output.len() > pinned {
+                let mut context = output.split_off(pinned);
+                context.append(&mut lines);
+                lines = context;
+            }
+            let max = max_rows.saturating_sub(output.len()).clamp(1, 11);
+            let first = first.min(lines.len().saturating_sub(max));
+            output.extend(lines.into_iter().skip(first).take(max));
+        }
     }
     output.push(row("dim", footer));
     output

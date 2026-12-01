@@ -1847,8 +1847,8 @@ async fn run_with_args(
                         host_tasks::handle_key(&mut tabs[active_tab].app, key)
                             .or_else(|| hosts::handle_picker_key(&mut tabs[active_tab].app, key))
                     };
-                    let login_handled =
-                        host_action.is_none() && login::handle_key(&mut tabs[active_tab].app, key);
+                    let login_handled = host_action.is_none()
+                        && login::handle_key(&mut tabs[active_tab].app, key, &last_rows.picker);
                     let im_handled = host_action.is_none()
                         && !login_handled
                         && crate::im_setup::handle_key(&mut tabs[active_tab].app, key);

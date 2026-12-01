@@ -336,7 +336,7 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
     true
 }
 
-pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
+pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static>> {
     use crate::widgets::text;
     let Some(picker) = &app.host_picker else {
         return Vec::new();
@@ -352,14 +352,14 @@ pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             selected,
             can_review,
         } => {
-            let start = selected.saturating_sub(6);
+            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 7);
             for (index, name) in names
                 .iter()
                 .map(String::as_str)
                 .chain(can_review.then_some("Workspace trust…"))
                 .enumerate()
-                .skip(start)
-                .take(7)
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
             {
                 let (token, prefix) = if index == *selected {
                     ("accent", "› ")
@@ -379,9 +379,12 @@ pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
         }
         HostPicker::RemoteMenu { selected } => {
             rows[1] = row("accent", "── Remote connections ──");
+            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 2);
             for (index, label) in ["Host this computer on LAN", "Pair with a LAN host"]
                 .into_iter()
                 .enumerate()
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
             {
                 let (token, prefix) = if index == *selected {
                     ("accent", "› ")
@@ -427,17 +430,20 @@ pub(crate) fn render_picker(app: &App, width: u16) -> Vec<Line<'static>> {
             selected,
         } => {
             rows[1] = row("accent", &format!("── Workspaces on {host} ──"));
-            rows.push(row("text", &sanitize_single_line(&workspace.path)));
+            if max_rows > rows.len() + 1 {
+                rows.push(row("text", &sanitize_single_line(&workspace.path)));
+            }
             let mut items = vec!["Open this workspace"];
             if workspace.parent.is_some() {
                 items.push("..");
             }
             items.extend(workspace.directories.iter().map(|item| item.name.as_str()));
+            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 6);
             for (index, item) in items
                 .into_iter()
                 .enumerate()
-                .skip(selected.saturating_sub(5))
-                .take(6)
+                .skip(selected.saturating_sub(visible - 1))
+                .take(visible)
             {
                 let (token, prefix) = if index == *selected {
                     ("accent", "› ")
@@ -1445,7 +1451,7 @@ mod tests {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let message = "Pairing codes require an updated background Core";
         finish_hosting(&mut app, Err(message.to_owned()));
-        let panel = render_picker(&app, 80);
+        let panel = render_picker(&app, 80, usize::MAX);
         assert!(panel.iter().any(|line| line.to_string().contains(message)));
         let action = handle_picker_key(
             &mut app,

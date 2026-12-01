@@ -425,6 +425,7 @@ pub(crate) fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
 /// The docked picker a mouse row belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PickerMouseTarget {
+    Login,
     Thinking,
     Theme,
     Permissions,

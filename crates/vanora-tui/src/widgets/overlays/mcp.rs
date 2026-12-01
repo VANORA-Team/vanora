@@ -76,7 +76,7 @@ pub(super) fn picker_block(app: &App, width: u16) -> PickerBlock {
                             line
                         }
                     };
-                    rows.push_item([row], index);
+                    rows.push_item([row], index, selected);
                 }
                 if servers.is_empty() {
                     rows.push(muted_row("No servers configured"));

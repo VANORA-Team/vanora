@@ -231,6 +231,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         thinking_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -239,6 +240,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         side_question_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -247,6 +249,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         compact_confirm_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -255,6 +258,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         bug_report_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -263,6 +267,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         theme_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -271,6 +276,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         permissions_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -279,6 +285,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Confirm,
         mcp::picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -287,6 +294,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         session_picker_block(app, width),
         width,
+        max_rows,
     );
     let branch = match app.branch_picker.as_ref().map(|picker| picker.kind) {
         Some(BranchPickerKind::Fork) => PickerMouseTarget::Fork,
@@ -302,6 +310,7 @@ fn push_dock_blocks(
             PickerMouseActivate::Confirm,
             branch_picker_block(app, width),
             width,
+            max_rows,
         );
     }
     push_picker_block(
@@ -311,6 +320,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Toggle,
         settings_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -319,6 +329,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Toggle,
         warnings_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -327,6 +338,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         model_thinking_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -335,6 +347,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         trust_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -343,6 +356,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         model_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -351,6 +365,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         role_model_picker_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -359,6 +374,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Toggle,
         scoped_models_editor_block(app, width),
         width,
+        max_rows,
     );
     push_picker_block(
         lines,
@@ -367,6 +383,7 @@ fn push_dock_blocks(
         PickerMouseActivate::Select,
         branch_summary_picker_block(app, width),
         width,
+        max_rows,
     );
     push_block(
         lines,
@@ -377,14 +394,35 @@ fn push_dock_blocks(
         block(undo_dialog_block(app, width).framed(width).rows),
     );
     let login_rows = max_rows.saturating_sub(lines.len().saturating_sub(1));
-    push_block(lines, login_panel(app, width, login_rows));
-    push_block(lines, crate::hosts::render_picker(app, width));
-    push_block(lines, crate::host_tasks::render(app, width));
-    push_block(
-        lines,
-        crate::im_setup::render_panel(app, width).unwrap_or_default(),
-    );
+    let login = login_panel(app, width, login_rows);
+    if login.items.is_empty() {
+        push_block(lines, block(login.framed(width).rows));
+    } else {
+        push_picker_block(
+            lines,
+            &mut rows,
+            PickerMouseTarget::Login,
+            PickerMouseActivate::Confirm,
+            login,
+            width,
+            max_rows,
+        );
+    }
+    let panel_rows_left = |lines: &[Line<'static>]| {
+        // These renderers include the leading separator that the dock removes.
+        dock_rows_left(lines, max_rows).saturating_add(1)
+    };
+    let hosts = crate::hosts::render_picker(app, width, panel_rows_left(lines));
+    push_block(lines, hosts);
+    let tasks = crate::host_tasks::render(app, width, panel_rows_left(lines));
+    push_block(lines, tasks);
+    let im_setup = crate::im_setup::render_panel(app, width, panel_rows_left(lines));
+    push_block(lines, im_setup.unwrap_or_default());
     rows
+}
+
+fn dock_rows_left(lines: &[Line<'static>], max_rows: usize) -> usize {
+    max_rows.saturating_sub(lines.len().saturating_sub(1))
 }
 
 /// One picker's rows and the row each of its selectable items paints on.
@@ -393,6 +431,7 @@ struct PickerBlock {
     rows: Vec<Line<'static>>,
     /// The `rows` index of every selectable row, with the item it selects.
     items: Vec<(usize, usize)>,
+    selected_row: Option<usize>,
 }
 
 impl PickerBlock {
@@ -400,6 +439,7 @@ impl PickerBlock {
         Self {
             rows: rows.into_iter().collect(),
             items: Vec::new(),
+            selected_row: None,
         }
     }
 
@@ -412,11 +452,74 @@ impl PickerBlock {
     }
 
     /// Appends `rows` as the selectable rows of `item`.
-    fn push_item(&mut self, rows: impl IntoIterator<Item = Line<'static>>, item: usize) {
+    fn push_item(
+        &mut self,
+        rows: impl IntoIterator<Item = Line<'static>>,
+        item: usize,
+        selected: bool,
+    ) {
+        if selected {
+            self.selected_row = Some(self.rows.len());
+        }
         for row in rows {
             self.items.push((self.rows.len(), item));
             self.rows.push(row);
         }
+    }
+
+    /// Fits the item window to the dock before it is framed and its mouse rows are calculated.
+    fn fit_height(mut self, dock_rows: usize) -> Self {
+        // The frame adds two borders and the dock adds a trailing separator.
+        let height = dock_rows.saturating_sub(3).max(1);
+        let Some(selected) = self.selected_row.filter(|_| self.rows.len() > height) else {
+            return self;
+        };
+        let Some((&(first, _), &(last, _))) = self.items.first().zip(self.items.last()) else {
+            return self;
+        };
+        let end = last + 1;
+        let header = if first + (end - first).min(2) <= height {
+            (0..first).collect::<Vec<_>>()
+        } else {
+            // Keep the rows nearest the list, such as a search field, and the title if it fits.
+            let mut prelude = (0..first).filter(|index| text::line_width(&self.rows[*index]) > 0);
+            let mut rows = prelude.clone().rev().take(height - 1).collect::<Vec<_>>();
+            if rows.len() > 1
+                && let Some(title) = prelude.next()
+            {
+                *rows.last_mut().expect("a nonempty prelude") = title;
+            }
+            rows.reverse();
+            rows
+        };
+        let count = (height - header.len()).min(end - first);
+        let start = selected.saturating_sub(count / 2).clamp(first, end - count);
+        let remaining = height - header.len() - count;
+        let footer_end = (end + remaining).min(self.rows.len());
+        let kept = header
+            .into_iter()
+            .chain(start..start + count)
+            .chain(end..footer_end);
+        let mut offsets = vec![None; self.rows.len()];
+        for (new, old) in kept.enumerate() {
+            offsets[old] = Some(new);
+        }
+        self.rows = self
+            .rows
+            .into_iter()
+            .zip(&offsets)
+            .filter_map(|(row, offset)| offset.map(|_| row))
+            .collect();
+        self.items.retain_mut(|(row, _)| {
+            if let Some(offset) = offsets[*row] {
+                *row = offset;
+                true
+            } else {
+                false
+            }
+        });
+        self.selected_row = offsets[selected];
+        self
     }
 
     /// Frames the block in a rounded box whose rows are `width` columns wide: a top border above
@@ -451,6 +554,7 @@ impl PickerBlock {
         for (offset, _) in &mut self.items {
             *offset += 1;
         }
+        self.selected_row = self.selected_row.map(|row| row + 1);
         self
     }
 }
@@ -463,8 +567,10 @@ fn push_picker_block(
     activate: PickerMouseActivate,
     picker: PickerBlock,
     width: u16,
+    max_rows: usize,
 ) {
-    let picker = picker.framed(width);
+    let available = dock_rows_left(lines, max_rows);
+    let picker = picker.fit_height(available).framed(width);
     if picker.rows.is_empty() {
         return;
     }
@@ -798,6 +904,7 @@ fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             )],
             index,
+            index == picker.selected,
         );
     }
     rows.push(hint_row(app, width, &thinking_picker_hints()));
@@ -910,6 +1017,7 @@ fn side_question_picker_block(app: &App, width: u16) -> PickerBlock {
         rows.push_item(
             side_question_item_rows(question, index == picker.selected, now, width),
             index,
+            index == picker.selected,
         );
     }
     if total > SIDE_QUESTION_PICKER_ITEMS {
@@ -970,6 +1078,7 @@ fn compact_confirm_block(app: &App, width: u16) -> PickerBlock {
         rows.push_item(
             [select_row(label, description, index == selected, width)],
             index,
+            index == selected,
         );
     }
     rows.push(hint_row(app, width, &compact_confirm_hints()));
@@ -1003,6 +1112,7 @@ fn bug_report_block(app: &App, width: u16) -> PickerBlock {
         rows.push_item(
             [select_row(label, "", index == prompt.selected, width)],
             index,
+            index == prompt.selected,
         );
     }
     rows.push(hint_row(
@@ -1048,6 +1158,7 @@ fn permissions_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             )],
             index,
+            index == picker.selected,
         );
     }
     rows.push(hint_row(app, width, &permissions_picker_hints()));
@@ -1086,7 +1197,11 @@ fn theme_picker_block(app: &App, width: u16) -> PickerBlock {
     let mut rows = PickerBlock::new([header_row("Theme")]);
     for (index, selected) in picker.selection().rows() {
         let (label, description) = theme_picker_item(&picker.items[index]);
-        rows.push_item([select_row(&label, &description, selected, width)], index);
+        rows.push_item(
+            [select_row(&label, &description, selected, width)],
+            index,
+            selected,
+        );
     }
     rows.push(hint_row(app, width, &theme_picker_hints()));
     rows
@@ -1570,6 +1685,7 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             ))],
             index,
+            index == picker.selected,
         );
     }
     if filtered.len() > VISIBLE_PICKER_ITEMS {
@@ -1992,6 +2108,7 @@ fn branch_summary_picker_block(app: &App, width: u16) -> PickerBlock {
                 usize::from(width),
             ))],
             index,
+            index == picker.selected,
         );
     }
     rows.push(blank_row());
@@ -2166,6 +2283,7 @@ fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             ))],
             index,
+            index == picker.selected,
         );
     }
     rows.push(blank_row());
@@ -2289,6 +2407,7 @@ fn fork_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
                 blank_row(),
             ],
             index,
+            selected,
         );
     }
     if start > 0 || end < picker.items.len() {
@@ -2376,7 +2495,7 @@ fn tree_picker_block(app: &App, picker: &BranchPicker, width: u16) -> PickerBloc
         }
     }
     for (item, runs) in window_items.iter().zip(tree_viewport_runs(&window, width)) {
-        rows.push_item([runs_row(runs)], *item);
+        rows.push_item([runs_row(runs)], *item, *item == picker.selected);
     }
     rows.push(muted_row(format!(
         "  ({}/{}){}",
@@ -2513,6 +2632,7 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             )],
             index,
+            index == picker.selected,
         );
     }
     if picker.items.len() > VISIBLE_PICKER_ITEMS {
@@ -2565,6 +2685,7 @@ fn warnings_picker_block(app: &App, width: u16) -> PickerBlock {
             width,
         )],
         0,
+        picker.selected == 0,
     );
     rows.push(hint_row(app, width, &warnings_picker_hints()));
     rows
@@ -2629,6 +2750,7 @@ fn model_thinking_picker_block(app: &App, width: u16) -> PickerBlock {
                             width,
                         )],
                         index,
+                        index == picker.selected,
                     );
                 }
             }
@@ -2663,6 +2785,7 @@ fn model_thinking_picker_block(app: &App, width: u16) -> PickerBlock {
                         width,
                     )],
                     index,
+                    index == picker.selected,
                 );
             }
             rows.push(hint_row(app, width, &model_thinking_level_hints()));
@@ -2792,6 +2915,7 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
                     width,
                 )],
                 index,
+                index == speed.selected,
             );
         }
         rows.push(hint_row(
@@ -2835,6 +2959,7 @@ fn model_picker_block(app: &App, width: u16) -> PickerBlock {
                     width,
                 )],
                 index,
+                index == picker.selected,
             );
         }
         if filtered.len() > VISIBLE_PICKER_ITEMS {
@@ -2923,6 +3048,7 @@ fn role_model_picker_block(app: &App, width: u16) -> PickerBlock {
                 width,
             )],
             index,
+            choices.selected == index,
         );
     }
     if choices.filtered.is_empty() {
@@ -3133,6 +3259,7 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
                     width,
                 ))],
                 position,
+                position == selected,
             );
         }
         if filtered.len() > SCOPED_MODELS_VISIBLE {
@@ -3151,21 +3278,23 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-/// The login panel rows framed like every docked picker: a rounded box around the content. The
-/// leading separator row and trailing blank row the panel carries stay outside the frame, and an
-/// empty panel gets no frame.
-fn login_panel(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static>> {
+/// Converts the login panel's content into a dock block with its selectable row offsets.
+fn login_panel(app: &App, width: u16, max_rows: usize) -> PickerBlock {
     // The frame adds two borders and the dock drops the first separator row.
-    let Some(mut panel) = login::render_panel(app, usize::from(width), max_rows.saturating_sub(1))
+    let Some(panel) = login::render_panel(app, usize::from(width), max_rows.saturating_sub(1))
     else {
-        return Vec::new();
+        return PickerBlock::default();
     };
-    let last = panel.len().saturating_sub(1);
-    if last > 1 {
-        let content = panel[1..last].to_vec();
-        panel.splice(1..last, PickerBlock::new(content).framed(width).rows);
+    let content_rows = panel.lines.len().saturating_sub(2);
+    PickerBlock {
+        rows: panel.lines.into_iter().skip(1).take(content_rows).collect(),
+        items: panel
+            .items
+            .into_iter()
+            .map(|(row, item)| (row - 1, item))
+            .collect(),
+        selected_row: panel.selected_row.map(|row| row - 1),
     }
-    panel
 }
 
 #[cfg(test)]
@@ -4052,7 +4181,11 @@ mod tests {
         assert_eq!(first, second, "the same login state paints the same dock");
 
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
-        assert!(crate::login::handle_key(&mut app, down));
+        assert!(crate::login::handle_key(
+            &mut app,
+            down,
+            &PickerMouseHits::default()
+        ));
         let changed = rows_text(&transcript_dock(&app, 80, 80, usize::MAX).0);
         assert_ne!(first, changed, "a login selection change repaints the dock");
     }
@@ -4064,13 +4197,13 @@ mod tests {
         let border = "─".repeat(usize::from(width));
         let app = app_with(crate::login::open_test_auth_type_panel);
         let (rows, hits) = transcript_dock(&app, width, usize::from(width), usize::MAX);
-        let panel = picker_panel_rows(&rows, &hits, None, &border);
+        let panel = picker_panel_rows(&rows, &hits, Some(PickerMouseTarget::Login), &border);
         let unframed = crate::login::render_panel(&app, usize::from(width), usize::MAX)
             .expect("the fixture opens a login panel");
         assert_eq!(
-            login_panel(&app, width, usize::MAX).len(),
-            unframed.len() + 2,
-            "the frame adds one border above and one below the panel rows"
+            rows.len(),
+            unframed.lines.len() + 1,
+            "the frame adds two borders and the dock drops the leading separator"
         );
         assert_eq!(
             row_text(&rows[panel.start]),
@@ -4101,7 +4234,7 @@ mod tests {
 
         let closed = test_app();
         assert!(
-            login_panel(&closed, width, usize::MAX).is_empty(),
+            login_panel(&closed, width, usize::MAX).rows.is_empty(),
             "a closed login panel paints no frame"
         );
     }

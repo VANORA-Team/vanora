@@ -950,7 +950,7 @@ fn a_side_question_docks_under_the_plan_above_the_editor() {
 }
 
 #[test]
-fn a_tall_picker_clips_to_the_rows_above_the_editor() {
+fn a_tall_picker_fits_the_rows_above_the_editor() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
         1,
@@ -994,7 +994,7 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
         "the clipped rows never reach the hint or the footer: {rows:?}"
     );
 
-    // 8 rows hold the picker's top border and title above the four-row dock.
+    // At eight rows, the selected item takes the only content row under the top border.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
     assert_eq!(drawn.painted_rows, 1);
     assert_eq!(
@@ -1002,11 +1002,8 @@ fn a_tall_picker_clips_to_the_rows_above_the_editor() {
         format!("╭{}╮", "─".repeat(76)),
         "the top border opens the picker: {rows:?}"
     );
-    assert_eq!(picker_row(&rows, "Select model"), 3);
-    assert!(
-        !rows.iter().any(|row| row.contains("model-0")),
-        "the items are clipped: {rows:?}"
-    );
+    assert_eq!(picker_row(&rows, "model-0"), 3);
+    assert_eq!(picker_item_row(&drawn, 0), 3);
     assert_eq!(
         band(&rows),
         Some(5),
@@ -1061,6 +1058,46 @@ fn picker_item_row(drawn: &DrawnRows, item: usize) -> u16 {
         .find(|(_, row)| row.item == item)
         .map(|(row, _)| *row)
         .unwrap_or_else(|| panic!("no picker row selects item {item}"))
+}
+
+#[test]
+fn a_short_dock_keeps_the_selected_model_and_setting_on_their_mouse_rows() {
+    init_test_theme();
+    let mut app = test_app();
+    let mut models = model_picker_state(18);
+    models.selected = 16;
+    let label = models.items[models.filtered[16]].value.clone();
+    app.model_picker = Some(models);
+    let (rows, drawn) = draw_rows(&app, &[], 80, 11);
+    let row = usize::from(picker_item_row(&drawn, 16));
+    assert!(
+        rows[row].contains(label.split_once('/').unwrap().1),
+        "{rows:?}"
+    );
+
+    app.model_picker = None;
+    let mut items = vec![SettingsRow::ThinkingLevel; 14];
+    items.push(SettingsRow::TuiMode);
+    app.settings_picker = Some(SettingsPicker {
+        items,
+        selected: 14,
+    });
+    let (rows, drawn) = draw_rows(&app, &[], 80, 11);
+    let row = usize::from(picker_item_row(&drawn, 14));
+    assert!(rows[row].contains(SettingsRow::TuiMode.label()), "{rows:?}");
+}
+
+#[test]
+fn a_short_dock_keeps_the_selected_host_visible() {
+    init_test_theme();
+    let mut app = test_app();
+    app.host_picker = Some(crate::hosts::HostPicker::List {
+        names: (0..12).map(|index| format!("host-{index}")).collect(),
+        selected: 10,
+        can_review: true,
+    });
+    let (rows, _) = draw_rows(&app, &[], 80, 10);
+    assert!(rows.iter().any(|row| row.contains("› host-10")), "{rows:?}");
 }
 
 #[test]

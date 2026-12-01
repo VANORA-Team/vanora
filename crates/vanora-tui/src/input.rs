@@ -2070,9 +2070,14 @@ pub(crate) fn handle_picker_mouse(
     let owner = active_picker(app);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            let (Some(owner), Some((_, row))) =
-                (owner, hits.items.iter().find(|(row, _)| *row == mouse.row))
-            else {
+            let (Some(owner), Some((_, row))) = (
+                owner,
+                hits.items.iter().find(|(row, item)| {
+                    *row == mouse.row
+                        && (owner != Some(PickerMouseTarget::Login)
+                            || item.target == PickerMouseTarget::Login)
+                }),
+            ) else {
                 return PickerMouseEvent::Ignored;
             };
             let already_selected = select_picker_row(app, *row).unwrap_or(false);
@@ -2121,11 +2126,13 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 
 /// The picker `handle_key` hands the confirm key to first, in the order it checks the panels.
 ///
-/// `None` while something above the picker owns the keys: the login panel, a tree label edit, or
+/// `None` while something above the picker owns the keys: a login prompt, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
 fn active_picker(app: &App) -> Option<PickerMouseTarget> {
-    if app.login.is_some()
-        || app.im_setup.is_some()
+    if let Some(login) = &app.login {
+        return login.picker_len().map(|_| PickerMouseTarget::Login);
+    }
+    if app.im_setup.is_some()
         || app.tree_label_edit.is_some()
         || app.branch_summary_editor.is_some()
     {
@@ -2196,6 +2203,7 @@ fn active_picker(app: &App) -> Option<PickerMouseTarget> {
 /// The row the picker selects, `None` when it is not open.
 fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usize> {
     match target {
+        PickerMouseTarget::Login => app.login.as_mut()?.picker_selection(),
         PickerMouseTarget::Thinking => app
             .thinking_picker
             .as_mut()
@@ -2261,6 +2269,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
 /// How many rows the picker's `selected` index counts, `None` when it is not open.
 fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
     match target {
+        PickerMouseTarget::Login => app.login.as_ref()?.picker_len(),
         PickerMouseTarget::Thinking => app
             .thinking_picker
             .as_ref()
@@ -5378,7 +5387,7 @@ mod modal_ctrl_c_and_paste_tests {
         let mut app = app_with_draft_and_image();
         login::open_test_auth_type_panel(&mut app);
         assert!(
-            !login::handle_key(&mut app, ctrl_c),
+            !login::handle_key(&mut app, ctrl_c, &PickerMouseHits::default()),
             "login delegates Ctrl+C to input::handle_key"
         );
         assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
@@ -5470,14 +5479,22 @@ mod modal_ctrl_c_and_paste_tests {
         // /login: AuthType does not accept paste; Providers query does.
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         login::open_test_auth_type_panel(&mut app);
-        assert!(!login::handle_key(&mut app, ctrl_v));
+        assert!(!login::handle_key(
+            &mut app,
+            ctrl_v,
+            &PickerMouseHits::default()
+        ));
         assert!(matches!(handle_key(&mut app, ctrl_v, 80), Action::None));
         assert_eq!(clipboard_paste_target(&app), None);
 
         // Move into provider search by handling /logout (opens Phase::Providers).
         app.login = None;
         assert!(login::handle_login_command(&mut app, "/logout"));
-        assert!(!login::handle_key(&mut app, ctrl_v));
+        assert!(!login::handle_key(
+            &mut app,
+            ctrl_v,
+            &PickerMouseHits::default()
+        ));
         assert!(matches!(
             handle_key(&mut app, ctrl_v, 80),
             Action::PasteClipboard

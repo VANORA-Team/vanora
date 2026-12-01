@@ -277,8 +277,10 @@ and its workspace is retained for inspection.
 
 From a host tab, use `/login` or `/login <provider>` to sign in on that Core.
 Use `/logout` to choose an existing stored credential or `/logout <provider>`
-to remove one directly. These commands are available to the owner and paired
-devices on HTTPS and loopback connections. Session grants cannot manage
+to remove one directly. Use the arrow keys or scroll over the provider list
+to move the selection. The list scrolls with the selection in short terminals.
+These commands are available to the owner and paired devices on HTTPS and
+loopback connections. Session grants cannot manage
 credentials. The mobile Relay's workspace adapter remains scoped to
 sessions. Use the host TUI or a paired TUI to sign in for that workspace.
 

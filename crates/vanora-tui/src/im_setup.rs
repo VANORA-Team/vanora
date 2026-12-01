@@ -940,7 +940,7 @@ fn is_animating_ui(ui: &ImSetupUi) -> bool {
 }
 
 /// The panel rows, framed like the login panel: a blank row first and last.
-pub(super) fn render_panel(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
+pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Vec<Line<'static>>> {
     let ui = app.im_setup.as_ref()?;
     let width = usize::from(width.max(20));
     let mut rows = Rows::new(width);
@@ -952,10 +952,19 @@ pub(super) fn render_panel(app: &App, width: u16) -> Option<Vec<Line<'static>>> 
         _ => "── Connect a chat app to Vanora ──".to_owned(),
     };
     rows.styled(theme::fg("accent"), &title);
+    let title_end = rows.lines.len();
     rows.progress(ui.step.number());
     rows.blank();
     match &ui.step {
-        Step::Platform { selected } => render_platforms(ui, *selected, &mut rows),
+        Step::Platform { selected } => {
+            rows.text("Which chat app should reach Vanora? The bot you set up answers only you.");
+            rows.blank();
+            if max_rows < rows.lines.len() + PLATFORMS.len() {
+                rows.lines.truncate(title_end);
+            }
+            let visible = max_rows.saturating_sub(rows.lines.len()).max(1);
+            render_platforms(ui, *selected, visible, &mut rows);
+        }
         Step::Guide => render_guide(ui, &mut rows),
         Step::Credentials => render_credentials(ui, &mut rows),
         Step::Checking { .. } => {
@@ -978,21 +987,25 @@ pub(super) fn render_panel(app: &App, width: u16) -> Option<Vec<Line<'static>>> 
     Some(rows.lines)
 }
 
-fn render_platforms(ui: &ImSetupUi, selected: usize, rows: &mut Rows) {
-    rows.text("Which chat app should reach Vanora? The bot you set up answers only you.");
-    rows.blank();
+fn render_platforms(ui: &ImSetupUi, selected: usize, visible: usize, rows: &mut Rows) {
     // Room for the name and the `✓` that marks a configured channel.
     let name_width = PLATFORMS
         .iter()
         .map(|platform| display_width(platform.name) + 2)
         .max()
         .unwrap_or(0);
+    let start = selected
+        .saturating_sub(visible / 2)
+        .min(PLATFORMS.len().saturating_sub(visible));
     let mut any_configured = false;
     for (index, platform) in PLATFORMS.iter().enumerate() {
         let configured = ui.existing.channels.iter().any(|channel| {
             channel.adapter.as_deref() == Some(platform.adapter) && channel.name == platform.adapter
         });
         any_configured |= configured;
+        if index < start || index - start >= visible {
+            continue;
+        }
         let name = if configured {
             format!("{} ✓", platform.name)
         } else {
@@ -1674,8 +1687,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_short_frame_keeps_the_selected_chat_platform_visible() {
+        init_theme();
+        let temporary = tempfile::tempdir().unwrap();
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        open_for_test(&mut app, temporary.path().join("im.json"));
+        assert!(handle_key(&mut app, key(KeyCode::End)));
+
+        let backend = ratatui::backend::TestBackend::new(64, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut frame = terminal.get_frame();
+        crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+        let buffer = frame.buffer_mut();
+        let marker = format!("→ {} {}", PLATFORMS.len(), PLATFORMS.last().unwrap().name);
+        assert!((0..10).any(|row| {
+            (0..64)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+                .contains(&marker)
+        }));
+    }
+
     fn panel_text(app: &App, width: u16) -> String {
-        render_panel(app, width)
+        render_panel(app, width, usize::MAX)
             .expect("panel")
             .iter()
             .map(|line| {
