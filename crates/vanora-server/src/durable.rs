@@ -863,6 +863,16 @@ pub(crate) async fn abort_durable_task(
 pub(crate) struct DurableEntriesQuery {
     after: Option<String>,
     limit: Option<String>,
+    #[serde(default)]
+    order: TranscriptOrder,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TranscriptOrder {
+    #[default]
+    Id,
+    Commit,
 }
 
 pub(crate) enum DurableEntriesHttpError {
@@ -921,22 +931,11 @@ pub(crate) async fn get_durable_entries(
         return Err(StatusCode::NOT_FOUND.into());
     }
 
-    // Without a cursor or limit this route keeps its original full-read shape.
-    if query.after.is_none() && query.limit.is_none() {
-        let entries = durable
-            .run_blocking(move |durable| durable.entries(conversation_id))
-            .await?
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        return Ok(Json(DurableEntriesResponse {
-            protocol_version: PROTOCOL_VERSION,
-            conversation_id: conversation_id.get(),
-            entries,
-            next_after: None,
-        }));
-    }
-
-    let limit =
-        parse_page_limit(query.limit.as_deref()).ok_or(DurableEntriesHttpError::InvalidLimit)?;
+    let limit = if query.after.is_none() && query.limit.is_none() {
+        usize::MAX
+    } else {
+        parse_page_limit(query.limit.as_deref()).ok_or(DurableEntriesHttpError::InvalidLimit)?
+    };
     let anchor =
         parse_page_after(query.after.as_deref()).ok_or(DurableEntriesHttpError::InvalidAfter)?;
     let after = anchor
@@ -951,9 +950,17 @@ pub(crate) async fn get_durable_entries(
             {
                 return Ok(None);
             }
-            durable
-                .entries_page(conversation_id, after, limit + 1)
-                .map(Some)
+            let fetch = limit.saturating_add(1);
+            match query.order {
+                TranscriptOrder::Id => {
+                    durable
+                        .harness
+                        .store()
+                        .entries_page_by_id(conversation_id, after, fetch)
+                }
+                TranscriptOrder::Commit => durable.entries_page(conversation_id, after, fetch),
+            }
+            .map(Some)
         })
         .await?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

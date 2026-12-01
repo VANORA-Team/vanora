@@ -115,22 +115,23 @@ impl RemoteServerClient {
 
     /// List persisted Durable tasks. The owner bearer token is required.
     pub async fn list_durable_tasks(&self) -> Result<Vec<RemoteDurableTask>> {
-        let url = self.endpoint(&["v2", "durable", "tasks"])?;
-        let response: DurableTaskListResponse = self
-            .get_json(self.http.get(url))
-            .await
-            .context("list Vanora Durable tasks")?;
-        check_protocol_version(response.protocol_version)?;
-        validate_tasks(&response.tasks)?;
-        Ok(response.tasks)
+        let mut tasks = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.list_durable_tasks_page(after, None).await?;
+            tasks.extend(page.tasks);
+            after = page.next_after;
+            if after.is_none() {
+                return Ok(tasks);
+            }
+        }
     }
 
     /// Read one page of persisted Durable tasks in creation order.
     ///
     /// `after` is an exclusive task ID cursor and `limit` is the maximum page
-    /// size (the server accepts 1 through 200 and defaults to 50 when either
-    /// paging argument is supplied). Passing neither argument performs the
-    /// same full read as [`Self::list_durable_tasks`]. A page's `nextAfter` is
+    /// size (the server accepts 1 through 200 and defaults to 50).
+    /// Passing neither argument reads the first page. A page's `nextAfter` is
     /// present only when more tasks follow. Invalid cursors and limits remain
     /// HTTP 400 errors. The owner bearer token is required.
     pub async fn list_durable_tasks_page(
@@ -261,13 +262,14 @@ impl RemoteServerClient {
         conversation_id: i64,
     ) -> Result<Vec<RemoteDurableEntry>> {
         let conversation_id_text = conversation_id.to_string();
-        let url = self.endpoint(&[
+        let mut url = self.endpoint(&[
             "v2",
             "durable",
             "conversations",
             &conversation_id_text,
             "entries",
         ])?;
+        url.query_pairs_mut().append_pair("order", "commit");
         let response: DurableEntriesResponse = self
             .get_json(self.http.get(url))
             .await
@@ -312,6 +314,7 @@ impl RemoteServerClient {
         ])?;
         {
             let mut query = url.query_pairs_mut();
+            query.append_pair("order", "commit");
             if let Some(after) = after {
                 query.append_pair("after", &after.to_string());
             }
@@ -405,15 +408,13 @@ fn validate_task_kind(kind: &RemoteDurableTaskKind) -> Result<()> {
 }
 
 fn validate_tasks(tasks: &[RemoteDurableTask]) -> Result<()> {
-    let mut ids = HashSet::with_capacity(tasks.len());
+    let mut previous = 0;
     for task in tasks {
         validate_task(task)?;
-        if !ids.insert(task.id) {
-            bail!(
-                "Vanora server returned duplicate Durable task ID {}",
-                task.id
-            );
+        if task.id <= previous {
+            bail!("Vanora server returned Durable task IDs out of order");
         }
+        previous = task.id;
     }
     Ok(())
 }
@@ -488,9 +489,9 @@ fn validated_entry_page(
         bail!("Vanora server returned more Durable entries than the requested limit");
     }
     if let Some(after) = after
-        && response.entries.iter().any(|entry| entry.id <= after)
+        && response.entries.iter().any(|entry| entry.id == after)
     {
-        bail!("Vanora server returned Durable entries at or before the requested cursor");
+        bail!("Vanora server returned the requested Durable entry cursor in its page");
     }
     if let Some(next_after) = response.next_after {
         if next_after <= 0 {
@@ -609,6 +610,12 @@ mod tests {
         assert_eq!(page.next_after, Some(4));
         assert!(page.has_more());
 
+        // A phase can reserve ID 2 but commit it after a different writer commits ID 4.
+        let late_commit =
+            serde_json::from_value(entry_page_response(json!([entry_wire_value(2, 1)]), None))
+                .expect("parse late commit");
+        assert!(validated_entry_page(1, late_commit, Some(4), Some(2)).is_ok());
+
         let response: DurableEntriesResponse =
             serde_json::from_value(entry_page_response(json!([]), None)).expect("parse empty page");
         let page = validated_entry_page(1, response, Some(4), Some(2)).expect("empty last page");
@@ -691,6 +698,7 @@ mod tests {
         assert!(!last.has_more());
 
         assert!(validated_task_page(task_page_response(&[3, 3], None), None, Some(2)).is_err());
+        assert!(validated_task_page(task_page_response(&[4, 3], Some(3)), None, Some(2)).is_err());
         assert!(validated_task_page(task_page_response(&[3, 4], None), None, Some(1)).is_err());
         assert!(validated_task_page(task_page_response(&[3], None), Some(3), Some(2)).is_err());
         assert!(validated_task_page(task_page_response(&[3], Some(4)), None, Some(2)).is_err());

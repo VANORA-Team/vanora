@@ -433,20 +433,6 @@ struct PreparedTask {
 pub struct Harness {
     store: DurableStore,
     registry: Arc<TaskRegistry>,
-    active: Arc<Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>>,
-}
-
-struct ActiveTaskGuard {
-    active: Arc<Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>>,
-    task_id: DurableTaskId,
-}
-
-impl Drop for ActiveTaskGuard {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&self.task_id);
-        }
-    }
 }
 
 impl Harness {
@@ -466,7 +452,6 @@ impl Harness {
         Self {
             store,
             registry: Arc::new(registry),
-            active: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -583,17 +568,7 @@ impl Harness {
 
     /// Mark a task and its ordinary children for abort, and signal active invocations.
     pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
-        let (changed, affected) = self.store.request_abort_tree(id)?;
-        let active = self
-            .active
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Durable active-task map lock was poisoned"))?;
-        for task_id in affected {
-            if let Some(sender) = active.get(&task_id) {
-                sender.send_replace(true);
-            }
-        }
-        Ok(changed)
+        self.store.request_abort(id)
     }
 
     /// Deliver an external JSON value to a task's signal key.
@@ -806,14 +781,7 @@ impl Harness {
 
     async fn run_claimed(&self, mut task: TaskRecord) -> Result<TaskRecord> {
         let (sender, receiver) = watch::channel(task.abort_requested);
-        self.active
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Durable active-task map lock was poisoned"))?
-            .insert(task.id, sender.clone());
-        let _active_guard = ActiveTaskGuard {
-            active: self.active.clone(),
-            task_id: task.id,
-        };
+        let _active_guard = self.store.register_invocation(task.id, sender.clone());
         self.drive_task(&mut task, sender, receiver).await
     }
 
@@ -854,6 +822,11 @@ impl Harness {
             if task.state.status() != TaskStatus::Running {
                 return Ok(task.clone());
             }
+            if !task.abort_requested && *cancellation.borrow() {
+                // An abort committed after this read. Reload its reason and
+                // check its children before invoking the abort handler.
+                continue;
+            }
             if task.abort_requested
                 && let Some(parked) = self
                     .store
@@ -874,7 +847,7 @@ impl Harness {
                 active: active.clone(),
                 effects: Arc::new(Mutex::new(PhaseEffects::default())),
             };
-            let phase = if task.abort_requested || runtime.is_cancelled() {
+            let phase = if task.abort_requested {
                 definition.abort(task, &runtime).await
             } else {
                 definition.run(task, &runtime).await
@@ -1084,5 +1057,73 @@ async fn wait_for_deadline(deadline_ms: Option<u64>) {
         tokio::time::sleep(Duration::from_millis(deadline_ms.saturating_sub(now_ms()))).await;
     } else {
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AbortOnly;
+
+    impl TaskDefinition for AbortOnly {
+        fn kind(&self) -> &'static str {
+            "test.abort_only"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn initial_checkpoint(&self, _: &Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+
+        fn run<'a>(&'a self, _: &'a TaskRecord, _: &'a TaskRuntime) -> TaskFuture<'a> {
+            panic!("a cancelled claim must never start ordinary work");
+        }
+
+        fn abort<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+            assert!(task.abort_requested && runtime.is_cancelled());
+            Box::pin(async {
+                Ok(TaskState::Terminal {
+                    outcome: TaskOutcome::Aborted {
+                        reason: None,
+                        result: None,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abort_between_claim_and_registration_reaches_the_invocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = TaskRegistry::default();
+        registry.register(AbortOnly).unwrap();
+        let harness = Harness::open(directory.path().join("durable.sqlite"), registry, 3).unwrap();
+        let pending = harness
+            .spawn(
+                crate::ROOT_CONVERSATION_ID,
+                AbortOnly.kind(),
+                Value::Null,
+                false,
+                false,
+            )
+            .unwrap();
+        let stale = harness
+            .store
+            .claim_task(&pending, 1, Value::Null, Value::Null)
+            .unwrap()
+            .unwrap();
+        assert!(!stale.abort_requested);
+        harness.request_abort(stale.id).unwrap();
+        let settled = harness.run_claimed(stale).await.unwrap();
+        assert!(matches!(
+            settled.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ));
     }
 }

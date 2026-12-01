@@ -82,6 +82,8 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
         .map(|entry| entry.id.get())
         .collect();
     assert_eq!(expected.len(), 5, "five signal entries");
+    let mut id_order = expected.clone();
+    id_order.sort_unstable();
 
     let sessions = SessionManager::new(
         SessionStore::project(directory.path()),
@@ -119,7 +121,13 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     .await;
     assert_eq!(status, 200);
     assert!(body.get("nextAfter").is_none(), "{body}");
-    assert_eq!(body["entries"].as_array().expect("entries").len(), 5);
+    let legacy_ids = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["id"].as_i64().expect("entry ID"))
+        .collect::<Vec<_>>();
+    assert_eq!(legacy_ids, id_order);
 
     // First page, next page, exact boundary, and an empty last page.
     let first = client
@@ -176,7 +184,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(body["nextAfter"], json!(expected[1]));
+    assert_eq!(body["nextAfter"], json!(id_order[1]));
     assert_eq!(body["entries"].as_array().expect("entries").len(), 2);
 
     // Invalid limits and anchors return a structured HTTP 400.
@@ -332,6 +340,11 @@ async fn durable_tasks_route_applies_default_page_limit_when_unbounded() {
     let second_tasks = second_body["tasks"].as_array().expect("second page tasks");
     assert_eq!(second_tasks.len(), 5);
     assert!(second_body.get("nextAfter").is_none(), "{second_body}");
+
+    let client = RemoteServerClient::new(&format!("http://{address}"), OWNER_TOKEN).unwrap();
+    let all_tasks = client.list_durable_tasks().await.expect("list every page");
+    assert_eq!(all_tasks.len(), 55);
+    assert!(all_tasks.windows(2).all(|pair| pair[0].id < pair[1].id));
 
     server.abort();
     let _ = server.await;

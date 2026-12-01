@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS entries (
     commit_seq INTEGER NOT NULL,
     record TEXT NOT NULL CHECK (json_valid(record))
 );
+CREATE INDEX IF NOT EXISTS entries_by_commit ON entries(conversation_id, commit_seq, id);
 CREATE INDEX IF NOT EXISTS entries_by_conversation ON entries(conversation_id, id);
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY,
@@ -184,6 +185,7 @@ struct Inner {
     db: Mutex<Db>,
     _owner_lock: File,
     changes: watch::Sender<u64>,
+    active: Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>,
     // Test-only count of committed transactions. It pins that one task phase
     // commits its checkpoint and every staged entry in a single commit.
     #[cfg(test)]
@@ -194,6 +196,30 @@ struct Inner {
 /// its lifetime; clients in one process should share clones of this handle.
 #[derive(Clone)]
 pub struct DurableStore(Arc<Inner>);
+
+pub(crate) struct ActiveTaskGuard {
+    store: DurableStore,
+    id: DurableTaskId,
+    sender: watch::Sender<bool>,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .store
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A newly woken invocation may already have replaced this one.
+        if active
+            .get(&self.id)
+            .is_some_and(|current| current.same_channel(&self.sender))
+        {
+            active.remove(&self.id);
+        }
+    }
+}
 
 impl DurableStore {
     /// Open or create a Durable database and reserve its root conversation.
@@ -295,9 +321,43 @@ impl DurableStore {
             }),
             _owner_lock: owner_lock,
             changes,
+            active: Mutex::default(),
             #[cfg(test)]
             commits: std::sync::atomic::AtomicU64::new(0),
         })))
+    }
+
+    pub(crate) fn register_invocation(
+        &self,
+        id: DurableTaskId,
+        sender: watch::Sender<bool>,
+    ) -> ActiveTaskGuard {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, sender.clone());
+        ActiveTaskGuard {
+            store: self.clone(),
+            id,
+            sender,
+        }
+    }
+
+    fn signal_aborts(&self, affected: &[DurableTaskId]) {
+        if affected.is_empty() {
+            return;
+        }
+        let active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for id in affected {
+            if let Some(sender) = active.get(id) {
+                sender.send_replace(true);
+            }
+        }
     }
 
     pub(crate) fn subscribe_changes(&self) -> watch::Receiver<u64> {
@@ -386,16 +446,39 @@ impl DurableStore {
         let db = self.db()?;
         load_entries(
             &db.connection,
-            "SELECT record FROM entries WHERE conversation_id = ?1 ORDER BY id",
+            "SELECT record FROM entries WHERE conversation_id = ?1 ORDER BY commit_seq, id",
             [conversation_id.get()],
         )
     }
 
     /// Read up to `limit` entries of one conversation that follow the
     /// exclusive `after` cursor, in commit order. This is a keyset read over
-    /// the `(conversation_id, id)` index, so a page costs the same however
-    /// long the transcript is.
+    /// the commit sequence and entry ID. A slow phase may commit an ID it
+    /// reserved before entries that are already visible to a reader.
     pub fn entries_page(
+        &self,
+        conversation_id: ConversationId,
+        after: Option<EntryId>,
+        limit: usize,
+    ) -> Result<Vec<EntryRecord>> {
+        let db = self.db()?;
+        load_entries(
+            &db.connection,
+            "SELECT record FROM entries WHERE conversation_id = ?1 AND (commit_seq, id) > (
+                 CASE WHEN ?2 IS NULL THEN 0 ELSE (
+                     SELECT commit_seq FROM entries WHERE conversation_id = ?1 AND id = ?2
+                 ) END, COALESCE(?2, 0)
+             ) ORDER BY commit_seq, id LIMIT ?3",
+            params![
+                conversation_id.get(),
+                after.map(EntryId::get),
+                sql_limit(limit)
+            ],
+        )
+    }
+
+    /// Read the ID-ordered transcript used by clients that require increasing numeric cursors.
+    pub fn entries_page_by_id(
         &self,
         conversation_id: ConversationId,
         after: Option<EntryId>,
@@ -1049,7 +1132,8 @@ impl DurableStore {
         children: Vec<TaskRecord>,
         submission_settlements: Vec<(SubmissionId, SubmissionSettlement)>,
     ) -> Result<TaskRecord> {
-        self.transaction(|transaction| {
+        let mut affected = Vec::new();
+        let committed = self.transaction(|transaction| {
             let mut task = load_task(transaction, id)?;
             if task.state.status() != TaskStatus::Running {
                 bail!("task {id} has no active invocation to commit");
@@ -1167,7 +1251,7 @@ impl DurableStore {
             match next {
                 TaskState::Terminal { outcome } => {
                     if !outcome.is_success() {
-                        cascade_abort_owned_children(transaction, id, None, seq)?;
+                        affected = cascade_abort_owned_children(transaction, id, None, seq)?;
                     }
                     clear_task_memos(transaction, id)?;
                     task.state = if has_live_children(transaction, id)? {
@@ -1182,22 +1266,23 @@ impl DurableStore {
             update_task(transaction, &task, seq)?;
             settle_completing_tasks(transaction, Some(task.conversation_id), seq)?;
             load_task_with_memos(transaction, id)
-        })
+        })?;
+        self.signal_aborts(&affected);
+        Ok(committed)
     }
 
     /// Mark a task and its ordinary owned descendants for cooperative abort.
     /// Background conversation tasks are not included in an ancestor cascade.
     pub fn request_abort(&self, id: DurableTaskId) -> Result<usize> {
-        self.request_abort_tree(id).map(|(changed, _)| changed)
+        let (changed, affected) = self.request_abort_tree(id)?;
+        self.signal_aborts(&affected);
+        Ok(changed)
     }
 
     /// Mark a task and its ordinary live descendants for abort, and return
     /// how many marks changed together with the IDs of that whole task tree,
     /// so the scheduler can signal any of them that are running.
-    pub(crate) fn request_abort_tree(
-        &self,
-        id: DurableTaskId,
-    ) -> Result<(usize, Vec<DurableTaskId>)> {
+    fn request_abort_tree(&self, id: DurableTaskId) -> Result<(usize, Vec<DurableTaskId>)> {
         self.transaction(|transaction| {
             let root = load_task(transaction, id)?;
             let tree = task_ids(transaction, ABORT_TREE_SQL, id)?;
@@ -1215,7 +1300,8 @@ impl DurableStore {
     /// Only waiting tasks and sleepers that can be due are read, and a wait
     /// checks just the status of the tasks it depends on.
     pub fn wake_ready_tasks(&self, now_ms: u64) -> Result<usize> {
-        self.transaction(|transaction| {
+        let mut affected = Vec::new();
+        let woken = self.transaction(|transaction| {
             let candidates = load_tasks(transaction, WAKE_CANDIDATES_SQL, [sql_time(now_ms)])?;
             let mut wake_records = Vec::new();
             let mut abort_ids = Vec::new();
@@ -1286,7 +1372,7 @@ impl DurableStore {
             }
             let seq = next_seq(transaction)?;
             for dependency in abort_ids {
-                cascade_abort(transaction, dependency, None, seq)?;
+                affected.extend(cascade_abort(transaction, dependency, None, seq)?);
             }
             let woken = wake_records.len();
             for (id, state, memos) in wake_records {
@@ -1297,7 +1383,9 @@ impl DurableStore {
             }
             settle_completing_tasks(transaction, None, seq)?;
             Ok(woken)
-        })
+        })?;
+        self.signal_aborts(&affected);
+        Ok(woken)
     }
 
     /// Recover task invocations left by a process exit. Call before scheduling
@@ -2378,9 +2466,10 @@ fn cascade_abort(
     root: DurableTaskId,
     abort_reason: Option<&str>,
     seq: i64,
-) -> Result<usize> {
+) -> Result<Vec<DurableTaskId>> {
     let tree = task_ids(transaction, ABORT_TREE_SQL, root)?;
-    abort_tasks(transaction, &tree, abort_reason, seq)
+    abort_tasks(transaction, &tree, abort_reason, seq)?;
+    Ok(tree)
 }
 
 /// Mark the ordinary live children of `owner`, and their descendants, for abort.
@@ -2389,9 +2478,10 @@ fn cascade_abort_owned_children(
     owner: DurableTaskId,
     abort_reason: Option<&str>,
     seq: i64,
-) -> Result<usize> {
+) -> Result<Vec<DurableTaskId>> {
     let tree = task_ids(transaction, OWNED_ABORT_TREE_SQL, owner)?;
-    abort_tasks(transaction, &tree, abort_reason, seq)
+    abort_tasks(transaction, &tree, abort_reason, seq)?;
+    Ok(tree)
 }
 
 /// Mark each live task in `ids` for abort and move its wait or sleep back to
@@ -2747,6 +2837,9 @@ mod tests {
             .expect("wait on children");
         assert_eq!(store.wake_ready_tasks(now_ms()).expect("nothing ended"), 0);
 
+        let running_sibling = claim(&store, second.id);
+        let (sender, cancellation) = watch::channel(false);
+        let _invocation = store.register_invocation(running_sibling.id, sender);
         let running_child = claim(&store, first.id);
         store
             .commit_task_state(
@@ -2763,6 +2856,10 @@ mod tests {
             )
             .expect("fail first child");
         assert_eq!(store.wake_ready_tasks(now_ms()).expect("wake parent"), 1);
+        assert!(
+            *cancellation.borrow(),
+            "a running sibling observes the abort"
+        );
 
         let woken = store.task(parent.id).expect("read parent").expect("parent");
         assert_eq!(
@@ -3052,6 +3149,19 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
             wake: None,
         };
 
+        let concurrent = store
+            .append_entry(
+                conversation.id,
+                EntryDraft {
+                    kind: "message".into(),
+                    data: None,
+                    model: None,
+                    head: None,
+                    edits: Vec::new(),
+                },
+                None,
+            )
+            .expect("another writer commits before the staged phase");
         let before = store.committed_transactions();
         let committed = store
             .commit_task_phase(running.id, next.clone(), entries, Vec::new(), Vec::new())
@@ -3070,7 +3180,15 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
                 .iter()
                 .map(|entry| entry.id)
                 .collect::<Vec<_>>(),
-            vec![first_id, second_id]
+            vec![concurrent.id, first_id, second_id]
         );
+        let page = store
+            .entries_page(conversation.id, Some(concurrent.id), 1)
+            .unwrap();
+        assert_eq!(page[0].id, first_id);
+        let page = store
+            .entries_page(conversation.id, Some(first_id), 1)
+            .unwrap();
+        assert_eq!(page[0].id, second_id);
     }
 }

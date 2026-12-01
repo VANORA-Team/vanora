@@ -611,7 +611,7 @@ and session grant tokens; permissions differ by route.
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner, paired device, or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
 | `POST` | `/v2/durable/tasks` | Owner | Persist and schedule one task from a registered definition; optional `requestId` makes retries idempotent. |
-| `GET` | `/v2/durable/tasks` | Owner | List Durable task records. Without query parameters it returns every task. Optional `after` (a task ID) and `limit` (1–200, default 50) select one forward page in creation order, with `nextAfter` present only when more tasks follow; invalid values return `400` with `durable_tasks_invalid_limit` or `durable_tasks_invalid_after`. |
+| `GET` | `/v2/durable/tasks` | Owner | List one page of Durable task records in increasing ID order. Optional `after` (a task ID) and `limit` (1–200, default 50) select the page. Continue with `nextAfter` when present. Invalid values return `400` with `durable_tasks_invalid_limit` or `durable_tasks_invalid_after`. |
 | `GET` | `/v2/durable/tasks/{task_id}` | Owner | Read one task's persisted state and outcome. |
 | `GET` | `/v2/durable/submissions/{submission_id}` | Owner | Read one submission with its placed entry, answer, or unanswered reason. |
 | `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Request cooperative task abort. |
@@ -780,8 +780,11 @@ Supply `limit`, `after`, or both to read one forward page. `after` is an
 exclusive entry ID cursor and must name an entry in the same conversation.
 `limit` is an integer from 1 through 200; when a page is requested without a
 limit the server uses 50. `after` alone starts after that cursor; `limit`
-alone starts at the first entry. Entries remain in append order and a page
-never returns the anchor itself.
+alone starts at the first entry. With `order=commit`, pages follow commit
+order and exclude the anchor. A concurrent task can reserve an entry ID
+early and commit it later, so treat these IDs as opaque cursors. The
+Vanora client requests this order. Clients that omit `order` receive entries
+in increasing ID order for compatibility. Use the same order on every page.
 
 A paged response has the same fields, plus `nextAfter` only when more entries
 remain:
