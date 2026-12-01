@@ -80,6 +80,39 @@ fn question_interaction() -> UiInteractionRequest {
     }
 }
 
+fn test_local_session(directory: &std::path::Path) -> vanora_core::AgentSession {
+    vanora_core::AgentSession::new(vanora_core::RunConfig {
+        provider: "openai".parse().unwrap(),
+        api: None,
+        model: "gpt-4o-mini".into(),
+        api_key: "test-key".into(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        tool_dir: directory.to_path_buf(),
+        workspace_trusted: true,
+        no_context_files: true,
+        system_prompt: None,
+        append_system_prompt: Vec::new(),
+        agent_user_dir: directory.join("user-agents"),
+        agent_project_dir: directory.join("project-agents"),
+        request_options: Default::default(),
+        thinking_selection: ThinkingSelection::Unspecified,
+        permission_mode: Default::default(),
+        permission_preset: None,
+        sandbox_mode: None,
+        approval_policy: None,
+        auto_review: None,
+        tool_execution_mode: Default::default(),
+        mcp: Default::default(),
+        scoped_models: Vec::new(),
+        auto_resize_images: true,
+    })
+    .unwrap()
+}
+
 fn test_app() -> App {
     App::new("test-provider", None, "test-model", String::new(), None)
 }

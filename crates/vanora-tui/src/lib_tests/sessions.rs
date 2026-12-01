@@ -1990,7 +1990,12 @@ fn remote_updates_only_reach_tabs_on_the_same_host_and_session() {
 
 #[test]
 fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = test_local_session(directory.path());
+    let control = session.session_name_control_handle();
+    let session_id = control.session_id();
     let mut tabs = vec![test_tab(1)];
+    tabs[0].session_name_control = Some(control.clone());
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     tabs[0].setting_tx = setting_tx;
     let (event_tx, _) = mpsc::unbounded_channel();
@@ -2000,12 +2005,13 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
         provider: "openai".to_owned(),
         model: "gpt-5".to_owned(),
     };
+    control.set(&title.title).unwrap();
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
         UiEvent::SessionTitled {
             title: title.clone(),
-            applied: true,
+            session_id,
         },
         false,
         &event_tx,
@@ -2022,17 +2028,17 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     );
     assert!(matches!(
         setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle(recorded)) if recorded.title == title.title
+        Ok(SessionSettingRequest::RecordSessionTitle { session_id: id, title: recorded }) if id == session_id && recorded.title == title.title
     ));
 
-    // A title the reader's own name beat is still recorded, and names nothing.
-    tabs[0].app.session_name = Some("Mine".to_owned());
+    // A manual rename between generation and UI dispatch takes precedence.
+    control.set("Mine").unwrap();
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
         UiEvent::SessionTitled {
-            title,
-            applied: false,
+            title: title.clone(),
+            session_id,
         },
         false,
         &event_tx,
@@ -2040,8 +2046,23 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
     assert!(matches!(
         setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle(_))
+        Ok(SessionSettingRequest::RecordSessionTitle { .. })
     ));
+    dispatch_worker_event_with_notification(
+        &mut tabs,
+        1,
+        UiEvent::SessionTitled {
+            session_id: SessionId::new(),
+            title,
+        },
+        false,
+        &event_tx,
+    );
+    assert!(
+        setting_rx.try_recv().is_err(),
+        "a stale title is not billed to the current session"
+    );
+    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
 }
 
 #[test]

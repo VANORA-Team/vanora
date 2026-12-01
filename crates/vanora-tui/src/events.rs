@@ -181,11 +181,10 @@ pub(crate) enum UiEvent {
     /// What `/btw` asks with, refreshed by the session worker whenever the session's model,
     /// prompt or tools may have changed, so a side question can be asked while a turn runs.
     SideQuestionSource(Arc<vanora_core::SideQuestionSource>),
-    /// The model titled the session after its first message; `applied` when the title named it,
-    /// which it does unless the reader named the session first.
+    /// The automatic title request completed for this local session.
     SessionTitled {
+        session_id: SessionId,
         title: vanora_core::SessionTitle,
-        applied: bool,
     },
     /// The side questions session `session` kept, for `/btw`'s history.
     SideQuestionHistory {
@@ -784,7 +783,10 @@ pub(crate) enum SessionSettingRequest {
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
     /// Record the tokens an automatic title took, once the session is idle.
-    RecordSessionTitle(vanora_core::SessionTitle),
+    RecordSessionTitle {
+        session_id: SessionId,
+        title: vanora_core::SessionTitle,
+    },
     /// Join a team, the workspace's without a name, and return it as [`Self::Team`] does.
     TeamJoin {
         team: Option<String>,

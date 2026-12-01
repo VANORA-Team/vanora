@@ -251,7 +251,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_)
                         | SessionSettingRequest::RecordSideQuestion(_)
-                        | SessionSettingRequest::RecordSessionTitle(_) => {}
+                        | SessionSettingRequest::RecordSessionTitle { .. } => {}
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
@@ -1074,7 +1074,7 @@ pub(crate) async fn run_remote_session_connection(
                         // Remote tabs submit prompts on their own channel.
                         SessionSettingRequest::Prompt(_)
                         | SessionSettingRequest::RecordSideQuestion(_)
-                        | SessionSettingRequest::RecordSessionTitle(_) => {}
+                        | SessionSettingRequest::RecordSessionTitle { .. } => {}
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
@@ -3947,8 +3947,10 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             }
                         }
                         // Likewise for an automatic title, which already named the session.
-                        SessionSettingRequest::RecordSessionTitle(title) => {
-                            if session.record_session_title(&title).is_ok() {
+                        SessionSettingRequest::RecordSessionTitle { session_id, title } => {
+                            if session.session_name_control_handle().session_id() == session_id
+                                && session.record_session_title(&title).is_ok()
+                            {
                                 event_tx
                                     .send((
                                         tab_id,
@@ -4969,8 +4971,14 @@ fn spawn_session_title(
             cancellation.cancel();
             return;
         };
-        let applied = source.apply(&title).unwrap_or(false);
-        let _ = event_tx.send((tab_id, UiEvent::SessionTitled { title, applied }));
+        let _ = source.apply(&title);
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::SessionTitled {
+                session_id: source.session_id(),
+                title,
+            },
+        ));
     });
 }
 

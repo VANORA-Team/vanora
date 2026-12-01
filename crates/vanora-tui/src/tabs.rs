@@ -403,20 +403,28 @@ fn dispatch_worker_event(
         UiEvent::SessionNameFinished {
             name, error: None, ..
         } => Some(name.clone()),
-        UiEvent::SessionTitled {
-            title,
-            applied: true,
-        } => Some(Some(title.title.clone())),
+        UiEvent::SessionTitled { session_id, title } => {
+            let Some(tab) = source else {
+                return;
+            };
+            let Some(control) = tab
+                .session_name_control
+                .as_ref()
+                .filter(|control| control.session_id() == *session_id)
+            else {
+                return;
+            };
+            let _ = tab
+                .setting_tx
+                .send(SessionSettingRequest::RecordSessionTitle {
+                    session_id: *session_id,
+                    title: title.clone(),
+                });
+            // A manual rename may have landed since the model finished.
+            Some(control.get())
+        }
         _ => None,
     };
-    // An automatic title's tokens are recorded once the session is idle, beside its conversation.
-    if let UiEvent::SessionTitled { title, .. } = &event
-        && let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id)
-    {
-        let _ = tab
-            .setting_tx
-            .send(SessionSettingRequest::RecordSessionTitle(title.clone()));
-    }
     let model_info = match &event {
         UiEvent::ModelInfo(model_info) => Some(model_info.clone()),
         UiEvent::ModelSwitchFinished {

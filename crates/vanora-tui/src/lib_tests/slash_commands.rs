@@ -1195,36 +1195,7 @@ fn a_thinking_level_chosen_while_the_agent_works_waits_for_the_next_run() {
 #[test]
 fn a_running_local_session_is_named_through_its_own_handle() {
     let directory = tempfile::tempdir().unwrap();
-    let session = vanora_core::AgentSession::new(vanora_core::RunConfig {
-        provider: "openai".parse().unwrap(),
-        api: None,
-        model: "gpt-4o-mini".into(),
-        api_key: "test-key".into(),
-        api_key_override: None,
-        base_url_override: None,
-        base_url: None,
-        google_cloud_project: None,
-        google_cloud_location: None,
-        tool_dir: directory.path().to_path_buf(),
-        workspace_trusted: true,
-        no_context_files: true,
-        system_prompt: None,
-        append_system_prompt: Vec::new(),
-        agent_user_dir: directory.path().join("user-agents"),
-        agent_project_dir: directory.path().join("project-agents"),
-        request_options: Default::default(),
-        thinking_selection: ThinkingSelection::Unspecified,
-        permission_mode: Default::default(),
-        permission_preset: None,
-        sandbox_mode: None,
-        approval_policy: None,
-        auto_review: None,
-        tool_execution_mode: Default::default(),
-        mcp: Default::default(),
-        scoped_models: Vec::new(),
-        auto_resize_images: true,
-    })
-    .unwrap();
+    let session = test_local_session(directory.path());
     let control = session.session_name_control_handle();
     let mut tabs = vec![test_tab(1)];
     tabs[0].app.state = RunState::Running;
