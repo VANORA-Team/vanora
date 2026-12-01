@@ -234,14 +234,10 @@ impl AgentSession {
     }
 
     pub(crate) async fn try_plugin_command(&self, prompt: String) -> Result<Option<String>> {
-        let trimmed = prompt.trim_start();
-        let Some(rest) = trimmed.strip_prefix('/') else {
+        let Some((name, args)) = crate::queue::plugin_command_parts(&prompt) else {
             return Ok(Some(prompt));
         };
-        let mut parts = rest.splitn(2, |character: char| character.is_whitespace());
-        let name = parts.next().unwrap_or_default().trim();
-        let args = parts.next().unwrap_or_default().trim();
-        if name.is_empty() || !self.plugins.commands().any(|command| command.name == name) {
+        if !self.plugins.commands().any(|command| command.name == name) {
             return Ok(Some(prompt));
         }
 

@@ -231,10 +231,7 @@ enum QueuedInput {
         text: String,
         images: Vec<RawImageContent>,
     },
-    PluginCommand {
-        name: String,
-        args: String,
-    },
+    PluginCommand(String),
 }
 
 impl QueuedInput {
@@ -250,7 +247,7 @@ impl QueuedInput {
         match self {
             Self::Prepared(input) => &input.text,
             Self::Raw { text, .. } => text,
-            Self::PluginCommand { name, .. } => name,
+            Self::PluginCommand(text) => text,
         }
     }
 
@@ -260,11 +257,17 @@ impl QueuedInput {
             Self::Raw { text, images } => {
                 model::prepare_queued_input(text.clone(), images, image_resize)
             }
-            Self::PluginCommand { name, args } => {
-                model::UserInput::text(format!("/{name} {args}").trim_end().to_owned())
-            }
+            Self::PluginCommand(text) => model::UserInput::text(text.clone()),
         }
     }
+}
+
+pub(crate) fn plugin_command_parts(text: &str) -> Option<(&str, &str)> {
+    let command = text.trim_start().strip_prefix('/')?;
+    let (name, args) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    (!name.is_empty()).then_some((name, args.trim()))
 }
 
 fn queue_lock(mutex: &Mutex<PendingQueue>) -> MutexGuard<'_, PendingQueue> {
@@ -460,25 +463,16 @@ impl AgentQueueHandle {
             .clone()
     }
 
-    fn plugin_command(&self, text: &str) -> Option<(String, String)> {
-        let trimmed = text.trim_start();
-        let rest = trimmed.strip_prefix('/')?;
-        let mut parts = rest.splitn(2, |character: char| character.is_whitespace());
-        let name = parts.next().unwrap_or_default().trim();
-        if name.is_empty() {
-            return None;
-        }
-        let args = parts.next().unwrap_or_default().trim().to_owned();
-        let plugins = self
-            .0
+    fn is_plugin_command(&self, text: &str) -> bool {
+        let Some((name, _)) = plugin_command_parts(text) else {
+            return false;
+        };
+        self.0
             .plugins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        plugins
-            .commands()
-            .any(|command| command.name == name)
-            .then(|| (name.to_owned(), args))
+            .as_ref()
+            .is_some_and(|plugins| plugins.commands().any(|command| command.name == name))
     }
 
     fn queued_text(
@@ -487,8 +481,8 @@ impl AgentQueueHandle {
         images: Vec<ImageContent>,
         expand: bool,
     ) -> Result<QueuedInput> {
-        if let Some((name, args)) = self.plugin_command(&text) {
-            return Ok(QueuedInput::PluginCommand { name, args });
+        if self.is_plugin_command(&text) {
+            return Ok(QueuedInput::PluginCommand(text));
         }
         let text = if expand {
             self.expand_prompt(text)?
@@ -503,8 +497,8 @@ impl AgentQueueHandle {
     }
 
     fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {
-        if let Some((name, args)) = self.plugin_command(&text) {
-            return Ok(QueuedInput::PluginCommand { name, args });
+        if self.is_plugin_command(&text) {
+            return Ok(QueuedInput::PluginCommand(text));
         }
         Ok(QueuedInput::raw(self.expand_prompt(text)?, images))
     }
@@ -867,47 +861,11 @@ impl AgentQueueHandle {
                 return Ok(Vec::new());
             }
 
-            let mut command_prompts: Vec<model::UserInput> = Vec::new();
-            let mut message_inputs: Vec<Arc<EnqueuedInput>> = Vec::new();
-            for input in &selected {
-                match &input.input {
-                    QueuedInput::PluginCommand { name, args } => {
-                        let Some(context) = self.plugin_context() else {
-                            eprintln!(
-                                "vanora: plugin command /{name} was dropped because no plugin context is active"
-                            );
-                            continue;
-                        };
-                        match context
-                            .plugins
-                            .execute_command_with_actions(
-                                name,
-                                args,
-                                &context.cwd,
-                                &context.session_id,
-                                context.actions.clone(),
-                            )
-                            .await
-                        {
-                            Ok(outcome) => {
-                                if let Some(prompt) = outcome.prompt {
-                                    command_prompts.push(model::UserInput::text(prompt));
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("vanora: plugin command /{name} failed: {error:#}");
-                            }
-                        }
-                    }
-                    _ => message_inputs.push(input.clone()),
-                }
-            }
-
-            let mut prepared: Vec<model::UserInput> = if message_inputs
+            let prepared: Vec<model::UserInput> = if selected
                 .iter()
                 .any(|input| matches!(input.input, QueuedInput::Raw { .. }))
             {
-                let inputs = message_inputs.clone();
+                let inputs = selected.clone();
                 let image_resize = image_resize.cloned();
                 let mut task = tokio::task::spawn_blocking(move || {
                     inputs
@@ -935,24 +893,93 @@ impl AgentQueueHandle {
                     }
                 }
             } else {
-                message_inputs
+                selected
                     .iter()
                     .map(|input| input.prepare(image_resize))
                     .collect()
             };
-            prepared.extend(command_prompts);
 
-            let mut state = queue_lock(&self.0.state);
-            if cancellation.is_cancelled() {
-                return Ok(Vec::new());
+            let mut delivered = Vec::with_capacity(selected.len());
+            let mut remaining = selected.as_slice();
+            let mut prepared = prepared.into_iter();
+            while !remaining.is_empty() {
+                let count = self.claim_through_next_command(behavior, remaining, cancellation);
+                if count == 0 {
+                    if remaining.len() == selected.len() && !cancellation.is_cancelled() {
+                        continue 'select_inputs;
+                    }
+                    break;
+                }
+                let (claimed, tail) = remaining.split_at(count);
+                remaining = tail;
+                for (queued, input) in claimed.iter().zip(prepared.by_ref()) {
+                    if matches!(queued.input, QueuedInput::PluginCommand(_)) {
+                        if let Some(prompt) = self.run_queued_command(&input.text).await {
+                            delivered.push(model::UserInput::text(prompt));
+                        }
+                    } else {
+                        delivered.push(input);
+                    }
+                }
             }
-            let pending = state.inputs_mut(behavior);
-            if !queue_has_prefix(pending, &selected) {
-                continue;
+            return Ok(delivered);
+        }
+    }
+
+    /// Only claim work that can start now. A plugin can wait on the host; during that
+    /// wait subsequent messages and commands must remain available to abort, undo or clear.
+    fn claim_through_next_command(
+        &self,
+        behavior: PromptBehavior,
+        selected: &[Arc<EnqueuedInput>],
+        cancellation: &CancellationToken,
+    ) -> usize {
+        let mut state = queue_lock(&self.0.state);
+        if cancellation.is_cancelled() {
+            return 0;
+        }
+        let pending = state.inputs_mut(behavior);
+        let mut count = 0;
+        for (current, expected) in pending.iter().zip(selected) {
+            if !Arc::ptr_eq(current, expected) {
+                break;
             }
-            pending.drain(..selected.len());
+            count += 1;
+            if matches!(current.input, QueuedInput::PluginCommand(_)) {
+                break;
+            }
+        }
+        if count > 0 {
+            pending.drain(..count);
             self.publish(&state);
-            return Ok(prepared);
+        }
+        count
+    }
+
+    async fn run_queued_command(&self, text: &str) -> Option<String> {
+        let (name, args) = plugin_command_parts(text)?;
+        let Some(context) = self.plugin_context() else {
+            eprintln!(
+                "vanora: plugin command /{name} was dropped because no plugin context is active"
+            );
+            return None;
+        };
+        match context
+            .plugins
+            .execute_command_with_actions(
+                name,
+                args,
+                &context.cwd,
+                &context.session_id,
+                context.actions,
+            )
+            .await
+        {
+            Ok(outcome) => outcome.prompt,
+            Err(error) => {
+                eprintln!("vanora: plugin command /{name} failed: {error:#}");
+                None
+            }
         }
     }
 
@@ -983,5 +1010,87 @@ pub(crate) struct QueueRunGuard(AgentQueueHandle);
 impl Drop for QueueRunGuard {
     fn drop(&mut self) {
         self.0.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_items_can_be_withdrawn_while_a_claimed_command_runs() {
+        let queue = AgentQueueHandle::new_detached();
+        let lane = PromptBehavior::Steer;
+        let cancellation = CancellationToken::new();
+        queue.steer("first");
+        queue.enqueue(lane, QueuedInput::PluginCommand("/pause".into()));
+        queue.steer("second");
+        queue.enqueue(lane, QueuedInput::PluginCommand("/later".into()));
+        let selected: Vec<_> = queue_lock(&queue.0.state)
+            .inputs(lane)
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            queue.claim_through_next_command(lane, &selected, &cancellation),
+            2
+        );
+        assert_eq!(queue.take_undo_prompt().unwrap().text, "/later");
+
+        cancellation.cancel();
+        let tail = &selected[2..];
+        assert_eq!(
+            queue.claim_through_next_command(lane, tail, &cancellation),
+            0
+        );
+        assert_eq!(queue.clear_queue().steering, ["second"]);
+        queue.steer("second");
+        assert_eq!(
+            queue.claim_through_next_command(lane, tail, &CancellationToken::new()),
+            0
+        );
+        assert_eq!(queue.snapshot().steering, ["second"]);
+    }
+
+    #[tokio::test]
+    async fn queued_commands_keep_their_text_and_delivery_order() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::write(
+            root.join("index.js"),
+            r#"module.exports = api => api.registerCommand("greet", {
+                description: "Greet", handler: args => ({prompt: "Hello " + args})
+            });"#,
+        )?;
+        let manifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": 1, "name": "greetings", "version": "0.1.0",
+            "runtime": {"kind": "inprocess-quickjs", "entry": "index.js"}
+        }))?;
+        let mut plugins = plugins::PluginManager::empty();
+        plugins.load_plugin(manifest, root.to_owned()).await?;
+        let plugins = Arc::new(plugins);
+        let queue = AgentQueueHandle::new_detached();
+        queue.set_plugins(plugins.clone());
+        queue.set_plugin_context(plugins, root.to_owned(), "s1".to_owned(), None);
+        queue.set_steering_mode(QueueMode::All);
+        let command = "/greet   Ada";
+        queue.steer(command);
+        assert_eq!(queue.take_undo_prompt().unwrap().text, command);
+        queue.steer(command);
+        assert_eq!(queue.clear_queue().steering, [command]);
+        queue.steer(command);
+        queue.steer("then continue");
+        assert_eq!(queue.snapshot().steering, [command, "then continue"]);
+        let inputs = queue
+            .take_inputs_for_turn(false, None, &CancellationToken::new())
+            .await?;
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|input| input.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Hello Ada", "then continue"],
+        );
+        Ok(())
     }
 }
