@@ -280,7 +280,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".to_owned(),
             description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use write_stdin with that ID to collect output, send stdin, or terminate the process group. If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}],"description":"Only for launching in an active, launch-enabled computer_use test desktop. Omit or use null for an ordinary shell command."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding output. Defaults to 1000 ms and caps the effective wait at 1000 ms."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}],"description":"Only for launching in an active, launch-enabled computer_use test desktop. Omit or use null for an ordinary shell command."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding a running session ID. Defaults to 10000 ms (250 to 30000 ms)."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -294,7 +294,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "properties": {
                     "sessionId": {"type": "string", "description": "Session ID returned by bash."},
                     "chars": {"type": "string", "description": "Exact input to send. Empty or omitted reads without writing."},
-                    "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output. Defaults to 0 ms and caps the effective wait at 1000 ms."},
+                    "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output (capped at 30000 ms). Defaults to 250 ms when sending chars and 1000 ms when polling."},
                     "terminate": {"type": "boolean", "description": "Stop the process group. Omit chars and yieldMs when terminating."}
                 },
                 "required": ["sessionId"],
@@ -6122,7 +6122,8 @@ mod tool_alignment_tests {
         let mut emit = |_event: AgentEvent| Ok(());
         let mut start = run_shell(
             &json!({
-                "command": "while [ ! -f ready ]; do sleep 0.05; done; printf 'kept output'; exit 7"
+                "command": "while [ ! -f ready ]; do sleep 0.05; done; printf 'kept output'; exit 7",
+                "yieldMs": 250
             }),
             &root,
             &executor,
@@ -6136,6 +6137,11 @@ mod tool_alignment_tests {
         let details = start.details.unwrap();
         assert_eq!(details["completionNotification"], true);
         let id = details["sessionId"].as_str().unwrap();
+        let snapshots = executor.background_processes();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].session_id, id);
+        assert!(snapshots[0].is_running());
+
         std::fs::write(root.join("ready"), [])?;
         let event =
             tokio::time::timeout(Duration::from_secs(3), queue.next_background_input()).await?;
@@ -6147,6 +6153,17 @@ mod tool_alignment_tests {
             event.contains(id) && event.contains("\"exitCode\":7"),
             "{event}"
         );
+        // Inspecting background snapshots does not drain the buffered output for write_stdin.
+        let snapshots = executor.background_processes();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].exit_code, Some(7));
+        assert!(snapshots[0].is_failed());
+        assert!(
+            snapshots[0].output_preview.contains("kept output"),
+            "{:?}",
+            snapshots[0].output_preview
+        );
+
         let read = run_write_stdin(
             &json!({"sessionId": id}),
             &executor,
@@ -6156,6 +6173,10 @@ mod tool_alignment_tests {
         )
         .await?;
         assert!(read.content.contains("kept output"), "{}", read.content);
+        assert!(
+            read.is_error,
+            "non-zero exit from background process should mark write_stdin as error"
+        );
         Ok(())
     }
 
@@ -6167,12 +6188,34 @@ mod tool_alignment_tests {
         let executor = LocalToolCommandExecutor::default();
         let cancellation = CancellationToken::new();
         let mut emit = |_event: AgentEvent| Ok(());
+        let quick = run_shell(
+            &json!({
+                "command": "printf 'quick done'",
+                "desktopSessionId": null,
+                "timeout": null,
+                "yieldMs": null,
+                "tty": null,
+            }),
+            &root,
+            &executor,
+            None,
+            &cancellation,
+            "call-null-fields",
+            &mut emit,
+        )
+        .await?;
+        assert!(!quick.is_error);
+        assert!(
+            executor.background_processes().is_empty(),
+            "foreground completion must not linger in background_processes"
+        );
+
         let start = run_shell(
             &json!({
                 "command": "IFS= read -r line; printf 'received: %s' \"$line\"; sleep 5",
                 "desktopSessionId": null,
                 "timeout": null,
-                "yieldMs": null,
+                "yieldMs": 250,
                 "tty": null,
             }),
             &root,
@@ -6204,6 +6247,7 @@ mod tool_alignment_tests {
             "{}",
             received.content
         );
+        assert!(!received.is_error);
 
         let ended = run_write_stdin(
             &json!({"terminate": true, "sessionId": session_id}),
@@ -6213,9 +6257,74 @@ mod tool_alignment_tests {
             &mut emit,
         )
         .await?;
+        assert!(
+            !ended.is_error,
+            "explicit termination via write_stdin must not be marked is_error"
+        );
         let details = ended.details.expect("process results carry details");
         assert_eq!(details["status"], json!("exited"));
         assert!(details["exitCode"].is_number(), "{}", details);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_honors_multi_second_yield_and_stop_background_session() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let executor = LocalToolCommandExecutor::default();
+        let cancellation = CancellationToken::new();
+        let mut emit = |_event: AgentEvent| Ok(());
+
+        // A command finishing in ~1.2s completes inline instead of prematurely backgrounding at 1s.
+        let inline = run_shell(
+            &json!({"command": "sleep 1.2; printf 'completed-inline'"}),
+            &root,
+            &executor,
+            None,
+            &cancellation,
+            "call-inline-over-1s",
+            &mut emit,
+        )
+        .await?;
+        assert!(!inline.is_error);
+        assert!(
+            inline.content.contains("completed-inline"),
+            "{}",
+            inline.content
+        );
+        assert!(inline.details.is_none());
+        assert!(executor.background_processes().is_empty());
+
+        // A backgrounded session can be stopped via stop_background_session.
+        let bg = run_shell(
+            &json!({"command": "printf 'started\\n'; sleep 30", "yieldMs": 250}),
+            &root,
+            &executor,
+            None,
+            &cancellation,
+            "call-stop-bg",
+            &mut emit,
+        )
+        .await?;
+        let id = bg.details.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(executor.stop_background_session(&id)?);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshots = executor.background_processes();
+            if snapshots.first().is_some_and(|proc| !proc.is_running()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background process did not settle after stop_background_session"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!executor.stop_background_session(&id)?);
         Ok(())
     }
 

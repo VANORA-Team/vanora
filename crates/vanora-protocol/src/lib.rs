@@ -133,6 +133,12 @@ pub const COMMAND_JOIN_TEAM: &str = "join_team";
 pub const COMMAND_LEAVE_TEAM: &str = "leave_team";
 /// Read workflow runs owned by the active session.
 pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
+/// Stop an active workflow run owned by the active session.
+pub const COMMAND_STOP_WORKFLOW: &str = "stop_workflow";
+/// Read background shell processes owned by the active session.
+pub const COMMAND_GET_PROCESSES: &str = "get_processes";
+/// Stop a running background shell process owned by the active session.
+pub const COMMAND_STOP_PROCESS: &str = "stop_process";
 /// Queue a message for another team session on the same host.
 pub const COMMAND_SEND_TEAM_MESSAGE: &str = "send_team_message";
 /// Send steering or follow-up input to a running subagent run.
@@ -508,6 +514,22 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    StopWorkflow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+    GetProcesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    StopProcess {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
     SendTeamMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -739,6 +761,9 @@ impl RpcCommand {
             | Self::JoinTeam { id, .. }
             | Self::LeaveTeam { id }
             | Self::GetWorkflows { id }
+            | Self::StopWorkflow { id, .. }
+            | Self::GetProcesses { id }
+            | Self::StopProcess { id, .. }
             | Self::SendTeamMessage { id, .. }
             | Self::SendSubagentMessage { id, .. }
             | Self::StopSubagent { id, .. }
@@ -1127,6 +1152,50 @@ pub enum SubagentMessageMode {
     Steer,
     /// When the agents would otherwise stop, as more work.
     FollowUp,
+}
+
+/// Lifecycle state of a background shell session owned by the active conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundProcessStatus {
+    Running,
+    Exited,
+}
+
+/// Read-only snapshot of a background shell session started by `bash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundProcessSnapshot {
+    pub session_id: String,
+    pub command: String,
+    pub working_directory: String,
+    pub status: BackgroundProcessStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_preview: String,
+}
+
+impl BackgroundProcessSnapshot {
+    pub fn is_running(&self) -> bool {
+        self.status == BackgroundProcessStatus::Running
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.status == BackgroundProcessStatus::Exited
+            && (self.timed_out || self.exit_code != Some(0))
+    }
+
+    pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        self.ended_at_ms
+            .unwrap_or(now_ms)
+            .saturating_sub(self.started_at_ms)
+    }
 }
 
 /// The result of moving within a session tree.

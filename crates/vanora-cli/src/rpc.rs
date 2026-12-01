@@ -1984,6 +1984,9 @@ async fn handle_idle_command(
         }
         command @ (RpcCommand::GetTeam { .. }
         | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::StopWorkflow { .. }
+        | RpcCommand::GetProcesses { .. }
+        | RpcCommand::StopProcess { .. }
         | RpcCommand::SendTeamMessage { .. }
         | RpcCommand::SendSubagentMessage { .. }
         | RpcCommand::StopSubagent { .. }
@@ -2546,6 +2549,9 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::StopSubagent { .. }
         | RpcCommand::GetSubagentHistory { .. }
         | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::StopWorkflow { .. }
+        | RpcCommand::GetProcesses { .. }
+        | RpcCommand::StopProcess { .. }
         | RpcCommand::GetTeam { .. }
         | RpcCommand::JoinTeam { .. }
         | RpcCommand::LeaveTeam { .. }

@@ -11,6 +11,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+const WRITE_STDIN_WRITE_DEFAULT_MS: u64 = 250;
+const WRITE_STDIN_POLL_DEFAULT_MS: u64 = 1_000;
+const WRITE_STDIN_MAX_YIELD_MS: u64 = 30_000;
+
 pub(super) async fn run_write_stdin(
     input: &Value,
     executor: &dyn ToolCommandExecutor,
@@ -21,11 +25,13 @@ pub(super) async fn run_write_stdin(
     let session = string_arg(input, "sessionId")?;
     let chars = input
         .get("chars")
+        .filter(|value| !value.is_null())
         .map(|value| value.as_str().context("write_stdin chars must be a string"))
         .transpose()?
         .unwrap_or_default();
     let terminate = input
         .get("terminate")
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_bool()
@@ -33,36 +39,47 @@ pub(super) async fn run_write_stdin(
         })
         .transpose()?
         .unwrap_or_default();
-    let wait = input
+    let explicit_yield = input
         .get("yieldMs")
+        .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_u64()
                 .filter(|value| *value <= 300_000)
                 .context("write_stdin yieldMs must be an integer from 0 to 300000")
         })
-        .transpose()?
-        .unwrap_or_default();
-    let wait = Duration::from_millis(wait.min(1_000));
+        .transpose()?;
     let snapshot = if terminate {
-        if !chars.is_empty() || !wait.is_zero() {
+        if !chars.is_empty() || explicit_yield.is_some_and(|ms| ms != 0) {
             bail!("write_stdin termination cannot send input or wait for output");
         }
         executor.terminate_session(session).await?
-    } else if chars.is_empty() {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => bail!("Operation aborted"),
-            result = executor.read_session(session, wait) => result?,
-        }
     } else {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => bail!("Operation aborted; input may have been partially delivered"),
-            result = write_and_read(executor, session, chars, wait) => result?,
+        let default_ms = if chars.is_empty() {
+            WRITE_STDIN_POLL_DEFAULT_MS
+        } else {
+            WRITE_STDIN_WRITE_DEFAULT_MS
+        };
+        let wait = Duration::from_millis(
+            explicit_yield
+                .unwrap_or(default_ms)
+                .min(WRITE_STDIN_MAX_YIELD_MS),
+        );
+        if chars.is_empty() {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = executor.read_session(session, wait) => result?,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => bail!("Operation aborted; input may have been partially delivered"),
+                result = write_and_read(executor, session, chars, wait) => result?,
+            }
         }
     };
-    process_snapshot_result(snapshot, call_id, emit_event)
+    process_snapshot_result(snapshot, terminate, call_id, emit_event)
 }
 
 async fn write_and_read(
@@ -102,9 +119,16 @@ fn take_output_text(snapshot: &mut ToolCommandSessionSnapshot) -> String {
 
 fn process_snapshot_result(
     snapshot: ToolCommandSessionSnapshot,
+    terminate: bool,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
+    let is_error = !terminate
+        && (snapshot.timed_out
+            || matches!(
+                snapshot.status,
+                ToolCommandSessionStatus::Exited { exit_code } if exit_code != Some(0)
+            ));
     let (content, output, details) = format_process_snapshot(snapshot);
     if let Some(output) = output {
         let mut output_events = ToolOutputEventEmitter::new(call_id);
@@ -113,7 +137,7 @@ fn process_snapshot_result(
     }
     Ok(ToolResult {
         content,
-        is_error: false,
+        is_error,
         content_blocks: Vec::new(),
         details,
         usage: None,
@@ -197,5 +221,8 @@ pub(super) fn format_process_snapshot(
         Some(code) => json!(code),
         None => Value::Null,
     };
+    if snapshot.timed_out {
+        details["timedOut"] = json!(true);
+    }
     (output, output_for_event, Some(details))
 }

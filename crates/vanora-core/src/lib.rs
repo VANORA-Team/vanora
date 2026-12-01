@@ -263,6 +263,7 @@ pub use tool_fs::{
     ToolPath, ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
+pub use vanora_protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
 pub use vanora_session::{
     AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
     CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,

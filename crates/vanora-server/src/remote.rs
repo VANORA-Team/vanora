@@ -1451,6 +1451,7 @@ fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
                     | RpcCommand::ReplyInteraction { .. }
                     | RpcCommand::GetTeam { .. }
                     | RpcCommand::GetWorkflows { .. }
+                    | RpcCommand::GetProcesses { .. }
             )
     )
 }

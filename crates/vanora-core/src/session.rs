@@ -27,6 +27,7 @@ pub struct AgentSession {
     pub(crate) append_system_prompt: Vec<String>,
     pub(crate) tool_workspace: ToolWorkspace,
     pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
+    pub(crate) command_executor_handle: Arc<Mutex<Arc<dyn ToolCommandExecutor>>>,
     /// Sandbox mode the current command executor was built for, so plan-mode
     /// transitions rebuild it only when the effective mode changes.
     pub(crate) command_executor_sandbox_mode: SandboxMode,
@@ -538,6 +539,7 @@ impl AgentSession {
             custom_system_prompt,
             append_system_prompt,
             tool_workspace,
+            command_executor_handle: Arc::new(Mutex::new(Arc::clone(&command_executor))),
             command_executor,
             command_executor_sandbox_mode: permission.effective_sandbox_mode(),
             messages: Vec::new(),
@@ -1525,7 +1527,11 @@ impl AgentSession {
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
-        self.command_executor = executor;
+        self.command_executor = Arc::clone(&executor);
+        *self
+            .command_executor_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = executor;
         self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
         update_command_confinement(&mut self.permission, self.command_executor.as_ref());
     }
@@ -1538,6 +1544,11 @@ impl AgentSession {
             &mut self.command_executor,
             &mut self.permission,
         );
+        *self
+            .command_executor_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::clone(&self.command_executor);
     }
 
     /// Retry a sandbox that could not start. Adopt a working sandbox or an
@@ -1928,6 +1939,7 @@ impl AgentSession {
             }),
         )
         .with_workflows(self.workflows.handle())
+        .with_processes(Arc::clone(&self.command_executor_handle))
         .with_team(team)
     }
 
@@ -2031,6 +2043,21 @@ impl AgentSession {
     /// Return the current session's workflow runs for the `/workflows` view.
     pub fn workflow_runs(&self) -> Vec<crate::workflow::WorkflowRunSnapshot> {
         crate::workflow::workflow_runs(&self.workflows)
+    }
+
+    /// Request cancellation of an active workflow run in this session.
+    pub fn stop_workflow(&self, run_id: &str) -> Result<bool> {
+        self.workflows.handle().stop(run_id)
+    }
+
+    /// Return read-only snapshots of background shell processes started in this session.
+    pub fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        self.command_executor.background_processes()
+    }
+
+    /// Request termination of a background shell process in this session.
+    pub fn stop_background_process(&self, session_id: &str) -> Result<bool> {
+        self.command_executor.stop_background_session(session_id)
     }
 
     /// Whether settled background runs should be reported to the parent queue.

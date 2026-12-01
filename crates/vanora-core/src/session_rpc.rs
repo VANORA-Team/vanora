@@ -231,16 +231,16 @@ pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
         command,
         RpcCommand::GetTeam { .. }
             | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::GetProcesses { .. }
             | RpcCommand::SendTeamMessage { .. }
     )
 }
 
-/// Whether a request watches or manages the agents a session orchestrates:
-/// it steers, stops or reads the history of a subagent run, lists the
-/// workflow cells, or reads the team. A Core answers these from the session's
-/// registries at once, without waiting for the session's turn to end, since
-/// agents are usually watched and managed while the turn that started them is
-/// still going.
+/// Whether a request watches or manages the agents and background tasks a
+/// session orchestrates: it steers, stops or reads the history of a subagent
+/// run, lists or stops workflow runs and background shell processes, or reads
+/// the team. A Core answers these from the session's registries at once,
+/// without waiting for the session's turn to end.
 pub fn is_subagent_control_request(command: &RpcCommand) -> bool {
     matches!(
         command,
@@ -248,6 +248,9 @@ pub fn is_subagent_control_request(command: &RpcCommand) -> bool {
             | RpcCommand::StopSubagent { .. }
             | RpcCommand::GetSubagentHistory { .. }
             | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::StopWorkflow { .. }
+            | RpcCommand::GetProcesses { .. }
+            | RpcCommand::StopProcess { .. }
             | RpcCommand::GetTeam { .. }
             | RpcCommand::JoinTeam { .. }
             | RpcCommand::LeaveTeam { .. }
@@ -275,6 +278,9 @@ pub fn subagent_control_response(
         ),
         RpcCommand::GetWorkflows { .. } => {
             Some(serde_json::to_value(control.workflow_runs()).map_err(anyhow::Error::from))
+        }
+        RpcCommand::GetProcesses { .. } => {
+            Some(serde_json::to_value(control.background_processes()).map_err(anyhow::Error::from))
         }
         RpcCommand::GetTeam { .. } => Some(
             control
@@ -336,6 +342,22 @@ pub fn subagent_control_response(
                 status => format!("Subagent run is {}.", status.as_str()),
             })
         }
+        RpcCommand::StopWorkflow { run_id, .. } => control.stop_workflow(run_id).map(|stopping| {
+            if stopping {
+                "Stopping workflow run.".to_owned()
+            } else {
+                "Workflow run has already finished.".to_owned()
+            }
+        }),
+        RpcCommand::StopProcess { session_id, .. } => {
+            control.stop_process(session_id).map(|stopping| {
+                if stopping {
+                    "Stopping background process.".to_owned()
+                } else {
+                    "Background process has already exited.".to_owned()
+                }
+            })
+        }
         _ => return None,
     };
     let id = command.id().map(str::to_owned);
@@ -387,6 +409,9 @@ pub fn session_runtime_response(
         RpcCommand::GetWorkflows { .. } => {
             serde_json::to_value(session.workflow_runs()).map_err(anyhow::Error::from)
         }
+        RpcCommand::GetProcesses { .. } => {
+            serde_json::to_value(session.background_processes()).map_err(anyhow::Error::from)
+        }
         RpcCommand::SendTeamMessage {
             session: target,
             message,
@@ -401,6 +426,8 @@ pub fn session_runtime_response(
             }),
         RpcCommand::SendSubagentMessage { .. }
         | RpcCommand::StopSubagent { .. }
+        | RpcCommand::StopWorkflow { .. }
+        | RpcCommand::StopProcess { .. }
         | RpcCommand::GetSubagentHistory { .. }
         | RpcCommand::JoinTeam { .. }
         | RpcCommand::LeaveTeam { .. }

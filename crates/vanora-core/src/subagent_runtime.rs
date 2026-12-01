@@ -2901,6 +2901,11 @@ pub struct SubagentControl {
     manager: BackgroundSubagentManager,
     session_id: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
     workflows: Option<crate::workflow::WorkflowRuns>,
+    processes: Option<
+        std::sync::Arc<
+            std::sync::Mutex<std::sync::Arc<dyn crate::tool_command::ToolCommandExecutor>>,
+        >,
+    >,
     team: Option<TeamAccess>,
 }
 
@@ -2913,6 +2918,7 @@ impl SubagentControl {
             manager,
             session_id,
             workflows: None,
+            processes: None,
             team: None,
         }
     }
@@ -2920,6 +2926,17 @@ impl SubagentControl {
     /// List or stop the session's workflow runs through `runs`.
     pub(crate) fn with_workflows(mut self, runs: crate::workflow::WorkflowRuns) -> Self {
         self.workflows = Some(runs);
+        self
+    }
+
+    /// List or stop the session's background shell processes through `executor`.
+    pub(crate) fn with_processes(
+        mut self,
+        executor: std::sync::Arc<
+            std::sync::Mutex<std::sync::Arc<dyn crate::tool_command::ToolCommandExecutor>>,
+        >,
+    ) -> Self {
+        self.processes = Some(executor);
         self
     }
 
@@ -2942,6 +2959,31 @@ impl SubagentControl {
         self.workflows
             .as_ref()
             .map_or(Ok(false), |workflows| workflows.stop(run_id))
+    }
+
+    /// The session's background shell processes, running and recently exited.
+    pub fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        let Some(processes) = &self.processes else {
+            return Vec::new();
+        };
+        let executor = processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        executor.background_processes()
+    }
+
+    /// Request termination of a background shell process in this session.
+    pub fn stop_process(&self, session_id: &str) -> Result<bool> {
+        let processes = self
+            .processes
+            .as_ref()
+            .context("this session has no command process handle")?;
+        let executor = processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        executor.stop_background_session(session_id)
     }
 
     fn team(&self) -> Result<&TeamAccess> {

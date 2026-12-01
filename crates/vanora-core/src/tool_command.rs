@@ -401,6 +401,25 @@ pub trait ToolCommandExecutor: Send + Sync {
         Box::pin(async { bail!("persistent command sessions are not supported by this executor") })
     }
 
+    /// Mark a started persistent session as handed off to the background so UI
+    /// snapshots include it.
+    fn mark_session_backgrounded(&self, _id: &str) {}
+
+    /// Remove tracking for a persistent session that finished or aborted inside
+    /// the foreground `bash` call before yielding a background session ID.
+    fn discard_foreground_session(&self, _id: &str) {}
+
+    /// Read-only snapshots of background shell sessions owned by this executor.
+    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        Vec::new()
+    }
+
+    /// Request termination of a background shell session without blocking on a
+    /// turn lock. Returns `Ok(false)` when the session has already exited.
+    fn stop_background_session(&self, _id: &str) -> Result<bool> {
+        bail!("persistent command sessions are not supported by this executor")
+    }
+
     /// End command processes owned by the current conversation before it is
     /// replaced. Remote executors should override this to enforce the same
     /// session boundary.
@@ -422,11 +441,237 @@ pub trait ToolCommandExecutor: Send + Sync {
     }
 }
 
+const MAX_PROCESS_PREVIEW_BYTES: usize = 32 * 1024;
+const MAX_RETAINED_BACKGROUND_PROCESSES: usize = 32;
+const MAX_UNBACKGROUNDED_EXITED_PROCESSES: usize = 64;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> &[u8] {
+    let tail_start = bytes.len().saturating_sub(4);
+    if let Err(error) = std::str::from_utf8(&bytes[tail_start..])
+        && error.error_len().is_none()
+    {
+        return &bytes[..tail_start + error.valid_up_to()];
+    }
+    bytes
+}
+
+fn decode_preview_tail(preview: &VecDeque<u8>, truncated_front: bool) -> String {
+    if preview.is_empty() {
+        return String::new();
+    }
+    let bytes = preview.iter().copied().collect::<Vec<_>>();
+    let skip_front = if truncated_front {
+        bytes
+            .iter()
+            .take(3)
+            .take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000)
+            .count()
+    } else {
+        0
+    };
+    let slice = trim_incomplete_utf8_suffix(&bytes[skip_front..]);
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+struct BackgroundProcessEntry {
+    sequence: u64,
+    command: String,
+    working_directory: String,
+    started_at_ms: u64,
+    ended_at_ms: Option<u64>,
+    exit_code: Option<Option<i32>>,
+    timed_out: bool,
+    backgrounded: bool,
+    truncated_front: bool,
+    preview: VecDeque<u8>,
+}
+
+#[derive(Default)]
+struct BackgroundProcessTrackerInner {
+    next_sequence: u64,
+    entries: HashMap<String, BackgroundProcessEntry>,
+}
+
+/// Non-destructive mirror of persistent shell sessions so `/sidebar` and tool
+/// cards can inspect background output and exit codes without draining
+/// `write_stdin`.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundProcessTracker {
+    inner: Arc<StdMutex<BackgroundProcessTrackerInner>>,
+}
+
+impl BackgroundProcessTracker {
+    pub(crate) fn register(&self, id: &str, command: &str, working_directory: &str) {
+        let started_at_ms = now_epoch_ms();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let sequence = inner.next_sequence;
+        inner.next_sequence = inner.next_sequence.saturating_add(1);
+        inner.entries.insert(
+            id.to_owned(),
+            BackgroundProcessEntry {
+                sequence,
+                command: command.to_owned(),
+                working_directory: working_directory.to_owned(),
+                started_at_ms,
+                ended_at_ms: None,
+                exit_code: None,
+                timed_out: false,
+                backgrounded: false,
+                truncated_front: false,
+                preview: VecDeque::new(),
+            },
+        );
+        Self::prune_locked(&mut inner);
+    }
+
+    pub(crate) fn append_output(&self, id: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = inner.entries.get_mut(id) else {
+            return;
+        };
+        let keep = &bytes[bytes.len().saturating_sub(MAX_PROCESS_PREVIEW_BYTES)..];
+        if keep.len() < bytes.len() {
+            entry.truncated_front = true;
+        }
+        entry.preview.extend(keep.iter().copied());
+        if entry.preview.len() > MAX_PROCESS_PREVIEW_BYTES {
+            let excess = entry.preview.len() - MAX_PROCESS_PREVIEW_BYTES;
+            entry.preview.drain(..excess);
+            entry.truncated_front = true;
+        }
+    }
+
+    pub(crate) fn mark_timed_out(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.timed_out = true;
+        }
+    }
+
+    pub(crate) fn record_exit(&self, id: &str, exit_code: Option<i32>, timed_out: bool) {
+        let ended_at_ms = now_epoch_ms();
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            if entry.exit_code.is_none() {
+                entry.exit_code = Some(exit_code);
+                entry.ended_at_ms = Some(ended_at_ms.max(entry.started_at_ms));
+            }
+            entry.timed_out |= timed_out;
+            Self::prune_locked(&mut inner);
+        }
+    }
+
+    pub(crate) fn mark_backgrounded(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.backgrounded = true;
+            Self::prune_locked(&mut inner);
+        }
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.entries.remove(id);
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.entries.clear();
+    }
+
+    /// Validate that `id` names a background process in this tracker and report
+    /// whether it is still running (`Ok(true)`) or has already settled (`Ok(false)`).
+    pub(crate) fn begin_stop(&self, id: &str) -> Result<bool> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = inner
+            .entries
+            .get(id)
+            .filter(|entry| entry.backgrounded)
+            .with_context(|| format!("unknown background process {id:?}"))?;
+        Ok(entry.exit_code.is_none())
+    }
+
+    pub(crate) fn snapshots(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut items = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.backgrounded)
+            .map(|(session_id, entry)| {
+                let (status, exit_code) = match entry.exit_code {
+                    None => (vanora_protocol::BackgroundProcessStatus::Running, None),
+                    Some(code) => (vanora_protocol::BackgroundProcessStatus::Exited, code),
+                };
+                (
+                    entry.sequence,
+                    vanora_protocol::BackgroundProcessSnapshot {
+                        session_id: session_id.clone(),
+                        command: entry.command.clone(),
+                        working_directory: entry.working_directory.clone(),
+                        status,
+                        exit_code,
+                        timed_out: entry.timed_out,
+                        started_at_ms: entry.started_at_ms,
+                        ended_at_ms: entry.ended_at_ms,
+                        output_preview: decode_preview_tail(&entry.preview, entry.truncated_front),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        items.sort_by_key(|(sequence, snapshot)| {
+            std::cmp::Reverse((snapshot.started_at_ms, *sequence))
+        });
+        items.into_iter().map(|(_, snapshot)| snapshot).collect()
+    }
+
+    fn prune_locked(inner: &mut BackgroundProcessTrackerInner) {
+        let mut settled_bg = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.backgrounded && entry.exit_code.is_some())
+            .map(|(id, entry)| (entry.sequence, id.clone()))
+            .collect::<Vec<_>>();
+        if settled_bg.len() > MAX_RETAINED_BACKGROUND_PROCESSES {
+            settled_bg.sort_by_key(|(sequence, _)| *sequence);
+            let evict = settled_bg.len() - MAX_RETAINED_BACKGROUND_PROCESSES;
+            for (_, id) in settled_bg.into_iter().take(evict) {
+                inner.entries.remove(&id);
+            }
+        }
+
+        let mut exited_fg = inner
+            .entries
+            .iter()
+            .filter(|(_, entry)| !entry.backgrounded && entry.exit_code.is_some())
+            .map(|(id, entry)| (entry.sequence, id.clone()))
+            .collect::<Vec<_>>();
+        if exited_fg.len() > MAX_UNBACKGROUNDED_EXITED_PROCESSES {
+            exited_fg.sort_by_key(|(sequence, _)| *sequence);
+            let evict = exited_fg.len() - MAX_UNBACKGROUNDED_EXITED_PROCESSES;
+            for (_, id) in exited_fg.into_iter().take(evict) {
+                inner.entries.remove(&id);
+            }
+        }
+    }
+}
+
 /// Local shell executor for commands that are explicitly allowed to run
 /// without an OS sandbox.
 #[derive(Default)]
 pub struct LocalToolCommandExecutor {
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
+    tracker: BackgroundProcessTracker,
     next_session_id: AtomicU64,
 }
 
@@ -456,11 +701,40 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         mode == crate::SandboxMode::DangerFullAccess
     }
 
+    fn mark_session_backgrounded(&self, id: &str) {
+        self.tracker.mark_backgrounded(id);
+    }
+
+    fn discard_foreground_session(&self, id: &str) {
+        self.tracker.remove(id);
+    }
+
+    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        self.tracker.snapshots()
+    }
+
+    fn stop_background_session(&self, id: &str) -> Result<bool> {
+        if !self.tracker.begin_stop(id)? {
+            return Ok(false);
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        if let Some(session) = session {
+            session.terminate_process_tree();
+        }
+        Ok(true)
+    }
+
     fn reset_sessions(&self) {
         let sessions = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *sessions)
         };
+        self.tracker.clear();
         for session in sessions.values() {
             session.terminate_process_tree();
         }
@@ -607,7 +881,11 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .take()
                     .context("capture persistent command standard error")?;
                 let (terminate, terminate_rx) = mpsc::unbounded_channel();
+                self.tracker
+                    .register(&id, &request.command, request.working_directory.as_str());
                 let session = Arc::new(LocalCommandSession::new(
+                    id.clone(),
+                    self.tracker.clone(),
                     stdin,
                     terminate,
                     process_id,
@@ -807,7 +1085,11 @@ impl LocalToolCommandExecutor {
                 .context("read from the pty")?;
             let writer = pair.master.take_writer().context("write to the pty")?;
             let (terminate, _terminate_rx) = mpsc::unbounded_channel();
+            self.tracker
+                .register(&id, &request.command, request.working_directory.as_str());
             let session = Arc::new(LocalCommandSession::new_pty(
+                id.clone(),
+                self.tracker.clone(),
                 writer,
                 pair.master,
                 terminate,
@@ -940,6 +1222,7 @@ impl Drop for StartedSessionGuard {
         }
 
         self.session.terminate_process_tree();
+        self.session.tracker.remove(&self.id);
         let id = self.id.clone();
         let session = Arc::clone(&self.session);
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -961,6 +1244,8 @@ fn remove_started_session(
 }
 
 struct LocalCommandSession {
+    id: String,
+    tracker: BackgroundProcessTracker,
     stdin: Mutex<Option<ChildStdin>>,
     pty_writer: StdMutex<Option<Box<dyn StdWrite + Send>>>,
     // Keeping the master alive keeps the pty pair open for the reader and
@@ -1085,7 +1370,10 @@ struct SessionOutputChunk {
 }
 
 impl LocalCommandSession {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        id: String,
+        tracker: BackgroundProcessTracker,
         stdin: ChildStdin,
         terminate: mpsc::UnboundedSender<()>,
         process_id: Option<u32>,
@@ -1094,6 +1382,8 @@ impl LocalCommandSession {
         desktop: Option<DesktopLifetime>,
     ) -> Self {
         Self {
+            id,
+            tracker,
             stdin: Mutex::new(Some(stdin)),
             pty_writer: StdMutex::new(None),
             pty_master: StdMutex::new(None),
@@ -1120,7 +1410,10 @@ impl LocalCommandSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_pty(
+        id: String,
+        tracker: BackgroundProcessTracker,
         writer: Box<dyn StdWrite + Send>,
         master: Box<dyn MasterPty + Send>,
         terminate: mpsc::UnboundedSender<()>,
@@ -1130,6 +1423,8 @@ impl LocalCommandSession {
         desktop: Option<DesktopLifetime>,
     ) -> Self {
         Self {
+            id,
+            tracker,
             stdin: Mutex::new(None),
             pty_writer: StdMutex::new(Some(writer)),
             pty_master: StdMutex::new(Some(master)),
@@ -1175,7 +1470,9 @@ impl LocalCommandSession {
         if state.exit_code.is_none() {
             state.exit_code = Some(exit_code);
             state.exit_observed_at = Some(Instant::now());
+            let timed_out = state.timed_out;
             drop(state);
+            self.tracker.record_exit(&self.id, exit_code, timed_out);
             self.notify.notify_waiters();
         }
     }
@@ -1228,6 +1525,7 @@ where
             let mut state = session.state.lock().await;
             append_session_output(&mut state, stream, &buffer[..read]);
             drop(state);
+            session.tracker.append_output(&session.id, &buffer[..read]);
             session.notify.notify_waiters();
         }
         let mut state = session.state.lock().await;
@@ -1282,6 +1580,7 @@ fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalComma
             let mut state = session.state.lock().await;
             append_session_output(&mut state, OutputStream::Stdout, &bytes);
             drop(state);
+            session.tracker.append_output(&session.id, &bytes);
             session.notify.notify_waiters();
         }
         let rest = cursor_queries
@@ -1294,6 +1593,9 @@ fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalComma
         }
         state.readers_remaining = state.readers_remaining.saturating_sub(1);
         drop(state);
+        if !rest.is_empty() {
+            session.tracker.append_output(&session.id, &rest);
+        }
         session.notify.notify_waiters();
     });
 }
@@ -1827,6 +2129,7 @@ fn spawn_session_deadline(session: Arc<LocalCommandSession>, timeout: Duration) 
                         }
                         state.timed_out = true;
                     }
+                    session.tracker.mark_timed_out(&session.id);
                     session.terminate_process_tree();
                     return;
                 }

@@ -535,6 +535,7 @@ pub struct SandboxCommandExecutor {
     /// process that already started keeps the confinement it was given.
     mode: Arc<StdMutex<SandboxMode>>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
+    tracker: crate::tool_command::BackgroundProcessTracker,
     next_session_id: AtomicU64,
     /// Used only for calls that passed the approval gate and requested
     /// escalation. A sandbox that cannot be built never selects this executor
@@ -567,6 +568,7 @@ impl SandboxCommandExecutor {
             mode: Arc::new(StdMutex::new(mode)),
             config,
             sessions: Arc::new(StdMutex::new(HashMap::new())),
+            tracker: crate::tool_command::BackgroundProcessTracker::default(),
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             pool,
@@ -790,7 +792,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             );
             let config = Arc::clone(&self.config);
             let pool = Arc::clone(&self.pool);
-            let shared = Arc::new(SandboxSessionShared::new());
+            self.tracker
+                .register(&id, &request.command, request.working_directory.as_str());
+            let shared = Arc::new(SandboxSessionShared::new(id.clone(), self.tracker.clone()));
             let worker_shared = Arc::clone(&shared);
             let (input, input_rx) = mpsc::unbounded_channel();
             let command = request.command.clone();
@@ -1002,8 +1006,51 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         true
     }
 
+    fn mark_session_backgrounded(&self, id: &str) {
+        if id.starts_with("sbx-") {
+            self.tracker.mark_backgrounded(id);
+        } else {
+            self.local.mark_session_backgrounded(id);
+        }
+    }
+
+    fn discard_foreground_session(&self, id: &str) {
+        if id.starts_with("sbx-") {
+            self.tracker.remove(id);
+        } else {
+            self.local.discard_foreground_session(id);
+        }
+    }
+
+    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        let mut processes = self.tracker.snapshots();
+        processes.extend(self.local.background_processes());
+        processes.sort_by_key(|process| std::cmp::Reverse(process.started_at_ms));
+        processes
+    }
+
+    fn stop_background_session(&self, id: &str) -> Result<bool> {
+        if !id.starts_with("sbx-") {
+            return self.local.stop_background_session(id);
+        }
+        if !self.tracker.begin_stop(id)? {
+            return Ok(false);
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        if let Some(session) = session {
+            session.cancel();
+        }
+        Ok(true)
+    }
+
     fn reset_sessions(&self) {
         self.cancel_all_sessions();
+        self.tracker.clear();
         self.local.reset_sessions();
     }
 
@@ -1772,13 +1819,17 @@ impl SessionState {
 }
 
 struct SandboxSessionShared {
+    id: String,
+    tracker: crate::tool_command::BackgroundProcessTracker,
     state: StdMutex<SessionState>,
     notify: tokio::sync::Notify,
 }
 
 impl SandboxSessionShared {
-    fn new() -> Self {
+    fn new(id: String, tracker: crate::tool_command::BackgroundProcessTracker) -> Self {
         Self {
+            id,
+            tracker,
             state: StdMutex::new(SessionState::new()),
             notify: tokio::sync::Notify::new(),
         }
@@ -1788,6 +1839,7 @@ impl SandboxSessionShared {
         if bytes.is_empty() {
             return;
         }
+        self.tracker.append_output(&self.id, &bytes);
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.append(stream, bytes);
@@ -1800,24 +1852,30 @@ impl SandboxSessionShared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .timed_out = true;
+        self.tracker.mark_timed_out(&self.id);
         self.notify.notify_one();
     }
 
     fn finish(&self, exit_code: Option<i32>, timed_out: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.finish(exit_code, timed_out);
-        drop(state);
+        let timed_out = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.finish(exit_code, timed_out);
+            state.timed_out
+        };
+        self.tracker.record_exit(&self.id, exit_code, timed_out);
         self.notify.notify_waiters();
     }
 
     fn fail(&self, message: &str, timed_out: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.append(
-            SandboxStream::Stderr,
-            format!("vanora-sandbox: {message}\n").into_bytes(),
-        );
-        state.finish(None, timed_out);
-        drop(state);
+        let error_bytes = format!("vanora-sandbox: {message}\n").into_bytes();
+        self.tracker.append_output(&self.id, &error_bytes);
+        let timed_out = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.append(SandboxStream::Stderr, error_bytes);
+            state.finish(None, timed_out);
+            state.timed_out
+        };
+        self.tracker.record_exit(&self.id, None, timed_out);
         self.notify.notify_waiters();
     }
 
@@ -1940,6 +1998,7 @@ impl Drop for StartedSandboxSessionGuard {
     fn drop(&mut self) {
         if self.armed {
             self.session.cancel();
+            self.session.shared.tracker.remove(&self.id);
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             if sessions
                 .get(&self.id)
@@ -2685,15 +2744,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let (ro_tx, mut ro_rx) = mpsc::unbounded_channel();
+        let tracker = crate::tool_command::BackgroundProcessTracker::default();
         let write_session = Arc::new(SandboxSession {
             mode: SandboxMode::WorkspaceWrite,
-            shared: Arc::new(SandboxSessionShared::new()),
+            shared: Arc::new(SandboxSessionShared::new(
+                "sbx-write".to_owned(),
+                tracker.clone(),
+            )),
             input: write_tx,
             worker: StdMutex::new(None),
         });
         let ro_session = Arc::new(SandboxSession {
             mode: SandboxMode::ReadOnly,
-            shared: Arc::new(SandboxSessionShared::new()),
+            shared: Arc::new(SandboxSessionShared::new(
+                "sbx-ro".to_owned(),
+                tracker.clone(),
+            )),
             input: ro_tx,
             worker: StdMutex::new(None),
         });
@@ -2710,6 +2776,7 @@ mod tests {
                 ("sbx-write".to_owned(), write_session),
                 ("sbx-ro".to_owned(), ro_session),
             ]))),
+            tracker,
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             pool: SandboxPool::new(),

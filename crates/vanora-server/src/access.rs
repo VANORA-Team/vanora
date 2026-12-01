@@ -395,6 +395,9 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::LeaveTeam { .. }
             | RpcCommand::GetTeamSession { .. }
             | RpcCommand::GetWorkflows { .. }
+            | RpcCommand::StopWorkflow { .. }
+            | RpcCommand::GetProcesses { .. }
+            | RpcCommand::StopProcess { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::SendSubagentMessage { .. }
             | RpcCommand::StopSubagent { .. }

@@ -51,7 +51,7 @@ fn retain_overflow_path(retained: &mut VecDeque<PathBuf>, path: PathBuf, max_ret
     }
 }
 
-const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(1);
+const BASH_YIELD_DEFAULT: Duration = Duration::from_secs(10);
 
 const BASH_YIELD_MAX_MS: u64 = 30_000;
 
@@ -289,7 +289,9 @@ async fn run_shell_with_session(
     let session_id = snapshot.id.clone();
     // A launch that raced user takeover still returns its ID so we can settle it.
     if desktop.is_some_and(|(_, _, takeover)| takeover.is_cancelled()) {
-        return match executor.terminate_session(&session_id).await {
+        let terminated = executor.terminate_session(&session_id).await;
+        executor.discard_foreground_session(&session_id);
+        return match terminated {
             Ok(_) => Err(anyhow::anyhow!(
                 "Desktop launch was interrupted by user takeover"
             )),
@@ -350,6 +352,7 @@ async fn run_shell_with_session(
                 emit_event,
             )?;
         }
+        executor.discard_foreground_session(&session_id);
         let final_chunk = decoder.finish();
         output.push(&final_chunk);
         output_events.push(&final_chunk, emit_event)?;
@@ -435,6 +438,7 @@ async fn run_shell_with_session(
 
     match snapshot.status {
         ToolCommandSessionStatus::Running => {
+            executor.mark_session_backgrounded(&session_id);
             if combined.is_empty() {
                 combined.push_str("(no output yet)");
             }
@@ -466,6 +470,7 @@ async fn run_shell_with_session(
             })
         }
         ToolCommandSessionStatus::Exited { exit_code } => {
+            executor.discard_foreground_session(&session_id);
             if snapshot.timed_out {
                 if combined.is_empty() {
                     combined.push_str("(no output)");
@@ -584,7 +589,7 @@ fn bash_yield(input: &Value) -> Result<Duration> {
                     "bash field `yieldMs` must be from {BASH_YIELD_MIN_MS} to {BASH_YIELD_MAX_MS}"
                 );
             }
-            Ok(Duration::from_millis(milliseconds).min(BASH_YIELD_DEFAULT))
+            Ok(Duration::from_millis(milliseconds))
         }
     }
 }

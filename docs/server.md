@@ -1073,12 +1073,14 @@ sessions. A read-only grant can see the active setting.
 
 The `get_team`, `join_team`, `leave_team`, `get_team_session` and
 `send_team_message` commands require owner or paired-device credentials. Team
-operations use the teams on the connected Core host. `get_workflows` lists
-workflow cells owned by the attached session. These session-scoped commands
-require write access. `get_team`, `join_team`, `leave_team`,
-`get_team_session` and `get_workflows` are answered at once, also while a turn
-is running; the Core services `send_team_message` when the current action
-releases the session.
+operations use the teams on the connected Core host. `get_workflows` and
+`stop_workflow` list and cancel workflow runs owned by the attached session;
+`get_processes` and `stop_process` list and stop background shell processes
+owned by the attached session. These session-scoped commands require write
+access. `get_team`, `join_team`, `leave_team`, `get_team_session`,
+`get_workflows`, `stop_workflow`, `get_processes` and `stop_process` are
+answered at once, also while a turn is running; the Core services
+`send_team_message` when the current action releases the session.
 
 A session is in no team until it joins one (see Team sessions in
 [subagents.md](subagents.md)). `join_team` joins the workspace's team, or the

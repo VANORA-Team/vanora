@@ -473,8 +473,8 @@ activity and its output.
 Steering, stopping and reading act at once, even while the parent turn is
 running: a local tab uses the session's registries directly, and a remote tab
 sends `send_subagent_message`, `stop_subagent`, `get_subagent_history`,
-`get_workflows`, `get_team` or `get_team_session`, which the Core answers
-without waiting for the turn.
+`get_workflows`, `stop_workflow`, `get_processes`, `stop_process`, `get_team`
+or `get_team_session`, which the Core answers without waiting for the turn.
 `/sidebar` and `/sidebar close` open and close the sidebar. On narrow
 terminals, the focused sidebar appears as a full page.
 
