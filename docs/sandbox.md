@@ -95,9 +95,9 @@ cargo build --release --locked -p vanora-cli
   staging or creating a sandbox session.
 - **Windows**: `target\release\vanora.exe` is a single self-contained
   executable that dispatches the sandbox broker, runner, and provisioner roles
-  in-binary. Place `vanora.exe` outside any sandbox-writable workspace, then
-  run `vanora sandbox install` once to provision the service. Merely starting
-  Vanora does not request elevation.
+  in-binary. Run `vanora sandbox install` once to provision the service from
+  a trusted release directory. The folder you launch from is independent of
+  service setup. The broker opens project workspaces on demand.
 
 ## Permissions
 
@@ -218,7 +218,7 @@ The same subcommands exist as `vanora sandbox <subcommand>` and, in the TUI,
 `/sandbox <subcommand>`. In a remote tab, `/sandbox` and `/sandbox status`
 show sandbox readiness on the connected Core host for that session's
 workspace. Owner and paired-device access can read this report. Run
-management operations in the workspace on that host. Windows installation,
+management operations on that host. Windows installation,
 reinstallation, upgrade and removal use the host's UAC prompt.
 
 Sandbox status describes the host installation and its configured defaults.
@@ -228,8 +228,8 @@ the session.
 | Subcommand | What it does |
 | --- | --- |
 | `status` (default) | Shows the settings, readiness and detected features. It shows the built-in runtime; on Windows it also shows service state and Git trust. The CLI exits with 1 while the sandbox is unavailable. |
-| `install` | Windows: provisions the account and broker service (UAC) for the current folder using `vanora.exe`, starts the service, then grants the tool roots. |
-| `reinstall` | Windows: provisions everything again from scratch. |
+| `install` | Windows: provisions the account and broker service (UAC) using `vanora.exe`, starts the service, then grants the tool roots. Use `--workspace PATH` to explicitly publish a project policy during installation. |
+| `reinstall` | Windows: provisions the service again and keeps the published workspace policy by default. Use `--workspace PATH` to move that policy. |
 | `upgrade` | Windows: updates the installed service from `vanora.exe`, keeping the account, DPAPI, policy, capability and recovery state. Run it after updating Vanora. |
 | `uninstall` | Windows: revokes the tool-root grants, then removes the service and the account (UAC). `sandbox.json` is kept. |
 | `sync` | Windows: grants the sandbox account read/execute on `toolRoots` and revokes roots removed since the last sync. No UAC: you own those folders. |
@@ -313,6 +313,10 @@ stage itself into `installRoot` as `sandbox-broker.exe` and
 `sandbox-runner.exe`. The service uses those protected copies, so replacing
 `vanora.exe` does not upgrade a running service. Use `vanora sandbox upgrade`
 to keep account, policy and recovery state while updating the runtime.
+
+By default, setup creates a workspace policy template. A project receives a
+derived policy when the broker opens it for sandboxed commands. With an
+explicit `--workspace`, setup publishes that project as a workspace.
 
 Only the explicit provisioning operation requests UAC, not the Agent
 itself. The installer verifies the source and destination and refuses paths

@@ -432,19 +432,19 @@ enum SandboxCommand {
     },
     /// Install the Windows sandbox service from vanora.exe (one UAC prompt).
     Install {
-        /// The workspace to provision. Defaults to the current folder.
+        /// Optionally publish a workspace while provisioning the service.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
     /// Provision the Windows sandbox again from scratch.
     Reinstall {
-        /// The workspace to provision. Defaults to the current folder.
+        /// Optionally replace the published workspace. By default, keep existing policy.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
     /// Upgrade the installed Windows sandbox service from vanora.exe, keeping its account and policy.
     Upgrade {
-        /// The workspace the installation belongs to. Defaults to the current folder.
+        /// Compatibility option for older invocations. Upgrade keeps the published policy.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
@@ -472,16 +472,15 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
 
     const COMMAND: &str = "vanora sandbox";
     let admin = SandboxAdmin::from_environment()?;
-    let current = env::current_dir().context("read the current folder")?;
+    let current = || env::current_dir().context("read the current folder");
     let mut progress = |message: &str| eprintln!("{message}");
     let (operation, workspace) = match args
         .command
         .unwrap_or(SandboxCommand::Status { workspace: None })
     {
         SandboxCommand::Status { workspace } => {
-            let status = admin
-                .status(&workspace.unwrap_or_else(|| current.clone()))
-                .await;
+            let workspace = workspace.map_or_else(current, Ok)?;
+            let status = admin.status(&workspace).await;
             print!("{}", status.to_text(COMMAND));
             return Ok(if status.problem.is_some() {
                 ExitCode::FAILURE
@@ -546,7 +545,7 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         SandboxCommand::Trust { path } => {
-            let root = admin.trust_git_folder(&path.unwrap_or_else(|| current.clone()))?;
+            let root = admin.trust_git_folder(&path.map_or_else(current, Ok)?)?;
             println!(
                 "Sandboxed git now trusts {}. It may run that repository's hooks and configuration inside the sandbox.",
                 root.display()
@@ -560,11 +559,7 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
         }
     };
     let report = admin
-        .install(
-            operation,
-            &workspace.unwrap_or_else(|| current.clone()),
-            &mut progress,
-        )
+        .install(operation, workspace.as_deref(), &mut progress)
         .await?;
     println!("{}", report.summary());
     Ok(ExitCode::SUCCESS)

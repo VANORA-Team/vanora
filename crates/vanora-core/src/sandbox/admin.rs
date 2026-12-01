@@ -572,19 +572,30 @@ impl SandboxAdmin {
     pub async fn install(
         &self,
         operation: InstallOperation,
-        workspace: &Path,
+        workspace: Option<&Path>,
         progress: &mut (dyn FnMut(&str) + Send),
     ) -> Result<InstallReport> {
         if !cfg!(windows) {
             return Err(windows_only(&format!("`sandbox {}`", operation.as_str())));
         }
-        let workspace = dunce::canonicalize(workspace)
-            .with_context(|| format!("resolve the workspace {}", workspace.display()))?;
+        let workspace = if operation == InstallOperation::Upgrade {
+            None
+        } else {
+            workspace
+                .map(|workspace| {
+                    dunce::canonicalize(workspace)
+                        .with_context(|| format!("resolve the workspace {}", workspace.display()))
+                })
+                .transpose()?
+        };
         let exe = Self::trusted_executable()?;
-        if windows::path_is_within(&exe, &workspace) {
+        if let Some(workspace) = &workspace
+            && windows::path_is_within(&exe, workspace)
+        {
             bail!(
-                "{} is inside this workspace, which sandboxed commands can write; place vanora.exe in a folder outside every sandbox workspace",
-                exe.display()
+                "{} is inside the requested writable workspace; run `vanora sandbox {}` without --workspace to configure the service first, or place vanora.exe outside that workspace",
+                exe.display(),
+                operation.as_str(),
             );
         }
         let service = self.service_name();
@@ -596,7 +607,7 @@ impl SandboxAdmin {
                 broker: &exe,
                 runner: &exe,
                 install_root: &install_root,
-                workspace: &workspace,
+                workspace: workspace.as_deref(),
                 pipe: &pipe,
                 service: &service,
             },

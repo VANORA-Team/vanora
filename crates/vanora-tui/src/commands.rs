@@ -3605,15 +3605,15 @@ pub(crate) fn handle_tui_sandbox_command(
         }
         return true;
     }
-    let Some(workspace) = app
+    let workspace = app
         .workspace_root
         .clone()
-        .or_else(|| std::env::current_dir().ok())
-    else {
+        .or_else(|| std::env::current_dir().ok());
+    if workspace.is_none() && matches!(action, SandboxAction::Status | SandboxAction::Trust) {
         app.status = "No workspace folder for /sandbox".to_owned();
         clear_submitted_command(app, prompt);
         return true;
-    };
+    }
     app.sandbox_command_pending = true;
     app.status = action.pending_status();
     clear_submitted_command(app, prompt);
@@ -3629,7 +3629,7 @@ pub(crate) fn handle_tui_sandbox_command(
 /// line.
 async fn run_sandbox_action(
     action: SandboxAction,
-    workspace: PathBuf,
+    workspace: Option<PathBuf>,
     tab_id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) -> (Option<String>, String) {
@@ -3652,14 +3652,17 @@ async fn run_sandbox_action(
     };
     match action {
         SandboxAction::Status => {
-            let report = admin.status(&workspace).await.report(COMMAND);
+            let report = admin
+                .status(workspace.as_deref().expect("status workspace"))
+                .await
+                .report(COMMAND);
             (Some(report.markdown), report.headline)
         }
         SandboxAction::Install(operation) => {
-            match admin.install(operation, &workspace, &mut progress).await {
+            match admin.install(operation, None, &mut progress).await {
                 Ok(report) => (
                     Some(format!(
-                        "{}\n\nOpen a new tab with `/new` for its commands to run in the sandbox; sessions that started before keep running commands the way they did.",
+                        "{}\n\nOpen the project you want to use. A session whose shell was blocked retries the sandbox on its next prompt.",
                         report.summary()
                     )),
                     format!("Sandbox {} finished", operation.as_str()),
@@ -3746,22 +3749,24 @@ async fn run_sandbox_action(
                 }
             }
         }
-        SandboxAction::Trust => match admin.trust_git_folder(&workspace) {
-            Ok(root) => {
-                let mut markdown = format!(
-                    "Sandboxed git now trusts `{}`. It may run that repository's hooks and configuration inside the sandbox. New tabs (`/new`) pick it up.",
-                    root.display()
-                );
-                if !cfg!(windows) {
-                    markdown.push_str(" Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none.");
+        SandboxAction::Trust => {
+            match admin.trust_git_folder(workspace.as_deref().expect("trust workspace")) {
+                Ok(root) => {
+                    let mut markdown = format!(
+                        "Sandboxed git now trusts `{}`. It may run that repository's hooks and configuration inside the sandbox. New tabs (`/new`) pick it up.",
+                        root.display()
+                    );
+                    if !cfg!(windows) {
+                        markdown.push_str(" Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none.");
+                    }
+                    (
+                        Some(markdown),
+                        "Repository trusted for sandboxed git".to_owned(),
+                    )
                 }
-                (
-                    Some(markdown),
-                    "Repository trusted for sandboxed git".to_owned(),
-                )
+                Err(error) => failure("Trusting the repository", error),
             }
-            Err(error) => failure("Trusting the repository", error),
-        },
+        }
     }
 }
 

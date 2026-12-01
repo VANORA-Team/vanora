@@ -7,7 +7,7 @@
 //! uses the sandbox library to run commands and discover the capabilities
 //! of the installed service. What needs another identity runs separately:
 //!
-//! - `sandbox-provisioner.exe`, shipped next to `vanora.exe`, installs,
+//! - The provisioner role built into `vanora.exe` installs,
 //!   upgrades and removes the account and the service. It runs elevated,
 //!   through one UAC prompt. It also grants the sandbox account read/execute
 //!   on `toolRoots` and suggests them; those run as the user, because the
@@ -220,7 +220,7 @@ pub(crate) struct ProvisionPaths<'a> {
     pub broker: &'a Path,
     pub runner: &'a Path,
     pub install_root: &'a Path,
-    pub workspace: &'a Path,
+    pub workspace: Option<&'a Path>,
     pub pipe: &'a str,
     pub service: &'a str,
 }
@@ -247,12 +247,10 @@ pub(crate) fn provision_args(
         path_arg(paths.runner),
     ]);
     if operation != ProvisionOperation::Upgrade {
-        args.extend([
-            "--workspace".to_owned(),
-            path_arg(paths.workspace),
-            "--pipe".to_owned(),
-            paths.pipe.to_owned(),
-        ]);
+        if let Some(workspace) = paths.workspace {
+            args.extend(["--workspace".to_owned(), path_arg(workspace)]);
+        }
+        args.extend(["--pipe".to_owned(), paths.pipe.to_owned()]);
     }
     args.extend(["--service-name".to_owned(), paths.service.to_owned()]);
     if operation == ProvisionOperation::Reinstall {
@@ -1169,7 +1167,7 @@ mod tests {
             broker: Path::new(r"C:\rt\sandbox-broker.exe"),
             runner: Path::new(r"C:\rt\sandbox-runner.exe"),
             install_root: Path::new(r"C:\ProgramData\Vanora\Sandbox"),
-            workspace,
+            workspace: Some(workspace),
             pipe: DEFAULT_PIPE_NAME,
             service: DEFAULT_SERVICE_NAME,
         }
@@ -1232,6 +1230,22 @@ mod tests {
         let reinstall = provision_args(ProvisionOperation::Reinstall, &paths(workspace));
         assert_eq!(reinstall.last().map(String::as_str), Some("--reinstall"));
         assert_eq!(reinstall.len(), install.len() + 1);
+    }
+
+    #[test]
+    fn service_only_install_omits_the_workspace_and_keeps_the_pipe() {
+        let paths = ProvisionPaths {
+            workspace: None,
+            ..paths(Path::new(r"C:\Vanora"))
+        };
+        for operation in [ProvisionOperation::Install, ProvisionOperation::Reinstall] {
+            let args = provision_args(operation, &paths);
+            assert!(!args.iter().any(|arg| arg == "--workspace"));
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--pipe", DEFAULT_PIPE_NAME])
+            );
+        }
     }
 
     #[test]
