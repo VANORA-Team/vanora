@@ -1,5 +1,7 @@
 //! Session-persistent TODO items exposed through the built-in `todo` tool.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -102,17 +104,29 @@ impl TodoState {
         &mut self,
         entries: Vec<(String, Option<String>, Option<String>, TodoStatus)>,
     ) -> Result<()> {
-        let previous = std::mem::take(&mut self.items);
+        let mut by_title = HashMap::<&str, Vec<u64>>::new();
+        for item in self.items.iter().rev() {
+            by_title.entry(&item.title).or_default().push(item.id);
+        }
+        // Older snapshots may omit nextId or already contain duplicate IDs. Match each
+        // prior occurrence once and allocate above the entire original list.
+        let highest = self.items.iter().map(|item| item.id).max().unwrap_or(0);
+        let mut next_id = self.next_id.max(highest.saturating_add(1));
+        let mut used = HashSet::new();
+        let mut items = Vec::with_capacity(entries.len());
         for (title, active_form, details, status) in entries {
-            let kept = previous
-                .iter()
-                .position(|item| item.title == title)
-                .map(|index| previous[index].id);
-            let id = match kept {
+            let previous = by_title.get_mut(title.as_str()).and_then(Vec::pop);
+            let id = match previous.filter(|id| used.insert(*id)) {
                 Some(id) => id,
-                None => self.allocate_id()?,
+                None => {
+                    let id = next_id;
+                    next_id = id
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("TODO ID space is exhausted"))?;
+                    id
+                }
             };
-            self.items.push(TodoItem {
+            items.push(TodoItem {
                 id,
                 title,
                 active_form,
@@ -120,26 +134,9 @@ impl TodoState {
                 status,
             });
         }
+        self.items = items;
+        self.next_id = next_id;
         Ok(())
-    }
-
-    fn allocate_id(&mut self) -> Result<u64> {
-        // `next_id` is persisted, but also treat the records as authoritative when loading
-        // an older or hand-edited session that omitted it or set it behind an existing
-        // item. Otherwise a new step could reuse a live ID.
-        let after_existing = self
-            .items
-            .iter()
-            .map(|item| item.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("TODO ID space is exhausted"))?;
-        let id = self.next_id.max(1).max(after_existing);
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("TODO ID space is exhausted"))?;
-        Ok(id)
     }
 
     fn summary(&self) -> String {
@@ -246,6 +243,48 @@ mod tests {
         assert_eq!(items[0].title, "Write");
         assert_eq!(items[0].id, 2, "an unchanged title keeps its id");
         assert_eq!(items[1].id, 3, "a new step takes the next id");
+    }
+
+    #[test]
+    fn repeated_titles_keep_distinct_ids_across_replacements() {
+        let mut state = TodoState::default();
+        let list = json!([
+            {"title": "Check", "status": "completed"},
+            {"title": "Check", "status": "pending"},
+        ]);
+        replace(&mut state, list.clone()).unwrap();
+        let first = state.clone();
+        replace(&mut state, list).unwrap();
+        assert_eq!(state, first);
+        assert_ne!(state.items[0].id, state.items[1].id);
+    }
+
+    #[test]
+    fn a_new_step_before_a_restored_step_cannot_claim_its_id() {
+        let mut state: TodoState = serde_json::from_value(json!({
+            "items": [{"id": 1, "title": "Existing"}]
+        }))
+        .unwrap();
+        replace(
+            &mut state,
+            json!([
+                {"title": "New", "status": "pending"},
+                {"title": "Existing", "status": "completed"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!([state.items[0].id, state.items[1].id], [2, 1]);
+    }
+
+    #[test]
+    fn id_exhaustion_leaves_the_previous_list_intact() {
+        let mut state: TodoState = serde_json::from_value(json!({
+            "nextId": u64::MAX, "items": [{"id": 1, "title": "Existing"}]
+        }))
+        .unwrap();
+        let previous = state.clone();
+        assert!(replace(&mut state, json!([{"title": "New", "status": "pending"}])).is_err());
+        assert_eq!(state, previous);
     }
 
     #[test]
