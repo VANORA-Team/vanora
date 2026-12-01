@@ -49,6 +49,52 @@ fn quiet_interaction() -> LoginInteraction {
 }
 
 #[tokio::test]
+async fn an_inflight_device_poll_expires_without_waiting_for_the_server() {
+    let login = quiet_interaction();
+    let poll = super::support::poll_device::<(), _, _>(
+        &login,
+        None,
+        Some(1.0),
+        false,
+        "login expired",
+        std::future::pending,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), poll)
+        .await
+        .expect("the device deadline stops a stalled poll")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "login expired");
+}
+
+#[tokio::test]
+async fn an_oversized_oauth_response_without_a_content_length_is_rejected_before_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream
+            .write_all(&vec![b' '; 1024 * 1024 + 1])
+            .await
+            .unwrap();
+        stream
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{address}/token");
+    let cancel = CancellationToken::new();
+    let response = super::support::get_json(&client, &url, &[], &cancel);
+    let error = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .expect("the client enforces its limit while the server is still connected")
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds 1 MiB"));
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
 async fn device_poll_rejects_unrepresentable_expiry_before_polling() {
     let result = super::support::poll_device::<(), _, _>(
         &quiet_interaction(),
