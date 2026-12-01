@@ -182,10 +182,7 @@ pub(crate) enum UiEvent {
     /// prompt or tools may have changed, so a side question can be asked while a turn runs.
     SideQuestionSource(Arc<vanora_core::SideQuestionSource>),
     /// The automatic title request completed for this local session.
-    SessionTitled {
-        session_id: SessionId,
-        title: vanora_core::SessionTitle,
-    },
+    SessionTitled(Arc<vanora_core::PendingSessionTitleUsage>),
     /// The side questions session `session` kept, for `/btw`'s history.
     SideQuestionHistory {
         session: Option<String>,
@@ -783,10 +780,7 @@ pub(crate) enum SessionSettingRequest {
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
     /// Record the tokens an automatic title took, once the session is idle.
-    RecordSessionTitle {
-        session_id: SessionId,
-        title: vanora_core::SessionTitle,
-    },
+    RecordSessionTitle(Arc<vanora_core::PendingSessionTitleUsage>),
     /// Join a team, the workspace's without a name, and return it as [`Self::Team`] does.
     TeamJoin {
         team: Option<String>,

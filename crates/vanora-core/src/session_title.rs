@@ -7,6 +7,9 @@
 //! reader named it in the meantime; its token usage is recorded beside the conversation, like a
 //! side question's, so the session's spend stays true.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 
 use crate::model::Message;
@@ -36,6 +39,7 @@ pub struct SessionTitleSource {
     pub(crate) provider: ProviderClient,
     pub(crate) request_options: ProviderRequestOptions,
     pub(crate) name: SessionNameHandle,
+    pub(crate) persistence: Option<crate::persistence::Persistence>,
     pub(crate) session_id: vanora_session::SessionId,
 }
 
@@ -50,10 +54,139 @@ pub struct SessionTitle {
     pub model: String,
 }
 
+impl SessionTitle {
+    pub(crate) fn usage_entry(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider,
+            "modelId": self.model,
+            "reason": SESSION_TITLE_USAGE_REASON,
+            "usage": self.usage,
+        })
+    }
+}
+
+/// One title charge queued for its originating runtime. If the queue goes away,
+/// its last owner records the charge against the original saved session.
+pub struct PendingSessionTitleUsage {
+    session_id: vanora_session::SessionId,
+    persistence: Option<crate::persistence::Persistence>,
+    title: Mutex<Option<SessionTitle>>,
+}
+
+impl PendingSessionTitleUsage {
+    pub fn session_id(&self) -> vanora_session::SessionId {
+        self.session_id
+    }
+
+    /// Called by the session's idle worker. Each completion is consumed once.
+    pub fn record(&self, session: &mut crate::AgentSession) -> Result<bool> {
+        if session.session_name_control_handle().session_id() != self.session_id {
+            return Ok(false);
+        }
+        let mut pending = self
+            .title
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(title) = pending.take() else {
+            return Ok(false);
+        };
+        if let Err(error) = session.record_session_title(&title) {
+            // Failure to obtain the writer precedes the append, so the detached
+            // path can safely retry it. Other I/O errors may follow a write.
+            if matches!(
+                error.downcast_ref(),
+                Some(vanora_session::SessionError::WriterBusy(_))
+            ) {
+                *pending = Some(title);
+            } else {
+                eprintln!(
+                    "vanora: could not record title usage for session {}: {error}",
+                    self.session_id
+                );
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for PendingSessionTitleUsage {
+    fn drop(&mut self) {
+        let Some(persistence) = self.persistence.take().filter(|p| p.is_persisted()) else {
+            return;
+        };
+        let Some(title) = self
+            .title
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let store = persistence.store;
+        let id = persistence.id;
+        let append = move || {
+            // Hold the conversation writer across the append. The former tab may
+            // still be closing, or another runtime may have resumed the session.
+            let result = store.try_session_writer(id).and_then(|_writer| {
+                store.append(
+                    id,
+                    crate::session_read::MODEL_USAGE_ENTRY_KIND,
+                    title.usage_entry(),
+                )
+            });
+            match result {
+                Ok(_) | Err(vanora_session::SessionError::SessionNotFound(_)) => true,
+                Err(vanora_session::SessionError::WriterBusy(_)) => false,
+                Err(error) => {
+                    eprintln!("vanora: could not record title usage for session {id}: {error}");
+                    true
+                }
+            }
+        };
+        let retry_delay = Duration::from_millis(250);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Submit the first write immediately, including during tab shutdown.
+            // Only the short append occupies a blocking thread. A writer in a
+            // different runtime can stay busy for the lifetime of that runtime.
+            let append = Arc::new(append);
+            let attempt = move || {
+                let append = Arc::clone(&append);
+                tokio::task::spawn_blocking(move || append())
+            };
+            let mut write = attempt();
+            runtime.spawn(async move {
+                while matches!(write.await, Ok(false)) {
+                    tokio::time::sleep(retry_delay).await;
+                    write = attempt();
+                }
+            });
+        } else if !append() {
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(retry_delay);
+                    if append() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl SessionTitleSource {
     /// Identify the conversation whose first message is being titled.
     pub fn session_id(&self) -> vanora_session::SessionId {
         self.session_id
+    }
+
+    /// Hand a completed title to the frontend for accounting once the turn is idle.
+    pub fn pending_usage(&self, title: SessionTitle) -> PendingSessionTitleUsage {
+        PendingSessionTitleUsage {
+            session_id: self.session_id,
+            persistence: self.persistence.clone(),
+            title: Mutex::new(Some(title)),
+        }
     }
 
     /// Asks the model for a title of `first_message`. `None` means `cancellation` stopped the

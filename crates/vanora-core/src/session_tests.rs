@@ -3144,14 +3144,8 @@ module.exports = function (vanora) {
         assert!(info.get("credentialType").is_none());
     }
 
-    #[test]
-    fn an_unnamed_session_is_titled_once_and_never_over_its_own_name() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
-        let source = session
-            .session_title_source()
-            .expect("a new unnamed session wants a title");
-        let title = crate::SessionTitle {
+    fn metered_session_title() -> crate::SessionTitle {
+        crate::SessionTitle {
             title: "Fix the parser".to_owned(),
             usage: Some(crate::ProviderUsage {
                 input_tokens: 120,
@@ -3160,7 +3154,101 @@ module.exports = function (vanora) {
             }),
             provider: "openai".to_owned(),
             model: "gpt-4o-mini".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn late_title_usage_follows_the_saved_session_when_its_tab_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        let original = session.session_title_source().unwrap();
+        let usage = original.pending_usage(metered_session_title());
+        session.persist_pending_for_test().unwrap();
+        session.new_session(None).unwrap();
+        assert!(!usage.record(&mut session).unwrap());
+        let writer = store.try_session_writer(id).unwrap();
+        drop(usage);
+        let output = || {
+            compute_session_stats(&store.load(id).unwrap(), Some(id))
+                .tokens
+                .output
         };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(output(), 0, "the current writer finishes first");
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while output() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(output(), 8);
+        assert_eq!(session.session_stats().tokens.output, 0);
+        assert!(!store.session_path(session.session_id().unwrap()).exists());
+
+        let draft = session
+            .session_title_source()
+            .unwrap()
+            .pending_usage(metered_session_title());
+        let draft_id = session.session_id().unwrap();
+        drop(session);
+        drop(draft);
+        assert!(
+            !store.session_path(draft_id).exists(),
+            "closing a draft keeps it unsaved"
+        );
+    }
+
+    #[test]
+    fn title_usage_is_written_once_on_idle_or_when_the_tab_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        for close_first in [false, true] {
+            let mut session =
+                AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+            let id = session.session_id().unwrap();
+            let usage = session
+                .session_title_source()
+                .unwrap()
+                .pending_usage(metered_session_title());
+            session.persist_pending_for_test().unwrap();
+            if !close_first {
+                assert!(usage.record(&mut session).unwrap());
+                assert!(!usage.record(&mut session).unwrap());
+            }
+            drop(session);
+            drop(usage);
+            let saved = store.load(id).unwrap();
+            assert_eq!(compute_session_stats(&saved, Some(id)).tokens.output, 8);
+        }
+
+        let session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let id = session.session_id().unwrap();
+        session.persist_pending_for_test().unwrap();
+        let usage = session
+            .session_title_source()
+            .unwrap()
+            .pending_usage(metered_session_title());
+        store.delete_session(id).unwrap();
+        drop(usage);
+        assert!(
+            !store.session_path(id).exists(),
+            "a deleted session stays deleted"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_session_is_titled_once_and_never_over_its_own_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
+        let source = session
+            .session_title_source()
+            .expect("a new unnamed session wants a title");
+        let title = metered_session_title();
         assert!(source.apply(&title).unwrap());
         assert_eq!(session.session_name().as_deref(), Some("Fix the parser"));
         assert!(

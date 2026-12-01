@@ -1145,6 +1145,7 @@ impl AgentSession {
             provider: self.provider.clone(),
             request_options: self.request_options.clone(),
             session_id: name.session_id(),
+            persistence: self.persistence.clone(),
             name,
         })
     }
@@ -1156,12 +1157,7 @@ impl AgentSession {
             self.persistence.as_ref(),
             &self.read_snapshot,
             crate::session_read::MODEL_USAGE_ENTRY_KIND,
-            serde_json::json!({
-                "provider": title.provider,
-                "modelId": title.model,
-                "reason": crate::session_title::SESSION_TITLE_USAGE_REASON,
-                "usage": title.usage,
-            }),
+            title.usage_entry(),
         )?;
         Ok(())
     }

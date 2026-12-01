@@ -1991,9 +1991,9 @@ fn remote_updates_only_reach_tabs_on_the_same_host_and_session() {
 #[test]
 fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     let directory = tempfile::tempdir().unwrap();
-    let session = test_local_session(directory.path());
+    let mut session = test_local_session(directory.path());
     let control = session.session_name_control_handle();
-    let session_id = control.session_id();
+    let source = session.session_title_source().unwrap();
     let mut tabs = vec![test_tab(1)];
     tabs[0].session_name_control = Some(control.clone());
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
@@ -2005,14 +2005,12 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
         provider: "openai".to_owned(),
         model: "gpt-5".to_owned(),
     };
+    let usage = Arc::new(source.pending_usage(title.clone()));
     control.set(&title.title).unwrap();
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
-        UiEvent::SessionTitled {
-            title: title.clone(),
-            session_id,
-        },
+        UiEvent::SessionTitled(Arc::clone(&usage)),
         false,
         &event_tx,
     );
@@ -2028,7 +2026,7 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     );
     assert!(matches!(
         setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle { session_id: id, title: recorded }) if id == session_id && recorded.title == title.title
+        Ok(SessionSettingRequest::RecordSessionTitle(recorded)) if Arc::ptr_eq(&usage, &recorded)
     ));
 
     // A manual rename between generation and UI dispatch takes precedence.
@@ -2036,25 +2034,20 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
-        UiEvent::SessionTitled {
-            title: title.clone(),
-            session_id,
-        },
+        UiEvent::SessionTitled(Arc::clone(&usage)),
         false,
         &event_tx,
     );
     assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
     assert!(matches!(
         setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle { .. })
+        Ok(SessionSettingRequest::RecordSessionTitle(_))
     ));
+    session.new_session(None).unwrap();
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
-        UiEvent::SessionTitled {
-            session_id: SessionId::new(),
-            title,
-        },
+        UiEvent::SessionTitled(usage),
         false,
         &event_tx,
     );

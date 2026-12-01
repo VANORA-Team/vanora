@@ -115,7 +115,7 @@ set it with `/rename`. The title belongs to the conversation that requested it.
 If the tab starts another conversation first, the new conversation keeps its
 own name and usage totals. A name you set before the answer arrives stays, and a
 request that fails or takes longer than a minute leaves the session unnamed.
-Once the original session is idle, Vanora records the title request's tokens in
-its usage and spend. Closing the tab or switching it to another conversation
-before then discards the pending usage record. Like `/btw`, this runs in local
-sessions only.
+Vanora counts the title request's tokens and spend when the original session is
+idle. If you switch conversations or close the tab, a saved session still
+receives its pending usage after its current writer finishes. Closing an unsaved
+draft leaves it unsaved. Like `/btw`, automatic titles run in local sessions only.

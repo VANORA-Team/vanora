@@ -403,23 +403,20 @@ fn dispatch_worker_event(
         UiEvent::SessionNameFinished {
             name, error: None, ..
         } => Some(name.clone()),
-        UiEvent::SessionTitled { session_id, title } => {
+        UiEvent::SessionTitled(usage) => {
             let Some(tab) = source else {
                 return;
             };
             let Some(control) = tab
                 .session_name_control
                 .as_ref()
-                .filter(|control| control.session_id() == *session_id)
+                .filter(|control| control.session_id() == usage.session_id())
             else {
                 return;
             };
             let _ = tab
                 .setting_tx
-                .send(SessionSettingRequest::RecordSessionTitle {
-                    session_id: *session_id,
-                    title: title.clone(),
-                });
+                .send(SessionSettingRequest::RecordSessionTitle(Arc::clone(usage)));
             // A manual rename may have landed since the model finished.
             Some(control.get())
         }
