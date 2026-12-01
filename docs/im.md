@@ -302,3 +302,7 @@ checks every message it receives either way.
 - Answers stream by editing the posted message, paced by the limits the adapter
   declares. Platforms without editing get a placeholder and then the final
   answer.
+- Long answers are split using the adapter's declared text unit. Code blocks
+  repeat their fences on each message when space allows. If the fences leave
+  too little room for the code, the bridge splits the literal Markdown. A
+  character wider than an entire message is represented by `?`.

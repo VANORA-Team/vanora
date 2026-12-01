@@ -28,27 +28,11 @@ pub fn chunk_document(
     capabilities: &Capabilities,
     buttons: Vec<Vec<Button>>,
 ) -> Vec<Document> {
-    let chunks = chunk_markdown(
+    let mut documents = text_documents(
         markdown,
         capabilities.text.length_unit,
         capabilities.text.max_len,
     );
-    let mut documents: Vec<Document> = if chunks.is_empty() {
-        vec![Document {
-            markdown: PLACEHOLDER.to_owned(),
-            buttons: Vec::new(),
-            attachments: Vec::new(),
-        }]
-    } else {
-        chunks
-            .into_iter()
-            .map(|markdown| Document {
-                markdown,
-                buttons: Vec::new(),
-                attachments: Vec::new(),
-            })
-            .collect()
-    };
     let rows = bounded_button_rows(capabilities, buttons);
     if !rows.is_empty()
         && let Some(last) = documents.last_mut()
@@ -56,6 +40,22 @@ pub fn chunk_document(
         last.buttons = rows;
     }
     documents
+}
+
+fn text_documents(markdown: &str, unit: LengthUnit, max_len: usize) -> Vec<Document> {
+    let markdown = if markdown.is_empty() {
+        PLACEHOLDER
+    } else {
+        markdown
+    };
+    chunk_markdown(markdown, unit, max_len)
+        .into_iter()
+        .map(|markdown| Document {
+            markdown,
+            buttons: Vec::new(),
+            attachments: Vec::new(),
+        })
+        .collect()
 }
 
 /// Drop button rows the adapter cannot carry.
@@ -91,8 +91,9 @@ struct Block {
 
 /// Chunk markdown at paragraph and code-fence boundaries within a text limit.
 ///
-/// Chunks never split a UTF-8 scalar. A fenced block is never split without
-/// repeating its fence markers, so each chunk renders on its own.
+/// Chunks repeat fence markers when the limit leaves room for the body.
+/// If the markers themselves would prevent delivery, the literal block is
+/// split at scalar boundaries. A scalar larger than a whole message becomes `?`.
 pub fn chunk_markdown(markdown: &str, unit: LengthUnit, max_len: usize) -> Vec<String> {
     if markdown.is_empty() {
         return Vec::new();
@@ -128,7 +129,7 @@ pub fn chunk_markdown(markdown: &str, unit: LengthUnit, max_len: usize) -> Vec<S
         chunks.push(current);
     }
     if chunks.is_empty() {
-        vec![markdown.to_owned()]
+        split_line(markdown, unit, max_len)
     } else {
         chunks
     }
@@ -238,21 +239,37 @@ fn split_block(block: &Block, unit: LengthUnit, max_len: usize) -> Vec<String> {
         + close
             .as_ref()
             .map_or(0, |line| measure_text(line, unit) + 1);
-    let budget = max_len.saturating_sub(overhead).max(1);
+    let budget = max_len.saturating_sub(overhead);
+    if let Some(original) = &block.fence
+        && (budget == 0
+            || block
+                .lines
+                .iter()
+                .flat_map(|line| line.chars())
+                .any(|ch| measure_char(ch, unit) > budget))
+    {
+        let (marker, count, _) = parse_fence_open(original).expect("parsed opening fence");
+        let close = std::iter::repeat_n(marker, count).collect::<String>();
+        let literal = std::iter::once(original.as_str())
+            .chain(block.lines.iter().map(String::as_str))
+            .chain(std::iter::once(close.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return split_line(&literal, unit, max_len);
+    }
 
     let mut chunks: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut used = 0;
     for line in &block.lines {
         for piece in split_line(line, unit, budget) {
-            let candidate = if lines.is_empty() {
-                measure_text(&piece, unit)
-            } else {
-                measure_text(&lines.join("\n"), unit) + 1 + measure_text(&piece, unit)
-            };
-            if candidate > budget && !lines.is_empty() {
+            let width = measure_text(&piece, unit);
+            if !lines.is_empty() && used + 1 + width > budget {
                 chunks.push(lines.join("\n"));
                 lines.clear();
+                used = 0;
             }
+            used += usize::from(!lines.is_empty()) + width;
             lines.push(piece);
         }
     }
@@ -277,7 +294,10 @@ fn split_line(line: &str, unit: LengthUnit, budget: usize) -> Vec<String> {
     let mut current = String::new();
     let mut width = 0;
     for character in line.chars() {
-        let character_width = measure_char(character, unit);
+        let (character, character_width) = match measure_char(character, unit) {
+            width if width > budget => ('?', 1),
+            width => (character, width),
+        };
         if width + character_width > budget && !current.is_empty() {
             pieces.push(std::mem::take(&mut current));
             width = 0;
@@ -572,23 +592,7 @@ impl Renderer {
 
     /// The message documents for the current state.
     pub fn documents(&self) -> Vec<Document> {
-        let body = self.body();
-        let chunks = chunk_markdown(&body, self.unit, self.max_len);
-        if chunks.is_empty() {
-            return vec![Document {
-                markdown: PLACEHOLDER.to_owned(),
-                buttons: Vec::new(),
-                attachments: Vec::new(),
-            }];
-        }
-        chunks
-            .into_iter()
-            .map(|markdown| Document {
-                markdown,
-                buttons: Vec::new(),
-                attachments: Vec::new(),
-            })
-            .collect()
+        text_documents(&self.body(), self.unit, self.max_len)
     }
 }
 
@@ -791,6 +795,28 @@ mod tests {
             assert!(chunk.ends_with("```"), "{chunk}");
             assert!(measure_text(chunk, LengthUnit::Chars) <= 24, "{chunk}");
         }
+    }
+
+    #[test]
+    fn fences_whitespace_and_unicode_fit_tight_platform_limits() {
+        let markdown = "```rust\n😀😀😀\n```";
+        for limit in [8, 13, 14] {
+            let chunks = chunk_markdown(markdown, LengthUnit::Bytes, limit);
+            assert!(chunks.iter().all(|chunk| chunk.len() <= limit));
+            assert_eq!(chunks.concat(), markdown);
+        }
+        let whitespace = " \n".repeat(20);
+        let chunks = chunk_markdown(&whitespace, LengthUnit::Bytes, 4);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 4));
+        assert_eq!(chunks.concat(), whitespace);
+        assert_eq!(
+            chunk_markdown("x😀y", LengthUnit::Utf16, 1),
+            ["x", "?", "y"]
+        );
+        assert_eq!(
+            Renderer::new(&caps(1, LengthUnit::Bytes)).documents()[0].markdown,
+            "?"
+        );
     }
 
     #[test]
