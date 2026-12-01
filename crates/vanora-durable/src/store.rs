@@ -180,10 +180,19 @@ struct Db {
     ids: IdReservation,
 }
 
+struct OwnerLock(File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // A child spawned while the store was open may still hold the file descriptor.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 struct Inner {
-    // Keep the SQLite connection alive until before the owner lock is released.
+    // Rust drops these fields in declaration order, closing SQLite before unlocking.
     db: Mutex<Db>,
-    _owner_lock: File,
+    _owner_lock: OwnerLock,
     changes: watch::Sender<u64>,
     active: Mutex<HashMap<DurableTaskId, watch::Sender<bool>>>,
     // Test-only count of committed transactions. It pins that one task phase
@@ -248,6 +257,7 @@ impl DurableStore {
         owner_lock
             .try_lock_exclusive()
             .with_context(|| format!("Durable database is already open: {}", path.display()))?;
+        let owner_lock = OwnerLock(owner_lock);
 
         let mut connection = Connection::open(path)
             .with_context(|| format!("open Durable SQLite database {}", path.display()))?;
@@ -2657,6 +2667,13 @@ mod tests {
             .expect("create conversation");
         assert!(conversation.id.get() > previous);
         let highest = conversation.id.get();
+        #[cfg(unix)]
+        let _inherited = store
+            .0
+            ._owner_lock
+            .0
+            .try_clone()
+            .expect("duplicate owner lock");
         drop(store);
 
         let reopened = DurableStore::open(&path).expect("reopen store");
