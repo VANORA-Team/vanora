@@ -1,17 +1,16 @@
 //! Read-only search over the visible text of saved session branches.
 //!
 //! A search reads the project's session files newest first. Most files cannot hold the phrase, so
-//! each is first checked as raw bytes for the phrase the way JSON writes it, and only a file that
-//! passes is parsed. Once the results are full, a file last written before the oldest result is
-//! not read at all. A [`SessionSearchCache`] keeps the visible text of the sessions a search
-//! parsed, so a search that runs again on every pause in typing parses each file once.
+//! each is first checked as raw bytes for text, escapes, or adjacent blocks that could contain
+//! the phrase. A [`SessionSearchCache`] keeps the visible text of the sessions a search parsed,
+//! so a search that runs again on every pause in typing parses each file once.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use regex::{Regex, RegexBuilder};
@@ -125,8 +124,8 @@ fn search_session_history_with_filter(
         cache.sessions.clear();
         cache.working_directory = Some(working_directory.clone());
     }
-    // Newest files first: once the results are full, a file last written before the oldest of
-    // them holds no entry new enough to join them, and is not read.
+    // Visit likely recent sessions first. A file's mtime can precede its entries after
+    // import or a clock change, so only entry timestamps may rule a session out.
     let mut files = store
         .list_session_ids()?
         .into_iter()
@@ -147,12 +146,6 @@ fn search_session_history_with_filter(
                 Arc::clone(session)
             }
             _ => {
-                if floor
-                    .zip(stamp.modified_ms())
-                    .is_some_and(|(floor, at)| at < floor)
-                {
-                    continue;
-                }
                 let Some(session) =
                     read_session(store, session_id, stamp, &working_directory, &raw, cache)
                 else {
@@ -195,12 +188,6 @@ impl FileStamp {
             len: metadata.len(),
             modified: metadata.modified().ok(),
         })
-    }
-
-    /// The file's last write in Unix milliseconds: no entry in it is newer.
-    fn modified_ms(self) -> Option<u64> {
-        let since = self.modified?.duration_since(UNIX_EPOCH).ok()?;
-        u64::try_from(since.as_millis()).ok()
     }
 }
 
@@ -257,14 +244,11 @@ impl IndexedSession {
 
 /// A check on a session file's bytes that rules a phrase out before the file is parsed.
 ///
-/// Every text a search reads is one JSON string in the file, so the phrase must appear in the
-/// file the way JSON writes it: quotes, backslashes and control characters escaped, everything
-/// else as it is. Another writer may also escape characters past ASCII as `\u` sequences, so for
-/// a phrase with such characters a file holding one of those sequences is parsed anyway. A phrase
-/// that runs across two text blocks of one reply is the one match this check can miss.
+/// Most visible texts are a single JSON string. Other writers can escape individual
+/// characters, and replay-only replies join their text blocks within one JSONL record.
 struct RawFilter {
     phrase: regex::bytes::Regex,
-    escaped_non_ascii: Option<regex::bytes::Regex>,
+    possible_split_or_escape: regex::bytes::Regex,
 }
 
 impl RawFilter {
@@ -274,21 +258,24 @@ impl RawFilter {
         let phrase = regex::bytes::RegexBuilder::new(&regex::escape(encoded))
             .case_insensitive(true)
             .build()?;
-        let escaped_non_ascii = (!query.is_ascii())
-            .then(|| regex::bytes::Regex::new(r"\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])"))
-            .transpose()?;
+        let unicode_escape = if query.chars().any(char::is_control) {
+            r"\\u"
+        } else {
+            // Escaped ASCII controls cannot contribute to a phrase without a control.
+            r"\\u(?:00[2-9a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])"
+        };
+        let escaped_slash = if query.contains('/') { r"|\\/" } else { "" };
+        let possible_split_or_escape = regex::bytes::Regex::new(&format!(
+            r#"{unicode_escape}{escaped_slash}|"type"[ \t]*:[ \t]*"text"[^\n]*"type"[ \t]*:[ \t]*"text""#
+        ))?;
         Ok(Self {
             phrase,
-            escaped_non_ascii,
+            possible_split_or_escape,
         })
     }
 
     fn may_match(&self, bytes: &[u8]) -> bool {
-        self.phrase.is_match(bytes)
-            || self
-                .escaped_non_ascii
-                .as_ref()
-                .is_some_and(|escaped| escaped.is_match(bytes))
+        self.phrase.is_match(bytes) || self.possible_split_or_escape.is_match(bytes)
     }
 }
 
@@ -720,6 +707,67 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_search_finds_escaped_text_and_phrases_split_between_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let id = store
+            .create(SessionMetadata::new(json!({"cwd": directory.path()})))
+            .unwrap()
+            .id;
+        let entry = store
+            .append(
+                id,
+                "message",
+                json!({
+                    "type":"assistant", "payload":{"replay":{"content":[
+                        {"type":"text", "text":"first half"},
+                        {"type":"text", "text":" and second half"}
+                    ]}}
+                }),
+            )
+            .unwrap();
+        let hits =
+            search_session_history(&store, directory.path(), "half and second", 1, None).unwrap();
+        assert_eq!(hits[0].entry_id, entry.id);
+        assert!(
+            RawFilter::new("first")
+                .unwrap()
+                .may_match(br#"{"payload":"\u0066irst"}"#)
+        );
+        assert!(
+            RawFilter::new("a/b")
+                .unwrap()
+                .may_match(br#"{"payload":"a\/b"}"#)
+        );
+    }
+
+    #[test]
+    fn search_orders_restored_files_by_their_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut sessions = Vec::new();
+        for content in ["needle older", "needle newer"] {
+            let id = store
+                .create(SessionMetadata::new(json!({"cwd": directory.path()})))
+                .unwrap()
+                .id;
+            store
+                .append(id, "message", json!({"type":"user","payload":content}))
+                .unwrap();
+            sessions.push(id);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(store.session_path(sessions[1]))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let hits = search_session_history(&store, directory.path(), "needle", 1, None).unwrap();
+        assert_eq!(hits[0].session_id, sessions[1]);
+    }
+
+    #[test]
     fn a_kept_cache_reads_only_what_changed() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
@@ -779,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn full_results_skip_older_sessions_without_losing_newer_matches() {
+    fn full_results_keep_the_newest_matches() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
         let mut ids = Vec::new();
@@ -854,7 +902,7 @@ mod tests {
         let template_text = std::fs::read_to_string(store.session_path(template)).unwrap();
         // Each copy took place an hour before the next, and its file was last written with its
         // last entry, the way a history built up over time looks.
-        let stamp = Regex::new(r#""createdAtMs":(\d+)"#).unwrap();
+        let stamp = Regex::new(r#""created_at_ms":(\d+)"#).unwrap();
         for copy in 0..COPIES {
             let id = SessionId::new();
             let shift = u64::try_from(COPIES - copy).unwrap() * 3_600_000;
@@ -862,7 +910,7 @@ mod tests {
             let text = stamp.replace_all(&template_text, |captures: &regex::Captures<'_>| {
                 let at = captures[1].parse::<u64>().unwrap() - shift;
                 last = last.max(at);
-                format!(r#""createdAtMs":{at}"#)
+                format!(r#""created_at_ms":{at}"#)
             });
             let path = store.session_path(id);
             std::fs::write(&path, text.replace(&template.to_string(), &id.to_string())).unwrap();
@@ -870,7 +918,7 @@ mod tests {
                 .write(true)
                 .open(&path)
                 .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(last))
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(last))
                 .unwrap();
         }
         // The template itself is the newest of them; it stays as a long session like the rest.

@@ -70,8 +70,8 @@ time when a session has no messages. Each row contains `id`, `name`,
 `createdAtMs`, `entryCount`, `activeLeaf`, `cwd`, `lastMessageAtMs`, and
 `firstMessagePreview`. `name`, `activeLeaf`, `cwd`, `lastMessageAtMs`, and
 `firstMessagePreview` are `null` when unset. Malformed session files are
-skipped instead of failing the whole listing. `--session` and `--export` accept a full ID, a unique ID prefix,
-or a session file path. Pass a listed ID to resume a specific session, or to
+skipped instead of failing the whole listing. `--session` and `--export` accept a full ID, a unique case-insensitive ID prefix,
+or a path to a `<lowercase-hyphenated-id>.jsonl` file in any directory. Pass a listed ID to resume a specific session, or to
 `--export` in place of `SESSION_ID`. `--export` prints
 `Exported to: <path>`.
 
@@ -85,13 +85,11 @@ session found by its name; a `title` result points at the session's newest
 entry and is dated by it. The query returns up to 30 results, newest entry
 first. Sessions without a recorded working directory are skipped.
 
-A search reads session files newest first. Each file is first checked as raw
-bytes for the phrase as JSON would store it, so a file that cannot hold the
-phrase is never parsed, and once 30 results are found, files last written
-before the oldest of them are not read. The one match this check can miss is
-a phrase that runs across two text blocks of a single reply. Parsing for a
-search does not take the place of the sessions the store keeps parsed for open
-tabs.
+A search visits recently modified files first and ranks matches by the times
+recorded in the entries. This also handles restored files with older filesystem
+timestamps. It checks the JSONL bytes before parsing, including alternative
+JSON escapes and phrases that span multiple text blocks of a reply. Search
+keeps its parsed sessions in a separate cache from open tabs.
 
 `vanora search` opens the interactive history search in a terminal. In an eligible
 TUI session, type `/search [QUERY]`, click **Search history** at the right end
