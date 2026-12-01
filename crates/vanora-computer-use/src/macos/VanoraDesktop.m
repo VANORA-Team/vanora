@@ -1052,7 +1052,7 @@ static BOOL AXPressRole(NSString *role, NSString *subrole) {
 
 static NSString *AXLabel(AXUIElementRef element, NSString *role, NSTimeInterval deadline) {
     NSString *label = AXOutputString(AXRead(element, kAXTitleAttribute, deadline));
-    if (!label && [@[(__bridge NSString *)kAXButtonRole, (__bridge NSString *)kAXLinkRole,
+    if (!label && [@[(__bridge NSString *)kAXButtonRole, NSAccessibilityLinkRole,
             (__bridge NSString *)kAXImageRole] containsObject:role]) {
         label = AXOutputString(AXRead(element, kAXDescriptionAttribute, deadline));
     }
@@ -1633,7 +1633,7 @@ static NSDictionary *Input(NSDictionary *request) {
     return Failure(@"invalid_request", @"Unknown macOS input operation.", NO);
 }
 
-static NSDictionary *Handle(NSDictionary *request) {
+static NSDictionary *HandleRequest(NSDictionary *request) {
     NSString *op = request[@"op"];
     if ([op isEqualToString:@"probe"]) {
         BOOL screen = ScreenAuthorized();
@@ -1685,7 +1685,7 @@ static BOOL ReplyToRecord(const char *line, size_t length) {
         id request = [NSJSONSerialization JSONObjectWithData:record options:0 error:NULL];
         NSDictionary *reply;
         @try {
-            reply = [request isKindOfClass:NSDictionary.class] ? Handle(request)
+            reply = [request isKindOfClass:NSDictionary.class] ? HandleRequest(request)
                 : Failure(@"invalid_request", @"Invalid macOS desktop record.", NO);
         } @catch (NSException *exception) {
             (void)exception;
