@@ -230,43 +230,82 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
 
 fn html_to_text(html: &str) -> String {
     let mut output = String::with_capacity(html.len());
+    let lowercase = html.to_ascii_lowercase();
     let mut rest = html;
     while let Some(start) = rest.find('<') {
         output.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find('>') else {
+        rest = &rest[start..];
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let after_lt = &rest[1..];
+        if !after_lt
+            .starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?'))
+        {
+            output.push('<');
+            rest = after_lt;
+            continue;
+        }
+        let mut quote = None;
+        let end = after_lt.bytes().position(|byte| match quote {
+            Some(delimiter) => {
+                if byte == delimiter {
+                    quote = None;
+                }
+                false
+            }
+            None if matches!(byte, b'\'' | b'"') => {
+                quote = Some(byte);
+                false
+            }
+            None => byte == b'>',
+        });
+        let Some(end) = end else {
             break;
         };
-        let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
-        let name = tag.split_whitespace().next().unwrap_or("");
-        if matches!(name, "script" | "style") {
+        let tag = &after_lt[..end];
+        let name = tag
+            .split(['/', ' ', '\t', '\r', '\n', '\x0c'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        rest = &after_lt[end + 1..];
+        if matches!(name.as_str(), "script" | "style") {
+            let lower_rest = &lowercase[html.len() - rest.len()..];
             let closing = format!("</{name}");
-            let Some(close_start) = rest[start + end + 1..].to_ascii_lowercase().find(&closing)
-            else {
+            let close = lower_rest.match_indices(&closing).find(|(index, _)| {
+                lower_rest
+                    .as_bytes()
+                    .get(index + closing.len())
+                    .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+            });
+            let Some((start, _)) = close else {
+                rest = "";
                 break;
             };
-            let after = start + end + 1 + close_start;
-            let Some(close_end) = rest[after..].find('>') else {
+            let Some(end) = rest[start..].find('>') else {
+                rest = "";
                 break;
             };
-            rest = &rest[after + close_end + 1..];
+            rest = &rest[start + end + 1..];
             continue;
         }
         if matches!(
-            name,
+            name.as_str(),
             "p" | "br" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
         ) {
             output.push('\n');
         }
-        rest = &rest[start + end + 1..];
     }
     output.push_str(rest);
     let decoded = output
         .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'");
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
     decoded
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -1356,6 +1395,23 @@ mod tests {
     fn strips_tags_scripts_and_entities() {
         let text = html_to_text("<h1>Title</h1><script>bad()</script><p>One &amp; two</p>");
         assert_eq!(text, "Title\nOne & two");
+    }
+
+    #[test]
+    fn fetch_text_preserves_literal_text_and_skips_raw_script_content() {
+        assert_eq!(
+            html_to_text("1 < 2<br/>3 &amp;lt; 4 <"),
+            "1 < 2\n3 &lt; 4 <"
+        );
+        assert_eq!(
+            html_to_text("before<script>const x = '</scripture>';</SCRIPT>after"),
+            "beforeafter"
+        );
+        assert_eq!(html_to_text("visible<style>unclosed"), "visible");
+        assert_eq!(
+            html_to_text(r#"<p title="a > b">One<!-- x > y --> two</p>"#),
+            "One two"
+        );
     }
 
     fn hit(title: &str, url: &str, snippet: &str) -> SearchHit {
