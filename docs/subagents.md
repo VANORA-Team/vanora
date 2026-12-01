@@ -497,17 +497,19 @@ shows its subagent runs once they start. `workflow.workers` limits concurrent
 workflow scripts. See [worker pool settings](codemode.md#sandbox-and-limits).
 
 Saved conversations keep Workflow records, their script and `args`, completed
-`agent()` step outputs/values, child task IDs, and run IDs on disk. Use the same
-`run_id` after reopening the conversation to query or collect a completed run. A
-run whose script stopped before it could save a result reports `interrupted`;
-reopening does not start its script or child agents automatically. Call
-`workflow` with `action: "resume"` and `run_id` to continue a `cancelled`,
-`interrupted`, or `failed` workflow in place under the same `run_id`:
-already-completed `agent()` steps replay their saved output/value without
-re-running, and incomplete `agent()` steps resume their existing child subagent
-from its saved conversation and retained Git worktree. Results saved this way
-preserve output and child summaries. Uncollected CodeMode store writes belong to
-the original live session.
+`agent()` step outputs/values, child task IDs, and run IDs (`wf-<uuid>`) on
+disk. Use the same `run_id` after reopening the conversation to query or
+collect a completed run. A run whose script stopped before it could save a
+result reports `interrupted`; reopening does not start its script or child
+agents automatically. Call `workflow` with `action: "resume"` and `run_id` to
+continue a `cancelled`, `interrupted`, or `failed` workflow in place under the
+same `run_id`: already-completed `agent()` steps replay their saved
+output/value without re-running, and incomplete `agent()` steps resume their
+existing child subagent from its saved conversation and retained Git worktree.
+Results saved this way preserve output and child summaries. Workflow scripts
+have their own isolated prelude (`agent`, `parallel`, `pipeline`, `phase`,
+`args`, and read-only tools) and do not share `store`/`load` or `models` with
+CodeMode.
 
 Single `agent()` steps in a local workflow follow their role's default
 isolation: `explorer` runs read-only in place (`direct`), while writable roles

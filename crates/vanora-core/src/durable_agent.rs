@@ -52,7 +52,7 @@ use crate::{
     permissions::{AutoReviewer, PermissionAxes, PlanState},
     provider,
     session::{SessionToolRuntime, active_system_prompt},
-    tools,
+    tools, workflow,
 };
 
 /// Entry kind holding one ordinary Vanora agent message.
@@ -119,7 +119,7 @@ struct ConversationState {
     goal: GoalState,
     todos: TodoState,
     codemode_store: codemode::CodeModeStore,
-    codemode_cells: codemode::CellRegistry,
+    workflows: workflow::WorkflowRegistry,
     session_allowed_tools: HashSet<String>,
     tool_runtime: SessionToolRuntime,
 }
@@ -213,7 +213,7 @@ impl Runtime {
     async fn cleanup_conversations(evicted: Vec<Arc<Mutex<ConversationState>>>) {
         for state in evicted {
             let mut guard = state.lock().await;
-            guard.codemode_cells.clear();
+            guard.workflows.clear();
             guard.mcp.close_all().await;
         }
     }
@@ -300,7 +300,7 @@ impl Runtime {
             goal: GoalState::default(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
-            codemode_cells: codemode::CellRegistry::default(),
+            workflows: workflow::WorkflowRegistry::default(),
             session_allowed_tools: HashSet::new(),
             tool_runtime,
         }));
@@ -511,7 +511,7 @@ impl Runtime {
                 persist_plan: &mut persist_plan,
                 emit_event: &mut emit_event,
                 codemode_store: &mut state.codemode_store,
-                codemode_cells: &mut state.codemode_cells,
+                workflows: &mut state.workflows,
                 persist_codemode_store: &mut persist_codemode_store,
                 subagent_config: &self.subagent_config,
                 background_subagents: None,

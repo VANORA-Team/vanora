@@ -273,7 +273,7 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
                 return;
             }
             SessionSettingRequest::Workflows => {
-                tab.app.workflow_cells = control.workflow_cells();
+                tab.app.workflow_runs = control.workflow_runs();
                 return;
             }
             SessionSettingRequest::Team => {
@@ -355,7 +355,7 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
         (
             agent,
             team,
-            app.workflow_cells.len(),
+            app.workflow_runs.len(),
             app.team_sessions.len(),
         )
     };
@@ -373,28 +373,27 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
     if let Some(request) = tab.app.team_history_request(now) {
         send_subagent_request(tab, request);
     }
-    let mut cells_moved = false;
+    let mut workflows_moved = false;
     if tab.app.workflows_due(now) {
-        // A local read lands at once; a running cell's phase and time move with every one.
-        let cells_before = local.then(|| tab.app.workflow_cells.clone());
+        // A local read lands at once; a running workflow's phase and time move with every one.
+        let runs_before = local.then(|| tab.app.workflow_runs.clone());
         send_subagent_request(tab, SessionSettingRequest::Workflows);
-        cells_moved = cells_before.is_some_and(|before| {
-            before.len() != tab.app.workflow_cells.len()
-                || before
-                    .iter()
-                    .zip(&tab.app.workflow_cells)
-                    .any(|(old, new)| {
-                        old.queued != new.queued
-                            || old.running != new.running
-                            || old.output.len() != new.output.len()
-                            || old.elapsed_ms / 1_000 != new.elapsed_ms / 1_000
-                    })
+        workflows_moved = runs_before.is_some_and(|before| {
+            before.len() != tab.app.workflow_runs.len()
+                || before.iter().zip(&tab.app.workflow_runs).any(|(old, new)| {
+                    old.queued != new.queued
+                        || old.running != new.running
+                        || old.failed != new.failed
+                        || old.cancelled != new.cancelled
+                        || old.output.len() != new.output.len()
+                        || old.elapsed_ms / 1_000 != new.elapsed_ms / 1_000
+                })
         });
     }
     if tab.app.team_due() {
         send_subagent_request(tab, SessionSettingRequest::Team);
     }
-    cells_moved || read(&tab.app) != before
+    workflows_moved || read(&tab.app) != before
 }
 
 /// The bytes that move the terminal's hidden cursor onto the editor's caret before the frame ends.

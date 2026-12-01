@@ -745,7 +745,7 @@ impl VanoraSettings {
             && let Some(workers) = read_script_workers(path, "workflow.workers", workflow)
         {
             self.workflow_workers = Some(workers);
-            crate::codemode::set_workflow_worker_limit(workers);
+            crate::workflow::set_workflow_worker_limit(workers);
         }
     }
 }
@@ -784,7 +784,7 @@ fn read_script_workers(path: &Path, key: &str, section: &Map<String, Value>) -> 
     read_setting(path, key, section.get("workers"), "an integer", |value| {
         value.as_u64()
     })
-    .map(crate::codemode::normalize_script_workers)
+    .map(crate::js_sandbox::normalize_script_workers)
 }
 
 fn model_key(provider_id: &str, model_id: &str) -> String {

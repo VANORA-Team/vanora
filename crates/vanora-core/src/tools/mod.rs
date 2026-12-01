@@ -687,39 +687,9 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "code":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Collect initial output for up to 1000 ms. In a live session the default is 250 ms, and a running cell sends a completion notification."}
+                    "code":{"type":"string","minLength":1}
                 },
                 "required":["code"],
-                "additionalProperties":false
-            }),
-            constrained_sampling: None,
-            execution_mode: Some(crate::ToolExecutionMode::Sequential),
-        },
-        ToolSpec {
-            name: "codemode_wait".to_owned(),
-            description: "Collect a CodeMode result by cell_id. Queued cells are waiting for a worker. A running result includes output so far. When notified the script completed, collect the result once. Use codemode_terminate to stop work that is no longer needed.".to_owned(),
-            input_schema: json!({
-                "type":"object",
-                "properties":{
-                    "cell_id":{"type":"string","minLength":1},
-                    "yield_time_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Collect available output. Defaults to 0 ms and caps the effective wait at 1000 ms."}
-                },
-                "required":["cell_id"],
-                "additionalProperties":false
-            }),
-            constrained_sampling: None,
-            execution_mode: Some(crate::ToolExecutionMode::Sequential),
-        },
-        ToolSpec {
-            name: "codemode_terminate".to_owned(),
-            description: "Cancel a background CodeMode cell and return its partial output. Cancels the script and aborts its worker. Unknown or expired cell ids report an error.".to_owned(),
-            input_schema: json!({
-                "type":"object",
-                "properties":{
-                    "cell_id":{"type":"string","minLength":1}
-                },
-                "required":["cell_id"],
                 "additionalProperties":false
             }),
             constrained_sampling: None,
@@ -885,7 +855,7 @@ pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub persist_plan: &'a mut PP,
     pub emit_event: &'a mut EE,
     pub codemode_store: &'a mut crate::codemode::CodeModeStore,
-    pub codemode_cells: &'a mut crate::codemode::CellRegistry,
+    pub workflows: &'a mut crate::workflow::WorkflowRegistry,
     pub persist_codemode_store: &'a mut PC,
     pub subagent_config: &'a SubagentConfig,
     pub background_subagents: Option<&'a BackgroundSubagentManager>,
@@ -929,7 +899,7 @@ where
         persist_plan,
         emit_event,
         codemode_store,
-        codemode_cells,
+        workflows,
         persist_codemode_store,
         subagent_config,
         background_subagents,
@@ -1173,42 +1143,6 @@ where
         }
         "goal" => execute_goal_action(goal, &call.input),
         "todo" => todos.execute(&call.input),
-        "codemode_wait" => {
-            return Box::pin(crate::codemode::execute_wait(
-                codemode_cells,
-                crate::codemode::ScriptKind::CodeMode,
-                &call.input,
-                permission_mode_for(permissions),
-                interaction,
-                session_allowed_tools,
-                goal,
-                todos,
-                persist_goal,
-                persist_todos,
-                emit_event,
-                codemode_store,
-                persist_codemode_store,
-            ))
-            .await;
-        }
-        "codemode_terminate" => {
-            return Box::pin(crate::codemode::execute_terminate(
-                codemode_cells,
-                crate::codemode::ScriptKind::CodeMode,
-                &call.input,
-                permission_mode_for(permissions),
-                interaction,
-                session_allowed_tools,
-                goal,
-                todos,
-                persist_goal,
-                persist_todos,
-                emit_event,
-                codemode_store,
-                persist_codemode_store,
-            ))
-            .await;
-        }
         "workflow" => {
             let action = call
                 .input
@@ -1223,16 +1157,15 @@ where
                         );
                     };
                     let args = call.input.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let mut input = json!({"code": script, "args": args, "yield_time_ms": 0});
+                    let mut input = json!({"script": script, "args": args, "yield_time_ms": 0});
                     if let Some(title) = call.input.get("title") {
                         input["title"] = title.clone();
                     }
                     if let Some(yield_time) = call.input.get("yield_time_ms") {
                         input["yield_time_ms"] = yield_time.clone();
                     }
-                    return Box::pin(crate::codemode::execute(
-                        codemode_cells,
-                        crate::codemode::ScriptKind::Workflow,
+                    return Box::pin(crate::workflow::start(
+                        workflows,
                         &call.id,
                         &input,
                         root,
@@ -1243,14 +1176,7 @@ where
                         queue,
                         session_allowed_tools,
                         mcp,
-                        goal,
-                        todos,
-                        persist_goal,
-                        persist_todos,
-                        persist_plan,
                         emit_event,
-                        codemode_store,
-                        persist_codemode_store,
                         subagent_config,
                         background_subagents,
                         cancellation,
@@ -1260,46 +1186,28 @@ where
                     ))
                     .await;
                 }
-                "status" => return crate::codemode::workflow_status(codemode_cells, &call.input),
+                "status" => return crate::workflow::status(workflows, &call.input),
                 "result" => {
-                    return Box::pin(crate::codemode::execute_wait(
-                        codemode_cells,
-                        crate::codemode::ScriptKind::Workflow,
+                    return Box::pin(crate::workflow::result(
+                        workflows,
                         &call.input,
-                        permission_mode_for(permissions),
-                        interaction,
                         session_allowed_tools,
-                        goal,
-                        todos,
-                        persist_goal,
-                        persist_todos,
                         emit_event,
-                        codemode_store,
-                        persist_codemode_store,
                     ))
                     .await;
                 }
                 "cancel" => {
-                    return Box::pin(crate::codemode::execute_terminate(
-                        codemode_cells,
-                        crate::codemode::ScriptKind::Workflow,
+                    return Box::pin(crate::workflow::cancel(
+                        workflows,
                         &call.input,
-                        permission_mode_for(permissions),
-                        interaction,
                         session_allowed_tools,
-                        goal,
-                        todos,
-                        persist_goal,
-                        persist_todos,
                         emit_event,
-                        codemode_store,
-                        persist_codemode_store,
                     ))
                     .await;
                 }
                 "resume" => {
-                    return Box::pin(crate::codemode::execute_resume(
-                        codemode_cells,
+                    return Box::pin(crate::workflow::resume(
+                        workflows,
                         &call.id,
                         &call.input,
                         root,
@@ -1310,14 +1218,7 @@ where
                         queue,
                         session_allowed_tools,
                         mcp,
-                        goal,
-                        todos,
-                        persist_goal,
-                        persist_todos,
-                        persist_plan,
                         emit_event,
-                        codemode_store,
-                        persist_codemode_store,
                         subagent_config,
                         background_subagents,
                         cancellation,
@@ -1331,9 +1232,7 @@ where
             }
         }
         "codemode" => {
-            let result = Box::pin(crate::codemode::execute(
-                codemode_cells,
-                crate::codemode::ScriptKind::CodeMode,
+            return Box::pin(crate::codemode::execute(
                 &call.id,
                 &call.input,
                 root,
@@ -1353,14 +1252,12 @@ where
                 codemode_store,
                 persist_codemode_store,
                 subagent_config,
-                background_subagents,
                 cancellation,
                 allowed_tools,
                 model_image_resize,
                 reviewer,
             ))
             .await;
-            return result;
         }
         "web_fetch" => {
             return match Box::pin(web::fetch(&call.input, cancellation)).await {
@@ -1719,9 +1616,9 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
         )
 }
 
-/// Tools the JavaScript bridge can actually dispatch.
-pub(crate) fn is_script_tool(name: &str) -> bool {
-    is_stateless_tool(name) || matches!(name, "agent" | "goal" | "todo")
+/// Tools that CodeMode JavaScript snippets can dispatch.
+pub(crate) fn is_codemode_tool(name: &str) -> bool {
+    is_stateless_tool(name) || matches!(name, "goal" | "todo")
 }
 
 /// Execute an independent tool after the agent loop has completed its permission
@@ -2757,8 +2654,6 @@ fn is_side_effecting(call: &ToolCall) -> bool {
         | "goal"
         | "todo"
         | "codemode"
-        | "codemode_wait"
-        | "codemode_terminate"
         | "lsp"
         | "lsp_diagnostics"
         | "list_mcp_resources"
@@ -7438,7 +7333,7 @@ mod tool_alignment_tests {
         let mut goal = GoalState::default();
         let mut todos = TodoState::default();
         let mut codemode_store = crate::codemode::CodeModeStore::default();
-        let mut codemode_cells = crate::codemode::CellRegistry::default();
+        let mut workflows = crate::workflow::WorkflowRegistry::default();
         let subagent_config = SubagentConfig {
             provider: "anthropic".parse().expect("provider"),
             api: None,
@@ -7484,7 +7379,7 @@ mod tool_alignment_tests {
             persist_plan: &mut |_| Ok(()),
             emit_event: &mut |_| Ok(()),
             codemode_store: &mut codemode_store,
-            codemode_cells: &mut codemode_cells,
+            workflows: &mut workflows,
             persist_codemode_store: &mut |_| Ok(()),
             subagent_config: &subagent_config,
             background_subagents: None,
@@ -7538,7 +7433,7 @@ mod tool_alignment_tests {
             persist_plan: &mut |_| Ok(()),
             emit_event: &mut |_| Ok(()),
             codemode_store: &mut codemode_store,
-            codemode_cells: &mut codemode_cells,
+            workflows: &mut workflows,
             persist_codemode_store: &mut |_| Ok(()),
             subagent_config: &subagent_config,
             background_subagents: None,
@@ -7920,7 +7815,7 @@ mod flat_tool_tests {
         let mut goal = crate::GoalState::default();
         let mut todos = crate::TodoState::default();
         let mut store = crate::codemode::CodeModeStore::new();
-        let mut cells = crate::codemode::CellRegistry::default();
+        let mut workflows = crate::workflow::WorkflowRegistry::default();
         let config = crate::SubagentConfig {
             provider: "anthropic".parse().unwrap(),
             api: None,
@@ -7977,7 +7872,7 @@ mod flat_tool_tests {
             persist_plan: &mut persist_plan,
             emit_event: &mut emit_event,
             codemode_store: &mut store,
-            codemode_cells: &mut cells,
+            workflows: &mut workflows,
             persist_codemode_store: &mut persist_store,
             subagent_config: &config,
             background_subagents: None,

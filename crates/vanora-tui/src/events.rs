@@ -95,7 +95,7 @@ pub(crate) enum UiEvent {
         result: ModelCatalogRefreshResult,
     },
     Agent(AgentEvent),
-    WorkflowCells(Vec<WorkflowCellSnapshot>),
+    WorkflowRuns(Vec<WorkflowRunSnapshot>),
     SessionMessageResult(String),
     SessionRuntimeError(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),

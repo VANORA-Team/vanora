@@ -132,7 +132,7 @@ use vanora_core::{
     SessionId, SessionReadHandle, SessionStore, Skill, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, TeamSession, TeamTask, ThinkingLevel,
     ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode, VanoraSettings,
-    WorkflowCellSnapshot, format_http_idle_timeout,
+    WorkflowRunSnapshot, format_http_idle_timeout,
     interaction::{
         InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
         InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,

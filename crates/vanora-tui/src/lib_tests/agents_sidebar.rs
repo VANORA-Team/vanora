@@ -6,7 +6,7 @@ use super::*;
 use vanora_core::{
     BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
     SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage, SubagentStepSnapshot,
-    SubagentStepStatus, SubagentToolCall, SubagentToolStatus, WorkflowCellSnapshot,
+    SubagentStepStatus, SubagentToolCall, SubagentToolStatus, WorkflowRunSnapshot,
 };
 
 use crate::PageEntry;
@@ -227,12 +227,14 @@ fn agents_app() -> App {
             NOW - 30_000,
         ),
     ];
-    app.workflow_cells = vec![WorkflowCellSnapshot {
-        id: "cell-3".to_owned(),
+    app.workflow_runs = vec![WorkflowRunSnapshot {
+        id: "wf-3".to_owned(),
         title: None,
         started_at_ms: NOW - 12_000,
         queued: false,
         running: true,
+        failed: false,
+        cancelled: false,
         elapsed_ms: 12_000,
         output: "## phase: review\n## phase: merge\n".to_owned(),
     }];
@@ -268,8 +270,8 @@ fn the_sidebar_lists_runs_newest_first_with_their_agents_and_what_they_do() {
     assert!(at("fixer: fixer the parser change") < at("batch 2 agents"));
     assert!(at("batch 2 agents") < at("◆ Workflow · merge"));
     assert!(
-        !texts.iter().any(|row| row.contains("cell-3")),
-        "internal workflow cell IDs stay out of the sidebar: {texts:#?}"
+        !texts.iter().any(|row| row.contains("wf-3")),
+        "internal workflow run IDs stay out of the sidebar: {texts:#?}"
     );
     // A single agent's activity sits under its run; a batch lists its agents in a tree and says
     // how many of them are done.
@@ -359,10 +361,10 @@ fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
     assert!(crate::subagent_sidebar_visible(&app, 140));
 
     // A workflow can keep the sidebar visible between agents or while queued.
-    app.workflow_cells[0].running = false;
-    app.workflow_cells[0].queued = true;
+    app.workflow_runs[0].running = false;
+    app.workflow_runs[0].queued = true;
     assert!(crate::subagent_sidebar_visible(&app, 140));
-    app.workflow_cells[0].queued = false;
+    app.workflow_runs[0].queued = false;
     assert!(!crate::subagent_sidebar_visible(&app, 140));
 
     let _ = app.focus_agents();
@@ -452,7 +454,7 @@ fn keys_walk_the_entries_and_open_the_agent_page() {
     handle_key(&mut app, key(KeyCode::Up), 80);
     assert_eq!(
         app.selected_agent(),
-        Some(AgentKey::Workflow("cell-3".to_owned()))
+        Some(AgentKey::Workflow("wf-3".to_owned()))
     );
     handle_key(&mut app, key(KeyCode::Home), 80);
     handle_key(&mut app, key(KeyCode::Enter), 80);
@@ -790,7 +792,7 @@ fn a_batchs_overview_lists_its_agents_and_result() {
 #[test]
 fn a_workflows_runs_are_listed_under_it() {
     let mut app = agents_app();
-    app.subagent_runs[2].origin = Some("cell-3".to_owned());
+    app.subagent_runs[2].origin = Some("wf-3".to_owned());
     let texts = texts(&crate::widgets::agents::sidebar_rows(&app, 44, NOW));
     let at = |needle: &str| {
         texts
@@ -800,7 +802,7 @@ fn a_workflows_runs_are_listed_under_it() {
     };
     assert!(at("◆ Workflow") < at("fixer: fixer the parser change"));
     assert!(
-        !texts.iter().any(|row| row.contains("cell-3")),
+        !texts.iter().any(|row| row.contains("wf-3")),
         "no internal workflow IDs in the sidebar: {texts:#?}"
     );
     assert!(
@@ -813,20 +815,20 @@ fn a_workflows_runs_are_listed_under_it() {
     );
     // The keys walk the sidebar in the order it shows: the run right after its workflow.
     let keys = crate::agent_keys(&app);
-    let cell = keys
+    let wf = keys
         .iter()
-        .position(|key| key == &AgentKey::Workflow("cell-3".to_owned()))
+        .position(|key| key == &AgentKey::Workflow("wf-3".to_owned()))
         .expect("the workflow is an entry");
-    assert_eq!(keys[cell + 1], AgentKey::Run("solo".to_owned()));
+    assert_eq!(keys[wf + 1], AgentKey::Run("solo".to_owned()));
 
     // The workflow's page lists the run, which Enter opens, and Esc goes back up to it.
     app.focus_agents();
-    app.open_agent(AgentKey::Workflow("cell-3".to_owned()));
-    let text = page_text(&app, &AgentKey::Workflow("cell-3".to_owned()), 90);
+    app.open_agent(AgentKey::Workflow("wf-3".to_owned()));
+    let text = page_text(&app, &AgentKey::Workflow("wf-3".to_owned()), 90);
     assert!(text.contains("◆ Workflow"), "{text}");
     assert!(
-        !text.contains("cell-3"),
-        "the workflow page hides its internal cell ID: {text}"
+        !text.contains("wf-3"),
+        "the workflow page hides its internal run ID: {text}"
     );
     assert!(
         text.contains("● fixer: fixer the parser change · working"),
@@ -844,38 +846,35 @@ fn a_workflows_runs_are_listed_under_it() {
     let solo_text = page_text(&app, &AgentKey::Run("solo".to_owned()), 90);
     assert!(solo_text.contains("started by Workflow"), "{solo_text}");
     assert!(
-        !solo_text.contains("cell-3"),
+        !solo_text.contains("wf-3"),
         "child pages never show raw workflow IDs: {solo_text}"
     );
     handle_key(&mut app, key(KeyCode::Esc), 80);
-    assert_eq!(
-        app.agent_view,
-        Some(AgentKey::Workflow("cell-3".to_owned()))
-    );
+    assert_eq!(app.agent_view, Some(AgentKey::Workflow("wf-3".to_owned())));
 
-    // A run from a workflow the sidebar does not list asks once for the cells.
+    // A run from a workflow the sidebar does not list asks once for the runs.
     let start = Instant::now();
-    app.workflow_cells[0].running = false;
-    app.subagent_runs[1].origin = Some("cell-9".to_owned());
+    app.workflow_runs[0].running = false;
+    app.subagent_runs[1].origin = Some("wf-9".to_owned());
     assert!(app.workflows_due(start));
     assert!(!app.workflows_due(start));
 }
 
 #[test]
-fn the_workflow_cells_are_listed_again_while_one_runs() {
+fn the_workflow_runs_are_listed_again_while_one_runs() {
     let mut app = agents_app();
     let start = Instant::now();
-    // cell-3 runs: its phase and time are read about once a second.
+    // wf-3 runs: its phase and time are read about once a second.
     assert!(app.workflows_due(start));
     assert!(!app.workflows_due(start + Duration::from_millis(500)));
     assert!(app.workflows_due(start + Duration::from_millis(1_100)));
     // Once it finished, only the agent's workflow tool brings another read.
-    app.workflow_cells[0].running = false;
+    app.workflow_runs[0].running = false;
     assert!(!app.workflows_due(start + Duration::from_secs(5)));
     app.handle_worker_event(UiEvent::Agent(vanora_core::AgentEvent::ToolCallEnd {
         id: "call".to_owned(),
         name: "workflow".to_owned(),
-        content: "Started workflow cell-4".to_owned(),
+        content: "Started workflow wf-4".to_owned(),
         is_error: false,
         details: None,
         duration_ms: None,
@@ -1461,37 +1460,43 @@ fn the_sidebar_keeps_the_selected_entry_in_view() {
 #[test]
 fn workflow_and_subagent_labels_hide_internal_ids() {
     let mut app = agents_app();
-    app.workflow_cells = vec![
-        WorkflowCellSnapshot {
-            id: "cell-550e8400-e29b-41d4-a716-446655440001".to_owned(),
+    app.workflow_runs = vec![
+        WorkflowRunSnapshot {
+            id: "wf-550e8400-e29b-41d4-a716-446655440001".to_owned(),
             title: None,
             started_at_ms: NOW - 30_000,
             queued: false,
             running: true,
+            failed: false,
+            cancelled: false,
             elapsed_ms: 30_000,
             output: "## phase: explore\n".to_owned(),
         },
-        WorkflowCellSnapshot {
-            id: "cell-550e8400-e29b-41d4-a716-446655440002".to_owned(),
+        WorkflowRunSnapshot {
+            id: "wf-550e8400-e29b-41d4-a716-446655440002".to_owned(),
             title: None,
             started_at_ms: NOW - 10_000,
             queued: false,
             running: true,
+            failed: false,
+            cancelled: false,
             elapsed_ms: 10_000,
             output: "## phase: verify\n".to_owned(),
         },
-        WorkflowCellSnapshot {
-            id: "cell-550e8400-e29b-41d4-a716-446655440003".to_owned(),
+        WorkflowRunSnapshot {
+            id: "wf-550e8400-e29b-41d4-a716-446655440003".to_owned(),
             title: Some("Status band review".to_owned()),
             started_at_ms: NOW - 5_000,
             queued: false,
             running: true,
+            failed: false,
+            cancelled: false,
             elapsed_ms: 5_000,
             output: "## phase: merge\n".to_owned(),
         },
     ];
-    app.subagent_runs[2].origin = Some("cell-550e8400-e29b-41d4-a716-446655440003".to_owned());
-    app.subagent_runs[1].origin = Some("cell-550e8400-e29b-41d4-a716-446655449999".to_owned());
+    app.subagent_runs[2].origin = Some("wf-550e8400-e29b-41d4-a716-446655440003".to_owned());
+    app.subagent_runs[1].origin = Some("wf-550e8400-e29b-41d4-a716-446655449999".to_owned());
 
     let sidebar = texts(&crate::widgets::agents::sidebar_rows(&app, 48, NOW));
     let joined = sidebar.join("\n");
@@ -1515,13 +1520,13 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
         "workflows are ordered newest first: {sidebar:#?}"
     );
     assert!(
-        !joined.contains("cell-550e"),
+        !joined.contains("wf-550e"),
         "sidebar leaked internal workflow ID: {joined}"
     );
 
     let workflow_page = page_text(
         &app,
-        &AgentKey::Workflow("cell-550e8400-e29b-41d4-a716-446655440003".to_owned()),
+        &AgentKey::Workflow("wf-550e8400-e29b-41d4-a716-446655440003".to_owned()),
         90,
     );
     assert!(
@@ -1532,7 +1537,7 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
         workflow_page.contains("workflow · running"),
         "{workflow_page}"
     );
-    assert!(!workflow_page.contains("cell-550e"), "{workflow_page}");
+    assert!(!workflow_page.contains("wf-550e"), "{workflow_page}");
 
     let child_page = page_text(&app, &AgentKey::Run("solo".to_owned()), 90);
     assert!(
@@ -1544,7 +1549,7 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
         orphaned_page.contains("started by a workflow"),
         "{orphaned_page}"
     );
-    assert!(!orphaned_page.contains("cell-550e"), "{orphaned_page}");
+    assert!(!orphaned_page.contains("wf-550e"), "{orphaned_page}");
 
     let empty_run = run(
         "subagent-internal-00000042",

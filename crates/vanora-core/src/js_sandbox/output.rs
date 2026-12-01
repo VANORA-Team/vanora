@@ -1,4 +1,4 @@
-//! CodeMode output collection, token budgets, and truncation.
+//! Script output collection, token budgets, and truncation.
 
 use std::{collections::HashMap, io::Write, time::Instant as StdInstant};
 
@@ -7,41 +7,49 @@ use serde::Serialize;
 use serde_json::Value;
 use tempfile::Builder as TempFileBuilder;
 
-use super::js::BridgeReply;
 use crate::{
     ProviderUsage,
     model::{PiImageContent, PiInputContent, PiTextContent},
     tools::{self, ToolResult},
 };
 
-pub(super) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
-pub(super) const CHARS_PER_TOKEN: usize = 4;
-pub(super) const DEFAULT_INLINE_BUDGET: usize = 3_000;
+pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
+pub(crate) const CHARS_PER_TOKEN: usize = 4;
+pub(crate) const DEFAULT_INLINE_BUDGET: usize = 3_000;
+
+#[derive(Serialize)]
+pub(crate) struct BridgeReply {
+    pub(crate) ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct CodeModeNestedCall {
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) args: String,
-    pub(super) status: String,
+pub(crate) struct ScriptNestedCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) duration_ms: Option<u64>,
+    pub(crate) duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) error: Option<String>,
+    pub(crate) error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) cost: Option<f64>,
+    pub(crate) cost: Option<f64>,
     #[serde(skip)]
-    pub(super) started_at: StdInstant,
+    pub(crate) started_at: StdInstant,
 }
 
-pub(super) enum CodeModeOutputItem {
+pub(crate) enum ScriptOutputItem {
     Text { text: String, console: bool },
     Image(PiImageContent),
 }
 
-pub(super) fn finish_nested_result(
-    record: &mut CodeModeNestedCall,
+pub(crate) fn finish_nested_result(
+    record: &mut ScriptNestedCall,
     result: ToolResult,
     started_at: StdInstant,
     cancelled: bool,
@@ -111,33 +119,34 @@ pub(super) fn finish_nested_result(
     }
 }
 
-pub(super) fn response_output_items(
+pub(crate) fn response_output_items(
     response: &Value,
-) -> std::result::Result<Vec<CodeModeOutputItem>, String> {
+    tool_label: &str,
+) -> std::result::Result<Vec<ScriptOutputItem>, String> {
     if let Some(items) = response.get("outputItems").and_then(Value::as_array) {
         let mut output = Vec::with_capacity(items.len());
         for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     let text = item.get("text").and_then(Value::as_str).ok_or_else(|| {
-                        "codemode returned a text output item without text".to_owned()
+                        format!("{tool_label} returned a text output item without text")
                     })?;
                     let console = item
                         .get("console")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    output.push(CodeModeOutputItem::Text {
+                    output.push(ScriptOutputItem::Text {
                         text: text.to_owned(),
                         console,
                     });
                 }
                 Some("image") => {
                     let image = serde_json::from_value::<PiImageContent>(item.clone()).map_err(
-                        |error| format!("codemode returned an invalid image block: {error}"),
+                        |error| format!("{tool_label} returned an invalid image block: {error}"),
                     )?;
-                    output.push(CodeModeOutputItem::Image(image));
+                    output.push(ScriptOutputItem::Image(image));
                 }
-                _ => return Err("codemode returned an unknown output item".to_owned()),
+                _ => return Err(format!("{tool_label} returned an unknown output item")),
             }
         }
         return Ok(output);
@@ -151,7 +160,7 @@ pub(super) fn response_output_items(
         .flatten()
         .filter_map(Value::as_str)
     {
-        output.push(CodeModeOutputItem::Text {
+        output.push(ScriptOutputItem::Text {
             text: text.to_owned(),
             console: false,
         });
@@ -163,7 +172,7 @@ pub(super) fn response_output_items(
         .flatten()
         .filter_map(Value::as_str)
     {
-        output.push(CodeModeOutputItem::Text {
+        output.push(ScriptOutputItem::Text {
             text: text.to_owned(),
             console: true,
         });
@@ -175,20 +184,20 @@ pub(super) fn response_output_items(
         .flatten()
     {
         let image = serde_json::from_value::<PiImageContent>(image.clone())
-            .map_err(|error| format!("codemode returned an invalid image block: {error}"))?;
-        output.push(CodeModeOutputItem::Image(image));
+            .map_err(|error| format!("{tool_label} returned an invalid image block: {error}"))?;
+        output.push(ScriptOutputItem::Image(image));
     }
     Ok(output)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn finish_codemode_result(
+pub(crate) fn finish_script_result(
     succeeded: bool,
     wall_time_seconds: f64,
-    output_items: Vec<CodeModeOutputItem>,
+    output_items: Vec<ScriptOutputItem>,
     error: Option<String>,
     usage: Option<ProviderUsage>,
-    calls: &[CodeModeNestedCall],
+    calls: &[ScriptNestedCall],
     max_output_tokens: usize,
 ) -> ToolResult {
     let header = format!(
@@ -201,7 +210,7 @@ pub(super) fn finish_codemode_result(
     );
     let text_count = output_items
         .iter()
-        .filter(|item| matches!(item, CodeModeOutputItem::Text { console: false, .. }))
+        .filter(|item| matches!(item, ScriptOutputItem::Text { console: false, .. }))
         .count();
     let mut body = String::new();
     let mut ordered_items = Vec::new();
@@ -212,7 +221,7 @@ pub(super) fn finish_codemode_result(
 
     for item in output_items {
         match item {
-            CodeModeOutputItem::Text {
+            ScriptOutputItem::Text {
                 text,
                 console: false,
             } => {
@@ -229,13 +238,13 @@ pub(super) fn finish_codemode_result(
                     text_signature: None,
                 }));
             }
-            CodeModeOutputItem::Text {
+            ScriptOutputItem::Text {
                 text,
                 console: true,
             } => {
                 console_lines.push(text);
             }
-            CodeModeOutputItem::Image(image) => {
+            ScriptOutputItem::Image(image) => {
                 let label = if let Some(label) = labels.get(&image.data) {
                     label.clone()
                 } else {
@@ -291,7 +300,7 @@ pub(super) fn finish_codemode_result(
         }));
     }
 
-    let (body, full_output_path, truncated) = truncate_codemode_output(body, max_output_tokens);
+    let (body, full_output_path, truncated) = truncate_script_output(body, max_output_tokens);
     let content = format!("{header}{body}");
     let ordered_content = if truncated {
         let mut ordered = Vec::with_capacity(image_blocks.len() + 2);
@@ -329,6 +338,21 @@ pub(super) fn finish_codemode_result(
     }
 }
 
+pub(crate) fn worker_admission_result(started_at: StdInstant, error: String) -> ToolResult {
+    let wall_time = started_at.elapsed().as_secs_f64();
+    ToolResult {
+        content: format!(
+            "Script failed\nWall time {wall_time:.1} seconds\nOutput:\nScript error:\n{error}\n\nThe script did not start.\n"
+        ),
+        is_error: true,
+        content_blocks: Vec::new(),
+        details: Some(serde_json::json!({"calls": [], "failureStage": "worker_admission"})),
+        usage: None,
+        ordered_content: None,
+        codemode_value: None,
+    }
+}
+
 fn push_body_line(body: &mut String, line: &str) {
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -339,7 +363,7 @@ fn push_body_line(body: &mut String, line: &str) {
     }
 }
 
-fn format_call_summary(calls: &[CodeModeNestedCall]) -> String {
+fn format_call_summary(calls: &[ScriptNestedCall]) -> String {
     if calls.is_empty() {
         return "No tool calls were made.".to_owned();
     }
@@ -353,7 +377,7 @@ fn format_call_summary(calls: &[CodeModeNestedCall]) -> String {
     )
 }
 
-fn truncate_codemode_output(
+fn truncate_script_output(
     text: String,
     max_output_tokens: usize,
 ) -> (String, Option<String>, bool) {
@@ -375,7 +399,7 @@ fn truncate_codemode_output(
         removed.div_ceil(CHARS_PER_TOKEN),
         tail
     );
-    match write_codemode_output_file(&text) {
+    match write_script_output_file(&text) {
         Ok(path) => {
             truncated.push_str(&format!(
                 "\n\n[Full output: {path} (read with offset/limit)]"
@@ -415,9 +439,9 @@ fn slice_tail_utf16(text: &str, max_units: usize) -> (&str, usize) {
     (&text[start..], units)
 }
 
-fn write_codemode_output_file(text: &str) -> std::io::Result<String> {
+fn write_script_output_file(text: &str) -> std::io::Result<String> {
     let mut file = TempFileBuilder::new()
-        .prefix("vanora-codemode-")
+        .prefix("vanora-script-")
         .suffix(".txt")
         .tempfile()?;
     file.as_file_mut().write_all(text.as_bytes())?;
@@ -442,15 +466,15 @@ fn save_image_label(image: &PiImageContent) -> String {
             );
         }
     };
-    match write_codemode_image_file(bytes.as_deref().unwrap_or_default(), extension) {
+    match write_script_image_file(bytes.as_deref().unwrap_or_default(), extension) {
         Ok(path) => format!("[Image saved to {path} ({kind})]"),
         Err(error) => format!("[Image ({kind}) could not be saved: {error}]"),
     }
 }
 
-fn write_codemode_image_file(bytes: &[u8], extension: &str) -> std::io::Result<String> {
+fn write_script_image_file(bytes: &[u8], extension: &str) -> std::io::Result<String> {
     let mut file = TempFileBuilder::new()
-        .prefix("vanora-codemode-")
+        .prefix("vanora-script-")
         .suffix(extension)
         .tempfile()?;
     file.as_file_mut().write_all(bytes)?;
@@ -459,12 +483,12 @@ fn write_codemode_image_file(bytes: &[u8], extension: &str) -> std::io::Result<S
     Ok(path.to_string_lossy().into_owned())
 }
 
-pub(super) fn preview_json(value: &Value) -> String {
+pub(crate) fn preview_json(value: &Value) -> String {
     let rendered = serde_json::to_string(value).unwrap_or_default();
     truncate_chars(&rendered, 200)
 }
 
-pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
@@ -476,33 +500,14 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
-pub(super) fn model_args_preview(arguments: &Value) -> String {
-    let Some(model) = arguments.as_array().and_then(|arguments| arguments.first()) else {
-        return String::new();
-    };
-    let provider = model
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let id = model.get("id").and_then(Value::as_str).unwrap_or_default();
-    if provider.is_empty() && id.is_empty() {
-        String::new()
-    } else {
-        format!("{provider}/{id}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn truncate_codemode_output_does_not_duplicate_surrogate_pair_emojis() {
-        // Each emoji is 1 scalar char but 2 UTF-16 code units: 3 emojis = 6 UTF-16 units.
-        // With budget = 4 UTF-16 units (1 token), head takes 1 emoji (2 units) and tail takes
-        // 1 emoji (2 units), dropping the middle emoji without overlap or duplication.
+    fn truncate_script_output_does_not_duplicate_surrogate_pair_emojis() {
         let text = "😀🚀🎉".to_owned();
-        let (truncated, path, was_truncated) = truncate_codemode_output(text.clone(), 1);
+        let (truncated, path, was_truncated) = truncate_script_output(text, 1);
         if let Some(path) = path {
             let _ = std::fs::remove_file(path);
         }
@@ -516,7 +521,6 @@ mod tests {
             "middle emoji must be removed, not duplicated: {truncated}"
         );
 
-        // Even with many emojis, kept head + tail UTF-16 length never exceeds the budget.
         let many = "😀".repeat(20);
         let (head, head_units) = slice_head_utf16(&many, 5);
         let (tail, tail_units) = slice_tail_utf16(&many[head.len()..], 5);

@@ -142,7 +142,7 @@ impl App {
                 self.queue_modes_initialized = true;
             }
             UiEvent::Agent(event) => self.handle_agent_event(event),
-            UiEvent::WorkflowCells(cells) => self.workflow_cells = cells,
+            UiEvent::WorkflowRuns(runs) => self.workflow_runs = runs,
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }

@@ -578,7 +578,7 @@ impl AgentSession {
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
         self.codemode_store.clear();
-        self.codemode_cells.clear();
+        self.workflows.clear();
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
         self.invalidate_context_usage();
@@ -685,7 +685,7 @@ impl AgentSession {
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
         self.sync_command_executor();
         self.codemode_store = codemode_store;
-        self.codemode_cells.clear();
+        self.workflows.clear();
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;
         self.retry_policy = agent::RetryPolicy {
@@ -823,7 +823,7 @@ impl AgentSession {
         self.goal = goal;
         self.todos = todos;
         self.codemode_store = codemode_store;
-        self.codemode_cells.clear();
+        self.workflows.clear();
         self.restore_workflow_history();
         self.invalidate_context_usage();
         *self
@@ -838,8 +838,7 @@ impl AgentSession {
             .persistence
             .as_ref()
             .map(|persistence| persistence.store.workflow_directory(persistence.id));
-        self.codemode_cells
-            .restore_workflow_history(directory, &self.messages);
+        self.workflows.restore_history(directory, &self.messages);
     }
 
     /// Navigate to another entry in the session tree, optionally summarizing

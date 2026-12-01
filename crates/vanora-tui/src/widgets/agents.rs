@@ -16,7 +16,7 @@ use ratatui::{
 };
 use vanora_core::{
     BackgroundSubagentSnapshot, BackgroundSubagentStatus, SubagentStepSnapshot, SubagentStepStatus,
-    WorkflowCellSnapshot,
+    WorkflowRunSnapshot,
 };
 
 use crate::{
@@ -322,22 +322,26 @@ fn push_item_rows(
         crate::MenuItem::Run(run) => {
             push_run_rows(rows, app, run, selected, width, now_ms, " ", compact);
         }
-        crate::MenuItem::Workflow(cell, runs) => {
-            let key = AgentKey::Workflow(cell.id.clone());
-            let (glyph, color) = if cell.queued {
+        crate::MenuItem::Workflow(workflow, runs) => {
+            let key = AgentKey::Workflow(workflow.id.clone());
+            let (glyph, color) = if workflow.queued {
                 ("◇", "muted")
-            } else if cell.running {
+            } else if workflow.running {
                 ("◆", "accent")
+            } else if workflow.cancelled {
+                ("◇", "warning")
+            } else if workflow.failed {
+                ("✗", "error")
             } else {
                 ("◇", "success")
             };
             let mut left = vec![text::span(
                 theme::fg("text"),
-                crate::workflow_title(app, cell),
+                crate::workflow_title(app, workflow),
             )];
-            if cell.queued {
+            if workflow.queued {
                 left.push(text::span(theme::fg("muted"), " · queued"));
-            } else if let Some(phase) = last_phase(cell) {
+            } else if let Some(phase) = last_phase(workflow) {
                 left.push(text::span(theme::fg("muted"), format!(" · {phase}")));
             }
             rows.push(SidebarRow {
@@ -346,7 +350,7 @@ fn push_item_rows(
                     left,
                     Some(text::span(
                         theme::fg("dim"),
-                        format_elapsed(cell.elapsed_ms / 1_000),
+                        format_elapsed(workflow.elapsed_ms / 1_000),
                     )),
                     width,
                     selected == Some(&key),
@@ -541,9 +545,10 @@ fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
     }
 }
 
-/// The last `phase()` a workflow cell reported, from its output.
-fn last_phase(cell: &WorkflowCellSnapshot) -> Option<String> {
-    cell.output
+/// The last `phase()` a workflow run reported, from its output.
+fn last_phase(workflow: &WorkflowRunSnapshot) -> Option<String> {
+    workflow
+        .output
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix("## phase:"))

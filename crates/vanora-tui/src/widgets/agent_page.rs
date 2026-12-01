@@ -15,7 +15,7 @@ use ratatui::{
 use vanora_core::{
     BackgroundSubagentSnapshot, SubagentHistoryEntry, SubagentHistoryEvent, SubagentNoticeLevel,
     SubagentStepSnapshot, SubagentStepStatus, SubagentToolCall, SubagentToolStatus, TeamSession,
-    WorkflowCellSnapshot,
+    WorkflowRunSnapshot,
 };
 
 use crate::{
@@ -149,9 +149,9 @@ impl<'a> Page<'a> {
 pub(crate) fn agent_page(app: &App, key: &AgentKey, width: usize, now_ms: u64) -> AgentPage {
     let mut page = Page::new(width, &app.agent_page);
     match key {
-        AgentKey::Workflow(id) => match app.workflow_cells.iter().find(|cell| &cell.id == id) {
-            Some(cell) => workflow_page(&mut page, app, cell, now_ms),
-            None => page.note("This workflow cell is no longer listed.", "muted"),
+        AgentKey::Workflow(id) => match app.workflow_runs.iter().find(|run| &run.id == id) {
+            Some(workflow) => workflow_page(&mut page, app, workflow, now_ms),
+            None => page.note("This workflow run is no longer listed.", "muted"),
         },
         AgentKey::Team(id) => match app.team_session(id) {
             Some(session) => team_page(&mut page, app, session, now_ms),
@@ -822,19 +822,23 @@ fn agent_rows(step: &SubagentStepSnapshot, width: usize, now_ms: u64) -> Vec<Lin
     rows
 }
 
-/// A workflow cell: the runs its script started, then its output with each phase marked.
-fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms: u64) {
-    let (glyph, color, state) = if cell.queued {
+/// A workflow run: the runs its script started, then its output with each phase marked.
+fn workflow_page(page: &mut Page, app: &App, workflow: &WorkflowRunSnapshot, now_ms: u64) {
+    let (glyph, color, state) = if workflow.queued {
         ("◇", "muted", "queued")
-    } else if cell.running {
+    } else if workflow.running {
         ("◆", "accent", "running")
+    } else if workflow.cancelled {
+        ("◇", "warning", "cancelled")
+    } else if workflow.failed {
+        ("✗", "error", "failed")
     } else {
         ("◇", "success", "finished")
     };
-    let title = crate::workflow_title(app, cell);
+    let title = crate::workflow_title(app, workflow);
     page.line(title_line(glyph, color, &title));
     let mut facts = Vec::new();
-    if cell
+    if workflow
         .title
         .as_deref()
         .is_some_and(|title| !title.trim().is_empty())
@@ -842,9 +846,9 @@ fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms
         facts.push("workflow".to_owned());
     }
     facts.push(state.to_owned());
-    facts.push(format_elapsed(cell.elapsed_ms / 1_000));
+    facts.push(format_elapsed(workflow.elapsed_ms / 1_000));
     page.line(muted_line(facts.join(" · ")));
-    let runs = crate::cell_runs(app, &cell.id);
+    let runs = crate::workflow_child_runs(app, &workflow.id);
     if !runs.is_empty() {
         page.section("Agents", "accent");
         for run in runs {
@@ -857,11 +861,11 @@ fn workflow_page(page: &mut Page, app: &App, cell: &WorkflowCellSnapshot, now_ms
         }
     }
     page.section("Output", "accent");
-    if cell.output.trim().is_empty() {
+    if workflow.output.trim().is_empty() {
         page.note("  (no output yet)", "dim");
     } else {
         let width = page.width;
-        for line in cell.output.lines() {
+        for line in workflow.output.lines() {
             match line.strip_prefix("## phase:") {
                 Some(phase) => {
                     page.gap();

@@ -21,7 +21,8 @@ use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 
-use crate::codemode::{CellRegistry, CodeModeStore, StoreWrites};
+use crate::codemode::{CodeModeStore, StoreWrites};
+use crate::workflow::WorkflowRegistry;
 use crate::{
     AgentEvent, AgentQueueHandle, AssistantStreamEvent, CancellationToken, CodeModeMode, GoalState,
     InteractionClient, PendingSwitchHandle, ProviderRequestOptions, ProviderResponse,
@@ -53,7 +54,7 @@ const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
 
 pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> String {
     let has = |name| visible_tools.iter().any(|tool| tool.name == name);
-    let delegation = has("agent") || has("workflow") || has("list_agents") || has("codemode");
+    let delegation = has("agent") || has("workflow") || has("list_agents");
     let mut prompt = if delegation {
         base.to_owned()
     } else {
@@ -1040,7 +1041,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) allowed_tools: Option<&'a HashSet<String>>,
     pub(crate) compact_tool_catalog: bool,
     pub(crate) codemode_store: &'a mut CodeModeStore,
-    pub(crate) codemode_cells: &'a mut CellRegistry,
+    pub(crate) workflows: &'a mut WorkflowRegistry,
     pub(crate) queue: Option<&'a AgentQueueHandle>,
     pub(crate) request_options: &'a ProviderRequestOptions,
     /// `None` keeps the pre-existing subagent image behavior.
@@ -1147,7 +1148,7 @@ pub(crate) async fn run_prompt(
     sink: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
 ) -> Result<bool> {
     let mut codemode_store = CodeModeStore::default();
-    let mut codemode_cells = CellRegistry::default();
+    let mut workflows = WorkflowRegistry::default();
     let mut retry_excluded_messages = HashSet::new();
     let retry_control = RetryControlHandle::default();
     let compaction_active = AtomicBool::new(false);
@@ -1187,7 +1188,7 @@ pub(crate) async fn run_prompt(
         allowed_tools,
         compact_tool_catalog: false,
         codemode_store: &mut codemode_store,
-        codemode_cells: &mut codemode_cells,
+        workflows: &mut workflows,
         queue,
         request_options,
         auto_resize_images: None,
@@ -1293,7 +1294,7 @@ async fn run_prompt_inner(
         allowed_tools,
         compact_tool_catalog,
         codemode_store,
-        codemode_cells,
+        workflows,
         queue,
         request_options,
         auto_resize_images,
@@ -2943,7 +2944,7 @@ async fn run_prompt_inner(
                         persist_plan: &mut persist_plan,
                         emit_event: &mut sink,
                         codemode_store,
-                        codemode_cells,
+                        workflows,
                         persist_codemode_store: &mut persist_codemode_store,
                         subagent_config,
                         background_subagents,
@@ -3356,7 +3357,7 @@ impl ModelToolCatalog {
                     .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
                     .cloned(),
             );
-            listed.retain(|tool| tools::is_script_tool(&tool.name));
+            listed.retain(|tool| tools::is_codemode_tool(&tool.name));
             listed
         } else {
             mcp.codemode_definitions()

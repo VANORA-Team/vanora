@@ -131,7 +131,7 @@ pub const COMMAND_GET_TEAM: &str = "get_team";
 pub const COMMAND_JOIN_TEAM: &str = "join_team";
 /// Leave the team the session joined.
 pub const COMMAND_LEAVE_TEAM: &str = "leave_team";
-/// Read workflow cells owned by the active session.
+/// Read workflow runs owned by the active session.
 pub const COMMAND_GET_WORKFLOWS: &str = "get_workflows";
 /// Queue a message for another team session on the same host.
 pub const COMMAND_SEND_TEAM_MESSAGE: &str = "send_team_message";

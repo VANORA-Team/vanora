@@ -620,7 +620,7 @@ fn preview_gallery() {
         use vanora_core::{
             BackgroundSubagentKind as Kind, BackgroundSubagentSnapshot as Run,
             BackgroundSubagentStatus as Status, SubagentStepSnapshot as Step,
-            SubagentStepStatus as StepStatus, WorkflowCellSnapshot,
+            SubagentStepStatus as StepStatus, WorkflowRunSnapshot,
         };
         let now = crate::unix_now_ms();
         let step = |agent: &str, prompt: &str, status, seconds: u64, activity: Option<&str>| Step {
@@ -745,16 +745,18 @@ fn preview_gallery() {
                     error: None,
                     started_at_ms: now - 20_000,
                     ended_at_ms: None,
-                    origin: Some("cell-2".to_owned()),
+                    origin: Some("wf-2".to_owned()),
                 },
             ];
             agents.unread_subagent_runs.insert("subagent-1".to_owned());
-            agents.workflow_cells = vec![WorkflowCellSnapshot {
-                id: "cell-2".to_owned(),
+            agents.workflow_runs = vec![WorkflowRunSnapshot {
+                id: "wf-2".to_owned(),
                 title: Some("Status band review".to_owned()),
                 started_at_ms: now - 62_000,
                 queued: false,
                 running: true,
+                failed: false,
+                cancelled: false,
                 elapsed_ms: 62_000,
                 output: "## phase: review\n## phase: merge\n".to_owned(),
             }];
@@ -927,7 +929,7 @@ fn preview_gallery() {
 
         let mut workflow = make();
         let _ = workflow.focus_agents();
-        workflow.open_agent(AgentKey::Workflow("cell-2".to_owned()));
+        workflow.open_agent(AgentKey::Workflow("wf-2".to_owned()));
         sections.push((
             "A workflow and the agent it started · 140×30",
             render(&workflow, 140, 30),

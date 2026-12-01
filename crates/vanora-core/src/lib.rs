@@ -27,6 +27,7 @@ pub mod host_task_files;
 mod html_preview;
 pub mod images;
 pub mod interaction;
+mod js_sandbox;
 mod lsp;
 mod mcp;
 mod model;
@@ -79,6 +80,7 @@ mod tool_sampling;
 mod tool_shell;
 pub mod tools;
 mod undo_snapshot;
+mod workflow;
 pub mod workspace_resources;
 pub mod workspace_trust;
 
@@ -120,7 +122,6 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
-pub use codemode::{WorkflowCellSnapshot, WorkflowCells};
 pub use control::*;
 pub use events::*;
 pub use export_html::{
@@ -268,6 +269,7 @@ pub use vanora_session::{
     SessionImport, SessionMetadata, SessionSnapshot, SessionStore, SessionSummary,
     explicit_agent_dir, resolve_agent_dir, set_agent_dir_override,
 };
+pub use workflow::{WorkflowRunSnapshot, WorkflowRuns};
 
 /// Environment variable holding the per-terminal secret for OSC 7577 resume
 /// reporting. Child processes must never inherit it.

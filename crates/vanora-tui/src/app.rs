@@ -464,8 +464,8 @@ pub(crate) struct App {
     /// `branchSummary.skipPrompt`: jump without the selector and never summarize.
     pub(crate) branch_summary_skip_prompt: bool,
     pub(crate) subagent_runs: Vec<BackgroundSubagentSnapshot>,
-    pub(crate) workflow_cells: Vec<WorkflowCellSnapshot>,
-    /// Workflow launch calls that may not have published a cell yet.
+    pub(crate) workflow_runs: Vec<WorkflowRunSnapshot>,
+    /// Workflow launch calls that may not have published a run yet.
     pub(crate) workflow_launches: HashSet<String>,
     pub(crate) unread_subagent_runs: HashSet<String>,
     pub(crate) sidebar_dismissed: bool,
@@ -821,7 +821,7 @@ impl App {
             branch_summary_editor: None,
             branch_summary_skip_prompt: false,
             subagent_runs: Vec::new(),
-            workflow_cells: Vec::new(),
+            workflow_runs: Vec::new(),
             workflow_launches: HashSet::new(),
             unread_subagent_runs: HashSet::new(),
             sidebar_dismissed: false,

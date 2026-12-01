@@ -2900,7 +2900,7 @@ impl Default for BackgroundSubagentManager {
 pub struct SubagentControl {
     manager: BackgroundSubagentManager,
     session_id: std::sync::Arc<dyn Fn() -> String + Send + Sync>,
-    workflows: Option<crate::codemode::WorkflowCells>,
+    workflows: Option<crate::workflow::WorkflowRuns>,
     team: Option<TeamAccess>,
 }
 
@@ -2917,9 +2917,9 @@ impl SubagentControl {
         }
     }
 
-    /// List the session's workflow cells through `cells`.
-    pub(crate) fn with_workflows(mut self, cells: crate::codemode::WorkflowCells) -> Self {
-        self.workflows = Some(cells);
+    /// List or stop the session's workflow runs through `runs`.
+    pub(crate) fn with_workflows(mut self, runs: crate::workflow::WorkflowRuns) -> Self {
+        self.workflows = Some(runs);
         self
     }
 
@@ -2929,12 +2929,19 @@ impl SubagentControl {
         self
     }
 
-    /// The session's workflow cells, running and finished.
-    pub fn workflow_cells(&self) -> Vec<crate::WorkflowCellSnapshot> {
+    /// The session's workflow runs, running and finished.
+    pub fn workflow_runs(&self) -> Vec<crate::WorkflowRunSnapshot> {
         self.workflows
             .as_ref()
-            .map(crate::codemode::WorkflowCells::snapshot)
+            .map(crate::workflow::WorkflowRuns::snapshot)
             .unwrap_or_default()
+    }
+
+    /// Request cancellation of an active workflow run in this session.
+    pub fn stop_workflow(&self, run_id: &str) -> Result<bool> {
+        self.workflows
+            .as_ref()
+            .map_or(Ok(false), |workflows| workflows.stop(run_id))
     }
 
     fn team(&self) -> Result<&TeamAccess> {

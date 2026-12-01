@@ -425,12 +425,9 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => ToolCapability::ReadOnly,
-        "goal"
-        | "todo"
-        | "exit_plan_mode"
-        | "codemode_wait"
-        | "codemode_terminate"
-        | crate::html_preview::TOOL_NAME => ToolCapability::State,
+        "goal" | "todo" | "exit_plan_mode" | crate::html_preview::TOOL_NAME => {
+            ToolCapability::State
+        }
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,

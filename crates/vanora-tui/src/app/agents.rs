@@ -240,9 +240,9 @@ pub(crate) fn run_title(run: &BackgroundSubagentSnapshot) -> String {
     }
 }
 
-/// The workflow cells in sidebar order, newest first.
-pub(crate) fn ordered_workflow_cells(cells: &[WorkflowCellSnapshot]) -> Vec<&WorkflowCellSnapshot> {
-    let mut ordered = cells.iter().collect::<Vec<_>>();
+/// The workflow runs in sidebar order, newest first.
+pub(crate) fn ordered_workflow_runs(runs: &[WorkflowRunSnapshot]) -> Vec<&WorkflowRunSnapshot> {
+    let mut ordered = runs.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
         right
             .started_at_ms
@@ -252,10 +252,10 @@ pub(crate) fn ordered_workflow_cells(cells: &[WorkflowCellSnapshot]) -> Vec<&Wor
     ordered
 }
 
-/// A workflow cell's human-readable name: its explicit title when set, otherwise `Workflow` (or
+/// A workflow run's human-readable name: its explicit title when set, otherwise `Workflow` (or
 /// `Workflow 1`, `Workflow 2`, … in start order when several untitled workflows are listed).
-pub(crate) fn workflow_title(app: &App, cell: &WorkflowCellSnapshot) -> String {
-    if let Some(title) = cell
+pub(crate) fn workflow_title(app: &App, workflow: &WorkflowRunSnapshot) -> String {
+    if let Some(title) = workflow
         .title
         .as_deref()
         .map(str::trim)
@@ -264,7 +264,7 @@ pub(crate) fn workflow_title(app: &App, cell: &WorkflowCellSnapshot) -> String {
         return sanitize_single_line(title);
     }
     let mut untitled = app
-        .workflow_cells
+        .workflow_runs
         .iter()
         .filter(|candidate| {
             candidate
@@ -283,56 +283,58 @@ pub(crate) fn workflow_title(app: &App, cell: &WorkflowCellSnapshot) -> String {
     });
     match untitled
         .iter()
-        .position(|candidate| candidate.id == cell.id)
+        .position(|candidate| candidate.id == workflow.id)
     {
         Some(index) => format!("Workflow {}", index + 1),
         None => "Workflow".to_owned(),
     }
 }
 
-/// A human-readable note saying which workflow started `run`, without exposing its internal cell
+/// A human-readable note saying which workflow started `run`, without exposing its internal run
 /// ID.
 pub(crate) fn run_origin_label(app: &App, run: &BackgroundSubagentSnapshot) -> Option<String> {
     run.origin.as_deref()?;
-    Some(match run_cell(app, run) {
-        Some(cell)
-            if cell
+    Some(match run_workflow(app, run) {
+        Some(workflow)
+            if workflow
                 .title
                 .as_deref()
                 .is_some_and(|title| !title.trim().is_empty()) =>
         {
-            format!("started by workflow · {}", workflow_title(app, cell))
+            format!("started by workflow · {}", workflow_title(app, workflow))
         }
-        Some(cell) => format!("started by {}", workflow_title(app, cell)),
+        Some(workflow) => format!("started by {}", workflow_title(app, workflow)),
         None => "started by a workflow".to_owned(),
     })
 }
 
-/// The listed workflow cell whose script started `run`, under which the sidebar lists it.
-pub(crate) fn run_cell<'a>(
+/// The listed workflow run whose script started `run`, under which the sidebar lists it.
+pub(crate) fn run_workflow<'a>(
     app: &'a App,
     run: &BackgroundSubagentSnapshot,
-) -> Option<&'a WorkflowCellSnapshot> {
+) -> Option<&'a WorkflowRunSnapshot> {
     let origin = run.origin.as_deref()?;
-    app.workflow_cells.iter().find(|cell| cell.id == origin)
+    app.workflow_runs
+        .iter()
+        .find(|workflow| workflow.id == origin)
 }
 
-/// The runs the workflow cell `id` started, newest first.
-pub(crate) fn cell_runs<'a>(app: &'a App, id: &str) -> Vec<&'a BackgroundSubagentSnapshot> {
+/// The subagent runs that workflow `id` started, newest first.
+pub(crate) fn workflow_child_runs<'a>(
+    app: &'a App,
+    id: &str,
+) -> Vec<&'a BackgroundSubagentSnapshot> {
     ordered_runs(&app.subagent_runs)
         .into_iter()
         .filter(|run| run.origin.as_deref() == Some(id))
         .collect()
 }
 
-/// One entry of the sidebar's menu: a run on its own, or a workflow cell with the runs its script
+/// One entry of the sidebar's menu: a run on its own, or a workflow run with the runs its script
 /// started.
 pub(crate) enum MenuItem<'a> {
     Run(&'a BackgroundSubagentSnapshot),
-    Workflow(
-        &'a WorkflowCellSnapshot,
-        Vec<&'a BackgroundSubagentSnapshot>,
-    ),
+    Workflow(&'a WorkflowRunSnapshot, Vec<&'a BackgroundSubagentSnapshot>),
 }
 
 /// What the sidebar lists, by section: the work still going, then the team, then what finished.
@@ -350,11 +352,11 @@ impl SidebarMenu<'_> {
 }
 
 /// The sidebar's menu for `app`. A run a listed workflow started goes under the workflow, and a
-/// workflow stays active while its cell is queued or running.
+/// workflow stays active while its run is queued or running.
 pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
     let mut menu = SidebarMenu::default();
     for run in ordered_runs(&app.subagent_runs) {
-        if run_cell(app, run).is_some() {
+        if run_workflow(app, run).is_some() {
             continue;
         }
         if run_is_active(run.status) {
@@ -363,9 +365,9 @@ pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
             menu.finished.push(MenuItem::Run(run));
         }
     }
-    for cell in ordered_workflow_cells(&app.workflow_cells) {
-        let item = MenuItem::Workflow(cell, cell_runs(app, &cell.id));
-        if cell.is_active() {
+    for workflow in ordered_workflow_runs(&app.workflow_runs) {
+        let item = MenuItem::Workflow(workflow, workflow_child_runs(app, &workflow.id));
+        if workflow.is_active() {
             menu.running.push(item);
         } else {
             menu.finished.push(item);
@@ -529,7 +531,7 @@ impl App {
             AgentKey::Step { task_id, index } => self
                 .subagent_run(task_id)
                 .is_some_and(|run| *index < run.steps.len()),
-            AgentKey::Workflow(id) => self.workflow_cells.iter().any(|cell| &cell.id == id),
+            AgentKey::Workflow(id) => self.workflow_runs.iter().any(|run| &run.id == id),
             AgentKey::Team(id) => self.team_sessions.iter().any(|session| &session.id == id),
         }
     }
@@ -654,9 +656,9 @@ impl App {
                 Some((AgentKey::Run(task_id.clone()), PageEntry::Agent(*index)))
             }
             AgentKey::Run(task_id) => {
-                let cell = run_cell(self, self.subagent_run(task_id)?)?;
+                let workflow = run_workflow(self, self.subagent_run(task_id)?)?;
                 Some((
-                    AgentKey::Workflow(cell.id.clone()),
+                    AgentKey::Workflow(workflow.id.clone()),
                     PageEntry::Run(task_id.clone()),
                 ))
             }
@@ -822,7 +824,7 @@ impl App {
             .subagent_runs
             .iter()
             .filter_map(|run| run.origin.clone())
-            .filter(|origin| !self.workflow_cells.iter().any(|cell| &cell.id == origin))
+            .filter(|origin| !self.workflow_runs.iter().any(|run| &run.id == origin))
             .filter(|origin| !self.requested_run_origins.contains(origin))
             .collect::<Vec<_>>();
         let active = self.has_active_workflows();
@@ -839,8 +841,7 @@ impl App {
     }
 
     pub(crate) fn has_active_workflows(&self) -> bool {
-        !self.workflow_launches.is_empty()
-            || self.workflow_cells.iter().any(|cell| cell.is_active())
+        !self.workflow_launches.is_empty() || self.workflow_runs.iter().any(|run| run.is_active())
     }
 
     /// Whether the sidebar should list the team sessions again, once.

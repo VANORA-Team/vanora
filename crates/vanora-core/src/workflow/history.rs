@@ -1,4 +1,4 @@
-//! Durable records for Workflow scripts belonging to a saved conversation.
+//! Durable records for Workflow runs belonging to a saved conversation.
 
 use std::{
     collections::HashSet,
@@ -46,7 +46,6 @@ pub(super) struct WorkflowOutcome {
     pub subagents: Vec<BackgroundSubagentSnapshot>,
     pub cancelled: bool,
     pub elapsed_ms: u64,
-    pub pending_store_writes: bool,
 }
 
 impl WorkflowRecord {

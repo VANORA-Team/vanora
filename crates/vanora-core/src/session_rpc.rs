@@ -274,7 +274,7 @@ pub fn subagent_control_response(
                 .and_then(|page| Ok(serde_json::to_value(page)?)),
         ),
         RpcCommand::GetWorkflows { .. } => {
-            Some(serde_json::to_value(control.workflow_cells()).map_err(anyhow::Error::from))
+            Some(serde_json::to_value(control.workflow_runs()).map_err(anyhow::Error::from))
         }
         RpcCommand::GetTeam { .. } => Some(
             control
@@ -385,7 +385,7 @@ pub fn session_runtime_response(
             serde_json::to_value(session.team_snapshot()).map_err(anyhow::Error::from)
         }
         RpcCommand::GetWorkflows { .. } => {
-            serde_json::to_value(session.workflow_cells()).map_err(anyhow::Error::from)
+            serde_json::to_value(session.workflow_runs()).map_err(anyhow::Error::from)
         }
         RpcCommand::SendTeamMessage {
             session: target,

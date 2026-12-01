@@ -128,7 +128,7 @@ mod tests {
             true,
         )?;
         assert!(!has_session_search(&tools));
-        assert!(!super::super::is_script_tool(SESSION_SEARCH_TOOL_NAME));
+        assert!(!super::super::is_codemode_tool(SESSION_SEARCH_TOOL_NAME));
         assert!(
             super::super::definitions_for(Some(&[SESSION_SEARCH_TOOL_NAME.to_owned()].into()))
                 .is_err()

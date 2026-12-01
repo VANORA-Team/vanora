@@ -1,14 +1,14 @@
 (async () => {
-const __bridge = globalThis.__vanoraCodeModeBridge;
-delete globalThis.__vanoraCodeModeBridge;
-const __outputEvent = globalThis.__vanoraCodeModeOutput;
-delete globalThis.__vanoraCodeModeOutput;
-const __discovery = globalThis.__vanoraCodeModeDiscovery;
-delete globalThis.__vanoraCodeModeDiscovery;
-const __modelBridge = globalThis.__vanoraCodeModeModels;
-delete globalThis.__vanoraCodeModeModels;
-const __started = globalThis.__vanoraCodeModeStarted;
-delete globalThis.__vanoraCodeModeStarted;
+const __bridge = globalThis.__vanoraScriptBridge;
+delete globalThis.__vanoraScriptBridge;
+const __outputEvent = globalThis.__vanoraScriptOutput;
+delete globalThis.__vanoraScriptOutput;
+const __discovery = globalThis.__vanoraScriptDiscovery;
+delete globalThis.__vanoraScriptDiscovery;
+const __modelBridge = globalThis.__vanoraScriptModels;
+delete globalThis.__vanoraScriptModels;
+const __started = globalThis.__vanoraScriptStarted;
+delete globalThis.__vanoraScriptStarted;
 delete globalThis.WebAssembly;
 
 (function lockdown() {
@@ -318,36 +318,6 @@ for (const item of __manifest) {
 }
 Object.freeze(tools);
 Object.freeze(ALL_TOOLS);
-async function agent(input) {
-    const request = typeof input === "string" ? { agent: "default", task: input } : { ...input };
-    if (request.background === undefined) request.background = false;
-    return tools.agent(request);
-}
-async function parallel(tasks) {
-    if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
-    for (const [index, task] of tasks.entries()) {
-        if (!(task instanceof Promise)) {
-            throw new TypeError("parallel item " + (index + 1) + " must be a Promise; call agent(...) before passing it to parallel");
-        }
-    }
-    if (!__VANORA_WORKFLOW__) return Promise.all(tasks);
-    const results = await Promise.allSettled(tasks);
-    return results.map((result) => result.status === "fulfilled" ? result.value : {
-        status: "failed",
-        error: result.reason instanceof Error ? result.reason.message : __format(result.reason),
-    });
-}
-async function pipeline(items, mapper) {
-    if (!Array.isArray(items)) throw new TypeError("pipeline expects an array");
-    if (typeof mapper !== "function") throw new TypeError("pipeline expects a function");
-    const results = [];
-    for (const item of items) results.push(await mapper(item));
-    return results;
-}
-function phase(name) {
-    if (__finished) return;
-    text("## phase: " + String(name));
-}
 const __comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 function __guard(target, label, names, hint) {
     return new Proxy(target, {
@@ -371,10 +341,6 @@ function __guard(target, label, names, hint) {
 }
 const toolsProxy = __guard(tools, "tools", ALL_TOOLS.map((tool) => tool.name), "ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.");
 Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
-Object.defineProperty(globalThis, "agent", { value: agent, enumerable: true });
-Object.defineProperty(globalThis, "parallel", { value: parallel, enumerable: true });
-Object.defineProperty(globalThis, "pipeline", { value: pipeline, enumerable: true });
-Object.defineProperty(globalThis, "phase", { value: phase, enumerable: true });
 Object.defineProperty(globalThis, "ALL_TOOLS", { value: ALL_TOOLS, enumerable: true });
 Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
 Object.defineProperty(globalThis, "text", { value: text, enumerable: true });

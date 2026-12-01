@@ -624,7 +624,7 @@ fn remote_runtime_event(
             remote_response_data::<vanora_core::TeamSnapshot>(response).map(UiEvent::TeamSnapshot)
         }
         SessionSettingRequest::Workflows => {
-            remote_response_data::<Vec<WorkflowCellSnapshot>>(response).map(UiEvent::WorkflowCells)
+            remote_response_data::<Vec<WorkflowRunSnapshot>>(response).map(UiEvent::WorkflowRuns)
         }
         SessionSettingRequest::TeamMessage { .. }
         | SessionSettingRequest::SubagentMessage { .. }
@@ -3898,9 +3898,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             }
                         }
                         SessionSettingRequest::Workflows => {
-                            let cells = session.workflow_cells();
+                            let runs = session.workflow_runs();
                             event_tx
-                                .send((tab_id, UiEvent::WorkflowCells(cells)))
+                                .send((tab_id, UiEvent::WorkflowRuns(runs)))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::Team => {
