@@ -2336,7 +2336,10 @@ pub(crate) enum ClipboardCopyDelivery {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
-    Interaction,
+    Question {
+        interaction: InteractionKey,
+        index: usize,
+    },
     LanInvitation,
     SessionRename(SessionId),
     Login,
@@ -2669,11 +2672,13 @@ pub(crate) fn plan_approval_decision(choice: usize) -> PlanDecision {
     PLAN_APPROVAL_CHOICES[choice.min(PLAN_APPROVAL_CHOICES.len() - 1)].0
 }
 
-pub(crate) fn is_question_interaction(app: &App) -> bool {
-    app.state == RunState::AwaitingInteraction
-        && app
-            .current_interaction()
-            .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. }))
+pub(crate) fn current_question_key(app: &App) -> Option<InteractionKey> {
+    if app.state != RunState::AwaitingInteraction {
+        return None;
+    }
+    app.current_interaction()
+        .filter(|request| matches!(request.kind(), InteractionKind::Question { .. }))
+        .map(UiInteractionRequest::key)
 }
 
 pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
@@ -2707,8 +2712,11 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
     {
         return Some(ClipboardPasteTarget::SessionRename(rename.session_id));
     }
-    if is_question_interaction(app) {
-        return Some(ClipboardPasteTarget::Interaction);
+    if let Some(interaction) = current_question_key(app) {
+        return Some(ClipboardPasteTarget::Question {
+            interaction,
+            index: app.ask_form.current,
+        });
     }
     if app.access_panel.is_some()
         || app.mcp_picker.is_some()
@@ -2858,15 +2866,13 @@ pub(crate) fn apply_clipboard_paste(
                     }
                     false
                 }
-                ClipboardPasteTarget::Interaction => {
-                    if !is_question_interaction(app) {
+                ClipboardPasteTarget::Question { .. } => {
+                    if clipboard_paste_target(app) != Some(target) {
                         app.status = "The interaction changed before the clipboard paste completed"
                             .to_owned();
                         return false;
                     }
-                    for character in text.chars() {
-                        app.insert_interaction_char(character);
-                    }
+                    app.paste_question_answer(&text);
                     app.status = "Pasted clipboard text".to_owned();
                     false
                 }

@@ -144,6 +144,26 @@ impl App {
             .and_then(|request| request.kind().questions())
     }
 
+    pub(crate) fn paste_question_answer(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.sync_ask_form();
+        let Some(row) = self
+            .current_questions()
+            .and_then(|questions| questions.get(self.ask_form.current).map(own_answer_row))
+        else {
+            return;
+        };
+        self.interaction_choice = row;
+        insert_grapheme_str(
+            &mut self.interaction_input,
+            &mut self.interaction_cursor,
+            text,
+        );
+        self.interaction_vertical_column = None;
+    }
+
     /// Point the form at the interaction on screen: put the previous form aside while its request
     /// still waits, and bring back the new one's form, or start it empty.
     pub(crate) fn sync_ask_form(&mut self) {

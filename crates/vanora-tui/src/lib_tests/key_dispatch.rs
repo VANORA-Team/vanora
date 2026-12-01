@@ -942,9 +942,10 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
     let mut app = test_app();
     app.state = RunState::AwaitingInteraction;
     app.pending_interactions.push_back(question_interaction());
+    let target = clipboard_paste_target(&app).unwrap();
     assert!(!apply_clipboard_paste(
         &mut app,
-        ClipboardPasteTarget::Interaction,
+        target,
         ClipboardPayload::Image(vec![1])
     ));
     assert!(app.status.contains("only be attached to a prompt"));

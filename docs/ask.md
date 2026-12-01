@@ -127,8 +127,10 @@ has only that row.
   while words are typed. On the own-answer row they move through the lines of
   a multi-line answer, and ↑ from its first line returns to the options with
   the words kept.
-- **Typing** moves the highlight to the own-answer row, which shows the first
-  line of what is typed; the words are edited on the editor row below.
+- **Typing or pasting text** moves the highlight to the own-answer row. It shows
+  the first line of the answer. The editor below holds the full text. If you
+  switch questions while the system clipboard is being read, Vanora discards
+  the pending paste.
 - **Space** checks or unchecks the highlighted option of a multi-select
   question, also while words are typed. On the own-answer row it types a
   space.

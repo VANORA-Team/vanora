@@ -345,6 +345,62 @@ fn non_blocking_answers_replay_as_the_readers_message() {
 }
 
 #[test]
+fn pasted_custom_answer_submits_without_the_highlighted_suggestion() {
+    for clipboard in [false, true] {
+        let mut app = test_app();
+        let question = AskQuestion {
+            question: "Which database?".to_owned(),
+            header: None,
+            options: vec![option("Postgres", None), option("SQLite", None)],
+            multi_select: false,
+        };
+        asking(&mut app, 80, InteractionKind::ask(vec![question]), false);
+        handle_key(&mut app, key(KeyCode::Down), 80);
+        assert_eq!(app.interaction_choice, 1);
+        let answer = "自建\r\n数据库";
+        if clipboard {
+            let target = clipboard_paste_target(&app).unwrap();
+            apply_clipboard_paste(&mut app, target, ClipboardPayload::Text(answer.to_owned()));
+        } else {
+            route_bracketed_paste(&mut app, answer);
+        }
+        assert_eq!(app.interaction_choice, 2);
+        assert_eq!(app.interaction_cursor, 6);
+        let Action::Respond(response) = handle_key(&mut app, key(KeyCode::Enter), 80) else {
+            panic!("pasting an answer must allow submission");
+        };
+        assert_eq!(
+            response,
+            InteractionResponse::Answers(vec![AskAnswer::text("自建\n数据库")])
+        );
+    }
+}
+
+#[test]
+fn pending_clipboard_answer_stays_with_its_original_question() {
+    let mut app = test_app();
+    asking(&mut app, 80, form(), false);
+    let target = clipboard_paste_target(&app).unwrap();
+    handle_key(&mut app, key(KeyCode::Tab), 80);
+    apply_clipboard_paste(
+        &mut app,
+        target,
+        ClipboardPayload::Text("first answer".to_owned()),
+    );
+    assert!(app.interaction_input.is_empty());
+
+    app.handle_worker_event(UiEvent::RemoteInteractionResolved(80));
+    asking(&mut app, 81, form(), false);
+    assert_eq!(app.ask_form.current, 0);
+    apply_clipboard_paste(
+        &mut app,
+        target,
+        ClipboardPayload::Text("first answer".to_owned()),
+    );
+    assert!(app.interaction_input.is_empty());
+}
+
+#[test]
 fn every_question_takes_an_answer_in_the_readers_own_words() {
     for deferred in [false, true] {
         let mut app = test_app();

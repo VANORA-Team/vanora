@@ -84,7 +84,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     {
         return BracketedPasteTarget::Ignored;
     }
-    if is_question_interaction(app) {
+    if current_question_key(app).is_some() {
         return BracketedPasteTarget::Interaction;
     }
     if prompt_paste_target_available(app) {
@@ -171,9 +171,7 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             true
         }
         BracketedPasteTarget::Interaction => {
-            for character in normalize_bracketed_paste(text).chars() {
-                app.insert_interaction_char(character);
-            }
+            app.paste_question_answer(&normalize_bracketed_paste(text));
             false
         }
         BracketedPasteTarget::Ignored => false,
