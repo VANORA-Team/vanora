@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -87,26 +87,25 @@ pub(super) struct RpcRequestStore {
 #[derive(Clone)]
 pub(super) struct RpcRequestStoreFactory {
     database_path: PathBuf,
-    store: Arc<OnceLock<std::result::Result<Arc<RpcRequestStore>, String>>>,
+    store: Arc<Mutex<Option<Arc<RpcRequestStore>>>>,
 }
 
 impl RpcRequestStoreFactory {
     pub(super) fn new(database_path: impl Into<PathBuf>) -> Self {
         Self {
             database_path: database_path.into(),
-            store: Arc::new(OnceLock::new()),
+            store: Arc::new(Mutex::new(None)),
         }
     }
 
     pub(super) fn open(&self) -> Result<Arc<RpcRequestStore>> {
-        self.store
-            .get_or_init(|| {
-                RpcRequestStore::open(&self.database_path)
-                    .map(Arc::new)
-                    .map_err(|error| format!("{error:#}"))
-            })
-            .clone()
-            .map_err(anyhow::Error::msg)
+        let mut store = crate::sync::mutex_lock(&self.store);
+        if let Some(open) = store.as_ref() {
+            return Ok(Arc::clone(open));
+        }
+        let open = Arc::new(RpcRequestStore::open(&self.database_path)?);
+        *store = Some(Arc::clone(&open));
+        Ok(open)
     }
 }
 
@@ -572,6 +571,18 @@ fn request_ttl_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_can_retry_after_the_previous_owner_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requests.sqlite");
+        let owner = RpcRequestStore::open(&path).unwrap();
+        let next = RpcRequestStoreFactory::new(&path);
+        assert!(next.open().is_err());
+        drop(owner);
+        let open = next.open().unwrap();
+        assert!(Arc::ptr_eq(&open, &next.clone().open().unwrap()));
+    }
 
     #[test]
     fn upgrades_version_one_and_preserves_request_claims() {

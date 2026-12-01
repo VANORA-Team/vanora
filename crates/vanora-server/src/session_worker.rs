@@ -604,6 +604,7 @@ pub(crate) async fn run_worker(
                         // old agent before allowing another attachment to open it.
                         drop(agent);
                         interaction_task.abort();
+                        let _ = interaction_task.await;
                         retirement.finish();
                         return;
                     }
@@ -830,6 +831,8 @@ pub(crate) async fn run_worker(
     close_pending_interactions(&pending, &events, true);
     agent.clear_interaction_client();
     interaction_task.abort();
+    // The forwarder holds the event hub and its database lock until it exits.
+    let _ = interaction_task.await;
 }
 
 struct RunBashParams<'a> {
