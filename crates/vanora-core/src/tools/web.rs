@@ -265,13 +265,15 @@ fn html_to_text(html: &str) -> String {
             break;
         };
         let tag = &after_lt[..end];
-        let name = tag
+        let closing_tag = tag.strip_prefix('/');
+        let name = closing_tag
+            .unwrap_or(tag)
             .split(['/', ' ', '\t', '\r', '\n', '\x0c'])
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
         rest = &after_lt[end + 1..];
-        if matches!(name.as_str(), "script" | "style") {
+        if closing_tag.is_none() && matches!(name.as_str(), "script" | "style") {
             let lower_rest = &lowercase[html.len() - rest.len()..];
             let closing = format!("</{name}");
             let close = lower_rest.match_indices(&closing).find(|(index, _)| {
@@ -1408,6 +1410,10 @@ mod tests {
             "beforeafter"
         );
         assert_eq!(html_to_text("visible<style>unclosed"), "visible");
+        assert_eq!(
+            html_to_text("<div>Price</div><span>Tax</span><p>Alpha</p>Beta"),
+            "Price\nTax\nAlpha\nBeta"
+        );
         assert_eq!(
             html_to_text(r#"<p title="a > b">One<!-- x > y --> two</p>"#),
             "One two"
