@@ -3302,18 +3302,7 @@ async fn run_subagents(
     if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
-        let interaction = if permission.workflow.is_some()
-            || tasks.iter().any(|task| {
-                task.isolation.is_some()
-                    || (task.cwd.is_some()
-                        && definitions.get(&task.agent).is_some_and(|definition| {
-                            definition.isolation == crate::SubagentIsolation::None
-                        }))
-            }) {
-            interaction.map(InteractionClient::blocking_only)
-        } else {
-            None
-        };
+        let interaction = interaction.map(InteractionClient::for_background);
         let invocation = parsed.invocation;
         let config_for_job = config.clone();
         let root = root.to_path_buf();
@@ -8359,6 +8348,124 @@ pub(crate) mod subagent_sync_tests {
             "frontend"
         );
         assert!(!root.join("index.html").exists());
+    }
+
+    #[tokio::test]
+    async fn default_background_subagent_retains_background_approval_channel() {
+        use std::process::Command;
+
+        let build = std::env::current_exe().unwrap();
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)
+            .unwrap()
+            .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+        {
+            return;
+        }
+        let fixture = tempfile::tempdir_in(target).unwrap();
+        let root = fixture.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("seed.txt"), "seed\n").unwrap();
+        for args in [
+            &["init"][..],
+            &["add", "seed.txt"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            ][..],
+        ] {
+            let status = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let root = root.canonicalize().unwrap();
+        let transport = MockTransport::with_responses(vec![
+            agent_response(
+                json!({
+                    "type": "tool_use",
+                    "id": "run_bash",
+                    "name": "bash",
+                    "input": {
+                        "command": "printf 'approved-from-background'",
+                        "sandboxPermissions": "require_escalated",
+                        "justification": "test background worker approval"
+                    }
+                }),
+                "tool_use",
+            ),
+            agent_response(json!({"type": "text", "text": "bash finished"}), "end_turn"),
+        ]);
+        let workspace = ToolWorkspace::local(&root).unwrap();
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let mut config = sync_test_config(&root, transport);
+        config.agent_user_dir = fixture.path().join("data/agents");
+        let manager = BackgroundSubagentManager::new();
+        let (interaction, mut requests) = InteractionClient::channel();
+        let permission = || {
+            ChildPermission::inherit(&SessionPermissions::new(
+                crate::legacy_permission_preset(PermissionMode::Ask),
+                PermissionRules::empty(),
+                false,
+            ))
+        };
+        let cancellation = CancellationToken::new();
+        let mut grants = HashSet::new();
+        let started = run_task_tool(
+            "start",
+            &json!({"agent": "worker", "task": "Write approved.txt"}),
+            &root,
+            &workspace,
+            &executor,
+            permission(),
+            Some(&interaction),
+            &mut grants,
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        let id = started.details.as_ref().unwrap()["taskId"]
+            .as_str()
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::interaction::InteractionEvent::Request(request) =
+                    requests.recv().await.unwrap()
+                {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("background subagent approval request");
+        assert!(
+            request.is_background(),
+            "background subagent approval must be tagged is_background()"
+        );
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+            .unwrap();
+        let settled = manager
+            .wait(id, &cancellation, Some(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status, BackgroundSubagentStatus::Completed);
+        assert_eq!(settled.steps[0].output.as_deref(), Some("bash finished"));
     }
 
     #[tokio::test]

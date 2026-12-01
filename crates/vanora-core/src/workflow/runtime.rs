@@ -977,7 +977,7 @@ async fn start_with_seed(
         workspace: workspace.clone(),
         command_executor: Arc::clone(command_executor),
         permissions: permissions.clone(),
-        interaction: interaction.cloned(),
+        interaction: interaction.map(InteractionClient::for_background),
         session_allowed_tools: session_allowed_tools.clone(),
         initial_grants: session_allowed_tools.clone(),
         mcp: mcp.clone(),

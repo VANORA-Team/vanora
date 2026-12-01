@@ -946,6 +946,7 @@ impl SessionEventHub {
         prompt_id: Option<String>,
         success: bool,
         error: Option<String>,
+        automatic: bool,
     ) -> Result<()> {
         let persisted = match self.persistence.clone() {
             Some(persistence) => {
@@ -969,15 +970,19 @@ impl SessionEventHub {
                 summary.run_id
             );
         }
+        let mut event = json!({
+            "type": "session_settled",
+            "promptId": prompt_id,
+            "runId": summary.run_id,
+            "outcome": summary.outcome,
+            "success": success,
+            "error": error,
+        });
+        if automatic {
+            event["automatic"] = json!(true);
+        }
         self.publish_with_activity(
-            RpcOutputRecord::Event(json!({
-                "type": "session_settled",
-                "promptId": prompt_id,
-                "runId": summary.run_id,
-                "outcome": summary.outcome,
-                "success": success,
-                "error": error,
-            })),
+            RpcOutputRecord::Event(event),
             ActivityUpdate::PromptSettled(summary),
         )
     }
@@ -2952,5 +2957,62 @@ mod tests {
             format!("{shutdown_error:#}").contains("join Vanora session worker during shutdown"),
             "{shutdown_error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn settle_run_tags_automatic_background_and_goal_runs() {
+        let hub = SessionEventHub::new(None, ModelSpeed::Standard, None, None).expect("event hub");
+        let mut rx = hub.events.subscribe();
+
+        hub.begin_run("run-user", Some("p-1"))
+            .await
+            .expect("begin user run");
+        hub.settle_run(
+            SessionRunSummary {
+                run_id: "run-user".to_owned(),
+                outcome: vanora_protocol::SessionRunOutcome::Completed,
+            },
+            Some("p-1".to_owned()),
+            true,
+            None,
+            false,
+        )
+        .await
+        .expect("settle user run");
+        let user_event = rx.recv().await.expect("user settled event");
+        let PublishedRecord::Event(user_shared) = user_event.record else {
+            panic!("expected journaled event");
+        };
+        let user_json: serde_json::Value =
+            serde_json::from_str(user_shared.json()).expect("parse user settled json");
+        assert_eq!(user_json["type"], "session_settled");
+        assert!(
+            user_json.get("automatic").is_none(),
+            "foreground user run must omit automatic flag: {user_json}"
+        );
+
+        hub.begin_run("run-bg", None)
+            .await
+            .expect("begin background run");
+        hub.settle_run(
+            SessionRunSummary {
+                run_id: "run-bg".to_owned(),
+                outcome: vanora_protocol::SessionRunOutcome::Completed,
+            },
+            None,
+            true,
+            None,
+            true,
+        )
+        .await
+        .expect("settle background run");
+        let bg_event = rx.recv().await.expect("background settled event");
+        let PublishedRecord::Event(bg_shared) = bg_event.record else {
+            panic!("expected journaled event");
+        };
+        let bg_json: serde_json::Value =
+            serde_json::from_str(bg_shared.json()).expect("parse bg settled json");
+        assert_eq!(bg_json["type"], "session_settled");
+        assert_eq!(bg_json["automatic"], serde_json::json!(true));
     }
 }

@@ -873,7 +873,10 @@ fn close_pending_interactions(
         let mut state = lock(pending);
         let mut ids = Vec::new();
         state.requests.retain(|id, request| {
-            if !include_deferred && request.is_deferred() && request.is_pending() {
+            if !include_deferred
+                && (request.is_deferred() || request.is_background())
+                && request.is_pending()
+            {
                 return true;
             }
             ids.push(*id);

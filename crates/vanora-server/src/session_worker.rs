@@ -418,7 +418,10 @@ fn close_pending_interactions(
     let mut pending = mutex_lock(pending);
     pending.closed = session_closing;
     pending.requests.retain(|id, entry| {
-        if !session_closing && entry.request.is_deferred() && entry.request.is_pending() {
+        if !session_closing
+            && (entry.request.is_deferred() || entry.request.is_background())
+            && entry.request.is_pending()
+        {
             return true;
         }
         let id = *id;
@@ -2155,6 +2158,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         )
     };
 
+    let automatic_run = matches!(prompt, SessionPrompt::Background(_) | SessionPrompt::Goal);
     let result = {
         // Image normalization starts before core registers the token with the queue.
         let prompt_cancellation = CancellationToken::new();
@@ -2296,6 +2300,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             settled_prompt_id,
             prompt_succeeded,
             settled_error,
+            automatic_run,
         )
         .await;
     for (id, response) in abort_responses {

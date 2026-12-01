@@ -28,6 +28,7 @@ pub struct InteractionClient {
     host_coordination: Option<Arc<AtomicBool>>,
     subagent_step: Option<crate::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
+    background: bool,
 }
 
 impl std::fmt::Debug for InteractionClient {
@@ -103,6 +104,7 @@ pub struct InteractionRequest {
     id: u64,
     kind: Box<InteractionKind>,
     tool_call_id: Option<Arc<str>>,
+    background: bool,
     responder: InteractionResponder,
 }
 
@@ -113,6 +115,7 @@ impl std::fmt::Debug for InteractionRequest {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("tool_call_id", &self.tool_call_id)
+            .field("background", &self.background)
             .finish_non_exhaustive()
     }
 }
@@ -121,6 +124,7 @@ struct PendingInteraction {
     id: u64,
     kind: InteractionKind,
     tool_call_id: Option<Arc<str>>,
+    background: bool,
     responder: InteractionResponder,
 }
 
@@ -154,6 +158,7 @@ impl InteractionClient {
                 host_coordination: None,
                 subagent_step: None,
                 tool_call_id: None,
+                background: false,
             },
             InteractionReceiver {
                 receiver,
@@ -182,6 +187,14 @@ impl InteractionClient {
     pub(crate) fn blocking_only(&self) -> Self {
         let mut client = self.clone();
         client.queue = None;
+        client
+    }
+
+    /// Scope an interaction client to a background subagent or workflow run so
+    /// foreground turn completion does not discard its pending approvals.
+    pub(crate) fn for_background(&self) -> Self {
+        let mut client = self.blocking_only();
+        client.background = true;
         client
     }
 
@@ -217,6 +230,7 @@ impl InteractionClient {
                 id,
                 kind: InteractionKind::ask(questions),
                 tool_call_id: self.tool_call_id.clone(),
+                background: self.background,
                 responder: InteractionResponder::Deferred {
                     target,
                     _permit: permit,
@@ -243,6 +257,7 @@ impl InteractionClient {
                 id,
                 kind,
                 tool_call_id: self.tool_call_id.clone(),
+                background: self.background,
                 responder: InteractionResponder::Waiting(responder),
             })
             .await
@@ -300,6 +315,7 @@ impl InteractionReceiver {
                             id: pending.id,
                             kind: Box::new(pending.kind),
                             tool_call_id: pending.tool_call_id,
+                            background: pending.background,
                             responder: pending.responder,
                         }));
                     }
@@ -333,6 +349,11 @@ impl InteractionRequest {
     /// Whether the reply is delivered independently of the turn that asked.
     pub fn is_deferred(&self) -> bool {
         matches!(self.responder, InteractionResponder::Deferred { .. })
+    }
+
+    /// Whether the request originated from a background subagent or workflow run.
+    pub fn is_background(&self) -> bool {
+        self.background
     }
 
     /// Whether this request can still deliver a reply to its original run or session.
