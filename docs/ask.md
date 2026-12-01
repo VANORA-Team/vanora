@@ -56,7 +56,7 @@ The questions are asked in one of two modes:
 | `questions` | One to eight questions, asked together. |
 | `question` | The full question. |
 | `header` | Optional short label (a word or two) that names the question in a tab or a list. |
-| `options` | Optional answers to pick from, up to six. Each has a `label` (a few words, unique within the question, ignoring case) and an optional `description` of what it means or implies. Without options the question is answered in the user's own words. |
+| `options` | Optional answers to pick from, up to six. Each has a `label` (a few words, unique within the question, ignoring case and surrounding whitespace) and an optional `description` of what it means or implies. Without options the question is answered in the user's own words. |
 | `multi_select` | Optional. `true` lets the user pick several options. It needs options. |
 | `blocking` | Optional, default `false`. `true` waits for the answers inside the call. |
 
@@ -172,7 +172,8 @@ another client, such as a chat bridge, show the same way.
 - **Line prompt** (`vanora -p` with an interactive terminal): each question is
   printed with numbered options, one at a time. Answer with an option number,
   several comma-separated numbers for a multi-select question, an option's
-  label, or your own words.
+  label, or your own words. A number within the list selects that position.
+  Other numeric replies can match a label such as a year.
 - **Chat bridges** (`vanora im`): a form with one single-choice question gets
   one button per option where the platform has buttons, and the message still
   offers `/answer <request> <text>` for an answer in the user's own words.

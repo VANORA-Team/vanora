@@ -94,15 +94,15 @@ impl AskQuestion {
     /// label ignoring case.
     pub fn option_named(&self, text: &str) -> Option<&str> {
         let text = text.trim();
-        if let Ok(number) = text.parse::<usize>() {
-            return number
-                .checked_sub(1)
-                .and_then(|index| self.options.get(index))
-                .map(|option| option.label.as_str());
+        if let Ok(number) = text.parse::<usize>()
+            && let Some(index) = number.checked_sub(1)
+            && let Some(option) = self.options.get(index)
+        {
+            return Some(&option.label);
         }
         self.options
             .iter()
-            .find(|option| option.label.eq_ignore_ascii_case(text))
+            .find(|option| option.label.trim().eq_ignore_ascii_case(text))
             .map(|option| option.label.as_str())
     }
 }
@@ -190,10 +190,12 @@ pub fn validate_questions(questions: &[AskQuestion]) -> Result<(), String> {
                     option_index + 1
                 ));
             }
-            if question.options[..option_index]
-                .iter()
-                .any(|earlier| earlier.label.eq_ignore_ascii_case(&option.label))
-            {
+            if question.options[..option_index].iter().any(|earlier| {
+                earlier
+                    .label
+                    .trim()
+                    .eq_ignore_ascii_case(option.label.trim())
+            }) {
                 return Err(format!(
                     "question {number} offers the label {:?} twice",
                     option.label
@@ -459,6 +461,15 @@ mod tests {
 
     #[test]
     fn typed_replies_pick_options_by_number_or_label() {
+        let years = choice("Which year?", &[" 2024 ", "2025"], false);
+        assert_eq!(
+            parse_text_answer(&years, "2024"),
+            AskAnswer::option(" 2024 ")
+        );
+        assert_eq!(parse_text_answer(&years, "2"), AskAnswer::option("2025"));
+        let duplicate = choice("Which?", &["Yes", " yes "], false);
+        assert!(validate_questions(&[duplicate]).is_err());
+
         let single = choice("Which?", &["Postgres", "SQLite"], false);
         assert_eq!(parse_text_answer(&single, "2"), AskAnswer::option("SQLite"));
         assert_eq!(
