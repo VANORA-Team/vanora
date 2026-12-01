@@ -1224,7 +1224,7 @@ fn http_date_retry_delay_ms(value: &str) -> Option<f64> {
         )
     };
     let (hour, minute, second) = parse_http_time(time)?;
-    if year < 1
+    if !(1..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || day == 0
         || day > days_in_month(year, month)
@@ -2493,6 +2493,15 @@ mod tests {
     #[derive(Default)]
     struct CaptureTransport {
         requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    #[test]
+    fn rejects_out_of_range_retry_after_years() {
+        assert!(http_date_retry_delay_ms("Sun, 06 Nov 9223372036854775807 08:49:37 GMT").is_none());
+        assert_eq!(
+            http_date_retry_delay_ms("Sun Nov 6 08:49:37 1994"),
+            Some(0.0)
+        );
     }
 
     impl ProviderTransport for CaptureTransport {

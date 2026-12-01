@@ -2141,7 +2141,7 @@ fn codex_retry_after_delay(metadata: &ProviderResponse) -> Option<Duration> {
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|delay_ms| delay_ms.is_finite())
     {
-        return codex_duration_from_millis(delay_ms.max(0.0));
+        return Some(codex_duration_from_millis(delay_ms.max(0.0)));
     }
     let retry_after = metadata
         .headers
@@ -2155,19 +2155,16 @@ fn codex_retry_after_delay(metadata: &ProviderResponse) -> Option<Duration> {
         .ok()
         .filter(|seconds| seconds.is_finite())
     {
-        return codex_duration_from_millis((seconds.max(0.0)) * 1000.0);
+        return Some(codex_duration_from_millis(seconds.max(0.0) * 1000.0));
     }
     codex_retry_after_http_date(retry_after)
 }
 
-fn codex_duration_from_millis(milliseconds: f64) -> Option<Duration> {
-    if !milliseconds.is_finite() {
-        return None;
+fn codex_duration_from_millis(milliseconds: f64) -> Duration {
+    if milliseconds >= u64::MAX as f64 {
+        return Duration::MAX;
     }
-    if milliseconds > u64::MAX as f64 {
-        return Some(Duration::MAX);
-    }
-    Some(Duration::from_millis(milliseconds.ceil() as u64))
+    Duration::from_millis(milliseconds.ceil() as u64)
 }
 
 fn codex_retry_after_http_date(value: &str) -> Option<Duration> {
@@ -2248,7 +2245,9 @@ fn codex_retry_after_http_date(value: &str) -> Option<Duration> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs_f64();
-    codex_duration_from_millis(((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0)
+    Some(codex_duration_from_millis(
+        ((target_seconds as f64 - now_seconds).max(0.0)) * 1000.0,
+    ))
 }
 
 fn codex_http_month(value: &str) -> Option<i64> {
@@ -3963,6 +3962,16 @@ mod tests {
     #[derive(Default)]
     struct CaptureTransport {
         requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    #[test]
+    fn oversized_retry_after_stays_above_the_configured_limit() {
+        let response = ProviderResponse {
+            status: 429,
+            status_text: None,
+            headers: BTreeMap::from([("retry-after".into(), "1e308".into())]),
+        };
+        assert_eq!(codex_retry_after_delay(&response), Some(Duration::MAX));
     }
 
     impl ProviderTransport for CaptureTransport {
