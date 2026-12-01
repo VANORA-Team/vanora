@@ -423,6 +423,9 @@ keyed by `provider/modelId`. Each entry may set `reserveTokens`,
 entries per model and field. New sessions capture the resolved limits for their
 selected model.
 
+`--agent-dir` sets the directory for Vanora configuration, credentials, and
+sessions. It takes precedence over `VANORA_AGENT_DIR`. The default is `~/.vanora`.
+
 `sessionDir` selects the directory that directly contains session JSONL files,
 for the CLI, TUI, and `serve` mode. `~/` is expanded; relative paths are
 resolved from the process working directory. When it is absent, the user-wide

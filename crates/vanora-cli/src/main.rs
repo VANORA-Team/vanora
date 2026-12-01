@@ -70,11 +70,11 @@ impl ThinkingArg {
 
 #[derive(Clone, Debug, ClapArgs)]
 struct RuntimeArgs {
-    /// Provider to use. Defaults to VANORA_PROVIDER or Pi's initial-model selection.
+    /// Provider to use. Defaults to VANORA_PROVIDER or Vanora's automatic selection.
     #[arg(long)]
     provider: Option<String>,
 
-    /// Provider model ID. Defaults to Pi's initial-model selection.
+    /// Provider model ID. Vanora selects a model automatically when omitted.
     #[arg(long)]
     model: Option<String>,
 
@@ -159,7 +159,7 @@ struct RuntimeArgs {
     tool_dir: Option<PathBuf>,
 
     /// Directory for Vanora configuration, auth, settings, and sessions.
-    /// Overrides VANORA_AGENT_DIR, PI_CODING_AGENT_DIR, and ~/.vanora.
+    /// Overrides VANORA_AGENT_DIR and ~/.vanora.
     #[arg(long, value_name = "DIR")]
     agent_dir: Option<PathBuf>,
 

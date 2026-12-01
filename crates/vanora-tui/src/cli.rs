@@ -9,11 +9,11 @@ use super::*;
     about = "Terminal frontend for the Vanora agent"
 )]
 pub(crate) struct Args {
-    /// Provider to use. Defaults to VANORA_PROVIDER or Pi's initial-model selection.
+    /// Provider to use. Defaults to VANORA_PROVIDER or Vanora's automatic selection.
     #[arg(long)]
     pub(crate) provider: Option<String>,
 
-    /// Provider model ID. Defaults to Pi's initial-model selection in local mode.
+    /// Provider model ID. Vanora selects a model automatically in local mode.
     #[arg(long)]
     pub(crate) model: Option<String>,
 
@@ -131,7 +131,7 @@ pub(crate) struct Args {
     pub(crate) tool_dir: Option<PathBuf>,
 
     /// Directory for Vanora configuration, auth, settings, and sessions.
-    /// Overrides VANORA_AGENT_DIR, PI_CODING_AGENT_DIR, and ~/.vanora.
+    /// Overrides VANORA_AGENT_DIR and ~/.vanora.
     #[arg(long, value_name = "DIR")]
     pub(crate) agent_dir: Option<PathBuf>,
 

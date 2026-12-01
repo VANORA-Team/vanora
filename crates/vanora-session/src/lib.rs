@@ -2444,8 +2444,7 @@ pub fn set_agent_dir_override(dir: Option<PathBuf>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = normalized;
 }
 
-/// Return the active agent directory when explicitly configured via `--agent-dir`,
-/// `VANORA_AGENT_DIR`, or `PI_CODING_AGENT_DIR`.
+/// Return the active agent directory when set via `--agent-dir` or `VANORA_AGENT_DIR`.
 pub fn explicit_agent_dir() -> Option<PathBuf> {
     if let Some(override_dir) = agent_dir_override_lock()
         .read()
@@ -2456,13 +2455,11 @@ pub fn explicit_agent_dir() -> Option<PathBuf> {
     }
     std::env::var_os("VANORA_AGENT_DIR")
         .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
         .map(expand_tilde_path)
 }
 
-/// Resolve the user's Vanora agent data directory (`--agent-dir`, `VANORA_AGENT_DIR`,
-/// `PI_CODING_AGENT_DIR`, or `~/.vanora`).
+/// Resolve the user's Vanora agent data directory (`--agent-dir`, `VANORA_AGENT_DIR`, or `~/.vanora`).
 pub fn resolve_agent_dir() -> Result<PathBuf, SessionError> {
     if let Some(dir) = explicit_agent_dir() {
         return Ok(dir);

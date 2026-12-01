@@ -244,6 +244,50 @@ fn searches_saved_conversations_in_the_tool_directory_without_a_provider() {
 }
 
 #[test]
+fn search_uses_vanora_agent_directory_settings() {
+    let project = TestProject::new();
+    let cwd = project.0.canonicalize().expect("resolve project directory");
+    let pi_directory = project.1.join("pi-agent");
+    let pi_store = SessionStore::from_data_dir(&pi_directory);
+    let query = "agent directory selection marker";
+    let save = |store: &SessionStore| {
+        let session = store
+            .create(SessionMetadata::new(json!({ "cwd": cwd })))
+            .expect("create a session in the tool directory");
+        append_message(store, session.id, query);
+        session.id
+    };
+    let default_session = save(&project.store());
+    let alternate_session = save(&pi_store);
+
+    let search = || {
+        let mut command = project.binary_command();
+        command
+            .args(["search", "--tool-dir"])
+            .arg(&project.0)
+            .arg(query)
+            .env("PI_CODING_AGENT_DIR", &pi_directory);
+        command
+    };
+    let result = |mut command: Command| {
+        let output = successful_stdout(command.output().expect("search saved conversations"));
+        serde_json::from_str::<Value>(&output).expect("one JSON hit")["sessionId"].clone()
+    };
+    assert_eq!(result(search()), json!(default_session));
+
+    let mut overridden = search();
+    overridden.env("VANORA_AGENT_DIR", &pi_directory);
+    assert_eq!(result(overridden), json!(alternate_session));
+
+    let mut explicit = search();
+    explicit
+        .env("VANORA_AGENT_DIR", &pi_directory)
+        .arg("--agent-dir")
+        .arg(project.1.join(".vanora"));
+    assert_eq!(result(explicit), json!(default_session));
+}
+
+#[test]
 fn search_without_a_query_requires_an_interactive_terminal() {
     let project = TestProject::new();
     let output = project.offline_search_output(&[]);

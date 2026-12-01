@@ -54,7 +54,7 @@ pub(super) async fn request_refresh(
         .header("Copilot-Integration-Id", "vscode-chat")
         .send()
         .await
-        .context("request Pi GitHub Copilot token refresh")?;
+        .context("request GitHub Copilot token refresh")?;
     let token_payload = read_json(token_response, "Copilot token refresh").await?;
     let access = require_string(&token_payload, "token")?;
     let expires_at = token_payload

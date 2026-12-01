@@ -751,7 +751,7 @@ pub async fn generate_images_with_pi_credentials(
                     result.abort();
                 } else {
                     result.fail(format!(
-                        "resolve Pi credentials for provider {}: {error:#}",
+                        "resolve credentials for provider {}: {error:#}",
                         model.provider
                     ));
                 }
