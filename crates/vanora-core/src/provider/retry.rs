@@ -38,7 +38,7 @@ pub(super) async fn sleep_unless_aborted(
 /// Milliseconds until the HTTP date in a `Retry-After` header, or zero when
 /// it is in the past. Accepts the IMF-fixdate, obsolete RFC 850, and ANSI C
 /// asctime formats. Callers trim the header value with their SDK's rules.
-pub(super) fn http_date_delay_ms(value: &str) -> Option<f64> {
+pub(crate) fn http_date_delay_ms(value: &str) -> Option<f64> {
     let (day, month, time, year) = if let Some((_, date_and_time)) = value.split_once(", ") {
         let fields = date_and_time.split_ascii_whitespace().collect::<Vec<_>>();
         if fields.first().is_some_and(|date| date.contains('-')) {

@@ -30,7 +30,7 @@ mod pi_messages;
 mod radius_config;
 pub mod request;
 mod responses_common;
-mod retry;
+pub(crate) mod retry;
 mod sse;
 mod strict_tool_limits;
 mod vanora_api;

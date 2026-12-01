@@ -18,7 +18,9 @@ use crate::classifier::{
 };
 use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
+    retry_delay_from_seconds,
 };
+use crate::provider::retry::http_date_delay_ms;
 
 const LABEL: &str = "OpenAI Decisions";
 const MAX_IMAGES: usize = 128;
@@ -164,7 +166,7 @@ async fn classify_request(
             .ok_or_else(|| format!("{LABEL} returned an HTTP error without response metadata"))?;
         let status = StatusCode::from_u16(response.status)
             .map_err(|error| format!("invalid {LABEL} response status: {error}"))?;
-        let retry_after = retry_after(&response.headers);
+        let retry_after = retry_after_seconds(&response.headers);
         let should_retry = response.headers.get("x-should-retry").cloned();
         let body_text = error.body.unwrap_or_default();
 
@@ -493,44 +495,16 @@ fn is_retryable(status: StatusCode) -> bool {
         || status.as_u16() >= 500
 }
 
-#[derive(Clone, Copy)]
-struct RetryDelay {
-    sleep: Duration,
-    requested_ms: f64,
-}
-
-impl RetryDelay {
-    fn from_millis(requested_ms: f64) -> Option<Self> {
-        if !requested_ms.is_finite() {
-            return None;
-        }
-        Some(Self {
-            sleep: Duration::from_millis(requested_ms.max(0.0).min(u64::MAX as f64) as u64),
-            requested_ms,
-        })
-    }
-
-    fn from_duration(sleep: Duration) -> Self {
-        Self {
-            requested_ms: sleep.as_secs_f64() * 1000.0,
-            sleep,
-        }
-    }
-}
-
-fn retry_after(headers: &BTreeMap<String, String>) -> Option<RetryDelay> {
+fn retry_after_seconds(headers: &BTreeMap<String, String>) -> Option<f64> {
     if let Some(millis) = headers
         .get("retry-after-ms")
         .map(String::as_str)
         .and_then(parse_finite_f64)
     {
-        return RetryDelay::from_millis(millis);
+        return Some(millis / 1000.0);
     }
-    let retry_after = headers.get("retry-after").map(String::as_str)?;
-    if let Some(seconds) = parse_finite_f64(retry_after) {
-        return RetryDelay::from_millis(seconds * 1000.0);
-    }
-    parse_http_date_delay(retry_after).map(RetryDelay::from_duration)
+    let value = headers.get("retry-after")?;
+    parse_finite_f64(value).or_else(|| http_date_delay_ms(value).map(|millis| millis / 1000.0))
 }
 
 fn parse_finite_f64(value: &str) -> Option<f64> {
@@ -549,108 +523,6 @@ fn parse_finite_f64(value: &str) -> Option<f64> {
                 .ok()
                 .filter(|value| value.is_finite())
         })
-}
-
-fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    // Date.parse in Pi accepts all three HTTP-date forms, including the two
-    // obsolete forms that compliant servers may still use.
-    let (day, month, year, time) = parse_http_date_parts(value)?;
-    let mut time = time.split(':');
-    let hour = time.next()?.parse::<i64>().ok()?;
-    let minute = time.next()?.parse::<i64>().ok()?;
-    let second = time.next()?.parse::<i64>().ok()?;
-    if time.next().is_some() || !(1..=31).contains(&day) {
-        return None;
-    }
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
-        return None;
-    }
-
-    // Convert the Gregorian date to Unix days without adding a date-time dependency.
-    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let shifted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let unix_days = era * 146_097 + day_of_era - 719_468;
-    let target_seconds = unix_days * 86_400 + hour * 3_600 + minute * 60 + second;
-    let now_millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_millis()
-        .min(i128::MAX as u128) as i128;
-    let target_millis = i128::from(target_seconds) * 1000;
-    Some(Duration::from_millis(
-        target_millis
-            .saturating_sub(now_millis)
-            .max(0)
-            .min(i128::from(u64::MAX)) as u64,
-    ))
-}
-
-fn parse_http_date_parts(value: &str) -> Option<(i64, i64, i64, &str)> {
-    if let Some((_, date_time)) = value.split_once(", ") {
-        let mut fields = date_time.split_ascii_whitespace();
-        let date = fields.next()?;
-        if let Some((day, month_year)) = date.split_once('-') {
-            let (month, year) = month_year.split_once('-')?;
-            if year.len() != 2 {
-                return None;
-            }
-            let year = year.parse::<i64>().ok()?;
-            let year = if year <= 49 { 2000 + year } else { 1900 + year };
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((
-                day.parse::<i64>().ok()?,
-                parse_http_month(month)?,
-                year,
-                time,
-            ))
-        } else {
-            let day = date.parse::<i64>().ok()?;
-            let month = parse_http_month(fields.next()?)?;
-            let year = fields.next()?.parse::<i64>().ok()?;
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((day, month, year, time))
-        }
-    } else {
-        // asctime-date has no timezone token; HTTP defines it as GMT.
-        let mut fields = value.split_ascii_whitespace();
-        let _weekday = fields.next()?;
-        let month = parse_http_month(fields.next()?)?;
-        let day = fields.next()?.parse::<i64>().ok()?;
-        let time = fields.next()?;
-        let year = fields.next()?.parse::<i64>().ok()?;
-        if fields.next().is_some() {
-            return None;
-        }
-        Some((day, month, year, time))
-    }
-}
-
-fn parse_http_month(value: &str) -> Option<i64> {
-    match value {
-        "Jan" => Some(1),
-        "Feb" => Some(2),
-        "Mar" => Some(3),
-        "Apr" => Some(4),
-        "May" => Some(5),
-        "Jun" => Some(6),
-        "Jul" => Some(7),
-        "Aug" => Some(8),
-        "Sep" => Some(9),
-        "Oct" => Some(10),
-        "Nov" => Some(11),
-        "Dec" => Some(12),
-        _ => None,
-    }
 }
 
 fn format_http_error(status: StatusCode, body: &str) -> String {
@@ -713,22 +585,22 @@ fn truncate_error_body(body: &str) -> String {
 
 async fn pause_before_retry(
     retry_index: u32,
-    retry_after: Option<RetryDelay>,
+    retry_after_seconds: Option<f64>,
     max_retry_delay: Option<Duration>,
     provider_error_message: &str,
     signal: Option<&ClassifierSignal>,
 ) -> Result<(), String> {
     let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
-    let delay = match retry_after {
-        Some(delay) => {
-            if !max_delay.is_zero() && delay.requested_ms > max_delay.as_secs_f64() * 1000.0 {
+    let delay = match retry_after_seconds {
+        Some(seconds) => {
+            if !max_delay.is_zero() && seconds > max_delay.as_secs_f64() {
                 return Err(format!(
                     "Server requested {}s retry delay (max: {}s). {provider_error_message}",
-                    (delay.requested_ms / 1000.0).ceil(),
+                    seconds.ceil(),
                     max_delay.as_secs_f64().ceil()
                 ));
             }
-            delay.sleep
+            retry_delay_from_seconds(seconds)
         }
         None => {
             let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
@@ -1112,6 +984,23 @@ mod tests {
             .await;
         assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
         assert_eq!(transport.request_count(), 2, "x-should-retry: true wins");
+    }
+
+    #[tokio::test]
+    async fn retry_headers_reject_invalid_years_and_preserve_large_numeric_delays() {
+        let header = |value: &str| BTreeMap::from([("retry-after".to_owned(), value.to_owned())]);
+        assert!(retry_after_seconds(&header("Mon, 01 Jan 10000 00:00:00 GMT")).is_none());
+        assert_eq!(
+            retry_after_seconds(&header("Mon, 01 Jan 2001 00:00:00 GMT")),
+            Some(0.0)
+        );
+        let delay = retry_after_seconds(&header("1e308"));
+        assert_eq!(delay, Some(1e308));
+        assert!(
+            pause_before_retry(0, delay, Some(Duration::from_secs(1)), "retry", None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
