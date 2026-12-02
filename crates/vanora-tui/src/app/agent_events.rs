@@ -12,15 +12,19 @@ pub(crate) struct StreamingToolCall {
     pub(crate) complete: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct StreamingTextContent {
-    pub(crate) content_index: Option<usize>,
-    pub(crate) start_offset: usize,
-    pub(crate) streamed: String,
+    content_index: Option<usize>,
+    start_offset: usize,
+    initial_spacer: bool,
+    streamed: String,
+    display: AssistantText,
 }
 
 pub(crate) struct StreamingThinkingContent {
     range: std::ops::Range<usize>,
     open: bool,
+    tags: ThinkingTags,
 }
 
 /// The delay before the next automatic retry attempt, as the status row counts it down.
@@ -421,7 +425,6 @@ impl App {
                     self.streaming_text_content = None;
                     self.streaming_thinking.clear();
                     self.streaming_tool_calls.clear();
-                    self.assistant_markdown_open = false;
                     self.assistant_needs_spacer = true;
                 }
                 self.start_retry_status(attempt, max_attempts, delay_ms);
@@ -886,42 +889,20 @@ impl App {
         self.follow_stream_output();
     }
 
-    fn start_assistant_markdown(&mut self) {
-        if !self.assistant_markdown_open {
-            self.start_visible_assistant_block();
-            self.transcript.begin_markdown();
-            self.assistant_markdown_open = true;
-            self.assistant_markdown_start = Some(self.transcript.text.len());
-        }
-    }
-
-    fn start_visible_assistant_block(&mut self) {
-        if std::mem::take(&mut self.assistant_needs_spacer) {
-            self.transcript.separate_message();
-        } else if self.transcript.ends_with(MARKDOWN_END_MARKER) {
-            self.transcript.push('\n');
-        }
-    }
-
-    /// Closes the open assistant text block, trimming the trailing whitespace pi's
-    /// `AssistantMessageComponent` drops with `trim()`.
-    pub(crate) fn finish_assistant_markdown(&mut self) {
+    /// A replacement transcript has its own block boundaries and byte offsets.
+    pub(super) fn reset_transcript_stream(&mut self) {
         self.streaming_text_content = None;
-        if !self.assistant_markdown_open {
-            return;
+        self.streaming_thinking.clear();
+        self.retry_stream_start_offset = None;
+        self.assistant_needs_spacer = true;
+    }
+
+    pub(crate) fn finish_assistant_markdown(&mut self) {
+        if let Some(streaming) = self.streaming_text_content.take() {
+            streaming
+                .display
+                .finish(&mut self.transcript, &mut self.assistant_needs_spacer);
         }
-        if let Some(start) = self.assistant_markdown_start.take() {
-            let end = self.transcript.text.len();
-            if start <= end {
-                let content = &self.transcript.text[start..end];
-                let trimmed_end = start + content.trim_end().len();
-                if trimmed_end < end {
-                    self.transcript.truncate_text(trimmed_end);
-                }
-            }
-        }
-        self.transcript.end_markdown();
-        self.assistant_markdown_open = false;
     }
 
     fn start_streaming_text_content(&mut self, content_index: usize) {
@@ -937,75 +918,51 @@ impl App {
         self.finish_assistant_markdown();
         self.streaming_text_content = Some(StreamingTextContent {
             content_index: Some(content_index),
-            start_offset: self.transcript.text.len(),
-            streamed: String::new(),
+            ..Default::default()
         });
     }
 
     pub(crate) fn append_streaming_text(&mut self, text: &str) {
         let sanitized = sanitize_terminal_text(text);
-        let opening = !self.assistant_markdown_open;
-        let sanitized = if opening {
-            sanitized.trim_start()
-        } else {
-            &sanitized
-        };
         if sanitized.is_empty() {
             return;
         }
-        self.start_assistant_markdown();
-        if self.streaming_text_content.is_none() {
-            self.streaming_text_content = Some(StreamingTextContent {
-                content_index: None,
-                start_offset: self.transcript.text.len(),
-                streamed: String::new(),
-            });
+        let streaming = self.streaming_text_content.get_or_insert_default();
+        if streaming.streamed.is_empty() {
+            streaming.start_offset = self.transcript.text.len();
+            streaming.initial_spacer = self.assistant_needs_spacer;
         }
-        let escaped = Transcript::escape_reserved_markers(sanitized);
-        if let Some(streaming) = self.streaming_text_content.as_mut() {
-            if opening {
-                streaming.start_offset = self.transcript.text.len();
-            }
-            streaming.streamed.push_str(&escaped);
-        }
-        self.transcript.push_escaped_str(&escaped);
+        streaming.streamed.push_str(&sanitized);
+        streaming.display.append(
+            &mut self.transcript,
+            &mut self.assistant_needs_spacer,
+            &sanitized,
+        );
     }
 
     fn finish_streaming_text_content(&mut self, content_index: usize, final_content: &str) {
-        let matches_current = self
-            .streaming_text_content
-            .as_ref()
-            .is_some_and(|streaming| {
-                streaming
-                    .content_index
-                    .is_none_or(|current| current == content_index)
-            });
-        if !matches_current {
-            self.finish_assistant_markdown();
-            self.append_streaming_text(final_content);
-            self.finish_assistant_markdown();
-            return;
-        }
-
-        let streaming = self
-            .streaming_text_content
-            .take()
-            .expect("matching streamed text block exists");
+        self.start_streaming_text_content(content_index);
+        let mut streaming = self.streaming_text_content.take().expect("text block");
         let final_content = sanitize_terminal_text(final_content);
-        let final_content = final_content.trim();
-        if !self.assistant_markdown_open {
-            self.append_streaming_text(final_content);
-        } else if !final_content.is_empty() {
-            let escaped_final = Transcript::escape_reserved_markers(final_content);
-            if escaped_final.starts_with(&streaming.streamed) {
-                self.transcript
-                    .push_escaped_str(&escaped_final[streaming.streamed.len()..]);
-            } else if escaped_final != streaming.streamed {
+        if !final_content.trim().is_empty() {
+            // Re-escape reserved markers as a whole if a delta split their spelling.
+            let tail = final_content
+                .strip_prefix(&streaming.streamed)
+                .filter(|_| !streaming.streamed.contains(TRANSCRIPT_MARKER_LEAD));
+            let tail = tail.unwrap_or_else(|| {
+                // A provider correction can change the boundary between the summary and reply.
                 self.transcript.truncate_text(streaming.start_offset);
-                self.transcript.push_escaped_str(&escaped_final);
-            }
+                self.assistant_needs_spacer = streaming.initial_spacer;
+                streaming.display = AssistantText::default();
+                &final_content
+            });
+            streaming
+                .display
+                .append(&mut self.transcript, &mut self.assistant_needs_spacer, tail);
         }
-        self.finish_assistant_markdown();
+        streaming
+            .display
+            .finish(&mut self.transcript, &mut self.assistant_needs_spacer);
     }
 
     fn open_streaming_thinking(&mut self, content_index: usize) {
@@ -1014,7 +971,8 @@ impl App {
         }
         self.finish_streaming_thinking();
         self.finish_assistant_markdown();
-        self.start_visible_assistant_block();
+        self.transcript
+            .start_assistant_block(&mut self.assistant_needs_spacer);
         self.transcript.begin_theme_style("thinkingText", None);
         self.transcript.begin_thinking();
         let start = self.transcript.text.len();
@@ -1023,12 +981,13 @@ impl App {
             StreamingThinkingContent {
                 range: start..start,
                 open: true,
+                tags: ThinkingTags::default(),
             },
         );
     }
 
     fn append_streaming_thinking(&mut self, content_index: usize, delta: &str) {
-        let delta = sanitize_terminal_text(delta);
+        let mut delta = sanitize_terminal_text(delta);
         if delta.is_empty() {
             return;
         }
@@ -1037,6 +996,10 @@ impl App {
             .streaming_thinking
             .get_mut(&content_index)
             .expect("thinking block");
+        block.tags.strip_from_thinking(&mut delta);
+        if delta.is_empty() {
+            return;
+        }
         if block.open {
             self.transcript.push_str(&delta);
             block.range.end = self.transcript.text.len();
@@ -1048,14 +1011,24 @@ impl App {
     }
 
     fn end_streaming_thinking(&mut self, content_index: usize, content: &str) {
-        let content = sanitize_terminal_text(content);
-        let content = content.trim();
-        if !content.is_empty() {
+        let mut content = sanitize_terminal_text(content);
+        if !content.trim().is_empty() {
             self.open_streaming_thinking(content_index);
-            let range = self.streaming_thinking[&content_index].range.clone();
-            let escaped = Transcript::escape_reserved_markers(content);
+            let block = self
+                .streaming_thinking
+                .get_mut(&content_index)
+                .expect("thinking block");
+            block.tags.read_completed_thinking(&mut content);
+            let range = block.range.clone();
+            let escaped = Transcript::escape_reserved_markers(content.trim());
             if self.transcript.text[range.clone()] != escaped {
                 self.rewrite_streaming_thinking(content_index, range, &escaped);
+            }
+        } else if let Some(block) = self.streaming_thinking.get_mut(&content_index) {
+            let pending = block.tags.take_pending();
+            if !pending.is_empty() {
+                let end = block.range.end;
+                self.rewrite_streaming_thinking(content_index, end..end, &pending);
             }
         }
         if self
@@ -1098,9 +1071,6 @@ impl App {
             }
         }
         if let Some(start) = &mut self.retry_stream_start_offset {
-            shift(start);
-        }
-        if let Some(start) = &mut self.assistant_markdown_start {
             shift(start);
         }
         if let Some(streaming) = &mut self.streaming_text_content {

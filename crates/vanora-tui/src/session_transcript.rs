@@ -480,23 +480,14 @@ pub(crate) fn append_assistant_content(transcript: &mut Transcript, payload: &se
 }
 
 fn append_assistant_text(transcript: &mut Transcript, text: &str, needs_spacer: &mut bool) {
-    let text = sanitize_terminal_text(text);
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    if std::mem::take(needs_spacer) {
-        transcript.separate_message();
-    } else {
-        transcript.push('\n');
-    }
-    transcript.begin_markdown();
-    transcript.push_str(text);
-    transcript.end_markdown();
+    let mut block = AssistantText::default();
+    block.append(transcript, needs_spacer, &sanitize_terminal_text(text));
+    block.finish(transcript, needs_spacer);
 }
 
 pub(crate) fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {
-    let thinking = sanitize_terminal_text(thinking);
+    let mut thinking = sanitize_terminal_text(thinking);
+    ThinkingTags::default().read_completed_thinking(&mut thinking);
     transcript.begin_theme_style("thinkingText", None);
     transcript.begin_thinking();
     transcript.push_str(thinking.trim());

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod assistant_text;
 mod block_parse;
 mod cache_layout;
 mod image_preview;
@@ -10,6 +11,7 @@ mod recording;
 mod render_cache;
 mod tool_render;
 
+pub(crate) use assistant_text::{AssistantText, ThinkingTags};
 pub(crate) use block_parse::*;
 pub(crate) use cache_layout::*;
 pub(crate) use image_preview::*;

@@ -368,10 +368,58 @@ pub(super) fn append_layout(
             continue;
         }
 
-        let rendered = render_inline(trimmed, INLINE_TEXT, &MarkdownInlineContext::layout(layout));
-        push_inline_rows(rows, rendered.spans, has_newline);
+        let context = MarkdownInlineContext::layout(layout);
+        if source.thinking
+            && let Some(titles) = joined_thinking_titles(line.trim_end(), !has_newline)
+        {
+            let count = titles.len();
+            for (index, title) in titles.into_iter().enumerate() {
+                if index > 0 {
+                    rows.newline();
+                }
+                let rendered = render_inline(title, INLINE_TEXT | INLINE_BOLD, &context);
+                push_inline_rows(rows, rendered.spans, index + 1 < count || has_newline);
+            }
+        } else {
+            let rendered = render_inline(trimmed, INLINE_TEXT, &context);
+            push_inline_rows(rows, rendered.spans, has_newline);
+        }
         last_was_paragraph = true;
         index += 1;
+    }
+    None
+}
+
+/// Some GPT summaries join standalone bold titles without a paragraph break. Recognize a
+/// whole line of such titles so ordinary emphasis, literal stars and code keep their meaning.
+fn joined_thinking_titles(mut line: &str, open_line: bool) -> Option<Vec<&str>> {
+    if !line.starts_with("**") || !line.contains("****") {
+        return None;
+    }
+    let mut titles = Vec::new();
+    while let Some(close) = find_markdown_closing_delimiter(line, 0, "**") {
+        let title = &line[2..close];
+        // The inline parser closes on the last pair of a four-star run. The first pair
+        // closes this title and the last pair opens the next one.
+        let Some(title) = title.strip_suffix("**") else {
+            titles.push(title);
+            return (titles.len() > 1 && close + 2 == line.len()).then_some(titles);
+        };
+        if title.is_empty()
+            || title.ends_with('*')
+            || title.ends_with(char::is_whitespace)
+            || links::is_escaped_markdown_position(line, close - 2)
+        {
+            return None;
+        }
+        titles.push(title);
+        line = &line[close..];
+    }
+    // While deltas arrive, the second title's opener can precede its text and closer.
+    let partial = &line[2..];
+    if open_line && !titles.is_empty() && !partial.starts_with(char::is_whitespace) {
+        titles.push(partial);
+        return Some(titles);
     }
     None
 }

@@ -3329,12 +3329,14 @@ fn a_superseded_transcript_refresh_keeps_the_newer_history() {
     });
     assert_eq!(app.transcript.text, "current");
 
+    app.append_streaming_text("<thinking>Pending before navigation");
     let mut fresh = Transcript::default();
     fresh.push_str("fresh");
     app.handle_worker_event(UiEvent::TranscriptRefreshed {
         id: current,
         result: Ok(fresh),
     });
+    app.finish_assistant_markdown();
     assert_eq!(app.transcript.text, "fresh");
 }
 

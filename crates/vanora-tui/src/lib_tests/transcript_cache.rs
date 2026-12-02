@@ -357,6 +357,173 @@ fn thinking_rows(
     )
 }
 
+fn painted_thinking_text(transcript: &Transcript, hide_thinking: bool) -> String {
+    let (rows, _) = thinking_rows(transcript, hide_thinking, &HashSet::new());
+    rows.iter()
+        .map(crate::line_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn tagged_thinking_in_streamed_text_folds_before_the_closing_tag_arrives() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextStart { content_index: 0 },
+    });
+    let delta = |app: &mut App, text: &str| {
+        app.handle_agent_event(AgentEvent::TextDelta {
+            text: text.to_owned(),
+        });
+    };
+    delta(&mut app, "<thin");
+    assert!(!painted_thinking_text(&app.transcript, false).contains("<thin"));
+    delta(&mut app, "king>**Draft summary**</th");
+
+    let shown = painted_thinking_text(&app.transcript, false);
+    assert!(shown.contains("Draft summary"), "{shown}");
+    assert!(!shown.contains('<') && !shown.contains("**"), "{shown}");
+    let folded = painted_thinking_text(&app.transcript, true);
+    assert!(folded.contains("Thinking…"), "{folded}");
+    assert!(!folded.contains("Draft summary"), "{folded}");
+
+    delta(&mut app, "inking>Draft reply");
+    let folded = painted_thinking_text(&app.transcript, true);
+    assert!(folded.contains("Draft reply"), "{folded}");
+    assert!(!folded.contains("Draft summary"), "{folded}");
+
+    let final_text = "<thinking>**Final summary**</thinking>Final reply";
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextEnd {
+            content_index: 0,
+            content: final_text.to_owned(),
+        },
+    });
+    let shown = painted_thinking_text(&app.transcript, false);
+    assert_eq!(shown.matches("Final summary").count(), 1, "{shown}");
+    assert_eq!(shown.matches("Final reply").count(), 1, "{shown}");
+    assert!(!shown.contains("Draft") && !shown.contains('<'), "{shown}");
+    let folded = painted_thinking_text(&app.transcript, true);
+    assert!(folded.contains("Final reply"), "{folded}");
+    assert!(!folded.contains("summary"), "{folded}");
+
+    for payload in [
+        json!({"replay": {"content": [{"type": "text", "text": final_text}]}}),
+        json!({"text": final_text}),
+    ] {
+        let mut history = Transcript::default();
+        append_assistant_content(&mut history, &payload);
+        assert_eq!(painted_thinking_text(&history, false).trim(), shown.trim());
+        assert_eq!(painted_thinking_text(&history, true).trim(), folded.trim());
+    }
+}
+
+#[test]
+fn unclosed_tagged_thinking_ends_before_tool_execution_and_the_next_reply() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "<thinking>Inspect the file".to_owned(),
+    });
+    app.handle_agent_event(AgentEvent::ToolCallStart {
+        id: "read-1".to_owned(),
+        name: "read".to_owned(),
+        input: json!({"path": "example.rs"}),
+        arguments_error: None,
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "Finished reading.".to_owned(),
+    });
+    let shown = painted_thinking_text(&app.transcript, false);
+    assert!(shown.contains("Inspect the file"), "{shown}");
+    assert!(!shown.contains("<thinking>"), "{shown}");
+    let folded = painted_thinking_text(&app.transcript, true);
+    assert_eq!(folded.matches("Thinking…").count(), 1, "{folded}");
+    assert!(!folded.contains("Inspect the file"), "{folded}");
+    assert!(folded.contains("example.rs"), "{folded}");
+    assert!(folded.contains("Finished reading."), "{folded}");
+}
+
+#[test]
+fn native_thinking_strips_redundant_wrappers_in_stream_and_replay() {
+    init_test_theme();
+    let mut app = test_app();
+    let stream =
+        |app: &mut App, event| app.handle_agent_event(AgentEvent::AssistantStream { event });
+    for delta in ["<thin", "king>**Draft summary**</think"] {
+        stream(
+            &mut app,
+            AssistantStreamEvent::ThinkingDelta {
+                content_index: 0,
+                delta: delta.to_owned(),
+            },
+        );
+        assert!(!painted_thinking_text(&app.transcript, false).contains('<'));
+    }
+    assert!(painted_thinking_text(&app.transcript, false).contains("Draft summary"));
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "Visible reply".to_owned(),
+    });
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: "ing>".to_owned(),
+        },
+    );
+    let final_summary = "<thinking>**Updated summary**</thinking>";
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingEnd {
+            content_index: 0,
+            content: final_summary.to_owned(),
+        },
+    );
+    stream(
+        &mut app,
+        AssistantStreamEvent::TextEnd {
+            content_index: 1,
+            content: "Visible reply".to_owned(),
+        },
+    );
+    let shown = painted_thinking_text(&app.transcript, false);
+    assert_eq!(shown.trim(), "Updated summary\n\nVisible reply");
+    let folded = painted_thinking_text(&app.transcript, true);
+    assert_eq!(folded.matches("Thinking…").count(), 1, "{folded}");
+    assert!(
+        !folded.contains("summary") && folded.contains("Visible reply"),
+        "{folded}"
+    );
+
+    let mut history = Transcript::default();
+    append_assistant_content(
+        &mut history,
+        &json!({"content": [
+            {"type": "thinking", "thinking": final_summary},
+            {"type": "text", "text": "Visible reply"},
+        ]}),
+    );
+    assert_eq!(painted_thinking_text(&history, false).trim(), shown.trim());
+}
+
+#[test]
+fn thinking_tag_examples_remain_visible_in_assistant_text() {
+    init_test_theme();
+    let examples = [
+        "Use `<thinking>example</thinking>` in this example.",
+        "```xml\n<thinking>example</thinking>\n```",
+        "The literal tags are <thinking>example</thinking>.",
+    ];
+    for example in examples {
+        let mut history = Transcript::default();
+        append_assistant_content(&mut history, &json!({"text": example}));
+        let shown = painted_thinking_text(&history, true);
+        assert!(shown.contains("<thinking>example</thinking>"), "{shown}");
+        assert!(!shown.contains("Thinking…"), "{shown}");
+    }
+}
+
 #[test]
 fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     init_test_theme();
@@ -368,7 +535,7 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
         &mut app,
         AssistantStreamEvent::ThinkingStart { content_index: 0 },
     );
-    for delta in ["**Inspect ", "the layout**", "**Check offsets**"] {
+    for delta in ["**Inspect ", "the layout**", "**Check"] {
         stream(
             &mut app,
             AssistantStreamEvent::ThinkingDelta {
@@ -377,19 +544,42 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
             },
         );
     }
-    let (rows, _) = thinking_rows(&app.transcript, false, &HashSet::new());
-    let heading = rows
-        .iter()
-        .flat_map(|row| &row.spans)
-        .find(|span| span.content.starts_with("Inspect the layout"))
-        .unwrap();
-    assert!(
-        heading
-            .style
-            .add_modifier
-            .contains(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC)
+    assert_eq!(
+        painted_thinking_text(&app.transcript, false).trim(),
+        "Inspect the layout\n\nCheck"
     );
-    assert_eq!(heading.style.fg, theme::fg("thinkingText").fg);
+    stream(
+        &mut app,
+        AssistantStreamEvent::ThinkingDelta {
+            content_index: 0,
+            delta: " offsets**".to_owned(),
+        },
+    );
+    let (rows, _) = thinking_rows(&app.transcript, false, &HashSet::new());
+    let row_text = |rows: &[Line<'static>]| {
+        rows.iter()
+            .map(crate::line_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        row_text(&rows).trim(),
+        "Inspect the layout\n\nCheck offsets"
+    );
+    for title in ["Inspect the layout", "Check offsets"] {
+        let heading = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .find(|span| span.content == title)
+            .unwrap();
+        assert!(
+            heading
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC)
+        );
+        assert_eq!(heading.style.fg, theme::fg("thinkingText").fg);
+    }
 
     stream(
         &mut app,
@@ -431,11 +621,7 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
         (rows.clone(), hits),
         thinking_rows(&app.transcript, false, &HashSet::new())
     );
-    let plain = rows
-        .iter()
-        .map(crate::line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let plain = row_text(&rows);
     assert_eq!(plain.matches("Inspect the layout").count(), 1, "{plain}");
     assert_eq!(plain.matches("Check offsets").count(), 1, "{plain}");
     assert!(
@@ -449,14 +635,18 @@ fn gpt_thinking_summary_renders_markdown_and_updates_the_original_block() {
     );
 
     let mut history = Transcript::default();
-    crate::session_transcript::append_thinking_block(&mut history, summary);
+    crate::session_transcript::append_thinking_block(
+        &mut history,
+        "**Inspect the layout****Check offsets**\n\n**Reading `A****B`**\n\n```\n**literal****stars**\n```",
+    );
     let (rows, _) = thinking_rows(&history, false, &HashSet::new());
-    let replayed = rows
-        .iter()
-        .map(crate::line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(replayed.trim(), "Inspect the layout\n\nCheck offsets");
+    let replayed = row_text(&rows);
+    assert!(
+        replayed.starts_with("Inspect the layout\n\nCheck offsets\n"),
+        "{replayed}"
+    );
+    assert!(replayed.contains("Reading A****B"), "{replayed}");
+    assert!(replayed.contains("**literal****stars**"), "{replayed}");
 }
 
 /// The ANSI predecessor of `append_transcript_segment`; only this oracle renders strings.

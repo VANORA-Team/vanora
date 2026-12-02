@@ -124,6 +124,14 @@ impl Transcript {
         self.push('\n');
     }
 
+    pub(crate) fn start_assistant_block(&mut self, needs_spacer: &mut bool) {
+        if std::mem::take(needs_spacer) {
+            self.separate_message();
+        } else if self.ends_with(MARKDOWN_END_MARKER) {
+            self.push('\n');
+        }
+    }
+
     pub(crate) fn begin_theme_style(&mut self, foreground: &str, background: Option<&str>) {
         self.text.push_str(&format!(
             "{TRANSCRIPT_THEME_STYLE_MARKER_PREFIX}start:{foreground}:{}\u{e001}",

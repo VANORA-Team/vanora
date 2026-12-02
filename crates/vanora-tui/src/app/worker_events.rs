@@ -493,7 +493,7 @@ impl App {
                 }
                 match result {
                     Ok(history) => {
-                        self.streaming_thinking.clear();
+                        self.reset_transcript_stream();
                         self.transcript.replace_history_after_header(history);
                     }
                     Err(error) => {
@@ -1375,7 +1375,7 @@ impl App {
                 self.follow_stream_output();
             }
             UiEvent::RemoteHistoryReloaded(history) => {
-                self.streaming_thinking.clear();
+                self.reset_transcript_stream();
                 let session_header = self
                     .transcript
                     .find("\n\n")

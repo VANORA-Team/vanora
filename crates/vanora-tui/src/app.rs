@@ -276,12 +276,8 @@ pub(crate) struct App {
     pub(crate) streaming_thinking: BTreeMap<usize, StreamingThinkingContent>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
     pub(crate) retry_stream_start_offset: Option<usize>,
-    pub(crate) assistant_markdown_open: bool,
     /// The next visible block of the reply needs a spacer before it.
     assistant_needs_spacer: bool,
-    /// Byte offset where the open assistant markdown starts, so its trailing blank rows can be
-    /// trimmed before the block closes, the way pi trims assistant text before rendering it.
-    assistant_markdown_start: Option<usize>,
     pub(crate) state: RunState,
     pub(crate) goal_state: GoalState,
     pub(crate) plan_active: bool,
@@ -721,9 +717,7 @@ impl App {
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
             retry_stream_start_offset: None,
-            assistant_markdown_open: false,
             assistant_needs_spacer: true,
-            assistant_markdown_start: None,
             state: RunState::Editing,
             goal_state: GoalState::default(),
             plan_active: false,

@@ -343,7 +343,7 @@ fn a_source_rendered_cut_by_cut_renders_like_one_render() {
 
         let mut layout = MarkdownLayout::default();
         let normalized = normalize(text);
-        let source = MarkdownSource::new(&normalized, &mut layout);
+        let source = MarkdownSource::new(&normalized, &mut layout, false);
         let mut lines = Vec::new();
         let mut first_line = 0;
         let mut cuts = 0;

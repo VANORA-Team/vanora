@@ -102,6 +102,10 @@ with the context its model request carries, and a response that is still
 streaming updates it at most every three seconds with what it has written so
 far. When the run ends, the session's own figure replaces the estimate.
 
+In the TUI transcript, a reply that starts with a `<thinking>` block shows its
+summary in the collapsible thinking section. Text after `</thinking>` stays
+visible when you collapse the summary. Resumed sessions use the same layout.
+
 ### Commands while the agent works
 
 Most commands work while the agent works:

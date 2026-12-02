@@ -61,6 +61,7 @@ impl Transcript {
                                 widgets::markdown::MarkdownSource::new(
                                     normalized,
                                     &mut state.markdown,
+                                    thinking,
                                 )
                             });
                             let (chunk_end, used_lines) = append_markdown_chunk(
@@ -675,7 +676,7 @@ fn append_transcript_piece(
     let piece = &text[start..limit];
     if markdown_enabled {
         let normalized = widgets::markdown::normalize(piece);
-        let source = widgets::markdown::MarkdownSource::new(&normalized, layout);
+        let source = widgets::markdown::MarkdownSource::new(&normalized, layout, thinking);
         return append_markdown_chunk(
             atom,
             text,
