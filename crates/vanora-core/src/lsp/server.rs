@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::oneshot;
@@ -318,18 +318,53 @@ impl ServerHandle {
         }
     }
 
-    fn start_stderr(self: &Arc<Self>, stderr: tokio::process::ChildStderr) {
+    fn start_stderr(self: &Arc<Self>, mut stderr: tokio::process::ChildStderr) {
         let weak = Arc::downgrade(self);
         let task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut chunk = [0u8; 4096];
+            let mut pending = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if let Some(server) = weak.upgrade() {
-                            server.push_stderr(&line);
+                match stderr.read(&mut chunk).await {
+                    Ok(0) => {
+                        if !pending.is_empty()
+                            && let Some(server) = weak.upgrade()
+                        {
+                            server.push_stderr(&String::from_utf8_lossy(&pending));
+                        }
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                    Ok(read) => {
+                        let mut slice = &chunk[..read];
+                        while let Some(newline) = slice.iter().position(|&byte| byte == b'\n') {
+                            let take =
+                                (MAX_STDERR_BYTES.saturating_sub(pending.len())).min(newline);
+                            pending.extend_from_slice(&slice[..take]);
+                            if let Some(server) = weak.upgrade() {
+                                server.push_stderr(&String::from_utf8_lossy(&pending));
+                            }
+                            pending.clear();
+                            slice = &slice[newline + 1..];
+                        }
+                        while !slice.is_empty() {
+                            let available = MAX_STDERR_BYTES.saturating_sub(pending.len());
+                            if available == 0 {
+                                if let Some(server) = weak.upgrade() {
+                                    server.push_stderr(&String::from_utf8_lossy(&pending));
+                                }
+                                pending.clear();
+                                continue;
+                            }
+                            let take = available.min(slice.len());
+                            pending.extend_from_slice(&slice[..take]);
+                            slice = &slice[take..];
+                            if pending.len() >= MAX_STDERR_BYTES {
+                                if let Some(server) = weak.upgrade() {
+                                    server.push_stderr(&String::from_utf8_lossy(&pending));
+                                }
+                                pending.clear();
+                            }
                         }
                     }
                 }
@@ -1891,6 +1926,55 @@ mod tests {
         );
         assert!(!handle.progress.lock().unwrap().is_blocking());
         assert!(!handle.is_warming_up());
+        drop(handle);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_reader_tolerates_non_utf8_bytes_without_closing_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let (client, server) = duplex();
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut writer = server_write;
+            let Some(message) = read_message(&mut reader).await.unwrap() else {
+                return;
+            };
+            let id = message.get("id").cloned().unwrap();
+            respond_initialize(&mut writer, id, json!({})).await;
+            std::future::pending::<()>().await;
+        });
+        let handle = ServerHandle::connect(
+            server_config(root.path()),
+            root.path(),
+            Box::new(client_write),
+            Box::new(client_read),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf 'bad \\377\\376\\nstill alive\\n' >&2"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        handle.start_stderr(stderr);
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "child should not die from SIGPIPE");
+        let stderr_task = handle.stderr_task.lock().unwrap().take();
+        if let Some(task) = stderr_task {
+            task.await.unwrap();
+        }
+        let captured = handle.stderr.lock().unwrap().clone();
+        assert!(
+            captured.contains("still alive"),
+            "stderr should keep draining after invalid UTF-8 bytes: {captured:?}"
+        );
         drop(handle);
     }
 }
