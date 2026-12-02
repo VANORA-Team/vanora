@@ -1287,14 +1287,26 @@ fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String
             .iter()
             .map(|grapheme| display_width(grapheme))
             .sum::<usize>();
+        let cursor_width = graphemes
+            .get(cursor)
+            .map_or(1, |grapheme| display_width(grapheme).max(1));
         let half = scroll_width / 2;
-        let start = if scroll_width == 0 || cursor_col < half {
+        let mut start = if scroll_width == 0 || cursor_col < half {
             0
-        } else if cursor_col > total - half {
-            total - scroll_width
+        } else if cursor_col > total.saturating_sub(half) {
+            total.saturating_sub(scroll_width)
         } else {
             cursor_col - half
         };
+        if cursor < graphemes.len() {
+            let cursor_end = cursor_col + cursor_width;
+            if cursor_end > start + scroll_width {
+                start = cursor_end.saturating_sub(scroll_width);
+            }
+            if cursor_col < start {
+                start = cursor_col;
+            }
+        }
         (start, scroll_width)
     };
     let end_col = start + visible_width;
@@ -1305,11 +1317,14 @@ fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String
     for (index, grapheme) in graphemes.iter().enumerate() {
         let grapheme_width = display_width(grapheme);
         let next = column + grapheme_width;
-        if next <= start {
+        if column < start {
             column = next;
             continue;
         }
-        if column >= end_col {
+        if next > end_col {
+            if index == cursor && before.is_empty() && at.is_empty() {
+                at.push_str(grapheme);
+            }
             break;
         }
         if index == cursor {
@@ -6561,5 +6576,33 @@ mod tests {
                 .any(|(_, row)| row.target == PickerMouseTarget::BranchSummary && row.item == 2),
             "branch summary picker must expose clickable item rows"
         );
+    }
+
+    #[test]
+    fn query_line_window_keeps_wide_cjk_queries_and_cursor_within_width() {
+        let mut line = LineEditor::default();
+        line.query = "你好世界测试".to_owned();
+        let count = line.query.graphemes(true).count();
+        for width in [3, 4, 5, 6] {
+            for cursor in 0..=count {
+                line.cursor = cursor;
+                let (before, at, after) = query_line_window(&line, width);
+                let rendered_width =
+                    display_width(&before) + display_width(&at) + display_width(&after);
+                assert!(
+                    rendered_width <= width,
+                    "width={width} cursor={cursor} overflowed ({rendered_width}): ({before:?}, {at:?}, {after:?})"
+                );
+                if cursor < count {
+                    let expected = line.query.graphemes(true).nth(cursor).unwrap();
+                    assert_eq!(
+                        at, expected,
+                        "width={width} cursor={cursor} must keep cursor grapheme visible"
+                    );
+                } else {
+                    assert_eq!(at, " ");
+                }
+            }
+        }
     }
 }

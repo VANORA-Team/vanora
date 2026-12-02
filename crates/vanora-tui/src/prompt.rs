@@ -233,9 +233,9 @@ pub(crate) struct PromptLayout {
 /// `sanitize_single_line` rendering, where `\t` and other control characters occupy 1 cell as `' '`.
 fn prompt_grapheme_width(grapheme: &str) -> usize {
     if grapheme == "\t" || grapheme.chars().any(char::is_control) {
-        sanitize_single_line(grapheme).width()
+        crate::display_width(&sanitize_single_line(grapheme))
     } else {
-        grapheme.width()
+        crate::grapheme_width(grapheme)
     }
 }
 
@@ -482,7 +482,7 @@ mod tests {
             let mut col = 0usize;
             for grapheme in sanitized.graphemes(true) {
                 valid_columns.push(col);
-                col = col.saturating_add(grapheme.width());
+                col = col.saturating_add(crate::grapheme_width(grapheme));
             }
             valid_columns.push(col);
             assert!(
@@ -502,5 +502,13 @@ mod tests {
         assert_eq!(wrapped.lines, vec!["\t日", "本"]);
         assert_eq!(wrapped.cursor_row, 1);
         assert_eq!(wrapped.cursor_column, 0);
+    }
+
+    #[test]
+    fn zwj_emoji_cursor_column_matches_grapheme_width() {
+        let prompt = "👨‍👩‍👧‍👦x";
+        let layout = layout_prompt_input(prompt, 1, 80);
+        assert_eq!(layout.cursor_row, 0);
+        assert_eq!(layout.cursor_column, crate::grapheme_width("👨‍👩‍👧‍👦"));
     }
 }

@@ -11,7 +11,6 @@ use ratatui::{
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     AccessConfirmation, AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout,
@@ -1389,7 +1388,7 @@ fn render_prompt_line_with_fake_cursor(
             spans.push(text::span(cursor_style, grapheme.to_owned()));
             cursor_rendered = true;
         }
-        column = column.saturating_add(grapheme.width());
+        column = column.saturating_add(crate::grapheme_width(grapheme));
     }
     push_run(&mut spans, &mut run, style);
     if cursor_rendered || column != cursor_column {
@@ -1983,7 +1982,7 @@ mod tests {
                 rendered.push_str("\x1b[27m");
                 cursor_rendered = true;
             }
-            column = column.saturating_add(grapheme.width());
+            column = column.saturating_add(crate::grapheme_width(grapheme));
         }
         let mut cursor_width = 0;
         if !cursor_rendered && column == cursor_column {

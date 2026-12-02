@@ -114,6 +114,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 use transcript::*;
 use transcript_view::*;
 use unicode_segmentation::UnicodeSegmentation;
+#[cfg(test)]
 use unicode_width::UnicodeWidthStr;
 use vanora_client::{
     RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,

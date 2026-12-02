@@ -202,6 +202,10 @@ pub(super) fn render_markdown_table(
         }
     }
 
+    for index in 0..columns {
+        natural_widths[index] = natural_widths[index].max(minimum_grapheme_widths[index]);
+    }
+
     let minimum_grapheme_total = minimum_grapheme_widths.iter().sum::<usize>();
     if minimum_grapheme_total > available_for_cells {
         return render_raw_table_fallback(&table.raw, width);
@@ -242,7 +246,12 @@ pub(super) fn render_markdown_table(
         minimum_cells_width = minimum_widths.iter().sum::<usize>();
     }
 
-    let total_natural_width = natural_widths.iter().sum::<usize>() + border_overhead;
+    let total_natural_width = natural_widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| (*width).max(minimum_widths[index]))
+        .sum::<usize>()
+        + border_overhead;
     let column_widths = if total_natural_width <= width {
         natural_widths
             .iter()
@@ -449,6 +458,34 @@ mod tests {
             assert!(
                 runs_width(row) <= 11,
                 "rendered row overflowed width 11: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_column_does_not_cause_table_to_overflow_width() {
+        crate::widgets::init_test_theme();
+        let table = MarkdownTable {
+            header: vec!["".to_owned(), "Header".to_owned()],
+            rows: vec![vec!["".to_owned(), "123456".to_owned()]],
+            raw: vec![
+                "| | Header |".to_owned(),
+                "| --- | --- |".to_owned(),
+                "| | 123456 |".to_owned(),
+            ],
+        };
+        let references = std::collections::BTreeMap::new();
+        let context = MarkdownInlineContext {
+            references: &references,
+            hyperlinks: false,
+        };
+        // border_overhead=7, natural content widths would be 0+6=6 (<=13), but empty
+        // col requires min width 1, making actual total 7+1+6=14 > width=13.
+        let rendered = render_markdown_table(&table, 13, &context);
+        for row in &rendered {
+            assert!(
+                runs_width(row) <= 13,
+                "table with empty column must stay within width 13: {row:?}"
             );
         }
     }
