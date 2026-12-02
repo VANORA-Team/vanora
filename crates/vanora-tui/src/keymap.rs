@@ -87,8 +87,7 @@ pub(crate) const EDITOR_REDO: &str = "tui.editor.redo";
 pub(crate) const INPUT_NEW_LINE: &str = "tui.input.newLine";
 pub(crate) const INPUT_SUBMIT: &str = "tui.input.submit";
 pub(crate) const INPUT_TAB: &str = "tui.input.tab";
-/// Pi binds this to Ctrl+C when a selection exists. Vanora has no selection
-/// model, so Ctrl+Shift+C copies the whole prompt instead of shadowing clear.
+/// Explicitly copy the active selection or the whole prompt.
 pub(crate) const INPUT_COPY: &str = "tui.input.copy";
 pub(crate) const SELECT_UP: &str = "tui.select.up";
 pub(crate) const SELECT_DOWN: &str = "tui.select.down";
@@ -511,9 +510,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: INPUT_COPY,
-            description: "Copy the whole prompt input",
-            // Pi uses Ctrl+C in selection context; Vanora has no editor
-            // selection and keeps Ctrl+C for clear/quit.
+            description: "Copy the selection or the whole prompt input",
             default_keys: vec!["ctrl+shift+c"],
         },
         KeyBindingDefinition {
@@ -613,7 +610,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: MESSAGE_COPY,
-            description: "Copy the last assistant message",
+            description: "Copy the selection or the last assistant message",
             default_keys: vec!["ctrl+x"],
         },
         KeyBindingDefinition {

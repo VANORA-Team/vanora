@@ -144,31 +144,22 @@ fn shift_backspace_and_shift_delete_remove_a_prompt_character() {
 }
 
 #[test]
-fn ctrl_x_copies_the_transcript_selection_when_copy_on_select_is_off() {
+fn ctrl_x_prefers_the_transcript_selection_in_both_copy_modes() {
     let mut app = test_app();
     let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-    app.copy_on_select = true;
-
-    assert!(matches!(
-        handle_key(&mut app, ctrl_x, 80),
-        Action::CopyLastMessage
-    ));
-    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
-    assert!(
-        matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
-        "copy-on-select still copies the last message"
-    );
-
-    app.copy_on_select = false;
-    assert!(matches!(
-        handle_key(&mut app, ctrl_x, 80),
-        Action::CopyTranscriptSelection
-    ));
-    app.transcript_selection = None;
-    assert!(
-        matches!(handle_key(&mut app, ctrl_x, 80), Action::CopyLastMessage),
-        "without a selection the key copies the last assistant message"
-    );
+    for copy_on_select in [false, true] {
+        app.copy_on_select = copy_on_select;
+        app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+        assert!(matches!(
+            handle_key(&mut app, ctrl_x, 80),
+            Action::CopyTranscriptSelection
+        ));
+        app.transcript_selection = None;
+        assert!(matches!(
+            handle_key(&mut app, ctrl_x, 80),
+            Action::CopyLastMessage
+        ));
+    }
 }
 
 #[test]

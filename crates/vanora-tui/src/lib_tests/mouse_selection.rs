@@ -1557,32 +1557,35 @@ fn prompt_selection_stays_highlighted_when_copy_on_select_is_off() {
 }
 
 #[test]
-fn ctrl_x_copies_the_prompt_selection_when_copy_on_select_is_off() {
+fn copy_keys_keep_the_prompt_selection_in_both_copy_modes() {
     let mut app = test_app();
     app.state = RunState::Editing;
-    app.copy_on_select = false;
     app.set_prompt("hello world".to_owned());
     let selection = PromptSelection {
         anchor: 0,
         cursor: 5,
         dragged: true,
     };
-    app.prompt_selection = Some(selection);
-
-    assert!(matches!(
-        handle_key(
-            &mut app,
+    for copy_on_select in [false, true] {
+        app.copy_on_select = copy_on_select;
+        for key in [
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            80
-        ),
-        Action::CopyPromptSelection
-    ));
-    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
-    assert_eq!(
-        app.prompt_selection,
-        Some(selection),
-        "the copy key leaves the highlight for another copy"
-    );
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            app.prompt_selection = Some(selection);
+            assert!(matches!(
+                handle_key(&mut app, key, 80),
+                Action::CopyPromptSelection
+            ));
+            assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
+            assert_eq!(app.prompt, "hello world");
+            assert_eq!(app.last_ctrl_c, None);
+        }
+    }
 }
 
 // Mouse tracking sequences are written on Unix only; Windows reads the console's mouse input.

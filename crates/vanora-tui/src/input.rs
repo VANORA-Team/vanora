@@ -1082,20 +1082,6 @@ pub(crate) fn selection_copy_action(app: &App) -> Option<Action> {
     None
 }
 
-/// Pi's `app.message.copy`: with copy-on-select off, a live transcript selection is what the key
-/// copies; otherwise it copies the last assistant message.
-fn message_copy_action(app: &App) -> Action {
-    if !app.copy_on_select {
-        if app.prompt_selection.is_some() {
-            return Action::CopyPromptSelection;
-        }
-        if app.transcript_selection.is_some() {
-            return Action::CopyTranscriptSelection;
-        }
-    }
-    Action::CopyLastMessage
-}
-
 fn prompt_jump_direction(key: &KeyEvent, keymap: &keymap::Keymap) -> Option<PromptJumpDirection> {
     if keymap.matches(key, keymap::EDITOR_JUMP_FORWARD) {
         Some(PromptJumpDirection::Forward)
@@ -2413,13 +2399,22 @@ fn delete_grapheme(text: &mut String, cursor: &mut usize) {
 
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
-    // A prompt screen selection lives only until the next key: any edit, cursor move, submit,
-    // Esc, scroll or panel key must not leave a highlight behind. The one exception is the copy
-    // key that reads the selection while copy-on-select is off.
+    // Legacy terminals can send Ctrl+C for Ctrl+Shift+C. Let a selection in the base editor
+    // handle that byte before it reaches the draft-clear or double-press exit gestures.
+    if key.code == KeyCode::Char('c')
+        && key.modifiers == KeyModifiers::CONTROL
+        && prompt_editor_active(app)
+        && let Some(action) = selection_copy_action(app)
+    {
+        app.last_ctrl_c = None;
+        return action;
+    }
+
+    // Edits and navigation clear the prompt highlight. Explicit copy keys need it to read
+    // the selected range, regardless of whether the mouse release already copied it.
     let copies_prompt_selection = app.prompt_selection.is_some()
         && prompt_editor_active(app)
-        && (keymap.matches(&key, keymap::INPUT_COPY)
-            || (!app.copy_on_select && keymap.matches(&key, keymap::MESSAGE_COPY)));
+        && (keymap.matches(&key, keymap::INPUT_COPY) || keymap.matches(&key, keymap::MESSAGE_COPY));
     if !copies_prompt_selection {
         app.prompt_selection = None;
     }
@@ -4302,7 +4297,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::PasteClipboard;
         }
         if keymap.matches(&key, keymap::MESSAGE_COPY) {
-            return message_copy_action(app);
+            return selection_copy_action(app).unwrap_or(Action::CopyLastMessage);
         }
         if keymap.matches(&key, keymap::INPUT_COPY) {
             return selection_copy_action(app).unwrap_or(Action::CopyPromptInput);
