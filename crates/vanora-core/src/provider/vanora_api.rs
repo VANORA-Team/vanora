@@ -49,17 +49,27 @@ struct CatalogStore {
     entries: VecDeque<CatalogEntry>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CatalogFileStamp {
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 impl CatalogFileStamp {
     fn from_metadata(metadata: fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         Self {
             modified: metadata.modified().ok(),
             len: metadata.len(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
         }
     }
 }
@@ -1046,6 +1056,29 @@ mod tests {
 
         writer.remember(Some(&path), credential, models("openai-responses"));
         assert_eq!(cached_api(&mut reader), "openai-responses");
+
+        // Equal-length atomic replacements within the same timestamp tick must
+        // still invalidate the cache stamp on Unix via inode identity.
+        #[cfg(unix)]
+        {
+            let before_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
+            let renamed = parse_models(json!({
+                "models": [{ "id": "current-mode2", "api": "openai-responses" }]
+            }))
+            .unwrap();
+            writer.remember(Some(&path), credential, renamed);
+            let after_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
+            assert_eq!(before_stamp.len, after_stamp.len);
+            assert_ne!(before_stamp.ino, after_stamp.ino);
+            assert_ne!(before_stamp, after_stamp);
+            assert_eq!(
+                reader
+                    .catalog_for_credential(Some(&path), credential)
+                    .unwrap()[0]
+                    .id,
+                "current-mode2"
+            );
+        }
     }
 
     #[test]

@@ -331,12 +331,18 @@ impl AgentSession {
         // once and its future stays `Send` for spawned sessions.
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
-        self.provider.refresh_vanora_model(
+        if self.provider.refresh_vanora_model(
             &self.subagent_config.provider,
             self.subagent_config.api,
             &self.subagent_config.api_key,
             self.subagent_config.base_url.as_deref(),
-        )?;
+        )? {
+            let effective = crate::model_selection::normalized_thinking_selection(
+                self.thinking_selection,
+                self.provider.model_record(),
+            );
+            self.apply_thinking_selection(effective);
+        }
         let (provider, _, model) = self.provider.history_identity();
         if crate::is_signed_out_model(provider, model) {
             anyhow::bail!("No model is selected. Sign in to a provider and select a model first.");

@@ -1144,7 +1144,7 @@ impl ProviderClient {
         requested_api: Option<ChatApi>,
         api_key: &str,
         base_url: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if kind.id() == vanora_api::ID
             && let Some(record) = vanora_model_record(api_key, &self.model)
             && Some(&record) != self.model_record()
@@ -1158,8 +1158,9 @@ impl ProviderClient {
                 None,
                 None,
             )?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Catalog context window of the request model; 0 when it is unknown.
