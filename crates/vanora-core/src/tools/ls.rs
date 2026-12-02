@@ -17,6 +17,7 @@ pub(super) async fn list_directory(
         .file_system
         .resolve_existing(&workspace.root, input_path)
         .await?;
+    super::ensure_target_not_protected(&path)?;
     if !workspace.file_system.is_directory(&path).await? {
         bail!("Not a directory: {}", path.as_str());
     }
@@ -86,4 +87,29 @@ pub(super) async fn list_directory(
     }
     append_notices(&mut output, &notices);
     Ok(output)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn list_directory_rejects_symlink_into_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/refs")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("gitsym")).unwrap();
+        let workspace = ToolWorkspace::local(dir.path()).unwrap();
+        let err = list_directory(
+            &json!({"path": "gitsym"}),
+            &workspace,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("ls must reject symlink targeting .git");
+        assert!(
+            format!("{err:#}").contains("protected"),
+            "unexpected error: {err:#}"
+        );
+    }
 }
