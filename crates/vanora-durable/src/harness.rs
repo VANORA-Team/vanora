@@ -627,9 +627,13 @@ impl Harness {
             self.store
                 .blocking(move |store| store.wake_ready_tasks(now))
                 .await?;
-            summary.claimed += self
+            let (started, contended) = self
                 .start_ready_tasks(max_parallelism, &mut blocked, &mut workers)
                 .await?;
+            summary.claimed += started;
+            if contended {
+                continue;
+            }
             if workers.is_empty() && shutdown.is_none() {
                 break;
             }
@@ -665,8 +669,10 @@ impl Harness {
         max_parallelism: usize,
         blocked: &mut HashMap<DurableTaskId, BlockedTask>,
         workers: &mut JoinSet<Result<TaskRecord>>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
+        const MAX_CLAIM_RETRIES: usize = 4;
         let mut started = 0;
+        let mut contended = false;
         let mut after = None;
         while workers.len() < max_parallelism {
             let free = max_parallelism - workers.len();
@@ -678,45 +684,67 @@ impl Harness {
                 .blocking(move |store| store.pending_tasks(after, limit))
                 .await?;
             let reached_end = pending.len() < limit;
-            for candidate in pending {
+            for mut candidate in pending {
                 after = Some(candidate.id);
                 if blocked.contains_key(&candidate.id) && !candidate.abort_requested {
                     continue;
                 }
                 blocked.remove(&candidate.id);
-                let prepared = match self.prepare_task(&candidate) {
-                    Ok(prepared) => prepared,
-                    Err(reason) => {
-                        let id = candidate.id;
-                        let stored_reason = reason.clone();
-                        self.store
-                            .blocking(move |store| {
-                                store.set_task_blocked_reason(id, Some(&stored_reason))
-                            })
-                            .await?;
-                        blocked.insert(
-                            candidate.id,
-                            BlockedTask {
-                                id: candidate.id,
-                                kind: candidate.kind,
-                                reason,
-                            },
-                        );
-                        continue;
+                let mut claimed = None;
+                for attempt in 0..=MAX_CLAIM_RETRIES {
+                    let prepared = match self.prepare_task(&candidate) {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            let id = candidate.id;
+                            let stored_reason = reason.clone();
+                            self.store
+                                .blocking(move |store| {
+                                    store.set_task_blocked_reason(id, Some(&stored_reason))
+                                })
+                                .await?;
+                            blocked.insert(
+                                candidate.id,
+                                BlockedTask {
+                                    id: candidate.id,
+                                    kind: candidate.kind,
+                                    reason,
+                                },
+                            );
+                            break;
+                        }
+                    };
+                    let expected = candidate.clone();
+                    if let Some(task) = self
+                        .store
+                        .blocking(move |store| {
+                            store.claim_task(
+                                &expected,
+                                prepared.version,
+                                prepared.input,
+                                prepared.checkpoint,
+                            )
+                        })
+                        .await?
+                    {
+                        claimed = Some(task);
+                        break;
                     }
-                };
-                let Some(task) = self
-                    .store
-                    .blocking(move |store| {
-                        store.claim_task(
-                            &candidate,
-                            prepared.version,
-                            prepared.input,
-                            prepared.checkpoint,
-                        )
-                    })
-                    .await?
-                else {
+                    let id = candidate.id;
+                    let Some(refreshed) = self.store.blocking(move |store| store.task(id)).await?
+                    else {
+                        break;
+                    };
+                    let still_runnable = refreshed.state.status() == TaskStatus::Pending;
+                    if !still_runnable {
+                        break;
+                    }
+                    if attempt == MAX_CLAIM_RETRIES {
+                        contended = true;
+                        break;
+                    }
+                    candidate = refreshed;
+                }
+                let Some(task) = claimed else {
                     continue;
                 };
                 let harness = self.clone();
@@ -727,7 +755,7 @@ impl Harness {
                 break;
             }
         }
-        Ok(started)
+        Ok((started, contended))
     }
 
     fn prepare_task(&self, task: &TaskRecord) -> std::result::Result<PreparedTask, String> {
@@ -1119,6 +1147,117 @@ mod tests {
         assert!(!stale.abort_requested);
         harness.request_abort(stale.id).unwrap();
         let settled = harness.run_claimed(stale).await.unwrap();
+        assert!(matches!(
+            settled.state,
+            TaskState::Terminal {
+                outcome: TaskOutcome::Aborted { .. }
+            }
+        ));
+    }
+
+    struct AbortDuringMigrateV1;
+
+    impl TaskDefinition for AbortDuringMigrateV1 {
+        fn kind(&self) -> &'static str {
+            "test.abort_during_migrate"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn initial_checkpoint(&self, _: &Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+
+        fn run<'a>(&'a self, _: &'a TaskRecord, _: &'a TaskRuntime) -> TaskFuture<'a> {
+            panic!("v1 never runs");
+        }
+    }
+
+    struct AbortDuringMigrateV2 {
+        store: crate::DurableStore,
+        task_id: DurableTaskId,
+        triggered: AtomicBool,
+    }
+
+    impl TaskDefinition for AbortDuringMigrateV2 {
+        fn kind(&self) -> &'static str {
+            "test.abort_during_migrate"
+        }
+
+        fn version(&self) -> u32 {
+            2
+        }
+
+        fn initial_checkpoint(&self, _: &Value) -> Result<Value> {
+            Ok(Value::Null)
+        }
+
+        fn migrate(
+            &self,
+            input: &Value,
+            checkpoint: &Value,
+            _from_version: u32,
+        ) -> Result<Option<(Value, Value)>> {
+            // Race the first claim by flipping abort_requested in SQLite after the candidate
+            // snapshot was read, forcing claim_task to observe a mismatch and return Ok(None).
+            if !self.triggered.swap(true, Ordering::AcqRel) {
+                self.store.request_abort(self.task_id)?;
+            }
+            Ok(Some((input.clone(), checkpoint.clone())))
+        }
+
+        fn run<'a>(&'a self, _: &'a TaskRecord, _: &'a TaskRuntime) -> TaskFuture<'a> {
+            panic!("aborted task must not execute ordinary work");
+        }
+
+        fn abort<'a>(&'a self, task: &'a TaskRecord, runtime: &'a TaskRuntime) -> TaskFuture<'a> {
+            assert!(task.abort_requested && runtime.is_cancelled());
+            Box::pin(async {
+                Ok(TaskState::Terminal {
+                    outcome: TaskOutcome::Aborted {
+                        reason: None,
+                        result: None,
+                    },
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_until_idle_retries_claim_after_concurrent_abort_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("durable.sqlite");
+        let task_id = {
+            let mut registry = TaskRegistry::default();
+            registry.register(AbortDuringMigrateV1).unwrap();
+            let harness = Harness::open(&db_path, registry, 3).unwrap();
+            harness
+                .spawn(
+                    crate::ROOT_CONVERSATION_ID,
+                    AbortDuringMigrateV1.kind(),
+                    Value::Null,
+                    false,
+                    false,
+                )
+                .unwrap()
+                .id
+        };
+
+        let store = crate::DurableStore::open(&db_path).unwrap();
+        let mut registry = TaskRegistry::default();
+        registry
+            .register(AbortDuringMigrateV2 {
+                store: store.clone(),
+                task_id,
+                triggered: AtomicBool::new(false),
+            })
+            .unwrap();
+        let harness = Harness::with_store(store.clone(), registry);
+        let summary = harness.run_until_idle(2).await.unwrap();
+        assert_eq!(summary.claimed, 1);
+        let settled = store.task(task_id).unwrap().unwrap();
         assert!(matches!(
             settled.state,
             TaskState::Terminal {
