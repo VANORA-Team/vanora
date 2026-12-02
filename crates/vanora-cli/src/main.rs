@@ -29,6 +29,7 @@ use vanora_core::{
 
 mod acp;
 mod computer_use;
+mod json_admin;
 mod json_events;
 mod mcp;
 mod plugin_cmd;
@@ -421,6 +422,10 @@ struct ChannelArgs {
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
+    /// Emit structured JSON output on stdout for GUI and automation callers.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Option<SandboxCommand>,
 }
@@ -480,9 +485,32 @@ enum SandboxCommand {
 /// Runs `vanora sandbox`. Progress goes to standard error, results to
 /// standard output; `status` exits with 1 while the sandbox is unavailable.
 async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
+    let json_output = args.json;
+    match run_sandbox_command_inner(args).await {
+        Ok(code) => Ok(code),
+        Err(error) if json_output => {
+            let message = format!("{error:#}");
+            let mut out = io::stdout().lock();
+            write_json_line(
+                &mut out,
+                &serde_json::json!({
+                    "ok": false,
+                    "summary": message,
+                    "details": message,
+                    "error": message,
+                }),
+            )?;
+            Ok(ExitCode::FAILURE)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
     use vanora_core::sandbox_admin::{InstallOperation, SandboxAdmin, tool_root_changes};
 
     const COMMAND: &str = "vanora sandbox";
+    let json_mode = args.json;
     let admin = SandboxAdmin::from_environment()?;
     let current = || env::current_dir().context("read the current folder");
     let mut progress = |message: &str| eprintln!("{message}");
@@ -493,7 +521,30 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
         SandboxCommand::Status { workspace } => {
             let workspace = workspace.map_or_else(current, Ok)?;
             let status = admin.status(&workspace).await;
-            print!("{}", status.to_text(COMMAND));
+            if json_mode {
+                let mut out = io::stdout().lock();
+                write_json_line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": status.problem.is_none(),
+                        "enabled": status.enabled,
+                        "isReady": status.is_ready(),
+                        "mode": status.mode.to_string(),
+                        "summary": status.headline(),
+                        "details": status.to_text(COMMAND),
+                        "markdown": status.to_markdown(COMMAND),
+                        "workspace": status.workspace,
+                        "settingsFile": status.settings_file,
+                        "toolRoots": status.tool_roots,
+                        "problem": status.problem.as_ref().map(|problem| serde_json::json!({
+                            "reason": problem.reason,
+                            "repair": problem.repair.map(|repair| repair.subcommand()),
+                        })),
+                    }),
+                )?;
+            } else {
+                print!("{}", status.to_text(COMMAND));
+            }
             return Ok(if status.problem.is_some() {
                 ExitCode::FAILURE
             } else {
@@ -511,67 +562,150 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
         }
         SandboxCommand::Uninstall => {
             admin.uninstall(&mut progress).await?;
-            println!(
+            let message = format!(
                 "The sandbox service and account were removed. {} was kept; delete it to forget the sandbox settings.",
                 admin.settings_file().display()
             );
+            if json_mode {
+                let mut out = io::stdout().lock();
+                write_json_line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": true,
+                        "summary": message,
+                    }),
+                )?;
+            } else {
+                println!("{message}");
+            }
             return Ok(ExitCode::SUCCESS);
         }
         SandboxCommand::Sync => {
             let sync = admin.sync_tool_roots().await?;
-            println!(
-                "{}",
-                tool_root_changes(&sync)
-                    .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned())
-            );
+            let message = tool_root_changes(&sync)
+                .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned());
+            if json_mode {
+                let mut out = io::stdout().lock();
+                write_json_line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": true,
+                        "summary": message,
+                    }),
+                )?;
+            } else {
+                println!("{message}");
+            }
             return Ok(ExitCode::SUCCESS);
         }
         SandboxCommand::Suggest { add } => {
             let suggestions = admin.suggest_tool_roots().await?;
             if suggestions.is_empty() {
-                println!(
-                    "No tool folders to suggest: every PATH folder under your profile is a tool root already, or none holds tools."
-                );
+                let message = "No tool folders to suggest: every PATH folder under your profile is a tool root already, or none holds tools.";
+                if json_mode {
+                    let mut out = io::stdout().lock();
+                    write_json_line(
+                        &mut out,
+                        &serde_json::json!({
+                            "ok": true,
+                            "summary": message,
+                            "suggestions": Vec::<String>::new(),
+                            "items": Vec::<serde_json::Value>::new(),
+                        }),
+                    )?;
+                } else {
+                    println!("{message}");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
-            for suggestion in &suggestions {
-                println!("{}  ({})", suggestion.root, suggestion.reason);
-            }
+            let suggestion_roots = suggestions
+                .iter()
+                .map(|suggestion| suggestion.root.clone())
+                .collect::<Vec<_>>();
+            let suggestion_items = suggestions
+                .iter()
+                .map(|suggestion| {
+                    serde_json::json!({
+                        "root": suggestion.root,
+                        "reason": suggestion.reason,
+                    })
+                })
+                .collect::<Vec<_>>();
             if !add {
+                if json_mode {
+                    let mut out = io::stdout().lock();
+                    write_json_line(
+                        &mut out,
+                        &serde_json::json!({
+                            "ok": true,
+                            "summary": format!("Found {} suggested tool folder(s).", suggestion_roots.len()),
+                            "suggestions": suggestion_roots,
+                            "items": suggestion_items,
+                        }),
+                    )?;
+                } else {
+                    for suggestion in &suggestions {
+                        println!("{}  ({})", suggestion.root, suggestion.reason);
+                    }
+                    println!(
+                        "\nRun `{COMMAND} suggest --add` to add them all to toolRoots, or add the ones you want to {} and run `{COMMAND} sync`.",
+                        admin.settings_file().display()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let added = admin.add_tool_roots(&suggestion_roots)?;
+            let sync = SandboxAdmin::from_environment()?.sync_tool_roots().await?;
+            let sync_summary = tool_root_changes(&sync)
+                .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned());
+            if json_mode {
+                let mut out = io::stdout().lock();
+                write_json_line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": true,
+                        "summary": format!("Added {} tool root(s). {sync_summary}", added.len()),
+                        "added": added,
+                        "suggestions": suggestion_roots,
+                        "items": suggestion_items,
+                    }),
+                )?;
+            } else {
+                for suggestion in &suggestions {
+                    println!("{}  ({})", suggestion.root, suggestion.reason);
+                }
                 println!(
-                    "\nRun `{COMMAND} suggest --add` to add them all to toolRoots, or add the ones you want to {} and run `{COMMAND} sync`.",
+                    "\nAdded {} tool root(s) to {}.",
+                    added.len(),
                     admin.settings_file().display()
                 );
-                return Ok(ExitCode::SUCCESS);
+                println!("{sync_summary}");
             }
-            let roots = suggestions
-                .into_iter()
-                .map(|suggestion| suggestion.root)
-                .collect::<Vec<_>>();
-            let added = admin.add_tool_roots(&roots)?;
-            println!(
-                "\nAdded {} tool root(s) to {}.",
-                added.len(),
-                admin.settings_file().display()
-            );
-            let sync = SandboxAdmin::from_environment()?.sync_tool_roots().await?;
-            println!(
-                "{}",
-                tool_root_changes(&sync)
-                    .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned())
-            );
             return Ok(ExitCode::SUCCESS);
         }
         SandboxCommand::Trust { path } => {
             let root = admin.trust_git_folder(&path.map_or_else(current, Ok)?)?;
-            println!(
+            let summary = format!(
                 "Sandboxed git now trusts {}. It may run that repository's hooks and configuration inside the sandbox.",
                 root.display()
             );
-            if !cfg!(windows) {
-                println!(
-                    "Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none."
-                );
+            if json_mode {
+                let mut out = io::stdout().lock();
+                write_json_line(
+                    &mut out,
+                    &serde_json::json!({
+                        "ok": true,
+                        "summary": summary,
+                        "trustedRoot": root,
+                    }),
+                )?;
+            } else {
+                println!("{summary}");
+                if !cfg!(windows) {
+                    println!(
+                        "Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none."
+                    );
+                }
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -584,7 +718,18 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
             &mut progress,
         )
         .await?;
-    println!("{}", report.summary());
+    if json_mode {
+        let mut out = io::stdout().lock();
+        write_json_line(
+            &mut out,
+            &serde_json::json!({
+                "ok": true,
+                "summary": report.summary(),
+            }),
+        )?;
+    } else {
+        println!("{}", report.summary());
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -790,6 +935,33 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         }
         update_model_catalogs().await?;
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "auth") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = json_admin::AuthArgs::parse_from(
+            std::iter::once(program).chain(argv.into_iter().skip(2)),
+        );
+        return Box::pin(json_admin::run_auth(args)).await;
+    }
+
+    if argv
+        .get(1)
+        .is_some_and(|argument| argument == "plugin-trust")
+    {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = json_admin::PluginTrustArgs::parse_from(
+            std::iter::once(program).chain(argv.into_iter().skip(2)),
+        );
+        return json_admin::run_plugin_trust(args);
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "im-setup") {
+        let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
+        let args = json_admin::ImSetupArgs::parse_from(
+            std::iter::once(program).chain(argv.into_iter().skip(2)),
+        );
+        return Box::pin(json_admin::run_im_setup(args)).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "im") {

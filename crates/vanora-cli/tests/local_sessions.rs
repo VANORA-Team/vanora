@@ -1688,3 +1688,266 @@ async fn rpc_browser_side_question_and_html_preview_controls_round_trip() {
     assert_eq!(preview_miss["data"]["previewId"], "missing-card");
     assert!(preview_miss["data"].get("html").is_none(), "{preview_miss}");
 }
+
+#[tokio::test]
+async fn json_admin_subcommands_cover_auth_plugin_trust_sandbox_and_im_setup() {
+    let project = TestProject::new();
+    let agent_dir = project.1.join(".vanora");
+    fs::create_dir_all(&agent_dir).expect("create agent dir");
+
+    // 1. `vanora auth list` reports built-in OAuth + API-key providers and custom models.json providers.
+    let models_path = project.write_model_config();
+    let auth_list_out = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .env("VANORA_MODELS_PATH", &models_path)
+        .args(["auth", "list"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run vanora auth list");
+    let stdout = successful_stdout(auth_list_out);
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("parse auth list JSON");
+    let providers = parsed["providers"].as_array().expect("providers array");
+    assert!(
+        providers.len() >= 30,
+        "expected >=30 providers, got {}",
+        providers.len()
+    );
+    let anthropic = providers
+        .iter()
+        .find(|item| item["id"] == "anthropic")
+        .expect("anthropic provider");
+    assert_eq!(anthropic["oauthSupported"], true);
+    assert_eq!(anthropic["apiKeySupported"], true);
+    let custom = providers
+        .iter()
+        .find(|item| item["id"] == PROVIDER)
+        .expect("custom models.json provider");
+    assert_eq!(custom["custom"], true);
+    assert_eq!(custom["configured"], true);
+
+    // 2. `vanora auth login anthropic --auth-type api_key` + `vanora auth logout anthropic`
+    let mut login_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+        .current_dir(&project.0)
+        .env("HOME", &project.1)
+        .env("USERPROFILE", &project.1)
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args([
+            "auth",
+            "login",
+            "anthropic",
+            "--auth-type",
+            "api_key",
+            "--no-browser",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vanora auth login");
+    let mut login_stdin = login_child.stdin.take().expect("login stdin");
+    login_stdin
+        .write_all(b"{\"type\":\"answer\",\"id\":1,\"value\":\"sk-ant-test-key-12345\"}\n")
+        .await
+        .expect("write api key answer");
+    drop(login_stdin);
+    let login_out = login_child
+        .wait_with_output()
+        .await
+        .expect("wait for auth login");
+    assert!(
+        login_out.status.success(),
+        "auth login failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&login_out.stdout),
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let login_events: Vec<Value> = String::from_utf8_lossy(&login_out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("parse auth login JSONL"))
+        .collect();
+    assert!(
+        login_events
+            .iter()
+            .any(|ev| ev["type"] == "prompt" && ev["kind"] == "secret"),
+        "{login_events:?}"
+    );
+    assert!(
+        login_events
+            .iter()
+            .any(|ev| ev["type"] == "logged_in" && ev["provider"] == "anthropic"),
+        "{login_events:?}"
+    );
+
+    let logout_out = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args(["auth", "logout", "anthropic"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run vanora auth logout");
+    let logout_json: Value =
+        serde_json::from_str(successful_stdout(logout_out).trim()).expect("logout JSON");
+    assert_eq!(logout_json["type"], "logged_out");
+    assert_eq!(logout_json["removed"], true);
+
+    // 3. `vanora plugin-trust status|trust|revoke`
+    let plugin_dir = project.0.join(".vanora/plugins/demo-plugin");
+    fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"apiVersion":2,"id":"demo-plugin","name":"demo-plugin","version":"0.1.0","runtime":{"kind":"wasm","entry":"plugin.wasm"}}"#,
+    )
+    .expect("write plugin.json");
+    fs::write(plugin_dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("write plugin.wasm");
+
+    let pt_status = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args([
+            "plugin-trust",
+            "status",
+            "--workspace",
+            project.0.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("plugin-trust status");
+    let pt_status_json: Value =
+        serde_json::from_str(successful_stdout(pt_status).trim()).expect("status JSON");
+    assert_eq!(pt_status_json["plugins"][0]["name"], "demo-plugin");
+    assert_eq!(pt_status_json["plugins"][0]["trusted"], false);
+    assert!(
+        pt_status_json["plugins"][0]["hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"),
+        "{pt_status_json}"
+    );
+
+    let pt_trust = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args([
+            "plugin-trust",
+            "trust",
+            "--workspace",
+            project.0.to_str().unwrap(),
+            "--plugin",
+            "demo-plugin",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("plugin-trust trust");
+    let pt_trust_json: Value =
+        serde_json::from_str(successful_stdout(pt_trust).trim()).expect("trust JSON");
+    assert_eq!(pt_trust_json["plugins"][0]["trusted"], true);
+
+    let pt_revoke = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args([
+            "plugin-trust",
+            "revoke",
+            "--workspace",
+            project.0.to_str().unwrap(),
+            "--plugin",
+            "demo-plugin",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("plugin-trust revoke");
+    let pt_revoke_json: Value =
+        serde_json::from_str(successful_stdout(pt_revoke).trim()).expect("revoke JSON");
+    assert_eq!(pt_revoke_json["plugins"][0]["trusted"], false);
+
+    // 4. `vanora sandbox --json status`
+    let sb_out = project
+        .binary_command()
+        .env("VANORA_AGENT_DIR", &agent_dir)
+        .args([
+            "sandbox",
+            "--json",
+            "status",
+            "--workspace",
+            project.0.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("sandbox --json status");
+    let sb_stdout = String::from_utf8_lossy(&sb_out.stdout);
+    let sb_json: Value = serde_json::from_str(sb_stdout.trim()).expect("sandbox status JSON");
+    assert!(sb_json["ok"].is_boolean(), "{sb_json}");
+    assert!(sb_json["summary"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // 5. `vanora im-setup platforms | verify | save | inspect`
+    let im_platforms_out = project
+        .binary_command()
+        .args(["im-setup", "platforms"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("im-setup platforms");
+    let im_platforms: Value = serde_json::from_str(successful_stdout(im_platforms_out).trim())
+        .expect("im-setup platforms JSON");
+    assert_eq!(
+        im_platforms["platforms"].as_array().unwrap().len(),
+        5,
+        "{im_platforms}"
+    );
+
+    let mut verify_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+        .current_dir(&project.0)
+        .args(["im-setup", "verify", "--platform", "telegram"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn im-setup verify");
+    let mut verify_stdin = verify_child.stdin.take().unwrap();
+    verify_stdin
+        .write_all(b"{\"values\":{\"TELEGRAM_BOT_TOKEN\":\"bad-token\"}}\n")
+        .await
+        .unwrap();
+    drop(verify_stdin);
+    let verify_out = verify_child.wait_with_output().await.unwrap();
+    assert!(verify_out.status.success());
+    let verify_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&verify_out.stdout).trim()).unwrap();
+    assert_eq!(verify_json["ok"], false);
+    assert_eq!(verify_json["focus"], "TELEGRAM_BOT_TOKEN");
+
+    let im_config_path = agent_dir.join("im.json");
+    let mut save_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+        .current_dir(&project.0)
+        .args([
+            "im-setup",
+            "save",
+            "--platform",
+            "telegram",
+            "--config",
+            im_config_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn im-setup save");
+    let mut save_stdin = save_child.stdin.take().unwrap();
+    save_stdin
+        .write_all(
+            b"{\"values\":{\"TELEGRAM_BOT_TOKEN\":\"123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\"},\"owners\":[\"telegram:42\"]}\n",
+        )
+        .await
+        .unwrap();
+    drop(save_stdin);
+    let save_out = save_child.wait_with_output().await.unwrap();
+    assert!(
+        save_out.status.success(),
+        "im-setup save failed: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let save_json: Value =
+        serde_json::from_str(String::from_utf8_lossy(&save_out.stdout).trim()).unwrap();
+    assert_eq!(save_json["ok"], true);
+    assert_eq!(save_json["created"], true);
+}
