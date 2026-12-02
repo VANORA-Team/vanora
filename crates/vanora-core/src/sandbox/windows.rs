@@ -858,10 +858,8 @@ pub(crate) fn owned_by_current_user(_path: &Path) -> bool {
 /// `install`, `upgrade` and `uninstall` run the provisioner as administrator,
 /// and it installs the broker as a LocalSystem service. A folder sandboxed
 /// commands can write, such as a build folder inside a sandbox workspace,
-/// would let them replace those programs first. Sandboxed tokens write only
-/// where both their account and one of their restricting identities are
-/// granted, so the identities that matter are the sandbox account, the
-/// workspace groups (`AgentSandbox-*`), `Everyone` and `RESTRICTED`.
+/// would let them replace those programs first. Match the provisioner's source
+/// checks for the sandbox account, workspace groups, and broad Windows groups.
 pub(crate) fn programs_writable_by_sandbox(folder: &Path, programs: &[&str]) -> Option<String> {
     if let Some(writer) = sandbox_writer(folder, true) {
         return Some(format!(
@@ -875,17 +873,17 @@ pub(crate) fn programs_writable_by_sandbox(folder: &Path, programs: &[&str]) -> 
     })
 }
 
-/// The first identity of the sandbox granted a right to change `path` by its
-/// own access control list, by name. An unreadable list counts as writable.
+/// The first sandbox identity that owns `path` or has a right to change it.
+/// An unreadable access control list counts as writable.
 #[cfg(windows)]
 fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::{
         Foundation::{ERROR_SUCCESS, LocalFree},
         Security::{
-            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            ACL,
             Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
         },
     };
 
@@ -897,6 +895,58 @@ fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
             }
         }
     }
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut owner = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    // The owner and list point into the descriptor.
+    let _descriptor = Local(descriptor);
+    if status != ERROR_SUCCESS {
+        return Some(format!(
+            "anyone (its permissions cannot be read: error {status})"
+        ));
+    }
+    if dacl.is_null() {
+        return Some("anyone (it has no access control list)".to_owned());
+    }
+    if owner.is_null() {
+        return Some("anyone (its owner cannot be read)".to_owned());
+    }
+    if let Some(writer) = sandbox_identity(owner) {
+        return Some(writer);
+    }
+    unsafe { sandbox_dacl_writer(dacl, directory) }
+}
+
+/// # Safety
+/// `dacl` points to a valid Windows ACL that remains allocated during the check.
+#[cfg(windows)]
+unsafe fn sandbox_dacl_writer(
+    dacl: *const windows_sys::Win32::Security::ACL,
+    directory: bool,
+) -> Option<String> {
+    use std::{ffi::c_void, ptr};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
+        GetAclInformation,
+    };
 
     const ACCESS_ALLOWED: u8 = 0;
     const INHERIT_ONLY: u8 = 0x08;
@@ -913,35 +963,6 @@ fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
         rights |= DELETE_CHILD;
     }
 
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    // The list points into the descriptor.
-    let _descriptor = Local(descriptor);
-    if status != ERROR_SUCCESS {
-        return Some(format!(
-            "anyone (its permissions cannot be read: error {status})"
-        ));
-    }
-    if dacl.is_null() {
-        return Some("anyone (it has no access control list)".to_owned());
-    }
     let mut size: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe {
         GetAclInformation(
@@ -957,7 +978,7 @@ fn sandbox_writer(path: &Path, directory: bool) -> Option<String> {
     (0..size.AceCount).find_map(|index| {
         let mut ace: *mut c_void = ptr::null_mut();
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return None;
+            return Some("anyone (its permissions cannot be read)".to_owned());
         }
         let header_ptr: *const ACE_HEADER = ace.cast_const().cast();
         let (ace_type, ace_flags) = unsafe {
@@ -1006,7 +1027,9 @@ fn sandbox_identity(sid: *mut std::ffi::c_void) -> Option<String> {
         unsafe { LocalFree(text.cast()) };
         match string.as_str() {
             "S-1-1-0" => return Some("Everyone".to_owned()),
+            "S-1-5-11" => return Some("Authenticated Users (S-1-5-11)".to_owned()),
             "S-1-5-12" => return Some("RESTRICTED".to_owned()),
+            "S-1-5-32-545" => return Some("BUILTIN\\Users (S-1-5-32-545)".to_owned()),
             _ => {}
         }
     }
@@ -1116,6 +1139,53 @@ pub(crate) fn missing_tool_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn provisioning_rejects_broad_group_write_access() {
+        use std::ptr;
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                },
+                GetSecurityDescriptorDacl,
+            },
+        };
+
+        for (sddl, expected) in [
+            ("D:(A;;FW;;;AU)", Some("Authenticated Users (S-1-5-11)")),
+            ("D:(A;;FW;;;BU)", Some("BUILTIN\\Users (S-1-5-32-545)")),
+            ("D:(A;;FR;;;AU)(A;;FR;;;BU)", None),
+        ] {
+            let encoded = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let mut descriptor = ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        encoded.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        ptr::null_mut(),
+                    )
+                },
+                0,
+                "{sddl}"
+            );
+            let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
+            assert_ne!(
+                unsafe {
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+                },
+                0
+            );
+            assert!(present != 0 && !dacl.is_null());
+            let writer = unsafe { sandbox_dacl_writer(dacl, false) };
+            unsafe { LocalFree(descriptor) };
+            assert_eq!(writer.as_deref(), expected, "{sddl}");
+        }
+    }
 
     const RUNNING: &str = "SERVICE_NAME: WindowsAgentSandboxBroker\r\n        TYPE               : 10  WIN32_OWN_PROCESS\r\n        STATE              : 4  RUNNING\r\n        WIN32_EXIT_CODE    : 0  (0x0)\r\n";
 

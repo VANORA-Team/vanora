@@ -446,10 +446,27 @@ impl SandboxAdmin {
         Ok(dunce::canonicalize(&exe).unwrap_or(exe))
     }
 
-    /// The current `vanora.exe` path for a step that runs it as administrator:
-    /// refused when sandboxed commands could have replaced it.
-    fn trusted_executable() -> Result<PathBuf> {
-        let exe = Self::current_executable()?;
+    /// The Vanora executable for a step that runs it as administrator.
+    fn trusted_executable(source: Option<&Path>) -> Result<PathBuf> {
+        let exe = match source {
+            Some(source) => {
+                if !source.is_absolute() {
+                    bail!("--from requires the absolute path to a trusted Vanora executable");
+                }
+                let exe = dunce::canonicalize(source).with_context(|| {
+                    format!("resolve the installer source {}", source.display())
+                })?;
+                if !exe.is_file()
+                    || !exe
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                {
+                    bail!("{} must be a Vanora .exe file", exe.display());
+                }
+                exe
+            }
+            None => Self::current_executable()?,
+        };
         let folder = exe
             .parent()
             .context("vanora.exe path has no parent directory")?;
@@ -459,7 +476,7 @@ impl SandboxAdmin {
             .context("vanora.exe path has no valid file name")?;
         if let Some(writer) = windows::programs_writable_by_sandbox(folder, &[name]) {
             bail!(
-                "refusing to run {} as administrator: {writer}, so sandboxed commands could have replaced it. Place vanora.exe in a folder outside every sandbox workspace",
+                "Cannot run {} as administrator because {writer}",
                 exe.display()
             );
         }
@@ -575,6 +592,18 @@ impl SandboxAdmin {
         workspace: Option<&Path>,
         progress: &mut (dyn FnMut(&str) + Send),
     ) -> Result<InstallReport> {
+        self.install_from(operation, workspace, None, progress)
+            .await
+    }
+
+    /// Provisions from an explicitly selected release executable or the running Vanora.
+    pub async fn install_from(
+        &self,
+        operation: InstallOperation,
+        workspace: Option<&Path>,
+        source: Option<&Path>,
+        progress: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<InstallReport> {
         if !cfg!(windows) {
             return Err(windows_only(&format!("`sandbox {}`", operation.as_str())));
         }
@@ -588,14 +617,15 @@ impl SandboxAdmin {
                 })
                 .transpose()?
         };
-        let exe = Self::trusted_executable()?;
+        let exe = Self::trusted_executable(source).context(
+            "Choose a trusted Windows release executable outside sandbox workspaces with --from PATH",
+        )?;
         if let Some(workspace) = &workspace
             && windows::path_is_within(&exe, workspace)
         {
             bail!(
-                "{} is inside the requested writable workspace; run `vanora sandbox {}` without --workspace to configure the service first, or place vanora.exe outside that workspace",
+                "{} is inside the requested writable workspace. Choose a trusted Windows release executable outside that workspace with --from PATH",
                 exe.display(),
-                operation.as_str(),
             );
         }
         let service = self.service_name();
@@ -660,7 +690,8 @@ impl SandboxAdmin {
         if !cfg!(windows) {
             return Err(windows_only("`sandbox uninstall`"));
         }
-        let exe = Self::trusted_executable()?;
+        let exe = Self::trusted_executable(None)
+            .context("Run sandbox uninstall from a trusted Windows release directory")?;
         progress("Approve the Windows UAC prompt to remove the sandbox service and account");
         let args = windows::uninstall_args(
             &self.install_root(),

@@ -435,18 +435,27 @@ enum SandboxCommand {
         /// Optionally publish a workspace while provisioning the service.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
+        /// Absolute path to a trusted Windows release executable.
+        #[arg(long = "from", value_name = "EXE")]
+        source: Option<PathBuf>,
     },
     /// Provision the Windows sandbox again from scratch.
     Reinstall {
         /// Optionally replace the published workspace. By default, keep existing policy.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
+        /// Absolute path to a trusted Windows release executable.
+        #[arg(long = "from", value_name = "EXE")]
+        source: Option<PathBuf>,
     },
     /// Upgrade the installed Windows sandbox service from vanora.exe, keeping its account and policy.
     Upgrade {
         /// Compatibility option for older invocations. Upgrade keeps the published policy.
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
+        /// Absolute path to a trusted Windows release executable.
+        #[arg(long = "from", value_name = "EXE")]
+        source: Option<PathBuf>,
     },
     /// Remove the Windows broker service and sandbox account (one UAC prompt).
     Uninstall,
@@ -474,7 +483,7 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
     let admin = SandboxAdmin::from_environment()?;
     let current = || env::current_dir().context("read the current folder");
     let mut progress = |message: &str| eprintln!("{message}");
-    let (operation, workspace) = match args
+    let (operation, workspace, source) = match args
         .command
         .unwrap_or(SandboxCommand::Status { workspace: None })
     {
@@ -488,9 +497,15 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
-        SandboxCommand::Install { workspace } => (InstallOperation::Install, workspace),
-        SandboxCommand::Reinstall { workspace } => (InstallOperation::Reinstall, workspace),
-        SandboxCommand::Upgrade { workspace } => (InstallOperation::Upgrade, workspace),
+        SandboxCommand::Install { workspace, source } => {
+            (InstallOperation::Install, workspace, source)
+        }
+        SandboxCommand::Reinstall { workspace, source } => {
+            (InstallOperation::Reinstall, workspace, source)
+        }
+        SandboxCommand::Upgrade { workspace, source } => {
+            (InstallOperation::Upgrade, workspace, source)
+        }
         SandboxCommand::Uninstall => {
             admin.uninstall(&mut progress).await?;
             println!(
@@ -559,7 +574,12 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
         }
     };
     let report = admin
-        .install(operation, workspace.as_deref(), &mut progress)
+        .install_from(
+            operation,
+            workspace.as_deref(),
+            source.as_deref(),
+            &mut progress,
+        )
         .await?;
     println!("{}", report.summary());
     Ok(ExitCode::SUCCESS)
@@ -3008,6 +3028,24 @@ fn json_session_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_install_accepts_an_explicit_release_executable() {
+        let workspace = r"D:\Vanora";
+        let release = r"C:\Program Files\Vanora\vanora.exe";
+        let args = SandboxArgs::try_parse_from([
+            "sandbox",
+            "install",
+            "--workspace",
+            workspace,
+            "--from",
+            release,
+        ])
+        .unwrap();
+        assert!(matches!(args.command, Some(SandboxCommand::Install {
+            workspace: Some(dir), source: Some(exe),
+        }) if dir == Path::new(workspace) && exe == Path::new(release)));
+    }
 
     /// Checks the client and server rustls defaults used by the WebSocket clients and HTTPS
     /// listener after the CLI selects `ring`.

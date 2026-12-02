@@ -3491,29 +3491,55 @@ pub(crate) fn request_remote_project_plugin_trust(
     });
 }
 
-const SANDBOX_USAGE: &str =
-    "Usage: /sandbox [status|install|reinstall|upgrade|uninstall|sync|suggest [add]|trust]";
+const SANDBOX_USAGE: &str = "Usage: /sandbox [status|install [--from EXE]|reinstall [--from EXE]|upgrade [--from EXE]|uninstall|sync|suggest [add]|trust]";
 
 /// What `/sandbox` was asked to do.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SandboxAction {
     Status,
-    Install(vanora_core::sandbox_admin::InstallOperation),
+    Install {
+        operation: vanora_core::sandbox_admin::InstallOperation,
+        source: Option<PathBuf>,
+    },
     Uninstall,
     Sync,
-    Suggest { add: bool },
+    Suggest {
+        add: bool,
+    },
     Trust,
 }
 
 impl SandboxAction {
     pub(crate) fn parse(argument: &str) -> std::result::Result<Self, String> {
         use vanora_core::sandbox_admin::InstallOperation;
+        let argument = argument.trim();
+        let (command, options) = argument
+            .split_once(char::is_whitespace)
+            .unwrap_or((argument, ""));
+        if let Some(operation) = InstallOperation::parse(command) {
+            let source = if options.is_empty() {
+                None
+            } else {
+                let source = options
+                    .trim_start()
+                    .strip_prefix("--from")
+                    .and_then(|rest| rest.strip_prefix(char::is_whitespace))
+                    .map(str::trim)
+                    .ok_or_else(|| SANDBOX_USAGE.to_owned())?;
+                let path = source
+                    .strip_prefix('"')
+                    .and_then(|path| path.strip_suffix('"'))
+                    .unwrap_or(source);
+                if path.is_empty() || path.contains(['"', '\r', '\n']) {
+                    return Err(SANDBOX_USAGE.to_owned());
+                }
+                Some(PathBuf::from(path))
+            };
+            return Ok(Self::Install { operation, source });
+        }
         let words = argument.split_whitespace().collect::<Vec<_>>();
         Ok(match words.as_slice() {
             [] | ["status"] => Self::Status,
-            [operation] if InstallOperation::parse(operation).is_some() => {
-                Self::Install(InstallOperation::parse(operation).expect("checked operation"))
-            }
             ["uninstall"] => Self::Uninstall,
             ["sync"] => Self::Sync,
             ["suggest"] => Self::Suggest { add: false },
@@ -3523,10 +3549,10 @@ impl SandboxAction {
         })
     }
 
-    fn host_subcommand(self) -> &'static str {
+    fn host_subcommand(&self) -> &'static str {
         match self {
             Self::Status => "status",
-            Self::Install(operation) => operation.as_str(),
+            Self::Install { operation, .. } => operation.as_str(),
             Self::Uninstall => "uninstall",
             Self::Sync => "sync",
             Self::Suggest { add: false } => "suggest",
@@ -3535,10 +3561,10 @@ impl SandboxAction {
         }
     }
 
-    fn pending_status(self) -> String {
+    fn pending_status(&self) -> String {
         match self {
             Self::Status => "Checking the sandbox…".to_owned(),
-            Self::Install(operation) => format!("Sandbox {}: starting…", operation.as_str()),
+            Self::Install { operation, .. } => format!("Sandbox {}: starting…", operation.as_str()),
             Self::Uninstall => "Removing the sandbox…".to_owned(),
             Self::Sync => "Granting the sandbox access to the tool roots…".to_owned(),
             Self::Suggest { .. } => "Looking for tool folders on PATH…".to_owned(),
@@ -3664,8 +3690,11 @@ async fn run_sandbox_action(
                 .report(COMMAND);
             (Some(report.markdown), report.headline)
         }
-        SandboxAction::Install(operation) => {
-            match admin.install(operation, None, &mut progress).await {
+        SandboxAction::Install { operation, source } => {
+            match admin
+                .install_from(operation, None, source.as_deref(), &mut progress)
+                .await
+            {
                 Ok(report) => (
                     Some(format!(
                         "{}\n\nOpen the project you want to use. A session whose shell was blocked retries the sandbox on its next prompt.",

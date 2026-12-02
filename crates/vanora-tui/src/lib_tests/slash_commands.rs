@@ -941,13 +941,25 @@ fn sandbox_command_parses_its_subcommands() {
     assert_eq!(SandboxAction::parse(" status "), Ok(SandboxAction::Status));
     assert_eq!(
         SandboxAction::parse("upgrade"),
-        Ok(SandboxAction::Install(InstallOperation::Upgrade))
+        Ok(SandboxAction::Install {
+            operation: InstallOperation::Upgrade,
+            source: None,
+        })
+    );
+    assert_eq!(
+        SandboxAction::parse(r#"install --from "C:\Program Files\Vanora\vanora.exe""#),
+        Ok(SandboxAction::Install {
+            operation: InstallOperation::Install,
+            source: Some(PathBuf::from(r"C:\Program Files\Vanora\vanora.exe")),
+        })
     );
     assert_eq!(
         SandboxAction::parse("suggest add"),
         Ok(SandboxAction::Suggest { add: true })
     );
     assert_eq!(SandboxAction::parse("trust"), Ok(SandboxAction::Trust));
+    assert!(SandboxAction::parse("install --from").is_err());
+    assert!(SandboxAction::parse(r#"upgrade --from "C:\trusted\vanora.exe" extra"#).is_err());
     assert!(SandboxAction::parse("install now").is_err());
     assert!(SandboxAction::parse("frobnicate").is_err());
 }

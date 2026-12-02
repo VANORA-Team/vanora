@@ -806,7 +806,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new(
         "sandbox",
         "Show or manage the OS sandbox for shell commands",
-        "status|install|upgrade|reinstall|uninstall|sync|suggest [add]|trust",
+        "status|install [--from EXE]|upgrade [--from EXE]|reinstall [--from EXE]|uninstall|sync|suggest [add]|trust",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
             let remote = match &*ctx.mode {
@@ -829,7 +829,12 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "suggest",
         "trust",
     ]))
-    .nested_arguments(&[("suggest", &["add"])])
+    .nested_arguments(&[
+        ("install", &["--from"]),
+        ("upgrade", &["--from"]),
+        ("reinstall", &["--from"]),
+        ("suggest", &["add"]),
+    ])
     // Installing, upgrading or removing the sandbox swaps out what the running task's shell
     // commands run in, so the sandbox is managed between runs.
     .requires_host_access(),

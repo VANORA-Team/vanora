@@ -318,11 +318,20 @@ By default, setup creates a workspace policy template. A project receives a
 derived policy when the broker opens it for sandboxed commands. With an
 explicit `--workspace`, setup publishes that project as a workspace.
 
-Only the explicit provisioning operation requests UAC, not the Agent
-itself. The installer verifies the source and destination and refuses paths
-that sandboxed commands could modify (keep `vanora.exe` outside writable
-workspaces). No service is installed by `status` or when opening a workspace.
-A standard-user backend that works without a service is not yet available.
+`install`, `reinstall` and `upgrade` accept `--from EXE` in the CLI and TUI.
+Use it to provision the service while working in a directory with its own
+copy of `vanora.exe`. Select a known-good Windows release in a folder outside
+sandbox workspaces that only you and administrators can modify.
+
+```powershell
+vanora sandbox install --from "C:\Program Files\Vanora\vanora.exe"
+```
+
+In the TUI, use `/sandbox install --from "C:\Program Files\Vanora\vanora.exe"`.
+Vanora checks the source file and its folder before requesting UAC. The
+provisioner checks the source and service paths again before writing them.
+Only the explicit provisioning operation requests UAC. A standard-user
+backend that works without a service is not yet available.
 
 ## The shell on Windows
 
