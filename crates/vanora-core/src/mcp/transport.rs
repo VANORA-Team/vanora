@@ -138,8 +138,12 @@ impl McpClient {
     }
 
     pub(super) async fn close(&mut self) {
-        if let Self::Http(client) = self {
-            client.close().await;
+        match self {
+            Self::Http(client) => client.close().await,
+            Self::Stdio(client) => {
+                client.poisoned.store(true, Ordering::Release);
+                let _ = client._child.start_kill();
+            }
         }
     }
 
@@ -238,7 +242,7 @@ impl Drop for PoisonOnDrop {
 }
 
 pub(super) struct McpStdioClient {
-    _child: Child,
+    pub(super) _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_request_id: u64,

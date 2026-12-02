@@ -581,6 +581,14 @@ struct PendingConnect {
     handle: Option<tokio::task::JoinHandle<Result<PreparedMcpServer>>>,
 }
 
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Owns the connected server processes for one agent session.
 #[derive(Clone)]
 pub(crate) struct McpClientManager {
@@ -645,8 +653,8 @@ impl McpClientManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for item in pending {
-            if let Some(handle) = item.handle {
+        for mut item in pending {
+            if let Some(handle) = item.handle.take() {
                 handle.abort();
             }
         }

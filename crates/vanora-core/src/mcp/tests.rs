@@ -1810,3 +1810,59 @@ async fn concurrent_http_404_recovery_reinitializes_session_only_once() {
         "concurrent 404 recoveries must share a single reinitialization"
     );
 }
+
+#[tokio::test]
+async fn dropping_pending_connect_aborts_background_task() {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _guard = done_tx;
+        std::future::pending::<Result<PreparedMcpServer>>().await
+    });
+    let pending = PendingConnect {
+        name: "slow".to_owned(),
+        direct: false,
+        handle: Some(handle),
+    };
+    drop(pending);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), done_rx)
+        .await
+        .expect("dropping PendingConnect must abort its task promptly");
+    assert!(
+        result.is_err(),
+        "aborted task must drop its guard without sending"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn close_kills_stdio_child_even_while_client_arc_is_held() {
+    let directory = tempfile::tempdir().unwrap();
+    let config: McpServerConfig = serde_json::from_value(json!({
+        "command": "/bin/sh",
+        "args": ["-c", "sleep 60"],
+        "timeout": 5.0
+    }))
+    .unwrap();
+    let stdio = McpStdioClient::connect("sleeper", &config, directory.path())
+        .await
+        .unwrap();
+    let shared = Arc::new(tokio::sync::Mutex::new(McpClient::Stdio(stdio)));
+    let held_clone = Arc::clone(&shared);
+    {
+        let mut guard = shared.lock().await;
+        guard.close().await;
+        assert!(guard.is_poisoned());
+    }
+    // Even though `held_clone` keeps the client alive, the child must exit promptly.
+    let status = {
+        let mut guard = held_clone.lock().await;
+        let McpClient::Stdio(ref mut client) = *guard else {
+            unreachable!()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), client._child.wait())
+            .await
+            .expect("close must kill stdio child")
+            .unwrap()
+    };
+    assert!(!status.success());
+}
