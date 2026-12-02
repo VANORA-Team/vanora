@@ -91,9 +91,28 @@ pub(super) fn push_inline_link(
     if context.hyperlinks
         && let Some(target) = terminal_hyperlink_target(href)
     {
-        output.push_sequence(&format!("\x1b]8;;{target}\x1b\\"));
-        output.extend(rendered_label);
-        output.push_sequence("\x1b]8;;\x1b\\");
+        let open = format!("\x1b]8;;{target}\x1b\\");
+        let mut merged: Vec<(Style, String)> = Vec::new();
+        for span in rendered_label.spans {
+            if span.content.is_empty() {
+                continue;
+            }
+            if let Some((_, text)) = merged.last_mut().filter(|(style, _)| *style == span.style) {
+                text.push_str(span.content.as_ref());
+            } else {
+                merged.push((span.style, span.content.into_owned()));
+            }
+        }
+        for (span_style, content) in merged {
+            for (index, segment) in content.split('\n').enumerate() {
+                if index > 0 {
+                    output.run(span_style, "\n");
+                }
+                if !segment.is_empty() {
+                    output.run(span_style, &format!("{open}{segment}\x1b]8;;\x1b\\"));
+                }
+            }
+        }
         return;
     }
     output.extend(rendered_label);

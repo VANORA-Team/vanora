@@ -608,15 +608,16 @@ fn row_width(glyphs: &[Glyph]) -> usize {
 
 /// The runs of one row, merging neighbouring graphemes that share a style.
 ///
-/// Sequences stay in a run of their own: they paint no cell, and keeping them out of the styled run
-/// keeps a hyperlink around the run instead of inside it.
+/// Active OSC 8 hyperlinks wrap each styled text run in its own open/close pair so downstream
+/// width measurement (`widgets::text::link_cell`) and painting (`paint_text_line`) treat each span
+/// as a self-contained hyperlink cell. Other escape sequences stay in a run of their own.
 fn row_spans(glyphs: Vec<Glyph>) -> Row {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut run: Option<(Style, String)> = None;
+    let mut open_link: Option<String> = None;
     for glyph in glyphs {
         if !glyph.sequences.is_empty() {
-            flush_run(&mut spans, &mut run);
-            spans.push(text::span(Style::default(), glyph.sequences));
+            step_sequences(&glyph.sequences, &mut spans, &mut run, &mut open_link);
         }
         if glyph.text.is_empty() {
             continue;
@@ -624,18 +625,59 @@ fn row_spans(glyphs: Vec<Glyph>) -> Row {
         match &mut run {
             Some((style, text)) if *style == glyph.style => text.push_str(&glyph.text),
             _ => {
-                flush_run(&mut spans, &mut run);
+                flush_run(&mut spans, &mut run, open_link.as_deref());
                 run = Some((glyph.style, glyph.text));
             }
         }
     }
-    flush_run(&mut spans, &mut run);
+    flush_run(&mut spans, &mut run, open_link.as_deref());
     spans
 }
 
-fn flush_run(spans: &mut Vec<Span<'static>>, run: &mut Option<(Style, String)>) {
+fn step_sequences(
+    mut sequences: &str,
+    spans: &mut Vec<Span<'static>>,
+    run: &mut Option<(Style, String)>,
+    open_link: &mut Option<String>,
+) {
+    let mut passthrough = String::new();
+    while let Some(len) = terminal_escape_sequence_len(sequences) {
+        let (seq, rest) = sequences.split_at(len);
+        sequences = rest;
+        if let Some(target) = parse_osc8_sequence(seq) {
+            if !passthrough.is_empty() {
+                flush_run(spans, run, open_link.as_deref());
+                spans.push(text::span(
+                    Style::default(),
+                    std::mem::take(&mut passthrough),
+                ));
+            }
+            let next_open = target.map(|_| seq.to_owned());
+            if *open_link != next_open {
+                flush_run(spans, run, open_link.as_deref());
+                *open_link = next_open;
+            }
+        } else {
+            passthrough.push_str(seq);
+        }
+    }
+    if !passthrough.is_empty() {
+        flush_run(spans, run, open_link.as_deref());
+        spans.push(text::span(Style::default(), passthrough));
+    }
+}
+
+fn flush_run(
+    spans: &mut Vec<Span<'static>>,
+    run: &mut Option<(Style, String)>,
+    open_link: Option<&str>,
+) {
     if let Some((style, text)) = run.take() {
-        spans.push(text::span(style, text));
+        let content = match open_link {
+            Some(open) => format!("{open}{text}\x1b]8;;\x1b\\"),
+            None => text,
+        };
+        spans.push(text::span(style, content));
     }
 }
 
@@ -973,6 +1015,7 @@ fn fitting_row_spans(spans: &[Span<'static>], width: usize) -> Option<Row> {
     let mut used = 0usize;
     let mut row: Row = Vec::new();
     let mut run: Option<(Style, String)> = None;
+    let mut open_link: Option<String> = None;
     let mut sequences = String::new();
     for span in spans {
         let mut rest = span.content.as_ref();
@@ -992,22 +1035,22 @@ fn fitting_row_spans(spans: &[Span<'static>], width: usize) -> Option<Row> {
                 return None;
             }
             if !sequences.is_empty() {
-                flush_run(&mut row, &mut run);
-                row.push(text::span(Style::default(), std::mem::take(&mut sequences)));
+                let pending = std::mem::take(&mut sequences);
+                step_sequences(&pending, &mut row, &mut run, &mut open_link);
             }
             match &mut run {
                 Some((style, run_text)) if *style == span.style => run_text.push_str(text),
                 _ => {
-                    flush_run(&mut row, &mut run);
+                    flush_run(&mut row, &mut run, open_link.as_deref());
                     run = Some((span.style, text.to_owned()));
                 }
             }
         }
     }
-    flush_run(&mut row, &mut run);
     if !sequences.is_empty() {
-        row.push(text::span(Style::default(), sequences));
+        step_sequences(&sequences, &mut row, &mut run, &mut open_link);
     }
+    flush_run(&mut row, &mut run, open_link.as_deref());
     Some(row)
 }
 

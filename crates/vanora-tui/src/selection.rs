@@ -775,6 +775,7 @@ pub(crate) fn highlight_search_match_columns(
 ) -> Line<'static> {
     let mut spans = Vec::new();
     let mut column = 0usize;
+    let mut open_link: Option<String> = None;
     for span in line.spans {
         let base = span.style;
         let mut rest = span.content.as_ref();
@@ -782,8 +783,19 @@ pub(crate) fn highlight_search_match_columns(
         let mut run_current: Option<bool> = None;
         while !rest.is_empty() {
             if let Some(len) = terminal_escape_sequence_len(rest) {
-                flush_search_run(&mut spans, &mut run, &mut run_current, base);
-                spans.push(text::span(base, rest[..len].to_owned()));
+                let seq = &rest[..len];
+                flush_search_run(
+                    &mut spans,
+                    &mut run,
+                    &mut run_current,
+                    base,
+                    open_link.as_deref(),
+                );
+                if let Some(target) = parse_osc8_sequence(seq) {
+                    open_link = target.map(|_| seq.to_owned());
+                } else {
+                    spans.push(text::span(base, seq.to_owned()));
+                }
                 rest = &rest[len..];
                 continue;
             }
@@ -803,7 +815,13 @@ pub(crate) fn highlight_search_match_columns(
                     .map(|highlight| highlight.current)
             };
             if !run.is_empty() && current != run_current {
-                flush_search_run(&mut spans, &mut run, &mut run_current, base);
+                flush_search_run(
+                    &mut spans,
+                    &mut run,
+                    &mut run_current,
+                    base,
+                    open_link.as_deref(),
+                );
             }
             if run.is_empty() {
                 run_current = current;
@@ -812,7 +830,13 @@ pub(crate) fn highlight_search_match_columns(
             column += width;
             rest = &rest[grapheme.len()..];
         }
-        flush_search_run(&mut spans, &mut run, &mut run_current, base);
+        flush_search_run(
+            &mut spans,
+            &mut run,
+            &mut run_current,
+            base,
+            open_link.as_deref(),
+        );
     }
     Line::from(spans).style(line.style)
 }
@@ -824,6 +848,7 @@ pub(crate) fn flush_search_run(
     run: &mut String,
     run_current: &mut Option<bool>,
     base: Style,
+    open_link: Option<&str>,
 ) {
     if run.is_empty() {
         return;
@@ -831,7 +856,12 @@ pub(crate) fn flush_search_run(
     let style = run_current
         .take()
         .map_or(base, |current| base.patch(search_match_style(current)));
-    spans.push(text::span(style, std::mem::take(run)));
+    let text = std::mem::take(run);
+    let content = match open_link {
+        Some(open) => format!("{open}{text}\x1b]8;;\x1b\\"),
+        None => text,
+    };
+    spans.push(text::span(style, content));
 }
 
 /// The display-column range a selection covers on one screen row, or `None` when the row lies
@@ -923,5 +953,33 @@ mod tests {
                 .bg(Color::Indexed(208))
                 .add_modifier(Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn highlight_search_match_columns_preserves_osc8_hyperlinks_across_split_runs() {
+        crate::widgets::init_test_theme();
+        let open = "\x1b]8;;https://example.com/docs\x1b\\";
+        let close = "\x1b]8;;\x1b\\";
+        let line = Line::from(vec![text::span(
+            Style::default(),
+            format!("{open}hello world{close}"),
+        )]);
+        let highlighted = highlight_search_match_columns(
+            line,
+            &[SearchHighlight {
+                document_row: 0,
+                start: 6,
+                end: 11,
+                current: true,
+            }],
+        );
+        assert_eq!(highlighted.spans.len(), 2, "{highlighted:?}");
+        assert_eq!(highlighted.spans[0].content, format!("{open}hello {close}"));
+        assert_eq!(highlighted.spans[1].content, format!("{open}world{close}"));
+
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
+        crate::paint::paint_text_line(&mut buffer, 0, &highlighted);
+        assert_eq!(buffer[(0, 0)].symbol(), format!("{open}hello {close}"));
+        assert_eq!(buffer[(6, 0)].symbol(), format!("{open}world{close}"));
     }
 }

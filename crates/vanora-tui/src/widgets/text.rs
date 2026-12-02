@@ -583,29 +583,48 @@ pub(crate) fn to_ansi(lines: &[Line<'static>]) -> String {
 }
 
 #[cfg(test)]
+fn has_osc8_close(mut rest: &str) -> bool {
+    while !rest.is_empty() {
+        if let Some(len) = terminal_escape_sequence_len(rest) {
+            let (sequence, tail) = rest.split_at(len);
+            if matches!(parse_osc8_sequence(sequence), Some(None)) {
+                return true;
+            }
+            rest = tail;
+            continue;
+        }
+        let next = rest.graphemes(true).next().map_or(1, str::len);
+        rest = &rest[next..];
+    }
+    false
+}
+
+#[cfg(test)]
 fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
     let mut spans = Vec::new();
     let mut run = String::new();
+    let mut run_style = sgr.style();
+    let mut open_link: Option<String> = None;
     let mut rest = text;
     while !rest.is_empty() {
         if let Some(len) = terminal_escape_sequence_len(rest) {
             let (sequence, tail) = rest.split_at(len);
             rest = tail;
             match parse_osc8_sequence(sequence) {
-                // A hyperlink is painted as one cell carrying its escape sequence, so the run
-                // keeps the whole link in a single span.
+                // Keep each styled run inside a closed hyperlink self-contained so SGR
+                // sequences inside OSC 8 (as emitted by the frozen ANSI oracle) keep both
+                // their style and their hyperlink cell.
                 Some(Some(_)) => {
-                    if let Some((label, close, tail)) = link_parts(rest) {
-                        push_run(&mut spans, &mut run, sgr.style());
-                        spans.push(span(sgr.style(), format!("{sequence}{label}{close}")));
-                        rest = tail;
-                    }
+                    push_run(&mut spans, &mut run, run_style, open_link.as_deref());
+                    open_link = has_osc8_close(rest).then(|| sequence.to_owned());
                 }
-                // A closing sequence without an open link carries no text.
-                Some(None) => {}
+                // A closing sequence ends an open link or carries no text on its own.
+                Some(None) => {
+                    push_run(&mut spans, &mut run, run_style, open_link.as_deref());
+                    open_link = None;
+                }
                 None => {
                     if let Some(params) = sgr_params(sequence) {
-                        push_run(&mut spans, &mut run, sgr.style());
                         sgr.apply(params);
                     }
                     // Any other sequence is zero-width and carries no text either.
@@ -624,23 +643,40 @@ fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
         rest = tail;
         // A tab paints the three columns the layout math gives it as unstyled blanks.
         if grapheme == "\t" {
-            push_run(&mut spans, &mut run, sgr.style());
+            push_run(&mut spans, &mut run, run_style, open_link.as_deref());
             spans.push(span(
                 crate::theme::style(None, None),
                 " ".repeat(grapheme_width(grapheme)),
             ));
             continue;
         }
+        let current_style = sgr.style();
+        if run.is_empty() {
+            run_style = current_style;
+        } else if current_style != run_style {
+            push_run(&mut spans, &mut run, run_style, open_link.as_deref());
+            run_style = current_style;
+        }
         run.push_str(grapheme);
     }
-    push_run(&mut spans, &mut run, sgr.style());
+    push_run(&mut spans, &mut run, run_style, open_link.as_deref());
     line(spans)
 }
 
 #[cfg(test)]
-fn push_run(spans: &mut Vec<Span<'static>>, run: &mut String, style: Style) {
+fn push_run(
+    spans: &mut Vec<Span<'static>>,
+    run: &mut String,
+    style: Style,
+    open_link: Option<&str>,
+) {
     if !run.is_empty() {
-        spans.push(span(style, std::mem::take(run)));
+        let text = std::mem::take(run);
+        let content = match open_link {
+            Some(open) => format!("{open}{text}\x1b]8;;\x1b\\"),
+            None => text,
+        };
+        spans.push(span(style, content));
     }
 }
 

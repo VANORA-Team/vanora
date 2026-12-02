@@ -5,13 +5,30 @@ pub(crate) use vanora_tui_sdk::paint::{paint_cell, paint_text_line, prepend_cell
 #[cfg(test)]
 use {
     crate::{
-        terminal_escape_sequence_len,
+        parse_osc8_sequence, terminal_escape_sequence_len,
         widgets::ansi::{SgrState, sgr_params},
     },
     ratatui::buffer::Buffer,
     unicode_segmentation::UnicodeSegmentation,
     vanora_tui_sdk::paint::{blank_row, write_run},
 };
+
+#[cfg(test)]
+fn has_osc8_close(mut rest: &str) -> bool {
+    while !rest.is_empty() {
+        if let Some(len) = terminal_escape_sequence_len(rest) {
+            let (sequence, tail) = rest.split_at(len);
+            if matches!(parse_osc8_sequence(sequence), Some(None)) {
+                return true;
+            }
+            rest = tail;
+            continue;
+        }
+        let next = rest.graphemes(true).next().map_or(1, str::len);
+        rest = &rest[next..];
+    }
+    false
+}
 
 /// Paints `text` into `row`, clipped to the buffer width, blanking the rest of
 /// the row so cells from a wider previous row cannot survive.
@@ -27,43 +44,57 @@ pub(crate) fn paint_row(buffer: &mut Buffer, row: u16, text: &str) {
 
     let mut sgr = SgrState::default();
     let mut column = 0u16;
-    // The SGR sequences split the row into runs that share one style; each run is
-    // written with the style in force where it starts.
-    let mut run_start = 0usize;
+    let mut open_link: Option<String> = None;
+    let mut run = String::new();
+    let mut run_style = sgr.style();
+    let flush = |buffer: &mut Buffer,
+                 column: u16,
+                 run: &mut String,
+                 style: ratatui::style::Style,
+                 open_link: Option<&str>| {
+        if run.is_empty() {
+            return column;
+        }
+        let segment = std::mem::take(run);
+        match open_link {
+            Some(open) => {
+                let wrapped = format!("{open}{segment}\x1b]8;;\x1b\\");
+                write_run(buffer, row, column, &wrapped, style)
+            }
+            None => write_run(buffer, row, column, &segment, style),
+        }
+    };
     let mut cursor = 0usize;
     while cursor < text.len() && column < area.width {
         let rest = text.get(cursor..).unwrap_or_default();
-        let Some(len) = terminal_escape_sequence_len(rest) else {
-            let grapheme = rest
-                .graphemes(true)
-                .next()
-                .expect("a non-empty string has a grapheme");
-            cursor += grapheme.len();
+        if let Some(len) = terminal_escape_sequence_len(rest) {
+            let Some((sequence, tail)) = rest.split_at_checked(len) else {
+                break;
+            };
+            if let Some(target) = parse_osc8_sequence(sequence) {
+                column = flush(buffer, column, &mut run, run_style, open_link.as_deref());
+                open_link = target.and_then(|_| has_osc8_close(tail).then(|| sequence.to_owned()));
+            } else if let Some(params) = sgr_params(sequence) {
+                sgr.apply(params);
+            }
+            cursor += len;
             continue;
-        };
-        let Some((sequence, _)) = rest.split_at_checked(len) else {
-            break;
-        };
-        if let Some(params) = sgr_params(sequence) {
-            column = write_run(
-                buffer,
-                row,
-                column,
-                text.get(run_start..cursor).unwrap_or_default(),
-                sgr.style(),
-            );
-            sgr.apply(params);
-            run_start = cursor + len;
         }
-        cursor += len;
+        let grapheme = rest
+            .graphemes(true)
+            .next()
+            .expect("a non-empty string has a grapheme");
+        let current_style = sgr.style();
+        if run.is_empty() {
+            run_style = current_style;
+        } else if current_style != run_style {
+            column = flush(buffer, column, &mut run, run_style, open_link.as_deref());
+            run_style = current_style;
+        }
+        run.push_str(grapheme);
+        cursor += grapheme.len();
     }
-    write_run(
-        buffer,
-        row,
-        column,
-        text.get(run_start..).unwrap_or_default(),
-        sgr.style(),
-    );
+    flush(buffer, column, &mut run, run_style, open_link.as_deref());
 }
 
 #[cfg(test)]

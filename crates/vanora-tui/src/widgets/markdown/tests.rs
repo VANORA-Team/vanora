@@ -1094,3 +1094,48 @@ fn huge_bare_url_renders_quickly_without_osc8_hyperlinks() {
         "oversized bare URL must not emit OSC 8 hyperlink sequences"
     );
 }
+
+#[test]
+fn wrapped_markdown_hyperlinks_stay_self_contained_for_text_wrap_and_paint() {
+    init_test_theme();
+    let references = BTreeMap::new();
+    let rendered = render_inline(
+        "see [docs](https://example.com/a/very/long/path/that/exceeds/twenty/columns) ok",
+        INLINE_TEXT,
+        &MarkdownInlineContext {
+            references: &references,
+            hyperlinks: true,
+        },
+    );
+    // Paragraph rows bypass wrap_styled and go straight to text::wrap_lines.
+    let direct_line = text::line(rendered.spans.clone());
+    let direct_wrapped = text::wrap_lines(std::slice::from_ref(&direct_line), 20);
+    assert_eq!(
+        direct_wrapped.len(),
+        1,
+        "paragraph link span must not wrap on hidden OSC 8 bytes: {direct_wrapped:?}"
+    );
+    assert_eq!(crate::line_text(&direct_wrapped[0]), "see docs ok");
+
+    let rows = wrap_styled(rendered.spans, 20)
+        .into_iter()
+        .map(|row| text::line(row.spans))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "visible text 'see docs ok' fits in 20 cols");
+
+    // Downstream text wrapping must measure visible label width, not OSC 8 URL bytes.
+    let rewrapped = text::wrap_lines(&rows, 20);
+    assert_eq!(
+        rewrapped.len(),
+        1,
+        "link span must not wrap on hidden OSC 8 bytes: {rewrapped:?}"
+    );
+    assert_eq!(crate::line_text(&rewrapped[0]), "see docs ok");
+    let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
+    crate::paint::paint_text_line(&mut buffer, 0, &rewrapped[0]);
+    assert_eq!(
+        buffer[(4, 0)].symbol(),
+        "\x1b]8;;https://example.com/a/very/long/path/that/exceeds/twenty/columns\x1b\\docs\x1b]8;;\x1b\\".to_owned(),
+        "painted buffer must preserve OSC 8 hyperlink cell"
+    );
+}
