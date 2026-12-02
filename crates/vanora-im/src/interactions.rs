@@ -192,9 +192,10 @@ impl PendingKind {
     }
 }
 
-/// A pending interaction addressable by its 1-based position in one chat.
+/// A pending interaction addressable by its stable 1-based number in one chat.
 #[derive(Clone, Debug)]
 pub struct PendingEntry {
+    pub index: usize,
     pub interaction_id: u64,
     pub kind: PendingKind,
     /// The questions a question request asks, in order.
@@ -208,36 +209,54 @@ pub struct PendingEntry {
 #[derive(Debug, Default)]
 pub struct PendingInteractions {
     entries: Vec<PendingEntry>,
+    next_index: usize,
 }
 
 impl PendingInteractions {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            next_index: 0,
         }
     }
 
-    /// Remember a supported interaction and return its 1-based chat position.
+    /// Remember a supported interaction and return its stable 1-based chat number.
     pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> Option<usize> {
         let entry_kind = PendingKind::of(kind)?;
-        self.remove(interaction_id);
+        let questions = kind
+            .questions()
+            .map(|questions| questions.into_owned())
+            .unwrap_or_default();
+        let legacy_question = kind.is_legacy_question();
+        let prefix_offered = matches!(
+            kind,
+            InteractionKind::Permission {
+                prefix_rule: Some(_),
+                ..
+            }
+        );
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.interaction_id == interaction_id)
+        {
+            existing.kind = entry_kind;
+            existing.questions = questions;
+            existing.legacy_question = legacy_question;
+            existing.prefix_offered = prefix_offered;
+            return Some(existing.index);
+        }
+        self.next_index = self.next_index.saturating_add(1);
+        let index = self.next_index;
         self.entries.push(PendingEntry {
+            index,
             interaction_id,
             kind: entry_kind,
-            questions: kind
-                .questions()
-                .map(|questions| questions.into_owned())
-                .unwrap_or_default(),
-            legacy_question: kind.is_legacy_question(),
-            prefix_offered: matches!(
-                kind,
-                InteractionKind::Permission {
-                    prefix_rule: Some(_),
-                    ..
-                }
-            ),
+            questions,
+            legacy_question,
+            prefix_offered,
         });
-        Some(self.entries.len())
+        Some(index)
     }
 
     /// Forget one interaction. Returns whether it was pending.
@@ -245,14 +264,26 @@ impl PendingInteractions {
         let before = self.entries.len();
         self.entries
             .retain(|entry| entry.interaction_id != interaction_id);
+        if self.entries.is_empty() {
+            self.next_index = 0;
+        }
         self.entries.len() != before
     }
 
-    /// The interaction at a 1-based chat position.
+    /// Keep only interactions for which `predicate` returns true.
+    pub fn retain_ids(&mut self, mut predicate: impl FnMut(u64) -> bool) {
+        self.entries.retain(|entry| predicate(entry.interaction_id));
+        if self.entries.is_empty() {
+            self.next_index = 0;
+        }
+    }
+
+    /// The interaction assigned a 1-based chat number.
     pub fn get(&self, index: usize) -> Option<&PendingEntry> {
-        index
-            .checked_sub(1)
-            .and_then(|index| self.entries.get(index))
+        if index == 0 {
+            return None;
+        }
+        self.entries.iter().find(|entry| entry.index == index)
     }
 
     pub fn len(&self) -> usize {
@@ -265,6 +296,7 @@ impl PendingInteractions {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.next_index = 0;
     }
 }
 
@@ -1017,5 +1049,56 @@ mod tests {
         tokens.forget_interaction(9);
         assert!(tokens.resolve(&value).is_none());
         assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn removing_earlier_pending_interaction_preserves_later_request_numbers() {
+        let mut pending = PendingInteractions::new();
+        assert_eq!(pending.push(10, &permission()), Some(1));
+        assert_eq!(pending.push(20, &permission()), Some(2));
+        assert_eq!(pending.push(30, &permission()), Some(3));
+
+        assert!(pending.remove(10));
+        assert!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 1,
+                    session: false
+                }
+            )
+            .is_err(),
+            "resolved request 1 must not misroute to request 2"
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 2,
+                    session: false
+                }
+            )
+            .expect("request 2 stays at index 2")
+            .0,
+            20
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 3,
+                    session: false
+                }
+            )
+            .expect("request 3 stays at index 3")
+            .0,
+            30
+        );
+        // Re-pushing for fallback preserves its assigned number.
+        assert_eq!(pending.push(20, &permission()), Some(2));
+        assert!(pending.remove(20));
+        assert!(pending.remove(30));
+        // Once all requests drain, numbering resets cleanly to 1.
+        assert_eq!(pending.push(40, &permission()), Some(1));
     }
 }

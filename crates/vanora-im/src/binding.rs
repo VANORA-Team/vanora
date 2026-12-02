@@ -569,8 +569,9 @@ struct InteractionMessage {
     kind: InteractionKind,
     body: String,
     messages: Vec<Option<String>>,
-    /// Set once the interaction is answered or gone.
-    resolved: bool,
+    /// Resolution note recorded once the interaction is answered or gone,
+    /// kept so an in-flight post is still rewritten once its message ID arrives.
+    resolved_note: Option<String>,
     /// Set once a numbered fallback was posted after a failed post.
     fallback_posted: bool,
 }
@@ -620,6 +621,8 @@ struct BindingActor {
     tokens: TokenRegistry,
     pending: PendingInteractions,
     interactions: HashMap<u64, InteractionMessage>,
+    /// Tracks interaction IDs replayed between `PendingInteractionsReset` and `Ready`.
+    reconciling_interactions: Option<HashSet<u64>>,
     requests: HashMap<String, RequestKind>,
     responses: HashMap<String, RpcResponse>,
     actions: HashMap<String, PendingAction>,
@@ -653,6 +656,7 @@ impl BindingActor {
             tokens: TokenRegistry::new(),
             pending: PendingInteractions::new(),
             interactions: HashMap::new(),
+            reconciling_interactions: None,
             requests: HashMap::new(),
             responses: HashMap::new(),
             actions: HashMap::new(),
@@ -903,6 +907,22 @@ impl BindingActor {
                 vanora_client::RemoteSessionConnectionStatus::Ready { .. } => {
                     self.session_ready = true;
                     self.last_rejection = None;
+                    if let Some(replayed) = self.reconciling_interactions.take() {
+                        let stale_ids: Vec<u64> = self
+                            .interactions
+                            .iter()
+                            .filter(|(id, message)| {
+                                message.resolved_note.is_none() && !replayed.contains(id)
+                            })
+                            .map(|(id, _)| *id)
+                            .collect();
+                        for id in stale_ids {
+                            self.tokens.forget_interaction(id);
+                            self.pending.remove(id);
+                            self.rewrite_interaction(id, "resolved");
+                        }
+                        self.pending.retain_ids(|id| replayed.contains(&id));
+                    }
                 }
                 vanora_client::RemoteSessionConnectionStatus::Rejected { error } => {
                     self.session_ready = false;
@@ -918,8 +938,10 @@ impl BindingActor {
                 }
             },
             RemoteSessionUpdate::PendingInteractionsReset => {
-                self.tokens = TokenRegistry::new();
-                self.pending.clear();
+                // Keep existing chat prompts and tokens intact until Ready so
+                // replayed still-pending interactions reuse them without
+                // posting duplicates or breaking existing buttons.
+                self.reconciling_interactions = Some(HashSet::new());
             }
             RemoteSessionUpdate::Snapshot(snapshot) => {
                 if let Some(busy) = snapshot.state.is_busy {
@@ -1220,6 +1242,16 @@ impl BindingActor {
     }
 
     async fn on_interaction_request(&mut self, request: InteractionRequestMessage) {
+        if let Some(replayed) = self.reconciling_interactions.as_mut() {
+            replayed.insert(request.id);
+        }
+        if self
+            .interactions
+            .get(&request.id)
+            .is_some_and(|message| message.resolved_note.is_none() && message.kind == request.kind)
+        {
+            return;
+        }
         let documents = interactions::request_documents(
             request.id,
             &request.kind,
@@ -1242,7 +1274,7 @@ impl BindingActor {
                 kind: request.kind.clone(),
                 body,
                 messages: vec![None; documents.len()],
-                resolved: false,
+                resolved_note: None,
                 fallback_posted: false,
             },
         );
@@ -1313,7 +1345,7 @@ impl BindingActor {
         let Some(message) = self.interactions.get_mut(&interaction_id) else {
             return;
         };
-        message.resolved = true;
+        message.resolved_note = Some(note.to_owned());
         if !self.capabilities.edit.supported {
             return;
         }
@@ -1386,10 +1418,21 @@ impl BindingActor {
                 SendOutcome::Sent {
                     message_id: Some(message_id),
                 } => {
-                    if let Some(message) = self.interactions.get_mut(&interaction_id)
-                        && let Some(slot) = message.messages.get_mut(chunk)
-                    {
-                        *slot = Some(message_id.clone());
+                    let deferred_note =
+                        if let Some(message) = self.interactions.get_mut(&interaction_id) {
+                            if let Some(slot) = message.messages.get_mut(chunk) {
+                                *slot = Some(message_id.clone());
+                            }
+                            if chunk + 1 == message.messages.len() {
+                                message.resolved_note.clone()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some(note) = deferred_note {
+                        self.rewrite_interaction(interaction_id, &note);
                     }
                 }
                 SendOutcome::Sent { message_id: None } | SendOutcome::Superseded => {}
@@ -1473,7 +1516,7 @@ impl BindingActor {
         let Some(message) = self.interactions.get_mut(&interaction_id) else {
             return;
         };
-        if message.resolved || message.fallback_posted {
+        if message.resolved_note.is_some() || message.fallback_posted {
             return;
         }
         message.fallback_posted = true;
@@ -1638,6 +1681,7 @@ impl BindingActor {
         self.tokens = TokenRegistry::new();
         self.pending.clear();
         self.interactions.clear();
+        self.reconciling_interactions = None;
     }
 
     async fn show_status(&mut self) -> Result<()> {
@@ -3130,5 +3174,176 @@ mod tests {
         );
         actor.tokens.forget_interaction(7);
         assert!(actor.can_retire());
+    }
+
+    #[tokio::test]
+    async fn pending_interactions_reset_reuses_replayed_prompt_and_resolves_stale_prompt() {
+        let (directory, state) = test_state();
+        let mut capabilities = editable_capabilities();
+        capabilities.buttons = crate::channel::ButtonsCapability {
+            supported: true,
+            max_rows: 3,
+            max_per_row: 2,
+            callback_data_max_bytes: 64,
+        };
+        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+
+        let kind_a = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({ "command": "echo a" }),
+            reason: Some("needs approval".to_owned()),
+            prefix_rule: None,
+        };
+        let kind_b = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: serde_json::json!({ "command": "echo b" }),
+            reason: Some("needs approval".to_owned()),
+            prefix_rule: None,
+        };
+        let req_a = InteractionRequestMessage {
+            message_type: vanora_protocol::InteractionRequestType::Request,
+            id: 101,
+            kind: kind_a,
+            deferred: false,
+        };
+        let req_b = InteractionRequestMessage {
+            message_type: vanora_protocol::InteractionRequestType::Request,
+            id: 102,
+            kind: kind_b,
+            deferred: false,
+        };
+        actor.on_interaction_request(req_a.clone()).await;
+        let first_post = outgoing.try_recv().expect("post for req_a");
+        let token_a = match &first_post.record {
+            BridgeRecord::Post(post) => post.document.buttons[0][0].value.clone(),
+            other => panic!("expected post, got {other:?}"),
+        };
+        actor
+            .on_sent(
+                &first_post.action_id,
+                SendOutcome::Sent {
+                    message_id: Some("msg-101".to_owned()),
+                },
+            )
+            .await;
+
+        actor.on_interaction_request(req_b).await;
+        let second_post = outgoing.try_recv().expect("post for req_b");
+        actor
+            .on_sent(
+                &second_post.action_id,
+                SendOutcome::Sent {
+                    message_id: Some("msg-102".to_owned()),
+                },
+            )
+            .await;
+
+        // Reconnect: req_a is replayed, req_b resolved while disconnected.
+        actor
+            .apply_update(RemoteSessionUpdate::PendingInteractionsReset)
+            .await;
+        actor.on_interaction_request(req_a).await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "replayed interaction must not post a duplicate prompt"
+        );
+        actor
+            .apply_update(RemoteSessionUpdate::Connection(
+                vanora_client::RemoteSessionConnectionStatus::Ready {
+                    cursor: Some(1),
+                    continuity: vanora_client::RemoteSessionContinuity::Recovered,
+                },
+            ))
+            .await;
+
+        assert!(
+            actor.tokens.resolve(&token_a).is_some(),
+            "replayed interaction must keep its original button token valid"
+        );
+        let edit_b = outgoing.try_recv().expect("edit resolving stale req_b");
+        match edit_b.record {
+            BridgeRecord::Edit(edit) => {
+                assert_eq!(edit.message_id, "msg-102");
+                assert!(edit.document.buttons.is_empty());
+            }
+            other => panic!("expected edit for resolved req_b, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn interaction_resolved_while_post_in_flight_edits_once_message_id_arrives() {
+        let (directory, state) = test_state();
+        let (channel, _) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+
+        let request = InteractionRequestMessage {
+            message_type: vanora_protocol::InteractionRequestType::Request,
+            id: 201,
+            kind: InteractionKind::Permission {
+                tool_name: "bash".to_owned(),
+                input: serde_json::json!({ "command": "ls" }),
+                reason: Some("needs approval".to_owned()),
+                prefix_rule: None,
+            },
+            deferred: false,
+        };
+        actor.on_interaction_request(request).await;
+        let posted = outgoing.try_recv().expect("initial post");
+        // Resolve before SendOutcome::Sent returns the platform message ID.
+        actor.on_interaction_resolved(201).await;
+        assert!(outgoing.try_recv().is_err());
+
+        actor
+            .on_sent(
+                &posted.action_id,
+                SendOutcome::Sent {
+                    message_id: Some("msg-201".to_owned()),
+                },
+            )
+            .await;
+        let edit = outgoing
+            .try_recv()
+            .expect("deferred edit must fire once message_id arrives");
+        match edit.record {
+            BridgeRecord::Edit(edit) => {
+                assert_eq!(edit.message_id, "msg-201");
+                assert!(edit.document.markdown.contains("resolved"));
+            }
+            other => panic!("expected edit, got {other:?}"),
+        }
     }
 }
