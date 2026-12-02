@@ -567,7 +567,7 @@ struct RunState {
 /// One interaction prompt posted to chat.
 struct InteractionMessage {
     kind: InteractionKind,
-    body: String,
+    last_chunk_markdown: String,
     messages: Vec<Option<String>>,
     /// Resolution note recorded once the interaction is answered or gone,
     /// kept so an in-flight post is still rewritten once its message ID arrives.
@@ -825,7 +825,7 @@ impl BindingActor {
                 prompt.push_str(&format!("- {note}\n"));
             }
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && images.is_empty() {
             self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
@@ -1252,6 +1252,10 @@ impl BindingActor {
         {
             return;
         }
+        if self.interactions.contains_key(&request.id) {
+            self.tokens.forget_interaction(request.id);
+            self.pending.remove(request.id);
+        }
         let documents = interactions::request_documents(
             request.id,
             &request.kind,
@@ -1259,20 +1263,24 @@ impl BindingActor {
             &mut self.tokens,
             &mut self.pending,
         );
-        let body = documents
-            .iter()
+        let last_chunk_markdown = documents
+            .last()
             .map(|document| document.markdown.clone())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .unwrap_or_default();
         if self.interactions.len() >= MAX_TRACKED_INTERACTIONS {
-            // Older prompts can no longer be rewritten; stop tracking them.
-            self.interactions.clear();
+            // Reclaim already-resolved entries first so active prompts keep
+            // their message IDs and resolution rewrite tracking.
+            self.interactions
+                .retain(|_, message| message.resolved_note.is_none());
+            if self.interactions.len() >= MAX_TRACKED_INTERACTIONS {
+                self.interactions.clear();
+            }
         }
         self.interactions.insert(
             request.id,
             InteractionMessage {
                 kind: request.kind.clone(),
-                body,
+                last_chunk_markdown,
                 messages: vec![None; documents.len()],
                 resolved_note: None,
                 fallback_posted: false,
@@ -1349,12 +1357,22 @@ impl BindingActor {
         if !self.capabilities.edit.supported {
             return;
         }
-        let body = interactions::resolved_body(&message.body, note);
-        let Some(message_id) = message.messages.iter().rev().flatten().next().cloned() else {
+        let Some(message_id) = message.messages.last().and_then(Option::clone) else {
             return;
         };
-        let documents = chunk_document(&body, &self.capabilities, Vec::new());
-        let Some(document) = documents.into_iter().last() else {
+        let body = interactions::resolved_body(&message.last_chunk_markdown, note);
+        let mut documents = chunk_document(&body, &self.capabilities, Vec::new());
+        let document = if documents.len() == 1 {
+            documents.pop()
+        } else {
+            // Adding the resolution footer overflowed the final chunk's limit:
+            // keep the final chunk's prompt body and strip its buttons instead
+            // of replacing it with a bare footer chunk.
+            chunk_document(&message.last_chunk_markdown, &self.capabilities, Vec::new())
+                .into_iter()
+                .next()
+        };
+        let Some(document) = document else {
             return;
         };
         let chat = self.chat.clone();
@@ -1528,11 +1546,10 @@ impl BindingActor {
             &mut self.pending,
         );
         if let Some(message) = self.interactions.get_mut(&interaction_id) {
-            message.body = documents
-                .iter()
+            message.last_chunk_markdown = documents
+                .last()
                 .map(|document| document.markdown.clone())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+                .unwrap_or_default();
             message.messages = vec![None; documents.len()];
         }
         for (chunk, document) in documents.into_iter().enumerate() {
@@ -3345,5 +3362,223 @@ mod tests {
             }
             other => panic!("expected edit, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn captionless_image_is_forwarded_to_send_prompt() {
+        let (directory, state) = test_state();
+        let mut caps = editable_capabilities();
+        caps.inbound.attachments.kinds = vec![crate::channel::AttachmentKind::Image];
+        let (channel, _) = Channel::accepting(caps, directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(vec!["test:owner".to_owned()]),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+        let image_path = directory.path().join("photo.png");
+        std::fs::write(
+            &image_path,
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        )
+        .unwrap();
+        let message = MessageEvent {
+            event_id: "ev-img".into(),
+            chat: ChatRef {
+                id: "chat".into(),
+                thread_id: None,
+                kind: ChatKind::Dm,
+                title: None,
+            },
+            sender: crate::channel::Sender {
+                id: "owner".into(),
+                name: None,
+                is_bot: false,
+                dm_chat: None,
+            },
+            message_id: None,
+            text: "   ".into(),
+            attachments: vec![crate::channel::Attachment {
+                kind: crate::channel::AttachmentKind::Image,
+                name: "photo.png".into(),
+                mime: Some("image/png".into()),
+                size: 8,
+                path: Some(image_path),
+                data: None,
+            }],
+            reply_to: None,
+            mention: true,
+            timestamp_ms: 0,
+            chat_capabilities: None,
+        };
+        actor.on_message(message).await;
+        // Because the dummy server at 127.0.0.1:9 is unreachable, attempting to
+        // forward the captionless image produces a reachability notice rather
+        // than silently dropping the message as empty.
+        let notice = outgoing
+            .try_recv()
+            .expect("captionless image must attempt send_prompt");
+        match notice.record {
+            BridgeRecord::Post(post) => {
+                assert!(
+                    post.document
+                        .markdown
+                        .contains("Could not reach the session"),
+                    "{}",
+                    post.document.markdown
+                );
+            }
+            other => panic!("expected notice post, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_interaction_targets_final_chunk_and_evicts_resolved_first() {
+        let (directory, state) = test_state();
+        let mut caps = editable_capabilities();
+        caps.text.max_len = 120;
+        let (channel, _) = Channel::accepting(caps, directory.path().to_path_buf());
+        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+        );
+
+        let request = InteractionRequestMessage {
+            message_type: vanora_protocol::InteractionRequestType::Request,
+            id: 301,
+            kind: InteractionKind::Question {
+                question: "A".repeat(180),
+                choices: vec!["yes".to_owned(), "no".to_owned()],
+                questions: Vec::new(),
+            },
+            deferred: false,
+        };
+        actor.on_interaction_request(request).await;
+        let mut posts = Vec::new();
+        while let Ok(post) = outgoing.try_recv() {
+            posts.push(post);
+        }
+        assert!(
+            posts.len() >= 2,
+            "expected multi-chunk interaction, got {} chunk(s)",
+            posts.len()
+        );
+        let last = posts.pop().expect("final chunk post");
+
+        // Earlier chunks acknowledge first; resolving before the final chunk arrives must not edit them.
+        for (index, post) in posts.iter().enumerate() {
+            actor
+                .on_sent(
+                    &post.action_id,
+                    SendOutcome::Sent {
+                        message_id: Some(format!("msg-chunk-{index}")),
+                    },
+                )
+                .await;
+        }
+        actor.on_interaction_resolved(301).await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "earlier chunks must not be edited while final chunk is still in flight"
+        );
+
+        // Once the final chunk acknowledges, edit that final chunk and preserve prompt text.
+        actor
+            .on_sent(
+                &last.action_id,
+                SendOutcome::Sent {
+                    message_id: Some("msg-chunk-final".to_owned()),
+                },
+            )
+            .await;
+        let edit = outgoing.try_recv().expect("final chunk edit");
+        match edit.record {
+            BridgeRecord::Edit(edit) => {
+                assert_eq!(edit.message_id, "msg-chunk-final");
+                assert!(edit.document.buttons.is_empty());
+                assert!(
+                    !edit.document.markdown.trim().is_empty()
+                        && edit.document.markdown.trim() != "_resolved_",
+                    "prompt body must be preserved: {}",
+                    edit.document.markdown
+                );
+            }
+            other => panic!("expected edit, got {other:?}"),
+        }
+
+        // Fill table up to MAX_TRACKED_INTERACTIONS with resolved entries plus one active entry.
+        let active_id = 999u64;
+        actor.interactions.insert(
+            active_id,
+            InteractionMessage {
+                kind: InteractionKind::Question {
+                    question: "still open".to_owned(),
+                    choices: Vec::new(),
+                    questions: Vec::new(),
+                },
+                last_chunk_markdown: "still open".to_owned(),
+                messages: vec![Some("msg-active".to_owned())],
+                resolved_note: None,
+                fallback_posted: false,
+            },
+        );
+        for id in 400..(400 + MAX_TRACKED_INTERACTIONS as u64) {
+            actor.interactions.insert(
+                id,
+                InteractionMessage {
+                    kind: InteractionKind::Question {
+                        question: "done".to_owned(),
+                        choices: Vec::new(),
+                        questions: Vec::new(),
+                    },
+                    last_chunk_markdown: "done".to_owned(),
+                    messages: vec![Some(format!("msg-{id}"))],
+                    resolved_note: Some("resolved".to_owned()),
+                    fallback_posted: false,
+                },
+            );
+        }
+        actor
+            .on_interaction_request(InteractionRequestMessage {
+                message_type: vanora_protocol::InteractionRequestType::Request,
+                id: 1000,
+                kind: InteractionKind::Question {
+                    question: "new prompt".to_owned(),
+                    choices: Vec::new(),
+                    questions: Vec::new(),
+                },
+                deferred: false,
+            })
+            .await;
+        assert!(
+            actor.interactions.contains_key(&active_id),
+            "evicting resolved interactions must preserve active ones"
+        );
+        assert!(actor.interactions.contains_key(&1000));
+        assert!(!actor.interactions.contains_key(&400));
     }
 }
