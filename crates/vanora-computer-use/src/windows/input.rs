@@ -326,17 +326,13 @@ impl ActionContext<'_> {
     }
 
     fn check_delivery(&mut self, expected: usize, sent: usize) -> Result<()> {
-        if sent == expected {
-            self.delivery = Delivery::Sent;
-            return Ok(());
+        match step_delivery_outcome(&mut self.delivery, expected, sent) {
+            Ok(()) => Ok(()),
+            Err(code) => Err(self.failure(
+                code,
+                anyhow!("Windows accepted {sent} of {expected} input events; the target may be blocked by desktop or integrity protections"),
+            )),
         }
-        if sent != 0 {
-            self.delivery = Delivery::Unknown;
-        }
-        Err(self.failure(
-            if self.delivery == Delivery::Unknown { ErrorCode::DeliveryUnknown } else { ErrorCode::TargetUnsafe },
-            anyhow!("Windows accepted {sent} of {expected} input events; the target may be blocked by desktop or integrity protections"),
-        ))
     }
 
     fn release(&mut self, held: &mut HeldInput) -> Result<()> {
@@ -725,4 +721,44 @@ mod tests {
             assert!(!display_contains_window(display, outside));
         }
     }
+
+    #[test]
+    fn partial_multi_step_delivery_reports_unknown_instead_of_sent() {
+        let mut initial_fail = Delivery::NotSent;
+        assert_eq!(
+            step_delivery_outcome(&mut initial_fail, 2, 0),
+            Err(ErrorCode::TargetUnsafe)
+        );
+        assert_eq!(initial_fail, Delivery::NotSent);
+
+        let mut multi_step = Delivery::NotSent;
+        assert_eq!(step_delivery_outcome(&mut multi_step, 2, 2), Ok(()));
+        assert_eq!(multi_step, Delivery::Unknown);
+        assert_eq!(
+            step_delivery_outcome(&mut multi_step, 2, 0),
+            Err(ErrorCode::DeliveryUnknown)
+        );
+        assert_eq!(multi_step, Delivery::Unknown);
+    }
+}
+
+fn step_delivery_outcome(
+    delivery: &mut Delivery,
+    expected: usize,
+    sent: usize,
+) -> std::result::Result<(), ErrorCode> {
+    if sent == expected {
+        if sent > 0 {
+            *delivery = Delivery::Unknown;
+        }
+        return Ok(());
+    }
+    if sent != 0 {
+        *delivery = Delivery::Unknown;
+    }
+    Err(if *delivery == Delivery::Unknown {
+        ErrorCode::DeliveryUnknown
+    } else {
+        ErrorCode::TargetUnsafe
+    })
 }
