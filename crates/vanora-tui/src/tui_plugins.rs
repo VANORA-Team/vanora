@@ -270,11 +270,16 @@ pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
 
 pub(crate) fn draw(app: &App, frame: &mut Frame<'_>) {
     if let Some(panel) = app.tui_plugins.panel.as_ref() {
-        panel.panel.borrow_mut().draw(frame, frame.area());
+        let viewport = crate::draw::frame_viewport(frame.area());
+        panel.panel.borrow_mut().draw(frame, viewport);
     }
 }
 
 pub(crate) fn dispatch(app: &mut App, event: &Event) -> bool {
+    dispatch_with_tab_row(app, event, 0)
+}
+
+pub(crate) fn dispatch_with_tab_row(app: &mut App, event: &Event, tab_strip_row: u16) -> bool {
     let Some(mut panel) = app.tui_plugins.panel.take() else {
         return false;
     };
@@ -289,7 +294,8 @@ pub(crate) fn dispatch(app: &mut App, event: &Event) -> bool {
             return false;
         }
         Event::Mouse(mouse)
-            if mouse.row == 0 && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) =>
+            if mouse.row == tab_strip_row
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) =>
         {
             app.tui_plugins.panel = Some(panel);
             return false;

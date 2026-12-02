@@ -376,6 +376,16 @@ impl Browser {
         draw(frame, &self.page, top);
     }
 
+    /// Shifts recorded result hit rows after an inset viewport is blitted onto the terminal.
+    pub(crate) fn offset_hits(&self, dy: u16) {
+        if dy == 0 {
+            return;
+        }
+        for (row, _) in &mut *self.page.hit_rows.borrow_mut() {
+            *row = row.saturating_add(dy);
+        }
+    }
+
     /// A browser that searched `query` in `scope` and found `hits`, with no worker behind it: for
     /// the preview gallery and the tests.
     #[cfg(test)]

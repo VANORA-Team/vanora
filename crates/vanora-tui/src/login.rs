@@ -3169,7 +3169,7 @@ mod tests {
                 selected: 0,
                 query: LineEditor::default(),
             });
-            let height = 13;
+            let height = 15;
             let backend = ratatui::backend::TestBackend::new(64, height);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
             let mut render = |app: &App, selected| {
@@ -3322,12 +3322,12 @@ mod tests {
 
         assert!(handle_paste(&mut app, &callback));
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 14)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
         let mut frame = terminal.get_frame();
         let drawn = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
         assert_eq!(drawn.hyperlinks[0].url, authorize);
         let buffer = frame.buffer_mut();
-        assert!((0..14).any(|row| (1..40).any(|column| {
+        assert!((0..16).any(|row| (1..40).any(|column| {
             let cursor = &buffer[(column, row)];
             cursor.symbol() == " "
                 && cursor.modifier.contains(Modifier::REVERSED)

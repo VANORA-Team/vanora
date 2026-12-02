@@ -103,13 +103,17 @@ fn the_session_page_leaves_the_welcome_block_to_the_transcript() {
     );
 
     app.open_session_page();
-    let (rows, _) = draw_rows(&app, &tabs, 100, 30);
+    let (rows, drawn) = draw_rows(&app, &tabs, 100, 30);
     assert!(
         !rows.iter().any(|row| row.contains("Ask it how to use")),
         "{rows:?}"
     );
-    assert!(rows[1].trim().is_empty(), "{rows:?}");
-    assert!(rows[2].trim_start().starts_with("• Session"), "{rows:?}");
+    let page_top = usize::from(drawn.tab_strip_row) + 1;
+    assert!(rows[page_top].trim().is_empty(), "{rows:?}");
+    assert!(
+        rows[page_top + 1].trim_start().starts_with("• Session"),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -144,15 +148,16 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
         history_start > new_tab_end + 1,
         "the button stands apart from the tabs"
     );
-    let strip = row_symbols(frame.buffer_mut(), 0);
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 12));
+    let strip = row_symbols(frame.buffer_mut(), drawn.tab_strip_row);
     assert!(
         strip.trim_end().ends_with("⌕ Search history"),
         "the button sits at the right end of the strip: {strip:?}"
     );
     assert_eq!(
         usize::from(history_end) + 2,
-        80,
-        "the click target covers the label and leaves the last column"
+        usize::from(viewport.right()),
+        "the click target covers the label and leaves the last viewport column"
     );
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -169,8 +174,13 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     // and the strip has no button to open the search the tab already shows.
     assert!(drawn.history_search.is_none());
     assert_eq!(drawn.tabs.len(), 1, "the strip's tabs still take presses");
-    assert!(row_symbols(frame.buffer_mut(), 0).contains("⌕ Search history"));
-    assert!(row_symbols(frame.buffer_mut(), 1).starts_with(" ⌕ Search history · "));
+    assert!(row_symbols(frame.buffer_mut(), drawn.tab_strip_row).contains("⌕ Search history"));
+    assert!(
+        row_symbols(frame.buffer_mut(), drawn.tab_strip_row + 1).starts_with(&format!(
+            "{} ⌕ Search history · ",
+            " ".repeat(usize::from(viewport.x))
+        ))
+    );
     assert_eq!(tab.app.prompt, "Keep this draft");
 }
 
@@ -244,6 +254,8 @@ fn draw_document_opening(
             left_pad: 0,
             image_protocol: ImageProtocol::Off,
             selectable: true,
+            outer_width: None,
+            viewport_offset: (0, 0),
         },
     );
     (frame.buffer_mut().clone(), hits)
@@ -352,19 +364,24 @@ fn the_jump_to_latest_label_is_centered_on_the_last_transcript_row() {
     let hit = drawn
         .jump_to_latest
         .expect("a transcript scrolled away from the end shows the label");
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
     let label = " ↓ Jump to latest message · Ctrl+End ";
     let label_width = display_width(label);
-    let output_width = transcript_output_width(80, app.output_pad, app.scrollbar_mode);
+    let output_width = transcript_output_width(
+        usize::from(viewport.width),
+        app.output_pad,
+        app.scrollbar_mode,
+    );
 
     assert_eq!(
         usize::from(hit.row),
-        drawn.painted_rows,
+        usize::from(viewport.y) + drawn.painted_rows,
         "the label sits on the transcript's last row"
     );
     assert_eq!(usize::from(hit.width), label_width);
     assert_eq!(
         usize::from(hit.column),
-        app.output_pad + (output_width - label_width) / 2,
+        usize::from(viewport.x) + app.output_pad + (output_width - label_width) / 2,
         "the label is centered in the transcript's text width"
     );
     assert!(
@@ -417,7 +434,8 @@ fn the_jump_to_latest_label_stops_short_of_the_scrollbar_column() {
     let hit = drawn
         .jump_to_latest
         .expect("the label still shows beside the track");
-    let bar_column = 29usize;
+    let viewport = frame_viewport(Rect::new(0, 0, 30, 24));
+    let bar_column = usize::from(viewport.right() - 1);
     assert!(
         usize::from(hit.column) + usize::from(hit.width) <= bar_column,
         "the label ends before the scrollbar column: {hit:?}"
@@ -495,24 +513,27 @@ fn a_copy_confirmation_flashes_between_the_tab_strip_and_the_document() {
 
     let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
     let rows = frame_rows(&buffer, 80, 24);
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let flash_row = usize::from(viewport.y) + 1;
     let label = " Copied! ";
-    let column = 80 - display_width(label);
+    let column = usize::from(viewport.right()) - display_width(label);
+    let right_pad = " ".repeat(80 - usize::from(viewport.right()));
     assert!(
-        !rows[0].contains("Copied!"),
-        "the pinned tab strip keeps row 0"
+        !rows[usize::from(viewport.y)].contains("Copied!"),
+        "the pinned tab strip keeps its row"
     );
     assert!(
-        rows[1].ends_with(label),
-        "the flash takes row 1: {:?}",
-        rows[1]
+        rows[flash_row].ends_with(&format!("{label}{right_pad}")),
+        "the flash takes the first document row: {:?}",
+        rows[flash_row]
     );
     assert_eq!(
-        plain[1].chars().take(column).collect::<String>(),
-        rows[1].chars().take(column).collect::<String>(),
+        plain[flash_row].chars().take(column).collect::<String>(),
+        rows[flash_row].chars().take(column).collect::<String>(),
         "the cells left of the flash keep the document they painted"
     );
     assert!(
-        buffer[(column as u16, 1)]
+        buffer[(column as u16, flash_row as u16)]
             .modifier
             .contains(Modifier::REVERSED),
         "the flash is reverse video"
@@ -570,10 +591,13 @@ fn the_copy_flash_stays_on_top_of_an_open_overlay() {
     app.set_flash(CLIPBOARD_COPIED_FLASH, CLIPBOARD_FLASH_DURATION);
 
     let rows = frame_rows(&draw_frame_buffer(&app, &tabs, 80, 24), 80, 24);
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let flash_row = usize::from(viewport.y) + 1;
+    let right_pad = " ".repeat(80 - usize::from(viewport.right()));
     assert!(
-        rows[1].ends_with(" Copied! "),
+        rows[flash_row].ends_with(&format!(" Copied! {right_pad}")),
         "the flash is the last layer over the TODO panel: {:?}",
-        rows[1]
+        rows[flash_row]
     );
 }
 
@@ -660,41 +684,46 @@ fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
         open.painted_rows, closed.painted_rows,
         "the box floats, so it takes no dock row"
     );
-    // 40% of 80 columns is under the 32-column floor, and the box sits one column in from the
-    // right edge: columns 47..=78 of rows 1..=3.
+    // 40% of the 76-column viewport is under the 32-column floor, and the box sits one column in
+    // from the viewport's right edge.
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let (local_column, box_width) = search_box_area(usize::from(viewport.width));
+    let box_left = usize::from(viewport.x) + local_column;
+    let box_right = box_left + box_width - 1;
+    let box_top = usize::from(viewport.y) + 1;
     assert_eq!(
-        open_rows[1].chars().nth(47),
+        open_rows[box_top].chars().nth(box_left),
         Some('┌'),
         "{:?}",
-        open_rows[1]
+        open_rows[box_top]
     );
     assert_eq!(
-        open_rows[1].chars().nth(78),
+        open_rows[box_top].chars().nth(box_right),
         Some('┐'),
         "{:?}",
-        open_rows[1]
+        open_rows[box_top]
     );
     assert_eq!(
-        open_rows[2].chars().nth(47),
+        open_rows[box_top + 1].chars().nth(box_left),
         Some('│'),
         "{:?}",
-        open_rows[2]
+        open_rows[box_top + 1]
     );
     assert!(
-        open_rows[2].contains("alpha") && open_rows[2].contains("1/1"),
+        open_rows[box_top + 1].contains("alpha") && open_rows[box_top + 1].contains("1/1"),
         "the box carries the query and the counter: {:?}",
-        open_rows[2]
+        open_rows[box_top + 1]
     );
     assert_eq!(
-        open_rows[3].chars().nth(47),
+        open_rows[box_top + 2].chars().nth(box_left),
         Some('└'),
         "{:?}",
-        open_rows[3]
+        open_rows[box_top + 2]
     );
-    for row in 1..=3 {
+    for row in box_top..=box_top + 2 {
         assert_eq!(
-            open_rows[row].chars().take(47).collect::<String>(),
-            closed_rows[row].chars().take(47).collect::<String>(),
+            open_rows[row].chars().take(box_left).collect::<String>(),
+            closed_rows[row].chars().take(box_left).collect::<String>(),
             "the document beside the box keeps row {row}"
         );
     }
@@ -703,8 +732,8 @@ fn the_open_search_floats_in_the_top_right_without_moving_the_dock() {
         "no box while the search is closed"
     );
     assert_eq!(
-        open_rows[4..],
-        closed_rows[4..],
+        open_rows[box_top + 3..],
+        closed_rows[box_top + 3..],
         "neither the editor nor the footer moves for the box"
     );
 }
@@ -723,7 +752,7 @@ fn the_transcript_runs_down_to_the_working_row() {
     let (editor_top, _) = editor_box_rows(&rows);
 
     assert_eq!(
-        drawn.painted_rows + 1,
+        usize::from(drawn.tab_strip_row) + drawn.painted_rows + 1,
         editor_top,
         "the transcript runs down to the row above the working row"
     );
@@ -737,17 +766,21 @@ fn the_transcript_runs_down_to_the_working_row() {
 
 /// Asserts one picker case opens inside the dock and keeps its rows while the history scrolls.
 fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mut App)) {
+    let width = 84u16;
     let mut app = scrollable_app();
-    let (closed_rows, closed) = draw_rows(&app, tabs, 80, 24);
+    let (closed_rows, closed) = draw_rows(&app, tabs, width, 24);
 
     open(&mut app);
     assert!(
         app.transcript_overlay_blocks_selection(),
         "{label}: the docked panel keeps the transcript unselectable"
     );
-    let (rows, drawn) = draw_rows(&app, tabs, 80, 24);
+    let (rows, drawn) = draw_rows(&app, tabs, width, 24);
+    let viewport = frame_viewport(Rect::new(0, 0, width, 24));
+    let expected_border_width = usize::from(viewport.width) - 2;
+    let transcript_first = usize::from(viewport.y) + 1;
     let dock_rows = closed.painted_rows - drawn.painted_rows;
-    let dock_start = drawn.painted_rows + 1;
+    let dock_start = transcript_first + drawn.painted_rows;
     assert!(
         dock_rows > 1,
         "{label}: the picker rows come out of the transcript window: {dock_rows}"
@@ -755,13 +788,17 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
     let border = rows[dock_start].trim();
     assert_eq!(
         border.chars().count(),
-        78,
+        expected_border_width,
         "{label}: the picker opens on a content-width top border: {rows:?}"
     );
     assert!(
         border.starts_with('╭')
             && border.ends_with('╮')
-            && border.chars().skip(1).take(76).all(|ch| ch == '─'),
+            && border
+                .chars()
+                .skip(1)
+                .take(expected_border_width - 2)
+                .all(|ch| ch == '─'),
         "{label}: the first dock row is the rounded top border: {rows:?}"
     );
     assert_eq!(
@@ -793,7 +830,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
 
     let scrolled_by = 4;
     app.scroll_from_bottom = scrolled_by;
-    let (scrolled_rows, scrolled) = draw_rows(&app, tabs, 80, 24);
+    let (scrolled_rows, scrolled) = draw_rows(&app, tabs, width, 24);
     assert_eq!(
         scrolled.painted_rows, drawn.painted_rows,
         "{label}: the window keeps its rows while the history scrolls"
@@ -811,8 +848,8 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         );
     }
     assert_eq!(
-        scrolled_rows[1 + scrolled_by],
-        rows[1],
+        scrolled_rows[transcript_first + scrolled_by],
+        rows[transcript_first],
         "{label}: the history scrolled under the fixed panel"
     );
 
@@ -820,7 +857,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
     app.model_picker = None;
     app.session_picker = None;
     app.settings_picker = None;
-    let (restored_rows, restored) = draw_rows(&app, tabs, 80, 24);
+    let (restored_rows, restored) = draw_rows(&app, tabs, width, 24);
     assert_eq!(
         restored.painted_rows, closed.painted_rows,
         "{label}: closing the picker gives its rows back to the transcript"
@@ -873,7 +910,7 @@ fn the_plan_is_pinned_between_the_transcript_and_the_working_row() {
     let rule = usize::from(drawn.plan_rule.expect("the plan shows without asking"));
     assert_eq!(
         rule,
-        drawn.painted_rows + 1,
+        usize::from(drawn.tab_strip_row) + drawn.painted_rows + 1,
         "the plan opens on the row under the transcript: {rows:?}"
     );
     assert_eq!(
@@ -994,13 +1031,15 @@ fn a_tall_picker_fits_the_rows_above_the_editor() {
     app.model_picker = Some(model_picker_state(10));
     let band = |rows: &[String]| rows.iter().position(|row| row.contains("test-model"));
 
-    // 24 rows hold the whole picker: the top border, the header, the scope warning, the filter,
-    // ten items, the model name row, the hint row, the bottom border and its trailing blank row.
-    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    // 26 rows (24 viewport rows inside the vertical inset) hold the whole picker: the top border,
+    // the header, the scope warning, the filter, ten items, the model name row, the hint row, the
+    // bottom border and its trailing blank row.
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 26);
     let (editor_top, _) = editor_box_rows(&rows);
-    assert_eq!(picker_row(&rows, "Select model"), drawn.painted_rows + 2);
+    let dock_start = usize::from(drawn.tab_strip_row) + 1 + drawn.painted_rows;
+    assert_eq!(picker_row(&rows, "Select model"), dock_start + 1);
     assert_eq!(
-        editor_top - (drawn.painted_rows + 1),
+        editor_top - dock_start,
         18,
         "the whole picker takes its content rows and both borders: {rows:?}"
     );
@@ -1009,13 +1048,17 @@ fn a_tall_picker_fits_the_rows_above_the_editor() {
         "the picker keeps its hint row: {rows:?}"
     );
 
-    // 12 rows hold six dock rows above the working row and the three-row framed composer.
-    let (rows, drawn) = draw_rows(&app, &tabs, 80, 12);
+    // 14 rows (12 viewport rows) hold six dock rows above the working row and the three-row framed
+    // composer.
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 14);
     assert_eq!(drawn.painted_rows, 1, "the history keeps one row");
-    assert_eq!(picker_row(&rows, "Select model"), 3);
+    assert_eq!(
+        picker_row(&rows, "Select model"),
+        usize::from(drawn.tab_strip_row) + 3
+    );
     assert_eq!(
         editor_box_rows(&rows).0,
-        8,
+        usize::from(drawn.tab_strip_row) + 8,
         "the working row above the framed composer: {rows:?}"
     );
     assert!(
@@ -1027,12 +1070,14 @@ fn a_tall_picker_fits_the_rows_above_the_editor() {
         "the clipped rows never reach the hint or the footer: {rows:?}"
     );
 
-    // At eight rows, the selected item takes the only content row under the top border.
+    // At eight rows (below the vertical inset threshold), the selected item takes the only content
+    // row under the top border.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 8));
     assert_eq!(drawn.painted_rows, 1);
     assert_eq!(
         rows[2].trim(),
-        format!("╭{}╮", "─".repeat(76)),
+        format!("╭{}╮", "─".repeat(usize::from(viewport.width) - 4)),
         "the top border opens the picker: {rows:?}"
     );
     assert_eq!(picker_row(&rows, "model-0"), 3);
@@ -1558,7 +1603,7 @@ fn the_input_keeps_five_rows_and_grows_to_thirty_percent_of_the_terminal() {
         .join("\n");
     app.cursor = app.prompt.len();
 
-    for (height, expected) in [(24u16, 7usize), (12, 5)] {
+    for (height, expected) in [(26u16, 7usize), (24, 6), (12, 5)] {
         let (rows, _) = draw_rows(&app, &tabs, 80, height);
         let visible = rows.iter().filter(|row| row.contains("line ")).count();
         assert_eq!(
@@ -1614,7 +1659,7 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
     assert_eq!(bottom + 3, closed_bottom);
     assert!(!rows.iter().any(|row| row.contains("(1/3)")));
     assert_eq!(
-        drawn.painted_rows + 1,
+        usize::from(drawn.tab_strip_row) + drawn.painted_rows + 1,
         top,
         "the transcript still ends on the row above the box"
     );
@@ -1938,10 +1983,11 @@ fn the_status_band_stays_while_the_terminal_has_three_rows() {
 
     for height in [24u16, 12, 7] {
         let (rows, drawn) = draw_rows(&app, &tabs, 80, height);
+        let viewport = frame_viewport(Rect::new(0, 0, 80, height));
         let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
         assert_eq!(
             input,
-            usize::from(height) - 2,
+            usize::from(viewport.bottom()) - 2,
             "the input sits inside the closed rounded frame above the bottom border"
         );
         assert!(
@@ -2499,23 +2545,28 @@ fn a_user_message_carries_a_margin_bar_that_a_copy_leaves_out() {
     // The band's first and last cells carry the OSC 133 prompt zone markers.
     let rows = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>();
 
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let left_inset = " ".repeat(usize::from(viewport.x));
     let user = rows
         .iter()
         .position(|row| row.contains("please fix it"))
         .expect("the user message is painted");
     assert!(
-        rows[user].starts_with(&format!("{USER_MESSAGE_BAR} please fix it")),
+        rows[user].starts_with(&format!("{left_inset}{USER_MESSAGE_BAR} please fix it")),
         "the bar, one clear column, then the text: {rows:?}"
     );
     assert!(
-        rows[user - 1].starts_with(USER_MESSAGE_BAR),
+        rows[user - 1].starts_with(&format!("{left_inset}{USER_MESSAGE_BAR}")),
         "the bar covers the band's padding row too: {rows:?}"
     );
     let agent = rows
         .iter()
         .position(|row| row.contains("Agent reply."))
         .expect("the agent text is painted");
-    assert!(!rows[agent].starts_with(USER_MESSAGE_BAR), "{rows:?}");
+    assert!(
+        !rows[agent].starts_with(&format!("{left_inset}{USER_MESSAGE_BAR}")),
+        "{rows:?}"
+    );
 
     let row = drawn.transcript.first_row;
     let selection = TranscriptSelection {
@@ -2599,9 +2650,9 @@ fn a_working_tab_shows_one_spinner_above_the_editor() {
     )];
     let mut app = scrollable_app();
     app.state = RunState::Running;
-    // Row 0 is the tab strip, whose tab spins for the session; the rows below it are the tab's.
-    let spinners = |rows: &[String]| {
-        rows[1..]
+    // The tab strip row spins for the session; the rows below it belong to the tab's body.
+    let spinners = |rows: &[String], tab_row: u16| {
+        rows[usize::from(tab_row) + 1..]
             .iter()
             .map(|row| {
                 widgets::status_line::SPINNER
@@ -2611,9 +2662,9 @@ fn a_working_tab_shows_one_spinner_above_the_editor() {
             })
             .sum::<usize>()
     };
-    let (rows, _) = draw_rows(&app, &tabs, 80, 24);
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
     assert_eq!(
-        spinners(&rows),
+        spinners(&rows, drawn.tab_strip_row),
         1,
         "the working row spins and the band's mark holds still: {rows:?}"
     );
@@ -2624,12 +2675,12 @@ fn a_working_tab_shows_one_spinner_above_the_editor() {
     );
 
     // A terminal too short for the working row leaves the spinning to the band.
-    let (short, _) = draw_rows(&app, &tabs, 80, 6);
+    let (short, short_drawn) = draw_rows(&app, &tabs, 80, 6);
     assert!(
         !short.iter().any(|row| row.contains("Working…")),
         "{short:?}"
     );
-    assert_eq!(spinners(&short), 1, "{short:?}");
+    assert_eq!(spinners(&short, short_drawn.tab_strip_row), 1, "{short:?}");
 }
 
 #[test]
@@ -2677,7 +2728,12 @@ fn the_frame_reports_the_editor_caret_on_the_cell_its_block_cursor_covers() {
     let (column, row) = caret.expect("the editor takes typing");
     assert!(buffer[(column, row)].modifier.contains(Modifier::REVERSED));
     let rows = frame_rows(&buffer, 80, 24);
-    assert_eq!(usize::from(row), rows.len() - 2, "{rows:#?}");
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    assert_eq!(
+        usize::from(row),
+        usize::from(viewport.bottom()) - 2,
+        "{rows:#?}"
+    );
     assert_eq!(buffer[(column - 1, row)].symbol(), "l", "{rows:#?}");
     assert!(
         rows[usize::from(row) - 2]
@@ -2748,8 +2804,10 @@ fn a_working_tab_shows_a_tip_between_the_working_row_and_the_status_band() {
         rows[band - 2].contains("Working…"),
         "the working row sits above the tip row: {rows:#?}"
     );
+    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let left_inset = " ".repeat(usize::from(viewport.x));
     assert!(
-        rows[band - 1].starts_with("   ↳ Tip: "),
+        rows[band - 1].starts_with(&format!("{left_inset}   ↳ Tip: ")),
         "the tip row sits directly between Working… and the status band: {rows:#?}"
     );
     assert!(
@@ -2843,4 +2901,50 @@ fn modal_overlays_unfocus_composer_and_suppress_hardware_caret() {
     assert!(widgets::composer::composer_unfocused(&mcp_tabs[0].app));
     let (_, drawn) = draw_rows(&mcp_tabs[0].app, &mcp_tabs, 80, 24);
     assert_eq!(drawn.caret, None, "MCP picker must suppress editor caret");
+}
+
+#[test]
+fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Editing;
+
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.tab_strip_row, 1);
+    assert!(
+        rows[0].chars().all(|ch| ch == ' '),
+        "top margin row is blank: {rows:?}"
+    );
+    assert!(
+        rows[23].chars().all(|ch| ch == ' '),
+        "bottom margin row is blank: {rows:?}"
+    );
+    for (index, row) in rows.iter().enumerate() {
+        assert!(
+            row.starts_with("  ") && row.ends_with("  "),
+            "row {index} keeps two blank columns on both left and right edges: {row:?}"
+        );
+    }
+    assert!(
+        rows[22].trim().starts_with('╰') && rows[22].trim().ends_with('╯'),
+        "composer bottom border sits one row above the bottom edge: {:?}",
+        rows[22]
+    );
+
+    // Tiny terminals degrade to zero outer inset so every row and column stays available.
+    assert_eq!(
+        frame_viewport(Rect::new(0, 0, 20, 8)),
+        Rect::new(0, 0, 20, 8)
+    );
+    let (tiny_rows, tiny_drawn) = draw_rows(&app, &tabs, 20, 8);
+    assert_eq!(tiny_drawn.tab_strip_row, 0);
+    assert!(
+        tiny_rows[0].contains("Session 1"),
+        "tiny terminal paints the tab strip on row 0: {tiny_rows:?}"
+    );
 }

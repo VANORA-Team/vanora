@@ -249,6 +249,8 @@ fn draw_transcript_window_with(
             left_pad: output_pad,
             image_protocol,
             selectable,
+            outer_width: None,
+            viewport_offset: (0, 0),
         },
     );
     (frame.buffer_mut().clone(), hits)

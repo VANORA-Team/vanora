@@ -343,8 +343,9 @@ fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
     let rows = draw(&app, &[], 0, &mut frame, ImageProtocol::Off);
     let buffer = frame.buffer_mut().clone();
     let area = rows.sidebar.area.expect("the sidebar painted");
+    let viewport = crate::draw::frame_viewport(Rect::new(0, 0, 140, 30));
     assert_eq!(area.width, 40);
-    assert_eq!(area.x, 100);
+    assert_eq!(area.x, viewport.right() - area.width);
     let title: String = (area.x..area.x + area.width)
         .map(|x| buffer[(x, area.y)].symbol().to_owned())
         .collect();
@@ -383,9 +384,10 @@ fn the_sidebar_leaves_the_transcript_scrollbar_its_own_column() {
     let (_, drawn) = draw_rows(&app, &[], 140, 30);
     let buffer = draw_frame_buffer(&app, &[], 140, 30);
     let sidebar = drawn.sidebar.area.expect("the sidebar painted");
+    let viewport = crate::draw::frame_viewport(Rect::new(0, 0, 140, 30));
     assert_eq!(
         sidebar.x,
-        crate::draw::main_column_width(&app, 140),
+        viewport.x + crate::draw::main_column_width(&app, 140),
         "the sidebar opens where the transcript column ends"
     );
     let scrollbar = drawn

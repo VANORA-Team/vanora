@@ -33,6 +33,7 @@ impl PaintedScroll {
 /// `hits` is what painting the window reported, `output_padding` and `output_width` the window's
 /// margin and text width, `column_width` the transcript column's (the frame's, less the agents
 /// sidebar while it shows), and `painted_rows` the rows the window had.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_frame(
     frame: &mut Frame,
     app: &App,
@@ -41,6 +42,7 @@ pub(crate) fn finish_frame(
     output_width: usize,
     column_width: usize,
     painted_rows: usize,
+    pointer_offset: (u16, u16),
 ) -> DrawnRows {
     let jump_to_latest = hits.jump_to_latest_row.and_then(|row| {
         paint_jump_to_latest(frame, app, row, output_padding, output_width, column_width)
@@ -49,7 +51,7 @@ pub(crate) fn finish_frame(
         .search
         .as_ref()
         .map_or_else(SearchButtonHits::default, |search| {
-            paint_search_box(frame, app, search, column_width)
+            paint_search_box(frame, app, search, column_width, pointer_offset)
         });
     DrawnRows {
         tool_details: hits.tool_details,

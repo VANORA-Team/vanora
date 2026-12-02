@@ -2279,7 +2279,7 @@ async fn search_opens_the_history_page_with_its_query() {
     let browser = tabs[0].app.history_search.as_ref().expect("the page opens");
     assert!(browser.wake_at().is_none(), "the query does not wait");
     let (rows, _) = draw_rows(&tabs[0].app, &tabs, 80, 12);
-    assert!(rows[4].starts_with("│ ⌕ footer gap▏"), "{rows:?}");
+    assert!(rows[5].starts_with("  │ ⌕ footer gap▏"), "{rows:?}");
 
     // A one-session share does not grant access to host-wide history search.
     tabs[0].app.history_search = None;

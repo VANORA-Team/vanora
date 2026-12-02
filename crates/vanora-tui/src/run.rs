@@ -1828,7 +1828,8 @@ async fn run_with_args(
                         || keymap.matches(key, keymap::TAB_PREVIOUS)
                 }
                 Event::Mouse(mouse) => {
-                    mouse.row == 0 && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                    mouse.row == last_rows.tab_strip_row
+                        && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                 }
                 _ => false,
             };
@@ -1882,7 +1883,11 @@ async fn run_with_args(
             }
             tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
             if !trust_dialog_open
-                && tui_plugins::dispatch(&mut tabs[active_tab].app, &terminal_event)
+                && tui_plugins::dispatch_with_tab_row(
+                    &mut tabs[active_tab].app,
+                    &terminal_event,
+                    last_rows.tab_strip_row,
+                )
             {
                 continue;
             }
@@ -3748,14 +3753,14 @@ async fn run_with_args(
                             // closes it too.
                             tabs[active_tab].app.close_side_question();
                             changed = true;
-                        } else if mouse.row == 0
+                        } else if mouse.row == last_rows.tab_strip_row
                             && last_rows
                                 .history_search
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
                             let tab = &mut tabs[active_tab];
                             history_search::open(tab, Some(hosts.mode(tab)), &event_tx, "");
-                        } else if mouse.row == 0
+                        } else if mouse.row == last_rows.tab_strip_row
                             && last_rows
                                 .new_tab
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
@@ -3771,7 +3776,7 @@ async fn run_with_args(
                                 &mut next_tab_id,
                             )
                             .await;
-                        } else if mouse.row == 0
+                        } else if mouse.row == last_rows.tab_strip_row
                             && let Some((index, close)) = tab_hits
                                 .iter()
                                 .find(|hit| mouse.column >= hit.start && mouse.column <= hit.end)

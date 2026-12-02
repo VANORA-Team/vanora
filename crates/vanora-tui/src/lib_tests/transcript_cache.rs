@@ -60,6 +60,8 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
                 left_pad: 0,
                 image_protocol: ImageProtocol::Off,
                 selectable: true,
+                outer_width: None,
+                viewport_offset: (0, 0),
             },
         );
         (bands, rows, hits)

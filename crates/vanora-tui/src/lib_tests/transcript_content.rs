@@ -1491,10 +1491,15 @@ fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
             "one blank row above row {below}: {rows:?}"
         );
     }
+    let viewport = frame_viewport(Rect::new(0, 0, width, height));
+    let left_pad = " ".repeat(usize::from(viewport.x) + app.output_pad);
     for (row, text) in [(before, "Before tools."), (after, "After tools.")] {
-        assert_eq!(strip_ansi(&rows[row]).trim_end(), format!(" {text}"));
+        assert_eq!(
+            strip_ansi(&rows[row]).trim_end(),
+            format!("{left_pad}{text}")
+        );
     }
-    for column in [0, width - 1] {
+    for column in [viewport.x, viewport.right() - 1] {
         assert_eq!(
             buffer[(column, user as u16)].bg,
             theme::color("userMessageBg").expect("fixture background")

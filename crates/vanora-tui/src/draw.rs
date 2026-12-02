@@ -1,5 +1,47 @@
 use super::*;
 
+/// The outer inset viewport inside `area` on all four sides, shrinking to zero on small terminals
+/// so tiny panes keep all of their rows and columns for content.
+pub(crate) fn frame_viewport(area: Rect) -> Rect {
+    let pad_x = if area.width >= 48 {
+        2
+    } else if area.width >= 24 {
+        1
+    } else {
+        0
+    };
+    let pad_y = if area.height >= 12 { 1 } else { 0 };
+    Rect::new(
+        area.x.saturating_add(pad_x),
+        area.y.saturating_add(pad_y),
+        area.width.saturating_sub(pad_x * 2).max(1),
+        area.height.saturating_sub(pad_y * 2).max(1),
+    )
+}
+
+/// Translates an outer screen pointer coordinate into viewport-local coordinates when the frame is
+/// rendered inside an inset viewport.
+fn local_pointer(pointer: Option<(u16, u16)>, offset: (u16, u16)) -> Option<(u16, u16)> {
+    let (column, row) = pointer?;
+    Some((column.checked_sub(offset.0)?, row.checked_sub(offset.1)?))
+}
+
+/// Splits any leading OSC 133 semantic zone markers (`\x1b]133;...\x07`) from a cell symbol so
+/// they can ride on column 0 of the outer terminal row after blitting an inset viewport.
+fn split_osc133_prefix(symbol: &str) -> Option<(&str, &str)> {
+    let mut split = 0usize;
+    while let Some(rest) = symbol.get(split..) {
+        if !rest.starts_with("\x1b]133;") {
+            break;
+        }
+        let Some(bel) = rest.find('\x07') else {
+            break;
+        };
+        split += bel + 1;
+    }
+    (split > 0).then(|| symbol.split_at(split))
+}
+
 pub(crate) fn paint_line(frame: &mut Frame, row: usize, line: Line<'static>) {
     let area = frame.area();
     let row = row.min(usize::from(u16::MAX)) as u16;
@@ -184,6 +226,7 @@ pub(crate) fn paint_search_box(
     app: &App,
     search: &TranscriptSearch,
     width: usize,
+    pointer_offset: (u16, u16),
 ) -> SearchButtonHits {
     let (column, box_width) = search_box_area(width);
     let keymap = app.keymap.current();
@@ -198,12 +241,13 @@ pub(crate) fn paint_search_box(
     // The buttons sit on the box's last row. The pinned tab strip holds screen row 0, so the box
     // starts on the first document row.
     let buttons_row = 1 + laid_out.rows.len().saturating_sub(1);
-    let hovered = app.pointer.and_then(|(pointer_column, pointer_row)| {
-        if usize::from(pointer_row) != buttons_row {
-            return None;
-        }
-        laid_out.button_at(usize::from(pointer_column).checked_sub(column)?)
-    });
+    let hovered =
+        local_pointer(app.pointer, pointer_offset).and_then(|(pointer_column, pointer_row)| {
+            if usize::from(pointer_row) != buttons_row {
+                return None;
+            }
+            laid_out.button_at(usize::from(pointer_column).checked_sub(column)?)
+        });
     if let Some(button) = hovered {
         laid_out = widgets::status::search_box(
             search,
@@ -398,17 +442,30 @@ pub(crate) fn draw_transcript_lines(
     // The transcript owns the main column, not the whole frame: while the agents sidebar shows it
     // takes the right of the screen, so every right-edge geometry here (the track, the text width a
     // selection maps back through, the link and image edges) is measured against the column.
-    let column_width = usize::from(main_column_width(app, frame.area().width));
+    let column_width = match window.outer_width {
+        Some(outer_width) => usize::from(main_column_width(app, outer_width)),
+        None => usize::from(
+            frame
+                .area()
+                .width
+                .saturating_sub(sidebar_width_for_viewport(
+                    app,
+                    frame.area().width,
+                    frame.area().width,
+                )),
+        ),
+    };
     let column_width_u16 = u16::try_from(column_width).unwrap_or(u16::MAX);
     let band_width = column_width.saturating_sub(usize::from(
         app.scrollbar_mode == preferences::ScrollbarMode::Always && column_width > 1,
     ));
+    let sidebar_check_width = window.outer_width.unwrap_or(frame.area().width);
     let scroll = if app.durable_panel.is_some() {
         TranscriptScroll::Transcript
     } else if app.show_team {
         TranscriptScroll::Team
     } else if app.agent_view.is_some()
-        || (app.sidebar_focused && !crate::subagent_sidebar_visible(app, frame.area().width))
+        || (app.sidebar_focused && !crate::subagent_sidebar_visible(app, sidebar_check_width))
     {
         TranscriptScroll::Preview
     } else if app.show_todos {
@@ -760,7 +817,7 @@ pub(crate) fn draw_transcript_lines(
     // The pointer resting on the track keeps an `Auto` track on screen, so the geometry exists
     // before the visibility it decides, the way pi reveals a hidden auto track on hover.
     let scrollbar_hovered = scrollbar.is_some_and(|scrollbar| {
-        app.pointer
+        local_pointer(app.pointer, window.viewport_offset)
             .is_some_and(|(column, row)| scrollbar.hovered(column, row))
     });
     let scrollbar_visible = widgets::scrollbar::is_visible(
@@ -892,23 +949,29 @@ fn paint_agents_sidebar(
 }
 
 pub(crate) fn main_column_width(app: &App, width: u16) -> u16 {
-    width.saturating_sub(sidebar_width(app, width))
+    let viewport_width = frame_viewport(Rect::new(0, 0, width, 1)).width;
+    viewport_width.saturating_sub(sidebar_width(app, width))
 }
 
 /// The agents sidebar's columns: wider on a wide terminal, so an agent's current activity fits
-/// on its line, and never more than a third of the screen.
+/// on its line, and never more than a third of the viewport.
 pub(crate) fn sidebar_width(app: &App, width: u16) -> u16 {
-    if !crate::subagent_sidebar_visible(app, width) {
+    let viewport_width = frame_viewport(Rect::new(0, 0, width, 1)).width;
+    sidebar_width_for_viewport(app, width, viewport_width)
+}
+
+fn sidebar_width_for_viewport(app: &App, outer_width: u16, viewport_width: u16) -> u16 {
+    if !crate::subagent_sidebar_visible(app, outer_width) {
         return 0;
     }
-    let preferred = if width >= 160 {
+    let preferred = if outer_width >= 160 {
         46
-    } else if width >= 130 {
+    } else if outer_width >= 130 {
         40
     } else {
         34
     };
-    preferred.min(width / 3)
+    preferred.min(viewport_width / 3)
 }
 
 /// Paints the visible transcript window and reports the screen row of every visible tool block and
@@ -925,6 +988,81 @@ pub(crate) fn draw(
     active_tab: usize,
     frame: &mut Frame,
     image_protocol: ImageProtocol,
+) -> DrawnRows {
+    let area = frame.area();
+    let viewport = frame_viewport(area);
+    if viewport == area {
+        return draw_inner(
+            app,
+            tabs,
+            active_tab,
+            frame,
+            image_protocol,
+            area.width,
+            (0, 0),
+        );
+    }
+    {
+        let outer = frame.buffer_mut();
+        for row in 0..area.height {
+            vanora_tui_sdk::paint::blank_row(outer, row);
+        }
+    }
+    let mut inner_terminal = Terminal::new(ratatui::backend::TestBackend::new(
+        viewport.width,
+        viewport.height,
+    ))
+    .expect("offscreen viewport");
+    let mut rows = {
+        let mut inner_frame = inner_terminal.get_frame();
+        draw_inner(
+            app,
+            tabs,
+            active_tab,
+            &mut inner_frame,
+            image_protocol,
+            area.width,
+            (viewport.x, viewport.y),
+        )
+    };
+    if let Some(browser) = &app.history_search
+        && !crate::trust_prompt::workspace_dialog_open(app)
+    {
+        browser.offset_hits(viewport.y);
+    }
+    let inner_buffer = inner_terminal.current_buffer_mut();
+    let outer_buffer = frame.buffer_mut();
+    for y in 0..viewport.height {
+        let out_y = viewport.y + y;
+        for x in 0..viewport.width {
+            outer_buffer[(viewport.x + x, out_y)] = inner_buffer[(x, y)].clone();
+        }
+        if viewport.x > 0
+            && let Some((prefix, rest)) =
+                split_osc133_prefix(outer_buffer[(viewport.x, out_y)].symbol())
+        {
+            let prefix = prefix.to_owned();
+            let rest = rest.to_owned();
+            let cell = &mut outer_buffer[(viewport.x, out_y)];
+            cell.set_symbol(&rest);
+            if !rest.contains('\x1b') {
+                cell.set_diff_option(ratatui::buffer::CellDiffOption::default());
+            }
+            paint::prepend_cell_prefix(outer_buffer, out_y, 0, &prefix);
+        }
+    }
+    rows.offset_by(viewport.x, viewport.y);
+    rows
+}
+
+fn draw_inner(
+    app: &App,
+    tabs: &[Tab],
+    active_tab: usize,
+    frame: &mut Frame,
+    image_protocol: ImageProtocol,
+    outer_width: u16,
+    pointer_offset: (u16, u16),
 ) -> DrawnRows {
     if crate::trust_prompt::draw_workspace_dialog(app, frame) {
         return DrawnRows::default();
@@ -947,7 +1085,7 @@ pub(crate) fn draw(
     }
     let area = frame.area();
     let (width, height) = (area.width, area.height);
-    let content_width = main_column_width(app, width);
+    let content_width = main_column_width(app, outer_width).min(width);
     let sidebar_width = width.saturating_sub(content_width);
     let sidebar_visible = sidebar_width > 0;
     let safe_width = usize::from(content_width.max(1));
@@ -1212,6 +1350,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: false,
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     } else if team_body {
@@ -1230,6 +1370,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: false,
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     } else if todos_body {
@@ -1248,6 +1390,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: false,
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     } else if info_body {
@@ -1268,6 +1412,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: false,
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     } else if goal_body {
@@ -1286,6 +1432,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: false,
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     } else {
@@ -1308,6 +1456,8 @@ pub(crate) fn draw(
                 left_pad: output_padding,
                 image_protocol,
                 selectable: !app.transcript_overlay_blocks_selection(),
+                outer_width: Some(outer_width),
+                viewport_offset: pointer_offset,
             },
         )
     };
@@ -1321,6 +1471,7 @@ pub(crate) fn draw(
         output_width,
         safe_width,
         output_rows,
+        pointer_offset,
     );
 
     // The dock clips an open picker from the bottom: a panel taller than the rows left above the

@@ -69,6 +69,8 @@ pub(crate) struct DrawnRows {
     pub(crate) sidebar: widgets::agents::SidebarHits,
     /// The agent page the frame painted: its rows, its window, and where each entry lies.
     pub(crate) agent_page: Option<crate::AgentPageFrame>,
+    /// The screen row the tab strip painted on.
+    pub(crate) tab_strip_row: u16,
 }
 
 impl DrawnRows {
@@ -82,6 +84,128 @@ impl DrawnRows {
             .as_ref()
             .filter(|(band_row, _)| *band_row == row)
             .and_then(|(_, hits)| widgets::status_line::band_target_at(hits, column))
+    }
+
+    /// Shifts every screen-space coordinate in this frame report by `(dx, dy)` after an inset
+    /// viewport is blitted onto the full terminal buffer.
+    pub(crate) fn offset_by(&mut self, dx: u16, dy: u16) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.tab_strip_row = self.tab_strip_row.saturating_add(dy);
+        for (_, row) in &mut self.tool_details {
+            *row = row.saturating_add(dy);
+        }
+        for (_, row) in &mut self.thinking_runs {
+            *row = row.saturating_add(dy);
+        }
+        for (_, row) in &mut self.summary_cards {
+            *row = row.saturating_add(dy);
+        }
+        for image in &mut self.images {
+            image.area.x = image.area.x.saturating_add(dx);
+            image.area.y = image.area.y.saturating_add(dy);
+        }
+        for tab in &mut self.tabs {
+            tab.start = tab.start.saturating_add(dx);
+            tab.end = tab.end.saturating_add(dx);
+            tab.close_start = tab.close_start.saturating_add(dx);
+            tab.close_end = tab.close_end.saturating_add(dx);
+        }
+        self.transcript.first_row = self.transcript.first_row.saturating_add(dy);
+        self.transcript.viewport_x = self.transcript.viewport_x.saturating_add(dx);
+        if dx > 0 && !self.transcript.rows.is_empty() {
+            let pad: String = std::iter::repeat_n(text::COPY_DECORATION, usize::from(dx)).collect();
+            for row in &mut self.transcript.rows {
+                row.insert_str(0, &pad);
+            }
+        }
+        if let Some(scrollbar) = &mut self.transcript.scrollbar {
+            scrollbar.column = scrollbar.column.saturating_add(dx);
+            scrollbar.first_row = scrollbar.first_row.saturating_add(dy);
+        }
+        for link in &mut self.hyperlinks {
+            link.row = link.row.saturating_add(dy);
+            link.start_col = link.start_col.saturating_add(dx);
+            link.end_col = link.end_col.saturating_add(dx);
+        }
+        for panel in &mut self.picker.panels {
+            panel.first = panel.first.saturating_add(dy);
+            panel.last = panel.last.saturating_add(dy);
+        }
+        for (row, _) in &mut self.picker.items {
+            *row = row.saturating_add(dy);
+        }
+        if let Some(editor) = &mut self.editor_input {
+            editor.first_row = editor.first_row.saturating_add(dy);
+            editor.padding = editor.padding.saturating_add(usize::from(dx));
+        }
+        if let Some((column, row)) = &mut self.caret {
+            *column = column.saturating_add(dx);
+            *row = row.saturating_add(dy);
+        }
+        if let Some(hit) = &mut self.jump_to_latest {
+            hit.row = hit.row.saturating_add(dy);
+            hit.column = hit.column.saturating_add(dx);
+        }
+        self.search_buttons.row = self.search_buttons.row.saturating_add(dy);
+        if let Some(span) = &mut self.search_buttons.previous {
+            *span = span.start.saturating_add(dx)..span.end.saturating_add(dx);
+        }
+        if let Some(span) = &mut self.search_buttons.next {
+            *span = span.start.saturating_add(dx)..span.end.saturating_add(dx);
+        }
+        for card in &mut self.tool_cards {
+            card.first_row = card.first_row.saturating_add(dy);
+            card.last_row = card.last_row.saturating_add(dy);
+            if let Some(row) = &mut card.title_row {
+                *row = row.saturating_add(dy);
+            }
+            if let Some(viewport) = &mut card.viewport {
+                viewport.body_top += dy as isize;
+                viewport.rail_column = viewport.rail_column.saturating_add(dx);
+                viewport.text_column = viewport.text_column.saturating_add(dx);
+            }
+        }
+        for (row, _) in &mut self.autocomplete {
+            *row = row.saturating_add(dy);
+        }
+        if let Some(row) = &mut self.plan_rule {
+            *row = row.saturating_add(dy);
+        }
+        if let Some((first, last)) = &mut self.side_question {
+            *first = first.saturating_add(dy);
+            *last = last.saturating_add(dy);
+        }
+        if let Some((start, end)) = &mut self.new_tab {
+            *start = start.saturating_add(dx);
+            *end = end.saturating_add(dx);
+        }
+        if let Some((start, end)) = &mut self.history_search {
+            *start = start.saturating_add(dx);
+            *end = end.saturating_add(dx);
+        }
+        if let Some((row, hits)) = &mut self.band {
+            *row = row.saturating_add(dy);
+            for hit in hits {
+                hit.start = hit.start.saturating_add(dx);
+                hit.end = hit.end.saturating_add(dx);
+            }
+        }
+        if let Some(area) = &mut self.sidebar.area {
+            area.x = area.x.saturating_add(dx);
+            area.y = area.y.saturating_add(dy);
+        }
+        for (row, _) in &mut self.sidebar.rows {
+            *row = row.saturating_add(dy);
+        }
+        for (row, column, _) in &mut self.sidebar.toggles {
+            *row = row.saturating_add(dy);
+            *column = column.saturating_add(dx);
+        }
+        if let Some(page) = &mut self.agent_page {
+            page.first_screen_row = page.first_screen_row.saturating_add(dy);
+        }
     }
 }
 
@@ -314,6 +438,10 @@ pub(crate) struct TranscriptWindow {
     pub(crate) image_protocol: ImageProtocol,
     /// Whether the painted rows are selectable transcript text.
     pub(crate) selectable: bool,
+    /// Outer terminal width when painting inside an inset viewport; `None` uses `frame.area().width`.
+    pub(crate) outer_width: Option<u16>,
+    /// Outer viewport origin `(x, y)` used to translate `app.pointer` into local viewport cells.
+    pub(crate) viewport_offset: (u16, u16),
 }
 
 /// One transcript cell in document coordinates: the transcript document row and the display
@@ -432,6 +560,8 @@ pub(crate) struct TranscriptRows {
     pub(crate) first_line: usize,
     /// Columns of left output padding before the first text column.
     pub(crate) left_pad: u16,
+    /// Outer viewport left inset added in front of every painted row.
+    pub(crate) viewport_x: u16,
     /// Text width between the paddings.
     pub(crate) width: u16,
     /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
@@ -615,11 +745,12 @@ impl TranscriptRows {
 
     /// The blank columns in front of `document_row`.
     pub(crate) fn pad_for(&self, document_row: usize) -> u16 {
-        if document_row < self.prefix_rows {
-            0
-        } else {
-            self.left_pad
-        }
+        self.viewport_x
+            .saturating_add(if document_row < self.prefix_rows {
+                0
+            } else {
+                self.left_pad
+            })
     }
 
     /// The selected text: each covered document row sliced to the selected columns, trailing
