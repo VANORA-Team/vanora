@@ -287,9 +287,30 @@ async fn run_shell_with_session(
         }, desktop.map(|(launch, lifetime, _)| (launch, lifetime))) => result?,
     };
     let session_id = snapshot.id.clone();
+    struct ForegroundSessionGuard<'a> {
+        executor: &'a dyn ToolCommandExecutor,
+        session_id: Option<String>,
+    }
+    impl ForegroundSessionGuard<'_> {
+        fn disarm(&mut self) {
+            self.session_id = None;
+        }
+    }
+    impl Drop for ForegroundSessionGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(session_id) = self.session_id.take() {
+                self.executor.discard_foreground_session(&session_id);
+            }
+        }
+    }
+    let mut foreground_guard = ForegroundSessionGuard {
+        executor,
+        session_id: Some(session_id.clone()),
+    };
     // A launch that raced user takeover still returns its ID so we can settle it.
     if desktop.is_some_and(|(_, _, takeover)| takeover.is_cancelled()) {
         let terminated = executor.terminate_session(&session_id).await;
+        foreground_guard.disarm();
         executor.discard_foreground_session(&session_id);
         return match terminated {
             Ok(_) => Err(anyhow::anyhow!(
@@ -352,6 +373,7 @@ async fn run_shell_with_session(
                 emit_event,
             )?;
         }
+        foreground_guard.disarm();
         executor.discard_foreground_session(&session_id);
         let final_chunk = decoder.finish();
         output.push(&final_chunk);
@@ -438,6 +460,7 @@ async fn run_shell_with_session(
 
     match snapshot.status {
         ToolCommandSessionStatus::Running => {
+            foreground_guard.disarm();
             executor.mark_session_backgrounded(&session_id);
             if combined.is_empty() {
                 combined.push_str("(no output yet)");
@@ -470,6 +493,7 @@ async fn run_shell_with_session(
             })
         }
         ToolCommandSessionStatus::Exited { exit_code } => {
+            foreground_guard.disarm();
             executor.discard_foreground_session(&session_id);
             if snapshot.timed_out {
                 if combined.is_empty() {
@@ -1411,6 +1435,101 @@ mod desktop_tests {
         );
         assert!(paths[2].exists(), "recent overflow file must remain");
         assert!(paths[3].exists(), "newest overflow file must remain");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_foreground_bash_mid_poll_discards_unyielded_session() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let executor = crate::tool_command::LocalToolCommandExecutor::default();
+        let started_id = std::sync::Arc::new(Mutex::new(None::<String>));
+        let discarded = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct TrackingExecutor {
+            inner: crate::tool_command::LocalToolCommandExecutor,
+            started_id: std::sync::Arc<Mutex<Option<String>>>,
+            discarded: std::sync::Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ToolCommandExecutor for TrackingExecutor {
+            fn execute<'a>(
+                &'a self,
+                request: crate::tool_command::ToolCommandRequest,
+            ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+                self.inner.execute(request)
+            }
+
+            fn start_session<'a>(
+                &'a self,
+                request: ToolCommandSessionStart,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                Box::pin(async move {
+                    let snapshot = self.inner.start_session(request).await?;
+                    *self.started_id.lock().unwrap() = Some(snapshot.id.clone());
+                    Ok(snapshot)
+                })
+            }
+
+            fn read_session<'a>(
+                &'a self,
+                id: &'a str,
+                wait: Duration,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                self.inner.read_session(id, wait)
+            }
+
+            fn terminate_session<'a>(
+                &'a self,
+                id: &'a str,
+            ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+                self.inner.terminate_session(id)
+            }
+
+            fn session_available(&self, id: &str) -> bool {
+                self.inner.session_available(id)
+            }
+
+            fn discard_foreground_session(&self, id: &str) {
+                self.discarded.lock().unwrap().push(id.to_owned());
+                self.inner.discard_foreground_session(id);
+            }
+        }
+
+        let tracked = TrackingExecutor {
+            inner: executor,
+            started_id: std::sync::Arc::clone(&started_id),
+            discarded: std::sync::Arc::clone(&discarded),
+        };
+        let cancel = CancellationToken::new();
+        {
+            let input = json!({ "command": "sleep 30", "yield_time_ms": 5000 });
+            let mut emit = |_| Ok(());
+            let fut = run_shell(
+                &input,
+                workspace.path(),
+                &tracked,
+                None,
+                &cancel,
+                "drop-test",
+                &mut emit,
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), fut)
+                    .await
+                    .is_err(),
+                "bash future should still be polling when dropped"
+            );
+        }
+        let session_id = started_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("session should have started before timeout");
+        assert_eq!(*discarded.lock().unwrap(), vec![session_id.clone()]);
+        assert!(
+            !tracked.session_available(&session_id),
+            "dropped foreground session must be removed from active sessions"
+        );
         Ok(())
     }
 }

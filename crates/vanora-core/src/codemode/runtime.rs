@@ -734,6 +734,7 @@ pub(crate) async fn execute(
                         .min(u128::from(u64::MAX)) as u64;
                     let last = last_activity.load(Ordering::Acquire);
                     if idle.saturating_sub(last) >= STALLED_IDLE_GRACE.as_millis() as u64 {
+                        script_cancellation.cancel();
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Script(
                             "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
@@ -743,6 +744,12 @@ pub(crate) async fn execute(
             }
         }
     };
+
+    // Cancel any unawaited nested tool or model calls still running when the
+    // script exits, then drop them cleanly after signalling cancellation.
+    script_cancellation.cancel();
+    drop(running);
+    drop(model_running);
 
     for call in &mut calls {
         if call.status == "running" {

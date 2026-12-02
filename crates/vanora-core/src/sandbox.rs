@@ -1018,6 +1018,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     fn discard_foreground_session(&self, id: &str) {
         if id.starts_with("sbx-") {
             self.tracker.remove(id);
+            let session = self
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id);
+            if let Some(session) = session {
+                session.cancel();
+            }
         } else {
             self.local.discard_foreground_session(id);
         }

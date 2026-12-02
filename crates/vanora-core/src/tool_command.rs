@@ -707,6 +707,14 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
     fn discard_foreground_session(&self, id: &str) {
         self.tracker.remove(id);
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if let Some(session) = session {
+            session.terminate_process_tree();
+        }
     }
 
     fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
