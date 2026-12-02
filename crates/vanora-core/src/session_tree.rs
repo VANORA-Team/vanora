@@ -672,31 +672,9 @@ impl AgentSession {
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
         self.todos = todos;
-        self.permission.plan = plan;
-        if let Some(axes) = branch_axes {
-            self.permission.set_axes(axes.for_host());
-        }
-        if self.permission.plan.is_active() {
-            self.permission
-                .plan
-                .adopt(self.permission.axes.sandbox_mode);
-            self.permission.enter_plan();
-        }
-        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
-        self.sync_command_executor();
+        self.apply_decoded_branch_runtime(plan, branch_axes, settings);
         self.codemode_store = codemode_store;
         self.workflows.clear();
-        self.auto_compaction_enabled = settings.auto_compaction_enabled;
-        self.auto_retry_enabled = settings.auto_retry_enabled;
-        self.retry_policy = agent::RetryPolicy {
-            max_retries: settings.retry_max_retries,
-            base_delay_ms: settings.retry_base_delay_ms,
-            max_agent_delay_ms: settings.retry_max_agent_delay_ms,
-        };
-        self.compaction_settings = agent::CompactionSettings {
-            reserve_tokens: settings.compaction_reserve_tokens,
-            keep_recent_tokens: settings.compaction_keep_recent_tokens,
-        };
         self.permission
             .revoke_session_grants(&mut self.session_allowed_tools);
         self.pending_switch.take();
@@ -806,6 +784,41 @@ impl AgentSession {
         Ok(())
     }
 
+    fn apply_decoded_branch_runtime(
+        &mut self,
+        plan: PlanState,
+        persisted_axes: Option<crate::permissions::PermissionAxes>,
+        settings: SessionDefaults,
+    ) {
+        if self.permission.plan.is_active() && !plan.is_active() && persisted_axes.is_none() {
+            self.permission.leave_plan_on_host();
+        }
+        self.permission.plan = plan;
+        if let Some(axes) = persisted_axes {
+            self.permission.set_axes(axes.for_host());
+        }
+        if self.permission.plan.is_active() {
+            self.permission
+                .plan
+                .adopt(self.permission.axes.sandbox_mode);
+            self.permission.enter_plan();
+        }
+        self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.sync_command_executor();
+        self.auto_compaction_enabled = settings.auto_compaction_enabled;
+        self.auto_retry_enabled = settings.auto_retry_enabled;
+        self.retry_policy = agent::RetryPolicy {
+            max_retries: settings.retry_max_retries,
+            base_delay_ms: settings.retry_base_delay_ms,
+            max_agent_delay_ms: settings.retry_max_agent_delay_ms,
+        };
+        self.compaction_settings = agent::CompactionSettings {
+            reserve_tokens: settings.compaction_reserve_tokens,
+            keep_recent_tokens: settings.compaction_keep_recent_tokens,
+        };
+        self.queue.restore_modes(settings);
+    }
+
     pub(crate) fn refresh_from_active_branch(&mut self) -> Result<()> {
         let snapshot = self.active_session_snapshot()?;
         let (
@@ -813,15 +826,16 @@ impl AgentSession {
             retry_excluded_messages,
             goal,
             todos,
-            _plan,
-            _persisted_axes,
+            plan,
+            persisted_axes,
             codemode_store,
-            _settings,
+            settings,
         ) = decode_persisted_session(&snapshot)?;
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
         self.goal = goal;
         self.todos = todos;
+        self.apply_decoded_branch_runtime(plan, persisted_axes, settings);
         self.codemode_store = codemode_store;
         self.workflows.clear();
         self.restore_workflow_history();
@@ -1882,5 +1896,84 @@ pub(crate) mod branch_navigation_tests {
         let body = &bodies[0];
         assert!(body.contains("Ship the retry policy"), "{body}");
         assert!(body.contains("adapter tests pass"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn navigate_tree_restores_plan_mode_and_permission_confinement() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("ok"));
+        let mut session = goal_session(directory.path(), &transport);
+        prompt_session(&mut session).await;
+        let pre_plan_leaf = session
+            .active_session_snapshot()
+            .unwrap()
+            .active_leaf
+            .expect("pre-plan leaf");
+        assert!(!session.permission.plan.is_active());
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::DangerFullAccess
+        );
+
+        session.apply_plan_action(&json!({"action": "on"})).unwrap();
+        let in_plan_leaf = session
+            .active_session_snapshot()
+            .unwrap()
+            .active_leaf
+            .expect("in-plan leaf");
+        assert!(session.permission.plan.is_active());
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::ReadOnly
+        );
+
+        session
+            .apply_plan_action(&json!({"action": "off"}))
+            .unwrap();
+        assert!(!session.permission.plan.is_active());
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::DangerFullAccess
+        );
+
+        // Navigate back to the active-plan entry: live enforcement must re-enter ReadOnly.
+        session
+            .navigate_tree(in_plan_leaf, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert!(session.permission.plan.is_active());
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::ReadOnly
+        );
+        assert_eq!(
+            session
+                .session_read_handle()
+                .unwrap()
+                .load_state()
+                .unwrap()
+                .plan["active"],
+            json!(true)
+        );
+
+        // Navigate back before plan entry (no axes_change on branch): must restore DangerFullAccess.
+        session
+            .navigate_tree(pre_plan_leaf, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert!(!session.permission.plan.is_active());
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::DangerFullAccess
+        );
+        assert_eq!(
+            session
+                .session_read_handle()
+                .unwrap()
+                .load_state()
+                .unwrap()
+                .plan["active"],
+            json!(false)
+        );
     }
 }
