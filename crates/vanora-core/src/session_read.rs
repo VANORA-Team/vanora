@@ -771,6 +771,11 @@ impl SessionReadHandle {
         })
     }
 
+    /// Read the side questions recorded on the selected branch, oldest first.
+    pub fn side_question_history(&self) -> Result<Vec<crate::SideQuestionRecord>> {
+        self.read_session(|snapshot| Ok(crate::side_question::side_question_history(snapshot)))
+    }
+
     /// Whether the agent is currently running manual or automatic compaction.
     pub fn is_compacting(&self) -> bool {
         self.compaction_active.load(Ordering::Acquire)

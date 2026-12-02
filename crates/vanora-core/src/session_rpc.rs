@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vanora_protocol::{
-    GetEntriesResult, GetForkMessagesResult, GetLastAssistantTextResult, GetMessagesResult,
-    GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
+    GetEntriesResult, GetForkMessagesResult, GetHtmlPreviewResult, GetLastAssistantTextResult,
+    GetMessagesResult, GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
     MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcResponse, SessionStatsTokens,
     TARGET_SESSION_HISTORY_PAGE_BYTES,
 };
@@ -513,6 +513,13 @@ pub fn session_history_response(
             } else {
                 Ok(serde_json::to_value(GetTreeResult { tree, leaf_id })?)
             }
+        }),
+        RpcCommand::GetHtmlPreview { preview_id, .. } => format.reader(reader).and_then(|reader| {
+            let html = reader.html_preview(preview_id)?;
+            Ok(serde_json::to_value(GetHtmlPreviewResult {
+                preview_id: preview_id.clone(),
+                html,
+            })?)
         }),
         RpcCommand::GetLastAssistantText { .. } => format.reader(reader).and_then(|reader| {
             Ok(serde_json::to_value(GetLastAssistantTextResult {

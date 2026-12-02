@@ -20,21 +20,23 @@ use vanora_core::session_rpc::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    CancellationToken, ComputerUseControl, InteractionEvent, InteractionIdAllocator,
-    InteractionReceiver, InteractionRequest, ManualCompactionResult, ModelCycleDirection,
-    PromptBehavior, PromptTemplates, QueueMode, RawImageContent, RetryControlHandle,
-    RpcBashExecutionHandle, RunConfig, ScopedModel, ScopedModelDefaults, SessionForkPosition,
-    SessionId, SessionNameHandle, SessionReadHandle, SessionStore, SkillCatalog,
-    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, VanoraSettings,
-    parse_image_contents,
+    BrowserControl, BrowserStatus, CancellationToken, ComputerUseControl, InteractionEvent,
+    InteractionIdAllocator, InteractionReceiver, InteractionRequest, ManualCompactionResult,
+    ModelCycleDirection, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
+    RetryControlHandle, RpcBashExecutionHandle, RunConfig, ScopedModel, ScopedModelDefaults,
+    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionStore, SideAnswer,
+    SideQuestionRecord, SideQuestionSource, SkillCatalog, TaskCompletionNotificationMode,
+    ThinkingLevel, ThinkingSelection, VanoraSettings, parse_image_contents,
 };
 use vanora_protocol::commands::{is_known_stdio_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    CompactResult, ComputerUseControlRequest, InteractionReplyStatus, InteractionRequestMessage,
-    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse, PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand,
-    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel,
-    RpcStdioInput, RpcThinkingLevel, StreamingBehavior, SwitchSessionResult, parse_stdio_input,
+    BrowserControlRequest, CompactResult, ComputerUseControlRequest, EVENT_SIDE_QUESTION_DELTA,
+    EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START, InteractionReplyStatus,
+    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
+    InteractionResolvedType, InteractionResponse, PermissionPreset as RpcPermissionPreset,
+    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcResponse, RpcScopedModel, RpcStdioInput, RpcThinkingLevel,
+    SideQuestionControlRequest, StreamingBehavior, SwitchSessionResult, parse_stdio_input,
     serialize_jsonl_record,
 };
 
@@ -89,6 +91,14 @@ struct PendingInteractionState {
 enum InputRecord {
     Record(RpcInputRecord),
     ComputerUse(ComputerUseControlRequest),
+    Browser(BrowserControlRequest),
+    SideQuestion(SideQuestionControlRequest),
+    SideQuestionFinished {
+        question_id: String,
+        generation: u64,
+        cancelled_flag: bool,
+        result: std::result::Result<Option<SideAnswer>, String>,
+    },
     /// A syntactically valid command object whose `type` is not supported.
     UnknownCommand {
         id: Option<String>,
@@ -462,6 +472,326 @@ impl DesktopRequests {
     }
 }
 
+fn browser_status_json(status: BrowserStatus) -> serde_json::Value {
+    json!({
+        "running": status.running,
+        "engine": status.engine.map(vanora_protocol::browser::Engine::as_str),
+        "headless": status.headless,
+        "version": status.version,
+    })
+}
+
+fn handle_browser_request(
+    control: Option<&BrowserControl>,
+    request: BrowserControlRequest,
+    output: &Output,
+) -> Result<()> {
+    let id = request.id().map(str::to_owned);
+    let command = request.command_name();
+    let Some(control) = control.cloned() else {
+        return write_failure(
+            output,
+            id,
+            command,
+            "Managed browser control is unavailable in this session.",
+        );
+    };
+    let output = Arc::clone(output);
+    tokio::spawn(async move {
+        let response = match request {
+            BrowserControlRequest::Start {
+                engine,
+                headless,
+                browser_path,
+                driver_path,
+                ..
+            } => {
+                let options = vanora_protocol::browser::LaunchOptions {
+                    engine: engine.unwrap_or(vanora_protocol::browser::Engine::Chromium),
+                    headless,
+                    browser_path: browser_path
+                        .filter(|path| !path.trim().is_empty())
+                        .map(Into::into),
+                    driver_path: driver_path
+                        .filter(|path| !path.trim().is_empty())
+                        .map(Into::into),
+                };
+                match control.start(options).await {
+                    Ok(status) => {
+                        RpcResponse::success(id, command, Some(browser_status_json(status)))
+                    }
+                    Err(error) => RpcResponse::failure(id, command, error.message),
+                }
+            }
+            BrowserControlRequest::Status { .. } => {
+                let status = control.status().await;
+                RpcResponse::success(id, command, Some(browser_status_json(status)))
+            }
+            BrowserControlRequest::Stop { .. } => match control.stop().await {
+                Ok(()) => RpcResponse::success(id, command, Some(json!({ "stopped": true }))),
+                Err(error) => RpcResponse::failure(id, command, error.message),
+            },
+        };
+        let _ = write_response(&output, response);
+    });
+    Ok(())
+}
+
+#[derive(Default)]
+struct SideQuestionManager {
+    active: HashMap<String, (u64, CancellationToken)>,
+    counter: u64,
+    pending_to_persist: Vec<SideAnswer>,
+    unrecorded: Vec<SideQuestionRecord>,
+}
+
+impl SideQuestionManager {
+    fn handle(
+        &mut self,
+        request: SideQuestionControlRequest,
+        source: Option<Result<SideQuestionSource>>,
+        session_reader: Option<&SessionReadHandle>,
+        input_sender: &mpsc::UnboundedSender<InputRecord>,
+        output: &Output,
+    ) -> Result<()> {
+        match request {
+            SideQuestionControlRequest::Ask {
+                id,
+                question,
+                question_id,
+            } => {
+                let trimmed = question.trim().to_owned();
+                if trimmed.is_empty() {
+                    return write_failure(
+                        output,
+                        id,
+                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                        "a side question needs a question",
+                    );
+                }
+                let source = match source {
+                    Some(Ok(source)) => source,
+                    Some(Err(error)) => {
+                        return write_failure(
+                            output,
+                            id,
+                            vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                            format!("{error:#}"),
+                        );
+                    }
+                    None => {
+                        return write_failure(
+                            output,
+                            id,
+                            vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                            "side questions are unavailable in this session",
+                        );
+                    }
+                };
+                self.counter = self.counter.wrapping_add(1).max(1);
+                let generation = self.counter;
+                let qid = question_id
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| value.trim().to_owned())
+                    .unwrap_or_else(|| format!("sq-{generation}"));
+                let token = CancellationToken::new();
+                if let Some((_, previous)) =
+                    self.active.insert(qid.clone(), (generation, token.clone()))
+                {
+                    previous.cancel();
+                }
+                write_response(
+                    output,
+                    RpcResponse::success(
+                        id,
+                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                        Some(json!({ "questionId": qid })),
+                    ),
+                )?;
+                write_record(
+                    output,
+                    &RpcOutputRecord::Event(json!({
+                        "type": EVENT_SIDE_QUESTION_START,
+                        "questionId": qid,
+                        "question": trimmed,
+                    })),
+                )?;
+                let output_clone = Arc::clone(output);
+                let sender = input_sender.clone();
+                let qid_task = qid.clone();
+                tokio::spawn(async move {
+                    let delta_output = Arc::clone(&output_clone);
+                    let delta_qid = qid_task.clone();
+                    let mut on_text = |delta: &str| {
+                        if !delta.is_empty() {
+                            let _ = write_record(
+                                &delta_output,
+                                &RpcOutputRecord::Event(json!({
+                                    "type": EVENT_SIDE_QUESTION_DELTA,
+                                    "questionId": delta_qid,
+                                    "delta": delta,
+                                })),
+                            );
+                        }
+                    };
+                    let result = source
+                        .ask(&trimmed, &token, &mut on_text)
+                        .await
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(InputRecord::SideQuestionFinished {
+                        question_id: qid_task,
+                        generation,
+                        cancelled_flag: token.is_cancelled(),
+                        result,
+                    });
+                });
+                Ok(())
+            }
+            SideQuestionControlRequest::Cancel { id, question_id } => {
+                let cancelled = if let Some(qid) = question_id.filter(|v| !v.trim().is_empty()) {
+                    if let Some((_, token)) = self.active.remove(qid.trim()) {
+                        token.cancel();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.cancel_all()
+                };
+                write_response(
+                    output,
+                    RpcResponse::success(
+                        id,
+                        vanora_protocol::COMMAND_CANCEL_SIDE_QUESTION,
+                        Some(json!({ "cancelled": cancelled })),
+                    ),
+                )
+            }
+            SideQuestionControlRequest::GetHistory { id } => {
+                let mut records = match session_reader.map(SessionReadHandle::side_question_history)
+                {
+                    Some(Ok(items)) => items,
+                    Some(Err(error)) => {
+                        return write_failure(
+                            output,
+                            id,
+                            vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
+                            format!("{error:#}"),
+                        );
+                    }
+                    None => Vec::new(),
+                };
+                records.extend(self.unrecorded.iter().cloned());
+                let items = records
+                    .into_iter()
+                    .map(|item| {
+                        let mut entry = json!({
+                            "question": item.question,
+                            "answer": item.answer,
+                            "recordedAtMs": item.recorded_at_ms,
+                        });
+                        if let Some(usage) = item.usage.as_ref() {
+                            entry["usage"] = pi_usage(usage);
+                        }
+                        entry
+                    })
+                    .collect::<Vec<_>>();
+                write_response(
+                    output,
+                    RpcResponse::success(
+                        id,
+                        vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
+                        Some(json!({ "items": items })),
+                    ),
+                )
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        question_id: String,
+        generation: u64,
+        cancelled_flag: bool,
+        result: std::result::Result<Option<SideAnswer>, String>,
+        output: &Output,
+    ) -> Result<()> {
+        if self
+            .active
+            .get(&question_id)
+            .is_some_and(|(active_gen, _)| *active_gen == generation)
+        {
+            self.active.remove(&question_id);
+        }
+        match result {
+            Ok(Some(answer)) => {
+                let recorded_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut event = json!({
+                    "type": EVENT_SIDE_QUESTION_END,
+                    "questionId": question_id,
+                    "answer": answer.text,
+                    "cancelled": false,
+                    "provider": answer.provider,
+                    "model": answer.model,
+                });
+                if let Some(usage) = answer.usage.as_ref() {
+                    event["usage"] = pi_usage(usage);
+                }
+                write_record(output, &RpcOutputRecord::Event(event))?;
+                self.unrecorded.push(SideQuestionRecord {
+                    question: answer.question.clone(),
+                    answer: answer.text.clone(),
+                    usage: answer.usage.clone(),
+                    recorded_at_ms,
+                });
+                self.pending_to_persist.push(answer);
+            }
+            Ok(None) => {
+                write_record(
+                    output,
+                    &RpcOutputRecord::Event(json!({
+                        "type": EVENT_SIDE_QUESTION_END,
+                        "questionId": question_id,
+                        "cancelled": true,
+                    })),
+                )?;
+            }
+            Err(error) => {
+                write_record(
+                    output,
+                    &RpcOutputRecord::Event(json!({
+                        "type": EVENT_SIDE_QUESTION_END,
+                        "questionId": question_id,
+                        "cancelled": cancelled_flag,
+                        "error": error,
+                    })),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_to_agent(&mut self, agent: &mut AgentSession) {
+        for answer in self.pending_to_persist.drain(..) {
+            let _ = agent.record_side_question(&answer);
+        }
+        self.unrecorded.clear();
+    }
+
+    fn cancel_all(&mut self) -> bool {
+        if self.active.is_empty() {
+            return false;
+        }
+        for (_, (_, token)) in self.active.drain() {
+            token.cancel();
+        }
+        true
+    }
+}
+
 fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> {
     if session_path.trim().is_empty() {
         anyhow::bail!("sessionPath cannot be empty");
@@ -533,6 +863,9 @@ async fn prepare_switched_agent(
     let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
     if context.session_search_enabled {
         agent.enable_session_search();
+    }
+    if context.load_mcp {
+        agent.enable_browser_control();
     }
     if let Some(resources) = resources {
         resources.install(&mut agent);
@@ -701,6 +1034,32 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                             }
                         } else {
                             InputRecord::ComputerUse(request)
+                        };
+                        if sender.send(record).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(RpcStdioInput::Browser(request)) => {
+                        let record = if relay_worker {
+                            InputRecord::UnknownCommand {
+                                id: request.id().map(str::to_owned),
+                                command: request.command_name().to_owned(),
+                            }
+                        } else {
+                            InputRecord::Browser(request)
+                        };
+                        if sender.send(record).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(RpcStdioInput::SideQuestion(request)) => {
+                        let record = if relay_worker {
+                            InputRecord::UnknownCommand {
+                                id: request.id().map(str::to_owned),
+                                command: request.command_name().to_owned(),
+                            }
+                        } else {
+                            InputRecord::SideQuestion(request)
                         };
                         if sender.send(record).is_err() {
                             return;
@@ -1171,6 +1530,8 @@ pub async fn run(
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     let mut desktop = DesktopRequests::default();
+    let mut browser_control = relay.is_none().then(|| agent.enable_browser_control());
+    let mut side_questions = SideQuestionManager::default();
     spawn_input_reader(input_sender.clone(), relay.is_some());
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     let interaction_client = if relay.is_none() {
@@ -1203,6 +1564,32 @@ pub async fn run(
                     .await?;
                 continue;
             }
+            Err(Some(InputRecord::Browser(request))) => {
+                handle_browser_request(browser_control.as_ref(), request, &output)?;
+                continue;
+            }
+            Err(Some(InputRecord::SideQuestion(request))) => {
+                let source = relay.is_none().then(|| agent.side_question_source());
+                side_questions.handle(
+                    request,
+                    source,
+                    session_reader.as_ref(),
+                    &input_sender,
+                    &output,
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::SideQuestionFinished {
+                question_id,
+                generation,
+                cancelled_flag,
+                result,
+            })) => {
+                side_questions.finish(question_id, generation, cancelled_flag, result, &output)?;
+                side_questions.flush_to_agent(agent);
+                session_reader = agent.session_read_handle();
+                continue;
+            }
             Err(Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message)))) => {
                 handle_interaction_response(message.id, message.response, &pending, &output)?;
                 continue;
@@ -1224,6 +1611,11 @@ pub async fn run(
             }
             Err(Some(InputRecord::Record(RpcInputRecord::Command(command)))) => {
                 if let RpcCommand::SwitchSession { id, session_path } = command {
+                    side_questions.cancel_all();
+                    side_questions.flush_to_agent(agent);
+                    if let Some(browser) = &browser_control {
+                        let _ = browser.stop().await;
+                    }
                     if respond_switch_session(
                         agent,
                         &switch_context,
@@ -1240,6 +1632,7 @@ pub async fn run(
                             queue.enable_background_input();
                             agent.set_interaction_client(client.clone());
                         }
+                        browser_control = relay.is_none().then(|| agent.enable_browser_control());
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
@@ -1254,6 +1647,7 @@ pub async fn run(
                 } = command
                 {
                     let bash_executor = agent.rpc_bash_execution_handle();
+                    let side_source = relay.is_none().then(|| agent.side_question_source());
                     let compact_eof = run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
@@ -1269,9 +1663,13 @@ pub async fn run(
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
                         desktop: &mut desktop,
+                        browser_control: browser_control.as_ref(),
+                        side_questions: &mut side_questions,
+                        side_source,
                         deferred_model_scope: &mut deferred_model_scope,
                     })
                     .await?;
+                    side_questions.flush_to_agent(agent);
                     flush_model_scope_updates(
                         agent,
                         &mut model_snapshot,
@@ -1392,6 +1790,7 @@ pub async fn run(
             Err(Some(InputRecord::Eof) | None) => break,
         };
         let bash_executor = agent.rpc_bash_execution_handle();
+        let side_source = relay.is_none().then(|| agent.side_question_source());
         let turn_result = run_turn(CliRunTurnParams {
             agent,
             queue: queue.clone(),
@@ -1407,6 +1806,9 @@ pub async fn run(
             input_sender: input_sender.clone(),
             input: &mut input_receiver,
             desktop: &mut desktop,
+            browser_control: browser_control.as_ref(),
+            side_questions: &mut side_questions,
+            side_source,
             deferred_model_scope: &mut deferred_model_scope,
             model_snapshot: &model_snapshot,
             notification_mode: switch_context.task_completion_notification_mode,
@@ -1415,6 +1817,7 @@ pub async fn run(
         .await;
         close_pending_interactions(&pending, &output, false)?;
         let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
+        side_questions.flush_to_agent(agent);
         model_snapshot.refresh_active(agent);
         // Apply settings to the outgoing session before honoring any
         // requested session switch.
@@ -1426,6 +1829,7 @@ pub async fn run(
         )
         .await?;
         if let Some(new_session) = new_session {
+            side_questions.cancel_all();
             respond_new_session(
                 agent,
                 &output,
@@ -1438,6 +1842,7 @@ pub async fn run(
         }
         if let Some(manual_compaction) = manual_compaction {
             let bash_executor = agent.rpc_bash_execution_handle();
+            let side_source = relay.is_none().then(|| agent.side_question_source());
             let compact_eof = run_compact(CliRunCompactParams {
                 agent,
                 queue: &queue,
@@ -1453,9 +1858,13 @@ pub async fn run(
                 input_sender: input_sender.clone(),
                 input: &mut input_receiver,
                 desktop: &mut desktop,
+                browser_control: browser_control.as_ref(),
+                side_questions: &mut side_questions,
+                side_source,
                 deferred_model_scope: &mut deferred_model_scope,
             })
             .await?;
+            side_questions.flush_to_agent(agent);
             flush_model_scope_updates(
                 agent,
                 &mut model_snapshot,
@@ -1467,8 +1876,12 @@ pub async fn run(
                 break;
             }
         }
-        if let Some(pending_session_switch) = pending_session_switch
-            && complete_switch_session(
+        if let Some(pending_session_switch) = pending_session_switch {
+            side_questions.cancel_all();
+            if let Some(browser) = &browser_control {
+                let _ = browser.stop().await;
+            }
+            if complete_switch_session(
                 agent,
                 &switch_context,
                 &output,
@@ -1478,18 +1891,20 @@ pub async fn run(
                 model_snapshot.default_scoped_models(),
             )
             .await?
-        {
-            queue = agent.queue_handle();
-            close_pending_interactions(&pending, &output, true)?;
-            if let Some(client) = &interaction_client {
-                queue.enable_background_input();
-                agent.set_interaction_client(client.clone());
+            {
+                queue = agent.queue_handle();
+                close_pending_interactions(&pending, &output, true)?;
+                if let Some(client) = &interaction_client {
+                    queue.enable_background_input();
+                    agent.set_interaction_client(client.clone());
+                }
+                browser_control = relay.is_none().then(|| agent.enable_browser_control());
+                queue_updates = QueueUpdateEmitter::new(queue.clone());
+                retry_control = agent.retry_control_handle();
+                bash_control = agent.bash_control_handle();
+                session_name = agent.session_name_control_handle();
+                model_snapshot.refresh(agent).await;
             }
-            queue_updates = QueueUpdateEmitter::new(queue.clone());
-            retry_control = agent.retry_control_handle();
-            bash_control = agent.bash_control_handle();
-            session_name = agent.session_name_control_handle();
-            model_snapshot.refresh(agent).await;
         }
         if eof {
             break;
@@ -1499,10 +1914,14 @@ pub async fn run(
     }
 
     queue.abort();
+    side_questions.cancel_all();
     if relay.is_none() {
         agent.computer_use_control().stop();
         if desktop.transition.is_some() {
             write_response(&output, desktop.next().await)?;
+        }
+        if let Some(browser) = &browser_control {
+            let _ = browser.stop().await;
         }
     }
     queue.wait_for_idle().await;
@@ -1564,7 +1983,7 @@ fn write_bash_result(
 }
 
 fn write_session_info_changed(output: &Output, name: Option<String>) -> Result<()> {
-    let mut mapper = PiJsonEventMapper::default();
+    let mut mapper = PiJsonEventMapper::with_vanora_extensions();
     for event in mapper.map(AgentEvent::SessionInfoChanged { name })? {
         write_record(output, &RpcOutputRecord::Event(event))?;
     }
@@ -1572,7 +1991,7 @@ fn write_session_info_changed(output: &Output, name: Option<String>) -> Result<(
 }
 
 fn flush_rpc_bash_results(agent: &mut AgentSession, output: &Output) -> Result<()> {
-    let mut event_mapper = PiJsonEventMapper::default();
+    let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
     let mut sink = |event: AgentEvent| -> Result<()> {
         for value in event_mapper.map(event)? {
             write_record(output, &RpcOutputRecord::Event(value))?;
@@ -1598,6 +2017,9 @@ struct CliRunCompactParams<'a> {
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     desktop: &'a mut DesktopRequests,
+    browser_control: Option<&'a BrowserControl>,
+    side_questions: &'a mut SideQuestionManager,
+    side_source: Option<Result<SideQuestionSource>>,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
 }
 
@@ -1617,13 +2039,16 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         input_sender,
         input,
         desktop,
+        browser_control,
+        side_questions,
+        side_source,
         deferred_model_scope,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
     let permission = Some(rpc_permission_settings(agent.permission_axes()));
     let desktop_control = agent.computer_use_control();
-    let mut event_mapper = PiJsonEventMapper::default();
+    let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
     let mut sink = |event| {
         for value in event_mapper.map(event)? {
             write_record(output, &RpcOutputRecord::Event(value))?;
@@ -1643,6 +2068,30 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                 match input_record {
                     Some(InputRecord::ComputerUse(request)) => {
                         desktop.handle(&desktop_control, request, output).await?;
+                    }
+                    Some(InputRecord::Browser(request)) => {
+                        handle_browser_request(browser_control, request, output)?;
+                    }
+                    Some(InputRecord::SideQuestion(request)) => {
+                        let cloned_source = side_source.as_ref().map(|res| match res {
+                            Ok(src) => Ok(src.clone()),
+                            Err(err) => Err(anyhow::anyhow!("{err:#}")),
+                        });
+                        side_questions.handle(
+                            request,
+                            cloned_source,
+                            session_reader,
+                            &input_sender,
+                            output,
+                        )?;
+                    }
+                    Some(InputRecord::SideQuestionFinished {
+                        question_id,
+                        generation,
+                        cancelled_flag,
+                        result,
+                    }) => {
+                        side_questions.finish(question_id, generation, cancelled_flag, result, output)?;
                     }
                     Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
                         handle_interaction_response(message.id, message.response, pending, output)?;
@@ -1709,6 +2158,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                         | RpcCommand::GetForkMessages { .. }
                         | RpcCommand::GetEntries { .. }
                         | RpcCommand::GetTree { .. }
+                        | RpcCommand::GetHtmlPreview { .. }
                         | RpcCommand::GetLastAssistantText { .. }
                         | RpcCommand::GetSessionStats { .. }
                         | RpcCommand::GetCommands { .. }
@@ -2177,6 +2627,7 @@ async fn handle_idle_command(
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(
@@ -2232,6 +2683,9 @@ struct CliRunTurnParams<'a> {
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     desktop: &'a mut DesktopRequests,
+    browser_control: Option<&'a BrowserControl>,
+    side_questions: &'a mut SideQuestionManager,
+    side_source: Option<Result<SideQuestionSource>>,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
@@ -2283,6 +2737,9 @@ async fn run_turn(
         input_sender,
         input,
         desktop,
+        browser_control,
+        side_questions,
+        side_source,
         deferred_model_scope,
         model_snapshot,
         notification_mode,
@@ -2308,7 +2765,7 @@ async fn run_turn(
         let mut manual_compaction = None;
         let mut pending_session_switch = None;
         let mut notification = TaskNotificationTracker::default();
-        let mut event_mapper = PiJsonEventMapper::default();
+        let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
         let mut sink = |event: AgentEvent| -> Result<()> {
             notification.observe(&event);
             if matches!(&event, AgentEvent::AgentSettled { .. })
@@ -2377,6 +2834,30 @@ async fn run_turn(
                         match next {
                             Some(InputRecord::ComputerUse(request)) => {
                                 desktop.handle(&desktop_control, request, &output).await?;
+                            }
+                            Some(InputRecord::Browser(request)) => {
+                                handle_browser_request(browser_control, request, &output)?;
+                            }
+                            Some(InputRecord::SideQuestion(request)) => {
+                                let cloned_source = side_source.as_ref().map(|res| match res {
+                                    Ok(src) => Ok(src.clone()),
+                                    Err(err) => Err(anyhow::anyhow!("{err:#}")),
+                                });
+                                side_questions.handle(
+                                    request,
+                                    cloned_source,
+                                    session_reader.as_ref(),
+                                    &input_sender,
+                                    &output,
+                                )?;
+                            }
+                            Some(InputRecord::SideQuestionFinished {
+                                question_id,
+                                generation,
+                                cancelled_flag,
+                                result,
+                            }) => {
+                                side_questions.finish(question_id, generation, cancelled_flag, result, &output)?;
                             }
                             Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
                                 handle_interaction_response(message.id, message.response, &pending, &output)?;
@@ -2981,6 +3462,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => write_response(

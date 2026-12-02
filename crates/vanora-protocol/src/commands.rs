@@ -80,6 +80,7 @@ rpc_command_names! {
     GetForkMessages => COMMAND_GET_FORK_MESSAGES,
     GetEntries => COMMAND_GET_ENTRIES,
     GetTree => COMMAND_GET_TREE,
+    GetHtmlPreview => COMMAND_GET_HTML_PREVIEW,
     GetLastAssistantText => COMMAND_GET_LAST_ASSISTANT_TEXT,
     GetSessionStats => COMMAND_GET_SESSION_STATS,
     GetCommands => COMMAND_GET_COMMANDS,
@@ -97,21 +98,37 @@ pub fn is_known_input_record_type(record_type: &str) -> bool {
     record_type == INTERACTION_RESPONSE_RECORD_TYPE || RPC_COMMAND_TYPES.contains(&record_type)
 }
 
-/// Whether a stdio JSONL record type is understood.
-pub fn is_known_stdio_record_type(record_type: &str) -> bool {
+fn is_computer_use_record_type(record_type: &str) -> bool {
     matches!(
         record_type,
         crate::COMMAND_COMPUTER_USE_STATUS
             | crate::COMMAND_COMPUTER_USE_STOP
             | crate::COMMAND_COMPUTER_USE_PAUSE
             | crate::COMMAND_COMPUTER_USE_RESUME
-    ) || is_known_input_record_type(record_type)
+    )
+}
+
+/// Whether a stdio JSONL record type is understood.
+pub fn is_known_stdio_record_type(record_type: &str) -> bool {
+    is_computer_use_record_type(record_type)
+        || matches!(
+            record_type,
+            crate::COMMAND_BROWSER_START
+                | crate::COMMAND_BROWSER_STATUS
+                | crate::COMMAND_BROWSER_STOP
+                | crate::COMMAND_ASK_SIDE_QUESTION
+                | crate::COMMAND_CANCEL_SIDE_QUESTION
+                | crate::COMMAND_GET_SIDE_QUESTIONS
+        )
+        || is_known_input_record_type(record_type)
 }
 
 /// Whether a WebSocket input record type is understood: a JSONL input record
 /// or the idempotent request envelope.
 pub fn is_known_websocket_record_type(record_type: &str) -> bool {
-    record_type == RPC_REQUEST_RECORD_TYPE || is_known_stdio_record_type(record_type)
+    record_type == RPC_REQUEST_RECORD_TYPE
+        || is_computer_use_record_type(record_type)
+        || is_known_input_record_type(record_type)
 }
 
 /// The `id` and `type` of an input object whose type `is_known` rejects, so

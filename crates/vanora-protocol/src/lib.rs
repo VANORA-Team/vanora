@@ -248,6 +248,8 @@ pub const COMMAND_GET_FORK_MESSAGES: &str = "get_fork_messages";
 pub const COMMAND_GET_ENTRIES: &str = "get_entries";
 /// Read the session's branch tree.
 pub const COMMAND_GET_TREE: &str = "get_tree";
+/// Read a published HTML preview on the active branch.
+pub const COMMAND_GET_HTML_PREVIEW: &str = "get_html_preview";
 /// Read the most recent assistant text.
 pub const COMMAND_GET_LAST_ASSISTANT_TEXT: &str = "get_last_assistant_text";
 /// Read aggregate session message, token, and cost statistics.
@@ -698,6 +700,13 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    /// Read a published interactive HTML preview on the active branch by ID.
+    GetHtmlPreview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "previewId")]
+        preview_id: String,
+    },
     /// Read the latest assistant text on the selected session branch.
     GetLastAssistantText {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -783,6 +792,7 @@ impl RpcCommand {
             | Self::GetForkMessages { id, .. }
             | Self::GetEntries { id, .. }
             | Self::GetTree { id }
+            | Self::GetHtmlPreview { id, .. }
             | Self::GetLastAssistantText { id }
             | Self::GetSessionStats { id }
             | Self::GetCommands { id }
@@ -1428,6 +1438,15 @@ pub struct GetTreeResult {
     pub leaf_id: Option<String>,
 }
 
+/// Result data for `get_html_preview`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetHtmlPreviewResult {
+    pub preview_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+}
+
 /// Result data for `get_last_assistant_text`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GetLastAssistantTextResult {
@@ -1597,6 +1616,8 @@ pub enum RpcInputRecord {
 pub enum RpcStdioInput {
     Record(RpcInputRecord),
     ComputerUse(ComputerUseControlRequest),
+    Browser(BrowserControlRequest),
+    SideQuestion(SideQuestionControlRequest),
 }
 
 /// A WebSocket input record, including the optional retry-safe envelope.
@@ -1650,6 +1671,106 @@ impl ComputerUseControlRequest {
     pub fn has_valid_id(&self) -> bool {
         let id = self.id();
         !id.trim().is_empty() && id.len() <= MAX_RPC_REQUEST_ID_BYTES
+    }
+}
+
+pub const COMMAND_BROWSER_START: &str = "browser_start";
+pub const COMMAND_BROWSER_STATUS: &str = "browser_status";
+pub const COMMAND_BROWSER_STOP: &str = "browser_stop";
+
+/// Managed browser lifecycle commands for a local stdio RPC client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum BrowserControlRequest {
+    #[serde(rename = "browser_start")]
+    Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<browser::Engine>,
+        #[serde(default)]
+        headless: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_path: Option<String>,
+    },
+    #[serde(rename = "browser_status")]
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    #[serde(rename = "browser_stop")]
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+}
+
+impl BrowserControlRequest {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Start { id, .. } | Self::Status { id } | Self::Stop { id } => id.as_deref(),
+        }
+    }
+
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Start { .. } => COMMAND_BROWSER_START,
+            Self::Status { .. } => COMMAND_BROWSER_STATUS,
+            Self::Stop { .. } => COMMAND_BROWSER_STOP,
+        }
+    }
+}
+
+pub const COMMAND_ASK_SIDE_QUESTION: &str = "ask_side_question";
+pub const COMMAND_CANCEL_SIDE_QUESTION: &str = "cancel_side_question";
+pub const COMMAND_GET_SIDE_QUESTIONS: &str = "get_side_questions";
+pub const EVENT_SIDE_QUESTION_START: &str = "side_question_start";
+pub const EVENT_SIDE_QUESTION_DELTA: &str = "side_question_delta";
+pub const EVENT_SIDE_QUESTION_END: &str = "side_question_end";
+
+/// Side-question (`/btw`) commands for a local stdio RPC client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum SideQuestionControlRequest {
+    #[serde(rename = "ask_side_question")]
+    Ask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question_id: Option<String>,
+    },
+    #[serde(rename = "cancel_side_question")]
+    Cancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question_id: Option<String>,
+    },
+    #[serde(rename = "get_side_questions")]
+    GetHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+}
+
+impl SideQuestionControlRequest {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Ask { id, .. } | Self::Cancel { id, .. } | Self::GetHistory { id } => {
+                id.as_deref()
+            }
+        }
+    }
+
+    pub fn command_name(&self) -> &'static str {
+        match self {
+            Self::Ask { .. } => COMMAND_ASK_SIDE_QUESTION,
+            Self::Cancel { .. } => COMMAND_CANCEL_SIDE_QUESTION,
+            Self::GetHistory { .. } => COMMAND_GET_SIDE_QUESTIONS,
+        }
     }
 }
 
@@ -2602,5 +2723,56 @@ mod tests {
             serde_json::to_value(backward).unwrap()["direction"],
             json!("backward")
         );
+    }
+
+    #[test]
+    fn browser_side_question_and_html_preview_commands_parse_cleanly() {
+        let preview = parse_stdio_input(
+            br#"{"type":"get_html_preview","id":"p1","previewId":"settings-layout"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            preview,
+            RpcStdioInput::Record(RpcInputRecord::Command(RpcCommand::GetHtmlPreview {
+                id: Some("p1".to_owned()),
+                preview_id: "settings-layout".to_owned(),
+            }))
+        );
+
+        let bstart = parse_stdio_input(
+            br#"{"type":"browser_start","id":"b1","engine":"firefox","headless":true,"browserPath":"/usr/bin/firefox"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bstart,
+            RpcStdioInput::Browser(BrowserControlRequest::Start {
+                id: Some("b1".to_owned()),
+                engine: Some(browser::Engine::Firefox),
+                headless: true,
+                browser_path: Some("/usr/bin/firefox".to_owned()),
+                driver_path: None,
+            })
+        );
+
+        let ask = parse_stdio_input(
+            br#"{"type":"ask_side_question","id":"sq1","question":"what file?","questionId":"q-42"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ask,
+            RpcStdioInput::SideQuestion(SideQuestionControlRequest::Ask {
+                id: Some("sq1".to_owned()),
+                question: "what file?".to_owned(),
+                question_id: Some("q-42".to_owned()),
+            })
+        );
+
+        assert!(commands::is_known_stdio_record_type("browser_start"));
+        assert!(commands::is_known_stdio_record_type("ask_side_question"));
+        assert!(!commands::is_known_websocket_record_type("browser_start"));
+        assert!(!commands::is_known_websocket_record_type(
+            "ask_side_question"
+        ));
+        assert!(commands::is_known_websocket_record_type("get_html_preview"));
     }
 }

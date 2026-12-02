@@ -81,6 +81,8 @@ pub struct PiJsonEventMapper {
     last_turn_errored: bool,
     /// An `AgentEnd` held until the next event reveals whether a retry starts.
     deferred_agent_end: bool,
+    /// Whether to emit Vanora-specific RPC diagnostics and edit previews.
+    include_vanora_extensions: bool,
 }
 
 impl Default for PiJsonEventMapper {
@@ -96,11 +98,20 @@ impl Default for PiJsonEventMapper {
             deferred_assistant_update: None,
             last_turn_errored: false,
             deferred_agent_end: false,
+            include_vanora_extensions: false,
         }
     }
 }
 
 impl PiJsonEventMapper {
+    /// Construct a mapper that also emits Vanora RPC extension events (`warning`
+    /// and `tool_execution_preview`) for interactive frontends such as Desktop.
+    pub fn with_vanora_extensions() -> Self {
+        Self {
+            include_vanora_extensions: true,
+            ..Self::default()
+        }
+    }
     /// Convert one core event to the Pi wire record(s) that have real lifecycle support.
     pub fn map(&mut self, event: AgentEvent) -> Result<Vec<Value>> {
         let mut records = Vec::new();
@@ -212,11 +223,33 @@ impl PiJsonEventMapper {
                     "args": input,
                 }));
             }
-            // Edit previews are a TUI/server presentation event, not a Pi JSONL event.
-            AgentEvent::ToolCallPreview { .. } => {}
-            // These are Vanora runtime diagnostics, not Pi AgentSessionEvents.
-            // Cancellation state is already represented by agent_settled.aborted.
-            AgentEvent::Warning { .. } | AgentEvent::AgentCancelled => {}
+            // Edit previews are omitted from strict Pi JSONL streams unless RPC extensions are enabled.
+            AgentEvent::ToolCallPreview { id, details } => {
+                if self.include_vanora_extensions {
+                    let tool_name = self
+                        .streaming_tools
+                        .get(&id)
+                        .map(|tool| tool.name.clone())
+                        .unwrap_or_default();
+                    records.push(json!({
+                        "type": "tool_execution_preview",
+                        "toolCallId": id,
+                        "toolName": tool_name,
+                        "details": details,
+                    }));
+                }
+            }
+            // Runtime warnings are emitted only for Vanora RPC clients; cancellation
+            // state is already represented by agent_settled.aborted.
+            AgentEvent::Warning { message } => {
+                if self.include_vanora_extensions {
+                    records.push(json!({
+                        "type": "warning",
+                        "message": message,
+                    }));
+                }
+            }
+            AgentEvent::AgentCancelled => {}
             // Applied pending-switch events are server session-state changes;
             // the headless server publishes them outside the Pi JSON mapper.
             AgentEvent::SessionModelChanged { .. }
@@ -731,5 +764,64 @@ mod tests {
         assert_eq!(records[0]["type"], "agent_end");
         assert_eq!(records[0]["willRetry"], false);
         assert_eq!(records[0]["messages"], json!([message]));
+    }
+
+    #[test]
+    fn rpc_extensions_emit_warning_and_tool_preview_while_default_omits_them() {
+        let mut strict = PiJsonEventMapper::default();
+        assert!(
+            strict
+                .map(AgentEvent::Warning {
+                    message: "quota alert".to_owned(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            strict
+                .map(AgentEvent::ToolCallPreview {
+                    id: "call-1".to_owned(),
+                    details: json!({"diff": "+hello"}),
+                })
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut extended = PiJsonEventMapper::with_vanora_extensions();
+        extended
+            .map(AgentEvent::ToolCallStart {
+                id: "call-1".to_owned(),
+                name: "edit".to_owned(),
+                input: json!({"path": "a.rs"}),
+                arguments_error: None,
+            })
+            .unwrap();
+        let preview = extended
+            .map(AgentEvent::ToolCallPreview {
+                id: "call-1".to_owned(),
+                details: json!({"diff": "+hello"}),
+            })
+            .unwrap();
+        assert_eq!(
+            preview,
+            vec![json!({
+                "type": "tool_execution_preview",
+                "toolCallId": "call-1",
+                "toolName": "edit",
+                "details": {"diff": "+hello"},
+            })]
+        );
+        let warning = extended
+            .map(AgentEvent::Warning {
+                message: "quota alert".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(
+            warning,
+            vec![json!({
+                "type": "warning",
+                "message": "quota alert",
+            })]
+        );
     }
 }

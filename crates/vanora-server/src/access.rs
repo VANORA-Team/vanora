@@ -359,6 +359,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::GetForkMessages { .. }
             | RpcCommand::GetEntries { .. }
             | RpcCommand::GetTree { .. }
+            | RpcCommand::GetHtmlPreview { .. }
             | RpcCommand::GetLastAssistantText { .. }
             | RpcCommand::GetSessionStats { .. }
             | RpcCommand::GetCommands { .. } => RpcAccess::Allowed,

@@ -1004,6 +1004,7 @@ async fn run_bash(params: RunBashParams<'_>) {
                             | RpcCommand::GetForkMessages { .. }
                             | RpcCommand::GetEntries { .. }
                             | RpcCommand::GetTree { .. }
+                            | RpcCommand::GetHtmlPreview { .. }
                             | RpcCommand::GetLastAssistantText { .. }
                             | RpcCommand::GetSessionStats { .. }
                             | RpcCommand::GetCommands { .. }
@@ -1213,6 +1214,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
                         | RpcCommand::GetForkMessages { .. }
                         | RpcCommand::GetEntries { .. }
                         | RpcCommand::GetTree { .. }
+                        | RpcCommand::GetHtmlPreview { .. }
                         | RpcCommand::GetLastAssistantText { .. }
                         | RpcCommand::GetSessionStats { .. }
                         | RpcCommand::GetCommands { .. }
@@ -2023,6 +2025,7 @@ async fn handle_idle_command(
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => Ok(Some(RpcOutputRecord::Response(
@@ -2678,6 +2681,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetForkMessages { .. }
         | RpcCommand::GetEntries { .. }
         | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
         | RpcCommand::GetLastAssistantText { .. }
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => send_response(

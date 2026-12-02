@@ -1497,6 +1497,7 @@ fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
                     | RpcCommand::GetForkMessages { .. }
                     | RpcCommand::GetEntries { .. }
                     | RpcCommand::GetTree { .. }
+                    | RpcCommand::GetHtmlPreview { .. }
                     | RpcCommand::GetLastAssistantText { .. }
                     | RpcCommand::GetSessionStats { .. }
                     | RpcCommand::GetCommands { .. }
