@@ -432,7 +432,8 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "write_stdin" => {
-            if matches!(input.get("chars"), None | Some(Value::String(_)))
+            if input.is_object()
+                && matches!(input.get("chars"), None | Some(Value::String(_)))
                 && input
                     .get("chars")
                     .and_then(Value::as_str)
@@ -3552,6 +3553,25 @@ mod tests {
         assert_eq!(
             decide_for("host_tasks", &json!({"operation": "discover"}), &denied_ctx).action,
             DecisionAction::Deny
+        );
+    }
+
+    #[test]
+    fn classify_tool_treats_null_write_stdin_probe_as_shell() {
+        assert_eq!(
+            classify_tool("write_stdin", &Value::Null),
+            ToolCapability::Shell
+        );
+        assert_eq!(
+            classify_tool("write_stdin", &json!({"sessionId": "proc-1"})),
+            ToolCapability::ReadOnly
+        );
+        assert_eq!(
+            classify_tool(
+                "write_stdin",
+                &json!({"sessionId": "proc-1", "chars": "ls\n"})
+            ),
+            ToolCapability::Shell
         );
     }
 }
