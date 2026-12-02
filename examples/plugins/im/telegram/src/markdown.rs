@@ -50,7 +50,8 @@ fn is_closing_fence(line: &str, marker: char, open_len: usize) -> bool {
 pub fn markdown_to_html(markdown: &str) -> String {
     let mut rendered = Vec::new();
     let mut fence: Option<OpenFence<'_>> = None;
-    for line in markdown.split('\n') {
+    for raw_line in markdown.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(active) = &mut fence {
             if is_closing_fence(line, active.marker, active.len) {
                 let code = std::mem::take(&mut active.lines);
@@ -170,8 +171,35 @@ fn collect(chars: &[char], start: usize, end: usize) -> String {
     chars[start..end].iter().collect()
 }
 
-fn find_char(chars: &[char], from: usize, needle: char) -> Option<usize> {
-    (from..chars.len()).find(|index| chars[*index] == needle)
+fn skip_escaped_or_code(chars: &[char], index: usize) -> Option<usize> {
+    match chars[index] {
+        '\\' if index + 1 < chars.len() && chars[index + 1].is_ascii_punctuation() => {
+            Some(index + 2)
+        }
+        '`' => {
+            let ticks = chars[index..].iter().take_while(|&&ch| ch == '`').count();
+            if let Some(end) = find_backtick_run(chars, index + ticks, ticks) {
+                Some(end + ticks)
+            } else {
+                Some(index + ticks)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_char(chars: &[char], mut from: usize, needle: char) -> Option<usize> {
+    while from < chars.len() {
+        if let Some(next) = skip_escaped_or_code(chars, from) {
+            from = next;
+            continue;
+        }
+        if chars[from] == needle {
+            return Some(from);
+        }
+        from += 1;
+    }
+    None
 }
 
 fn find_backtick_run(chars: &[char], mut from: usize, length: usize) -> Option<usize> {
@@ -189,9 +217,18 @@ fn find_backtick_run(chars: &[char], mut from: usize, length: usize) -> Option<u
     None
 }
 
-fn find_pair(chars: &[char], from: usize, needle: char) -> Option<usize> {
-    (from..chars.len().saturating_sub(1))
-        .find(|index| chars[*index] == needle && chars[index + 1] == needle)
+fn find_pair(chars: &[char], mut from: usize, needle: char) -> Option<usize> {
+    while from + 1 < chars.len() {
+        if let Some(next) = skip_escaped_or_code(chars, from) {
+            from = next;
+            continue;
+        }
+        if chars[from] == needle && chars[from + 1] == needle {
+            return Some(from);
+        }
+        from += 1;
+    }
+    None
 }
 
 fn is_intraword(chars: &[char], index: usize) -> bool {
@@ -338,5 +375,21 @@ mod tests {
             "Run <code>cmd `arg` </code> now"
         );
         assert_eq!(markdown_to_html("unclosed `` ticks"), "unclosed `` ticks");
+    }
+
+    #[test]
+    fn handles_crlf_fences_and_skips_code_or_escapes_in_inline_spans() {
+        assert_eq!(
+            markdown_to_html("```rust\r\nlet x = 1;\r\n```\r\n**ok**"),
+            "<pre>let x = 1;</pre>\n<b>ok</b>"
+        );
+        assert_eq!(
+            markdown_to_html("**bold `a**b` end**"),
+            "<b>bold <code>a**b</code> end</b>"
+        );
+        assert_eq!(
+            markdown_to_html(r"*a \* b* and [`]` link](https://example.com)"),
+            "<i>a * b</i> and <a href=\"https://example.com\"><code>]</code> link</a>"
+        );
     }
 }

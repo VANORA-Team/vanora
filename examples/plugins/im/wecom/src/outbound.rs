@@ -18,7 +18,12 @@ impl MessageBody {
         if has_markdown(markdown) {
             Self::Markdown(normalize_wecom_markdown(markdown))
         } else {
-            Self::Text(strip_markdown(markdown))
+            let stripped = strip_markdown(markdown);
+            if stripped.is_empty() && !markdown.trim().is_empty() {
+                Self::Text(markdown.trim().to_owned())
+            } else {
+                Self::Text(stripped)
+            }
         }
     }
 
@@ -181,10 +186,53 @@ fn strip_inline(text: &str) -> String {
         text = text.replace(marker, "");
     }
     text = strip_italic_underscores(&text);
-    if text.matches('*').count() >= 2 {
-        text = text.replace('*', "");
-    }
+    text = strip_italic_asterisks(&text);
     text.trim().to_owned()
+}
+
+/// Strip single-asterisk CommonMark emphasis (`*text*`) without deleting
+/// literal spacing-delimited operators such as `2 * 3 * 4`.
+fn strip_italic_asterisks(input: &str) -> String {
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (_, ch) = chars[index];
+        if ch == '*'
+            && chars
+                .get(index + 1)
+                .is_some_and(|(_, next)| !next.is_whitespace() && *next != '*')
+            && let Some(close) = find_asterisk_close(&chars, index + 1)
+        {
+            let inner_start = chars[index + 1].0;
+            let inner_end = chars[close].0;
+            out.push_str(&input[inner_start..inner_end]);
+            index = close + 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+fn find_asterisk_close(chars: &[(usize, char)], start: usize) -> Option<usize> {
+    let mut index = start;
+    while index < chars.len() {
+        let (_, ch) = chars[index];
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '*'
+            && index > start
+            && !chars[index - 1].1.is_whitespace()
+            && chars[index - 1].1 != '*'
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Strip single-underscore CommonMark emphasis (`_text_`) without touching
@@ -230,7 +278,7 @@ fn strip_italic_underscores_preserving_code_and_links(input: &str) -> String {
             let ticks = after.bytes().take_while(|b| *b == b'`').count();
             let delim = &after[..ticks];
             let body = &after[ticks..];
-            if let Some(end) = body.find(delim) {
+            if let Some(end) = find_exact_backtick_run(body, ticks) {
                 let span_end = ticks + end + ticks;
                 out.push_str(&after[..span_end]);
                 rest = &after[span_end..];
@@ -256,6 +304,25 @@ fn strip_italic_underscores_preserving_code_and_links(input: &str) -> String {
         }
     }
     out
+}
+
+fn find_exact_backtick_run(body: &str, length: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'`' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index] == b'`' {
+            index += 1;
+        }
+        if index - start == length {
+            return Some(start);
+        }
+    }
+    None
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -301,11 +368,17 @@ fn strip_links(input: &str) -> String {
         output.push_str(&rest[..prefix_end]);
         let after = &rest[start + 1..];
         let Some(label_end) = after.find("](") else {
+            if image {
+                output.push('!');
+            }
             output.push('[');
             rest = after;
             continue;
         };
         let Some(url_end) = after[label_end + 2..].find(')') else {
+            if image {
+                output.push('!');
+            }
             output.push('[');
             rest = after;
             continue;
@@ -390,6 +463,24 @@ mod tests {
             MessageBody::Markdown(
                 "**status** `_keep_` [doc](https://example.com/_path_) resolved".into()
             )
+        );
+    }
+
+    #[test]
+    fn plain_text_preserves_math_bangs_rules_and_double_backtick_spans() {
+        assert_eq!(strip_markdown("2 * 3 * 4 = 24"), "2 * 3 * 4 = 24");
+        assert_eq!(
+            strip_markdown("*italic* and 2 * 3 * 4"),
+            "italic and 2 * 3 * 4"
+        );
+        assert_eq!(strip_markdown("![unmatched"), "![unmatched");
+        assert_eq!(
+            MessageBody::from_markdown("---"),
+            MessageBody::Text("---".into())
+        );
+        assert_eq!(
+            MessageBody::from_markdown("``a ` _keep_ `` _italic_"),
+            MessageBody::Markdown("``a ` _keep_ `` italic".into())
         );
     }
 }

@@ -17,7 +17,7 @@ use tokio::{
     time::Instant,
 };
 use vanora_im::channel::{
-    ActionError, AdapterSession, BridgeRecord, error_code,
+    ActionError, AdapterRecord, AdapterSession, BridgeRecord, HelloOk, error_code,
     sdk::{
         self, DURABLE_INBOUND, InboundFilter, InboundJournal, Performed, Platform, ServeOptions,
     },
@@ -48,11 +48,10 @@ pub async fn run() -> Result<()> {
         .insert(DURABLE_INBOUND.into(), true.into());
     let session = AdapterSession::start(BufReader::new(stdin()), stdout(), hello).await?;
     let hello_ok = session.hello_ok().clone();
-    let journal = InboundJournal::open(&hello_ok.spool_dir, &config.instance)?;
 
     let api = FeishuApi::new(&config)?;
     let filter = InboundFilter::new(&config.instance, &hello_ok);
-    let adapter = Arc::new(FeishuAdapter::new(api, hello_ok.spool_dir).with_filter(filter));
+    let adapter = Arc::new(FeishuAdapter::new(api, hello_ok.spool_dir.clone()).with_filter(filter));
     match config.bot_open_id.clone() {
         Some(open_id) => adapter.set_bot_open_id(open_id),
         None => {
@@ -60,14 +59,31 @@ pub async fn run() -> Result<()> {
         }
     }
     let (records, inbox) = mpsc::channel(RECORD_CAPACITY);
-    let webhook = Webhook::durable(config, Arc::clone(&adapter), records, journal);
+    let (webhook, durable_inbound) =
+        build_webhook(config, Arc::clone(&adapter), records, &hello_ok)?;
 
     tokio::select! {
         result = async {
-            webhook.recover().await.context("recover Feishu callbacks")?;
+            if durable_inbound {
+                webhook.recover().await.context("recover Feishu callbacks")?;
+            }
             server::serve(webhook).await
         } => result,
         result = sdk::serve(session, adapter, inbox, serve_options()) => result,
+    }
+}
+
+fn build_webhook(
+    config: FeishuConfig,
+    adapter: Arc<FeishuAdapter>,
+    records: mpsc::Sender<AdapterRecord>,
+    hello_ok: &HelloOk,
+) -> Result<(Arc<Webhook>, bool)> {
+    if hello_ok.durable_inbound {
+        let journal = InboundJournal::open(&hello_ok.spool_dir, &config.instance)?;
+        Ok((Webhook::durable(config, adapter, records, journal), true))
+    } else {
+        Ok((Webhook::new(config, adapter, records), false))
     }
 }
 
@@ -204,5 +220,39 @@ mod tests {
         let performed = adapter().perform(typing, deadline).await;
         assert_eq!(performed.result, Ok(None));
         assert!(performed.notices.is_empty());
+    }
+
+    #[test]
+    fn build_webhook_skips_inbound_journal_when_bridge_disables_durability() {
+        let dir = std::env::temp_dir().join(format!(
+            "vanora-feishu-nondurable-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("spool dir");
+        let config = FeishuConfig {
+            app_id: "cli_1".into(),
+            app_secret: "secret".into(),
+            verification_token: None,
+            encrypt_key: None,
+            listen: "127.0.0.1:8090".parse().expect("address"),
+            api_base: "http://127.0.0.1:1".into(),
+            instance: "feishu".into(),
+            bot_open_id: None,
+        };
+        let hello_ok = HelloOk {
+            protocol: vanora_im::channel::PROTOCOL_VERSION,
+            bridge: "test".into(),
+            spool_dir: dir.clone(),
+            locale: "en".into(),
+            allowed_senders: None,
+            durable_inbound: false,
+        };
+        let (records, _inbox) = mpsc::channel(4);
+        let (_webhook, durable) =
+            build_webhook(config, Arc::new(adapter()), records, &hello_ok).expect("webhook");
+        assert!(!durable);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
