@@ -57,7 +57,7 @@ impl RemoteServerClient {
             .entries
             .entries
             .iter()
-            .filter(|entry| entry["kind"] == "message")
+            .filter(|entry| crate::coordinator::is_conversation_entry(entry))
             .count();
         if messages > snapshot.state.message_count
             || (history.older_before.is_none() && messages != snapshot.state.message_count)

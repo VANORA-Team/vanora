@@ -431,6 +431,20 @@ async fn open_session(
     })
 }
 
+pub(crate) fn is_conversation_entry(entry: &Value) -> bool {
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("message" | "compaction" | "branch_summary") => true,
+        Some("custom_message") => {
+            entry
+                .get("data")
+                .and_then(|data| data.get("customType"))
+                .and_then(Value::as_str)
+                == Some("runtime_notification")
+        }
+        _ => false,
+    }
+}
+
 fn project_snapshot(
     session_id: &str,
     response: SessionSnapshotResponse,
@@ -440,7 +454,7 @@ fn project_snapshot(
             .entries
             .entries
             .iter()
-            .filter(|entry| entry["kind"] == "message")
+            .filter(|entry| is_conversation_entry(entry))
             .map(|entry| entry["data"].clone())
             .collect();
         let tree = GetTreeResult {
@@ -524,7 +538,7 @@ fn project_full_history(
     let mut messages = Vec::new();
     while let Some(index) = current {
         let entry = &entries[index];
-        if entry.get("kind").and_then(Value::as_str) == Some("message") {
+        if is_conversation_entry(entry) {
             messages.push(entry["data"].clone());
         }
         current = parents[index];

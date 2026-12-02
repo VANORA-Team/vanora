@@ -1915,3 +1915,101 @@ async fn protocol_version_mismatch_stops_coordinator_without_reconnecting() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn snapshot_projection_counts_and_retains_compaction_branch_summary_and_runtime_notifications()
+ {
+    let entries = vec![
+        json!({"id": "e1", "parent_id": null, "kind": "message", "data": {"type": "user", "payload": "hi"}}),
+        json!({"id": "e2", "parent_id": "e1", "kind": "goal_state", "data": {"active": true}}),
+        json!({"id": "e3", "parent_id": "e2", "kind": "compaction", "data": {"summary": "compacted"}}),
+        json!({"id": "e4", "parent_id": "e3", "kind": "branch_summary", "data": {"summary": "branched"}}),
+        json!({"id": "e5", "parent_id": "e4", "kind": "custom_message", "data": {"customType": "other", "text": "skip"}}),
+        json!({"id": "e6", "parent_id": "e5", "kind": "custom_message", "data": {"customType": "runtime_notification", "text": "notice"}}),
+        json!({"id": "e7", "parent_id": "e6", "kind": "plan_state", "data": {"active": false}}),
+    ];
+    let expected_messages = vec![
+        entries[0]["data"].clone(),
+        entries[2]["data"].clone(),
+        entries[3]["data"].clone(),
+        entries[5]["data"].clone(),
+    ];
+
+    // 1. Full snapshot through RemoteSessionCoordinator.
+    {
+        let (listener, client) = listener_and_client().await;
+        let full_body = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "cursor": 10,
+            "state": {"sessionId": SESSION_ID, "messageCount": 4},
+            "entries": entries,
+            "leafId": "e7",
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/snapshot "));
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &full_body.to_string(),
+            )
+            .await;
+            let mut socket = accept_websocket(&listener, Some(10)).await;
+            socket_event(&mut socket, 10, "server_event_stream_ready").await;
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut coordinator = RemoteSessionCoordinator::spawn(client, SESSION_ID, None).unwrap();
+        expect_open(&mut coordinator, Some(10)).await;
+        let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+            panic!("expected full snapshot");
+        };
+        assert_eq!(snapshot.messages.messages, expected_messages);
+        expect_ready(&mut coordinator, 10, RemoteSessionContinuity::Initial).await;
+        coordinator.close().await.unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 2. Recent snapshot with full active branch in window.
+    {
+        let (listener, client) = listener_and_client().await;
+        let recent_body = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "cursor": 12,
+            "state": {"sessionId": SESSION_ID, "messageCount": 4},
+            "entries": entries,
+            "leafId": "e7",
+            "recentHistory": {"olderBefore": null},
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = accept_session_request(&listener).await;
+            assert!(request.starts_with("GET /v2/sessions/session-id/snapshot/recent?limit=10 "));
+            respond(
+                &mut stream,
+                "200 OK",
+                "content-type: application/json\r\n",
+                &recent_body.to_string(),
+            )
+            .await;
+            let mut socket = accept_websocket(&listener, Some(12)).await;
+            socket_event(&mut socket, 12, "server_event_stream_ready").await;
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let mut coordinator =
+            RemoteSessionCoordinator::spawn_recent(client, SESSION_ID, None, 10).unwrap();
+        expect_open(&mut coordinator, Some(12)).await;
+        let RemoteSessionUpdate::Snapshot(snapshot) = require_update(&mut coordinator).await else {
+            panic!("expected recent snapshot");
+        };
+        assert_eq!(snapshot.messages.messages, expected_messages);
+        expect_ready(&mut coordinator, 12, RemoteSessionContinuity::Initial).await;
+        coordinator.close().await.unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
