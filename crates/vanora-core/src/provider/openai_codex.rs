@@ -1401,7 +1401,7 @@ impl OpenAiCodexResponsesProvider {
         let client = if let Some(env) = options.env.as_ref() {
             codex_client_with_env(endpoint, env)?
         } else if removes_model_default {
-            Client::builder()
+            super::http_client_builder()
                 .build()
                 .context("create OpenAI Codex request client")?
         } else {
@@ -1786,7 +1786,7 @@ fn codex_client_with_env(endpoint: &Url, env: &BTreeMap<String, String>) -> Resu
         .filter(|value| !value.is_empty())
         .or_else(|| codex_env_value(env, "all_proxy").filter(|value| !value.is_empty()));
     let no_proxy = codex_env_value(env, "no_proxy").unwrap_or_default();
-    let mut builder = Client::builder().no_proxy();
+    let mut builder = super::http_client_builder().no_proxy();
     if let Some(proxy) = proxy.filter(|_| !codex_no_proxy_matches(&no_proxy, endpoint)) {
         let proxy = if proxy.contains("://") {
             proxy
@@ -4578,5 +4578,15 @@ mod tests {
         drop(first);
         let state_b_again = second.shared_websocket_state("tok", "acct", Some("sess-1"));
         assert!(Arc::ptr_eq(&state_b, &state_b_again));
+    }
+
+    #[test]
+    fn codex_client_with_env_builds_with_proxy_and_no_proxy() {
+        let endpoint = Url::parse("https://api.openai.com/v1/responses").unwrap();
+        let env = BTreeMap::from([
+            ("https_proxy".to_owned(), "http://127.0.0.1:8080".to_owned()),
+            ("no_proxy".to_owned(), "example.com".to_owned()),
+        ]);
+        codex_client_with_env(&endpoint, &env).expect("proxy client builds");
     }
 }
