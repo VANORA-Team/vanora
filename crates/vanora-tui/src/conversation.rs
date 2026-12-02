@@ -7,9 +7,25 @@
 
 use super::*;
 
-/// The scroll offsets the last frame painted, so a scroll the reader makes between frames shows
-/// the `Auto` scrollbar: the transcript's, then the TODO, goal and info pages'.
-pub(crate) type PaintedScroll = (usize, usize, usize, usize);
+/// The offsets of the scrollable conversation views, including the agent and team pages.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct PaintedScroll([usize; 6]);
+
+impl PaintedScroll {
+    pub(crate) fn capture(app: &App) -> Self {
+        Self(
+            [
+                TranscriptScroll::Transcript,
+                TranscriptScroll::Todos,
+                TranscriptScroll::Goal,
+                TranscriptScroll::InfoPage,
+                TranscriptScroll::Preview,
+                TranscriptScroll::Team,
+            ]
+            .map(|scroll| scroll.offset(app)),
+        )
+    }
+}
 
 /// Paints what sits over a conversation's transcript window, the jump-to-latest label and the open
 /// search's box, and gathers everything the frame reports back about the conversation.
@@ -84,7 +100,7 @@ pub(crate) fn after_frame(
     }
     app.card_anchor = None;
     app.last_tool_cards = rows.tool_cards.clone();
-    painted.0 = app.scroll_from_bottom;
+    *painted = PaintedScroll::capture(app);
     // Replacing the rows truncates them when the document got shorter, so a search never matches
     // a row the last frame no longer drew. A frame that reused the last extraction leaves the rows
     // it reported in place.
@@ -167,14 +183,22 @@ pub(crate) enum PressOutcome {
     OpenPreview(String),
 }
 
-/// Applies a left press on the conversation, after [`clear_gestures`]: the jump-to-latest label,
-/// the search box's buttons, a link, a card, then the scrollbar or the text.
+/// Applies a left press on the conversation after [`clear_gestures`]. An agent page entry
+/// opens on press, with the scrollbar column reserved for scrolling.
 pub(crate) fn press(
     app: &mut App,
     rows: &DrawnRows,
     mouse: MouseEvent,
     now: Instant,
 ) -> PressOutcome {
+    let target = transcript_press(&rows.transcript, mouse);
+    if app.agent_view.is_some()
+        && !matches!(target, TranscriptPress::Scrollbar)
+        && app.click_agent_page(mouse.row)
+    {
+        app.sidebar_focused = true;
+        return PressOutcome::Redraw;
+    }
     if jump_to_latest_press(app, rows.jump_to_latest, mouse) {
         // The label jumps back to the newest output, like pi's indicator: the press is the whole
         // gesture, so no text selection starts from it.
@@ -264,7 +288,7 @@ pub(crate) fn press(
     }
     let keeps_focus = card.is_some_and(|hit| app.transcript.focused_card == Some(hit.id));
     let mut changed = !keeps_focus && app.blur_card();
-    match transcript_press(&rows.transcript, mouse) {
+    match target {
         TranscriptPress::Scrollbar => {
             // The press grabbed the track: a drag scrolls the window from the grip it started
             // with, and no text selection starts from the scrollbar column.
@@ -404,12 +428,7 @@ pub(crate) fn tick(app: &mut App, rows: &DrawnRows, now: Instant) -> bool {
 /// Shows the `Auto` scrollbar once the reader has scrolled since the last frame, and hides it when
 /// the delay after the last scroll runs out. Returns whether the frame changed.
 pub(crate) fn track_scroll(app: &mut App, painted: &mut PaintedScroll, now: Instant) -> bool {
-    let scroll = (
-        app.scroll_from_bottom,
-        app.todos_scroll_from_bottom,
-        app.goal_scroll_from_bottom,
-        app.info_page_scroll_from_bottom,
-    );
+    let scroll = PaintedScroll::capture(app);
     let mut changed = false;
     if scroll != *painted {
         *painted = scroll;

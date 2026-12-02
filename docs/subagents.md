@@ -397,7 +397,9 @@ sidebar or a page focused; once you answer they go back where they were.
 #### The agent page
 
 The **agent page** opens in the main column beside the sidebar and redraws
-from the live run. What it shows depends on the entry:
+from the live run. It uses the **Fullscreen scrollbar** setting. In **Auto**
+mode, scrolling a long history or hovering at the page's right edge shows
+the scrollbar. Click the track or drag its thumb to move through the page.
 
 - **One agent** (a run of one, or an agent of a batch or chain): its state,
   time, model, turns, tool calls and tokens, then its history. Model turns are

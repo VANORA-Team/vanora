@@ -1543,12 +1543,7 @@ async fn run_with_args(
     let mut last_rows = DrawnRows::default();
     // The scroll offsets of the last iteration, so a scroll from any source keeps the `Auto`
     // scrollbar on screen for a moment.
-    let mut painted_scroll = (
-        tabs[active_tab].app.scroll_from_bottom,
-        tabs[active_tab].app.todos_scroll_from_bottom,
-        tabs[active_tab].app.goal_scroll_from_bottom,
-        tabs[active_tab].app.info_page_scroll_from_bottom,
-    );
+    let mut painted_scroll = conversation::PaintedScroll::capture(&tabs[active_tab].app);
     let mut seen_generation = terminal_io.generation();
     // The environment does not change while the TUI runs, so the protocol is detected once and
     // the same value decides both how a frame is painted and which sequences follow it.
@@ -3713,14 +3708,6 @@ async fn run_with_args(
                             if let Some(Action::Subagent(request)) = action {
                                 send_subagent_request(&mut tabs[active_tab], request);
                             }
-                            changed = true;
-                        } else if tabs[active_tab].app.agent_view.is_some()
-                            && tabs[active_tab].app.click_agent_page(mouse.row)
-                        {
-                            // A press on an agent page entry opens it: a tool call or a message
-                            // unfolds, and an agent or a run opens its own page. The page keeps
-                            // the keys, so the next ones step on from there.
-                            tabs[active_tab].app.sidebar_focused = true;
                             changed = true;
                         } else if let Some(index) = autocomplete_press {
                             // A press on a candidate selects it and completes it, the way Tab

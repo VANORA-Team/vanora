@@ -425,6 +425,52 @@ fn the_sidebar_leaves_the_transcript_scrollbar_its_own_column() {
 }
 
 #[test]
+fn scrolling_an_agent_page_shows_its_scrollbar_beside_the_sidebar() {
+    let mut app = agents_app();
+    app.open_agent(AgentKey::Run("solo".to_owned()));
+    app.apply_agent_history("solo".to_owned(), 0, Ok(fixer_history()));
+    app.agent_page.expand_all = true;
+    app.scrollbar_mode = preferences::ScrollbarMode::Auto;
+
+    let (_, mut initial) = draw_rows(&app, &[], 140, 24);
+    assert!(initial.document_rows > initial.painted_rows);
+    assert!(initial.transcript.scrollbar.is_none());
+    app.adopt_agent_page_frame(initial.agent_page.clone());
+    let mut painted = conversation::PaintedScroll::default();
+    conversation::after_frame(&mut app, &mut initial, &mut painted);
+
+    conversation::transcript_wheel(&mut app, mouse_event(MouseEventKind::ScrollUp, 3, 10));
+    let now = Instant::now();
+    assert!(conversation::track_scroll(&mut app, &mut painted, now));
+    let (_, drawn) = draw_rows(&app, &[], 140, 24);
+    let sidebar = drawn.sidebar.area.expect("the sidebar painted");
+    let scrollbar = drawn
+        .transcript
+        .scrollbar
+        .expect("the page showed its track");
+    assert_eq!(scrollbar.column, sidebar.x - 1);
+    assert_eq!(scrollbar.scroll, TranscriptScroll::Preview);
+    app.adopt_agent_page_frame(drawn.agent_page.clone());
+
+    let thumb_row = scrollbar.first_row + scrollbar.thumb_start;
+    let press = mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        thumb_row,
+        scrollbar.column,
+    );
+    conversation::press(&mut app, &drawn, press, now);
+    assert!(app.transcript_scrollbar_drag);
+    assert!(app.agent_page.focus.is_none());
+    let drag = mouse_event(
+        MouseEventKind::Drag(MouseButton::Left),
+        scrollbar.first_row + scrollbar.rows - 1,
+        scrollbar.column,
+    );
+    assert!(conversation::drag(&mut app, &drawn, drag, now));
+    assert_eq!(app.sidebar_preview_scroll_from_bottom, 0);
+}
+
+#[test]
 fn keys_walk_the_entries_and_open_the_agent_page() {
     let mut app = agents_app();
     let focus = handle_key(
