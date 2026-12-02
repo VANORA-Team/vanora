@@ -122,6 +122,7 @@ struct ConversationState {
     workflows: workflow::WorkflowRegistry,
     session_allowed_tools: HashSet<String>,
     tool_runtime: SessionToolRuntime,
+    last_messages: Vec<model::Message>,
 }
 
 impl DurableAgentBackend {
@@ -303,6 +304,7 @@ impl Runtime {
             workflows: workflow::WorkflowRegistry::default(),
             session_allowed_tools: HashSet::new(),
             tool_runtime,
+            last_messages: Vec::new(),
         }));
         let result = {
             let mut conversations = self.conversations.lock().await;
@@ -443,6 +445,9 @@ impl Runtime {
                 }),
             });
         }
+        let mut fork_messages = messages;
+        fork_messages.push(message);
+        state.last_messages = fork_messages;
         Ok(GenerationStep::ToolCalls {
             entry,
             calls: tool_calls
@@ -490,6 +495,11 @@ impl Runtime {
         let mut persist_plan = |_plan: &PlanState| Ok(());
         let mut persist_codemode_store = |_writes: &codemode::StoreWrites| Ok(());
         let mut execution_started_at = None;
+        let mut subagent_config = self.subagent_config.clone();
+        subagent_config.fork_messages = Arc::new(std::sync::Mutex::new(
+            agent::tool_call_requests_subagent_fork(&tool_call)
+                .then(|| state.last_messages.clone()),
+        ));
         let (result, aborted) = {
             let execution = tools::execute(tools::ToolExecuteContext {
                 call: &tool_call,
@@ -513,7 +523,7 @@ impl Runtime {
                 codemode_store: &mut state.codemode_store,
                 workflows: &mut state.workflows,
                 persist_codemode_store: &mut persist_codemode_store,
-                subagent_config: &self.subagent_config,
+                subagent_config: &subagent_config,
                 background_subagents: None,
                 cancellation: &cancellation,
                 allowed_tools: None,

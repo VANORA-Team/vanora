@@ -1224,7 +1224,7 @@ pub(crate) async fn run_prompt(
     }
 }
 
-fn subagent_requests_fork(input: &Value) -> bool {
+pub(crate) fn subagent_requests_fork(input: &Value) -> bool {
     fn is_fork(value: &Value) -> bool {
         value.get("context").and_then(Value::as_str) == Some("fork")
     }
@@ -1237,6 +1237,10 @@ fn subagent_requests_fork(input: &Value) -> bool {
             .get("chain")
             .and_then(Value::as_array)
             .is_some_and(|chain| chain.iter().any(is_fork))
+}
+
+pub(crate) fn tool_call_requests_subagent_fork(call: &ToolCall) -> bool {
+    matches!(call.name.as_str(), "agent" | "subagent") && subagent_requests_fork(&call.input)
 }
 
 /// Run one agent pass for a session, draining its prompt queue between turns.
@@ -2407,15 +2411,15 @@ async fn run_prompt_inner(
         if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
             workspace_undo.wait_for_start().await?;
         }
-        if tool_calls
-            .iter()
-            .any(|call| call.name == "subagent" && subagent_requests_fork(&call.input))
-        {
-            *subagent_config
-                .fork_messages
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(messages.clone());
-        }
+        *subagent_config
+            .fork_messages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            if tool_calls.iter().any(tool_call_requests_subagent_fork) {
+                Some(messages.clone())
+            } else {
+                None
+            };
         let mut tool_result_values = Vec::new();
         let mut overflow_recovery_indices = if recoverable_length {
             vec![assistant_message_index]
@@ -5147,6 +5151,46 @@ mod compaction_event_tests {
             "request_too_large",
             Some(&response)
         ));
+    }
+
+    #[test]
+    fn tool_call_requests_subagent_fork_matches_agent_and_legacy_subagent_names() {
+        for name in ["agent", "subagent"] {
+            assert!(tool_call_requests_subagent_fork(&ToolCall {
+                id: "call-1".to_owned(),
+                name: name.to_owned(),
+                input: serde_json::json!({ "prompt": "inspect", "context": "fork" }),
+                arguments_error: None,
+            }));
+            assert!(tool_call_requests_subagent_fork(&ToolCall {
+                id: "call-2".to_owned(),
+                name: name.to_owned(),
+                input: serde_json::json!({
+                    "tasks": [{ "prompt": "inspect", "context": "fork" }]
+                }),
+                arguments_error: None,
+            }));
+            assert!(tool_call_requests_subagent_fork(&ToolCall {
+                id: "call-3".to_owned(),
+                name: name.to_owned(),
+                input: serde_json::json!({
+                    "chain": [{ "prompt": "inspect", "context": "fork" }]
+                }),
+                arguments_error: None,
+            }));
+            assert!(!tool_call_requests_subagent_fork(&ToolCall {
+                id: "call-4".to_owned(),
+                name: name.to_owned(),
+                input: serde_json::json!({ "prompt": "inspect", "context": "fresh" }),
+                arguments_error: None,
+            }));
+        }
+        assert!(!tool_call_requests_subagent_fork(&ToolCall {
+            id: "call-5".to_owned(),
+            name: "read".to_owned(),
+            input: serde_json::json!({ "context": "fork" }),
+            arguments_error: None,
+        }));
     }
 }
 
