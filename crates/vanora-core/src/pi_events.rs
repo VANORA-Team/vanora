@@ -77,6 +77,8 @@ pub struct PiJsonEventMapper {
     latest_usage: Value,
     /// A terminal content-block update held until provider usage arrives.
     deferred_assistant_update: Option<Value>,
+    /// An `AgentEnd` held until the next event reveals whether a retry starts.
+    deferred_agent_end: bool,
 }
 
 impl Default for PiJsonEventMapper {
@@ -90,6 +92,7 @@ impl Default for PiJsonEventMapper {
             streaming_tools: BTreeMap::new(),
             latest_usage: empty_usage(),
             deferred_assistant_update: None,
+            deferred_agent_end: false,
         }
     }
 }
@@ -98,6 +101,9 @@ impl PiJsonEventMapper {
     /// Convert one core event to the Pi wire record(s) that have real lifecycle support.
     pub fn map(&mut self, event: AgentEvent) -> Result<Vec<Value>> {
         let mut records = Vec::new();
+        if !matches!(event, AgentEvent::AutoRetryStart { .. }) {
+            self.flush_deferred_agent_end(&mut records, false);
+        }
         match event {
             AgentEvent::AgentStart => {
                 self.flush_deferred_assistant_update(&mut records);
@@ -337,7 +343,7 @@ impl PiJsonEventMapper {
             }
             AgentEvent::AgentEnd => {
                 self.flush_deferred_assistant_update(&mut records);
-                records.push(self.agent_end_record(false));
+                self.deferred_agent_end = true;
             }
             AgentEvent::AgentError { message } => {
                 self.flush_deferred_assistant_update(&mut records);
@@ -350,6 +356,7 @@ impl PiJsonEventMapper {
                 error_message,
             } => {
                 self.flush_deferred_assistant_update(&mut records);
+                self.deferred_agent_end = false;
                 records.push(self.agent_end_record(true));
                 records.push(json!({
                     "type": "auto_retry_start",
@@ -382,6 +389,12 @@ impl PiJsonEventMapper {
     fn flush_deferred_assistant_update(&mut self, records: &mut Vec<Value>) {
         if let Some(event) = self.deferred_assistant_update.take() {
             records.push(message_update(event, self.latest_usage.clone()));
+        }
+    }
+
+    fn flush_deferred_agent_end(&mut self, records: &mut Vec<Value>, will_retry: bool) {
+        if std::mem::take(&mut self.deferred_agent_end) {
+            records.push(self.agent_end_record(will_retry));
         }
     }
 
@@ -571,4 +584,86 @@ pub fn pi_usage(usage: &ProviderUsage) -> Value {
         "totalTokens": usage.total_tokens,
         "cost": cost,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_pass_emits_single_agent_end_with_messages_and_will_retry_flag() {
+        let mut mapper = PiJsonEventMapper::default();
+        let failed_message = json!({"role": "assistant", "content": [], "stopReason": "error"});
+        let success_message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "done"}],
+            "stopReason": "stop",
+        });
+
+        let mut records = Vec::new();
+        for event in [
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart { turn: 1 },
+            AgentEvent::MessageStart {
+                message: failed_message.clone(),
+            },
+            AgentEvent::MessageEnd {
+                message: failed_message.clone(),
+            },
+            AgentEvent::TurnEnd {
+                turn: 1,
+                tool_calls: 0,
+                usage: None,
+                stop_reason: Some("error".to_owned()),
+                response_id: None,
+                error_message: Some("429".to_owned()),
+                message: Some(failed_message.clone()),
+                tool_results: Vec::new(),
+            },
+            AgentEvent::AgentEnd,
+            AgentEvent::AutoRetryStart {
+                attempt: 1,
+                max_attempts: 3,
+                delay_ms: 100,
+                error_message: "429".to_owned(),
+            },
+            AgentEvent::AgentStart,
+            AgentEvent::TurnStart { turn: 1 },
+            AgentEvent::MessageStart {
+                message: success_message.clone(),
+            },
+            AgentEvent::MessageEnd {
+                message: success_message.clone(),
+            },
+            AgentEvent::TurnEnd {
+                turn: 1,
+                tool_calls: 0,
+                usage: None,
+                stop_reason: Some("stop".to_owned()),
+                response_id: None,
+                error_message: None,
+                message: Some(success_message.clone()),
+                tool_results: Vec::new(),
+            },
+            AgentEvent::AgentEnd,
+            AgentEvent::AutoRetryEnd {
+                success: true,
+                attempt: 1,
+                final_error: None,
+            },
+            AgentEvent::AgentSettled { aborted: false },
+        ] {
+            records.extend(mapper.map(event).unwrap());
+        }
+
+        let agent_ends: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["type"] == "agent_end")
+            .collect();
+        assert_eq!(agent_ends.len(), 2, "{records:?}");
+        assert_eq!(agent_ends[0]["willRetry"], true);
+        assert_eq!(agent_ends[0]["messages"], json!([failed_message]));
+        assert_eq!(agent_ends[1]["willRetry"], false);
+        assert_eq!(agent_ends[1]["messages"], json!([success_message]));
+    }
 }
