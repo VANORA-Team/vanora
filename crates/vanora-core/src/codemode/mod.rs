@@ -546,4 +546,76 @@ mod tests {
             "sibling Tokio task should advance while QuickJS executes synchronously"
         );
     }
+
+    #[tokio::test]
+    async fn permission_lifetime_revocation_does_not_cancel_caller_turn_token() {
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let (interaction, mut receiver) = InteractionClient::channel();
+        let cancellation = CancellationToken::new();
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::permissions::PermissionPreset::FullAccess,
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
+        let approval_lifetime = permissions.approval_lifetime.clone();
+        let input = json!({
+            "code": r#"await tools.ask({questions: [{question: "hold"}], blocking: true}); return "unreachable";"#
+        });
+        let mut persist_goal = |_goal: &GoalState| Ok(());
+        let mut persist_todos = |_todos: &TodoState| Ok(());
+        let mut persist_plan = |_plan: &crate::permissions::PlanState| Ok(());
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let mut persist_store = |_writes: &StoreWrites| Ok(());
+
+        let run = crate::codemode::execute(
+            "test-codemode",
+            &input,
+            &host.root,
+            &host.workspace,
+            &host.command_executor,
+            &mut permissions,
+            Some(&interaction),
+            session.queue.as_ref(),
+            &mut session.allowed,
+            &mut host.mcp,
+            &mut session.goal,
+            &mut session.todos,
+            &mut persist_goal,
+            &mut persist_todos,
+            &mut persist_plan,
+            &mut emit_event,
+            &mut session.store,
+            &mut persist_store,
+            &host.subagent_config,
+            &cancellation,
+            None,
+            None,
+            None,
+        );
+        let revoke = async move {
+            let event = timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("ask request")
+                .expect("interaction event");
+            let InteractionEvent::Request(request) = event else {
+                panic!("expected an interaction request");
+            };
+            approval_lifetime.cancel();
+            drop(request);
+        };
+        let (result, ()) = tokio::join!(run, revoke);
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains("the session's permission settings changed"),
+            "{}",
+            result.content
+        );
+        assert!(
+            !cancellation.is_cancelled(),
+            "revoking codemode permission lifetime must not cancel the caller's turn token"
+        );
+    }
 }

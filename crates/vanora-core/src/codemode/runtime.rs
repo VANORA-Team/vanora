@@ -437,7 +437,14 @@ pub(crate) async fn execute(
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
-    let model_runtime = Arc::new(CodeModeModelRuntime::new(cancellation, subagent_config));
+    // Scope script-local cancellation (such as permission changes) away from the
+    // caller's turn-wide CancellationToken so revoking CodeMode does not abort
+    // the entire agent run.
+    let script_cancellation = CancellationToken::new();
+    let model_runtime = Arc::new(CodeModeModelRuntime::new(
+        &script_cancellation,
+        subagent_config,
+    ));
     let mut model_running: FuturesUnordered<ModelCallFuture<'_>> = FuturesUnordered::new();
     let mut model_receiver_open = true;
     let mut tool_receiver_open = true;
@@ -454,7 +461,7 @@ pub(crate) async fn execute(
         tokio::select! {
             biased;
             _ = approval_lifetime.cancelled() => {
-                cancellation.cancel();
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Sandbox("the session's permission settings changed".to_owned()));
             }
@@ -663,7 +670,7 @@ pub(crate) async fn execute(
                     let command_executor = Arc::clone(command_executor);
                     let interaction = interaction.cloned();
                     let queue = queue.cloned();
-                    let cancellation = cancellation.clone();
+                    let cancellation = script_cancellation.clone();
                     let model_image_resize = model_image_resize.cloned();
                     running.push(Box::pin(async move {
                         let mut nested_emit_event = |event| {
@@ -710,10 +717,12 @@ pub(crate) async fn execute(
                 let _ = nested.reply.send(reply);
             }
             _ = cancellation.cancelled() => {
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Aborted);
             }
             _ = until_deadline(deadline) => {
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Timeout);
             }
