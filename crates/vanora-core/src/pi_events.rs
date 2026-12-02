@@ -77,6 +77,8 @@ pub struct PiJsonEventMapper {
     latest_usage: Value,
     /// A terminal content-block update held until provider usage arrives.
     deferred_assistant_update: Option<Value>,
+    /// Whether the most recent turn in the current pass ended with an error.
+    last_turn_errored: bool,
     /// An `AgentEnd` held until the next event reveals whether a retry starts.
     deferred_agent_end: bool,
 }
@@ -92,6 +94,7 @@ impl Default for PiJsonEventMapper {
             streaming_tools: BTreeMap::new(),
             latest_usage: empty_usage(),
             deferred_assistant_update: None,
+            last_turn_errored: false,
             deferred_agent_end: false,
         }
     }
@@ -114,6 +117,7 @@ impl PiJsonEventMapper {
                 self.fallback_text_started = false;
                 self.fallback_text.clear();
                 self.latest_usage = empty_usage();
+                self.last_turn_errored = false;
                 records.push(json!({"type": "agent_start"}));
             }
             AgentEvent::TurnStart { .. } => {
@@ -122,6 +126,7 @@ impl PiJsonEventMapper {
                 self.typed_stream_started = false;
                 self.fallback_text_started = false;
                 self.fallback_text.clear();
+                self.last_turn_errored = false;
                 records.push(json!({"type": "turn_start"}));
             }
             AgentEvent::MessageStart { message } => {
@@ -330,11 +335,15 @@ impl PiJsonEventMapper {
                 records.push(record);
             }
             AgentEvent::TurnEnd {
+                stop_reason,
+                error_message,
                 message,
                 tool_results,
                 ..
             } => {
                 self.flush_deferred_assistant_update(&mut records);
+                self.last_turn_errored =
+                    stop_reason.as_deref() == Some("error") || error_message.is_some();
                 let mut record = json!({"type": "turn_end", "toolResults": tool_results});
                 if let Some(message) = message {
                     record["message"] = message;
@@ -343,7 +352,11 @@ impl PiJsonEventMapper {
             }
             AgentEvent::AgentEnd => {
                 self.flush_deferred_assistant_update(&mut records);
-                self.deferred_agent_end = true;
+                if self.last_turn_errored {
+                    self.deferred_agent_end = true;
+                } else {
+                    records.push(self.agent_end_record(false));
+                }
             }
             AgentEvent::AgentError { message } => {
                 self.flush_deferred_assistant_update(&mut records);
@@ -665,5 +678,58 @@ mod tests {
         assert_eq!(agent_ends[0]["messages"], json!([failed_message]));
         assert_eq!(agent_ends[1]["willRetry"], false);
         assert_eq!(agent_ends[1]["messages"], json!([success_message]));
+    }
+
+    #[test]
+    fn non_error_pass_emits_agent_end_immediately_without_waiting_for_settled() {
+        let mut mapper = PiJsonEventMapper::default();
+        let message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "stopReason": "stop",
+        });
+        assert_eq!(mapper.map(AgentEvent::AgentStart).unwrap().len(), 1);
+        assert_eq!(
+            mapper.map(AgentEvent::TurnStart { turn: 1 }).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            mapper
+                .map(AgentEvent::MessageStart {
+                    message: message.clone(),
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !mapper
+                .map(AgentEvent::MessageEnd {
+                    message: message.clone(),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mapper
+                .map(AgentEvent::TurnEnd {
+                    turn: 1,
+                    tool_calls: 0,
+                    usage: None,
+                    stop_reason: Some("stop".to_owned()),
+                    response_id: None,
+                    error_message: None,
+                    message: Some(message.clone()),
+                    tool_results: Vec::new(),
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        let records = mapper.map(AgentEvent::AgentEnd).unwrap();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["type"], "agent_end");
+        assert_eq!(records[0]["willRetry"], false);
+        assert_eq!(records[0]["messages"], json!([message]));
     }
 }
