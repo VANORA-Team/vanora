@@ -606,6 +606,7 @@ pub(crate) async fn run_worker(
                     if let Some(_attach) = retirement.begin(&mut commands, can_restore) {
                         // The command loop is between requests. Dispose of the
                         // old agent before allowing another attachment to open it.
+                        agent.shutdown_plugins().await;
                         drop(agent);
                         interaction_task.abort();
                         let _ = interaction_task.await;
@@ -753,13 +754,22 @@ pub(crate) async fn run_worker(
                     {
                         continue 'worker;
                     }
-                    RunInput::GoalContinuation
+                    RunInput::GoalContinuation {
+                        coordinate_hosts: request
+                            .host_coordination
+                            .as_ref()
+                            .is_some_and(HostCoordinationTicket::is_active),
+                        desktop_connection: request.desktop_connection,
+                    }
                 }
             }
         };
         let interactive_client = if matches!(
             &run,
             RunInput::Prompt {
+                coordinate_hosts: true,
+                ..
+            } | RunInput::GoalContinuation {
                 coordinate_hosts: true,
                 ..
             }
@@ -772,8 +782,11 @@ pub(crate) async fn run_worker(
         let desktop_connection = match &run {
             RunInput::Prompt {
                 desktop_connection, ..
+            }
+            | RunInput::GoalContinuation {
+                desktop_connection, ..
             } => desktop_connection.clone(),
-            RunInput::GoalContinuation | RunInput::Background(_) => None,
+            RunInput::Background(_) => None,
         };
         let desktop_control = agent.computer_use_control();
         // Keep the session future off the worker stack when wrapping it for disconnects.
@@ -834,6 +847,7 @@ pub(crate) async fn run_worker(
     queue.wait_for_idle().await;
     close_pending_interactions(&pending, &events, true);
     agent.clear_interaction_client();
+    agent.shutdown_plugins().await;
     interaction_task.abort();
     // The forwarder holds the event hub and its database lock until it exits.
     let _ = interaction_task.await;
@@ -2047,7 +2061,10 @@ enum RunInput {
         coordinate_hosts: bool,
         desktop_connection: Option<CancellationToken>,
     },
-    GoalContinuation,
+    GoalContinuation {
+        coordinate_hosts: bool,
+        desktop_connection: Option<CancellationToken>,
+    },
     Background(vanora_core::BackgroundInput),
 }
 
@@ -2108,7 +2125,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             response,
             ..
         } => (SessionPrompt::User(message, images), id, Some(response)),
-        RunInput::GoalContinuation => (SessionPrompt::Goal, None, None),
+        RunInput::GoalContinuation { .. } => (SessionPrompt::Goal, None, None),
         RunInput::Background(text) => (SessionPrompt::Background(text), None, None),
     };
     let run_id = Uuid::new_v4().to_string();
