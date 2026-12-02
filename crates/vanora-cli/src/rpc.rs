@@ -2026,13 +2026,23 @@ async fn handle_idle_command(
         | RpcCommand::NavigateTree { .. }
         | RpcCommand::Undo { .. }
         | RpcCommand::Redo { .. }) => {
+            let previous_thinking = effective_thinking_level(agent);
             let response = session_tree_mutation_response(&command, agent)
                 .await
                 .expect("matched session tree mutation");
             let event = session_tree_change_event(&response);
+            queue_updates.emit_if_changed(output, false)?;
             write_response(output, response)?;
             if let Some(event) = event {
                 close_pending_interactions(pending, output, false)?;
+                model_snapshot.refresh_active(agent);
+                let thinking_level = effective_thinking_level(agent);
+                if thinking_level != previous_thinking {
+                    write_record(
+                        output,
+                        &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                    )?;
+                }
                 write_record(output, &RpcOutputRecord::Event(event))?;
             }
             Ok(())
@@ -2101,11 +2111,22 @@ async fn handle_idle_command(
                 Ok(entry_id) => entry_id,
                 Err(error) => return write_failure(output, id, "fork", error.to_string()),
             };
-            match agent
+            let previous_thinking = effective_thinking_level(agent);
+            let result = agent
                 .fork_session(Some(entry_id), SessionForkPosition::Before)
-                .await
-            {
+                .await;
+            queue_updates.emit_if_changed(output, false)?;
+            match result {
                 Ok(result) => {
+                    close_pending_interactions(pending, output, true)?;
+                    model_snapshot.refresh_active(agent);
+                    let thinking_level = effective_thinking_level(agent);
+                    if thinking_level != previous_thinking {
+                        write_record(
+                            output,
+                            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                        )?;
+                    }
                     let mut data = json!({
                         "cancelled": false,
                         "sessionId": result.session_id.to_string(),
@@ -2121,20 +2142,36 @@ async fn handle_idle_command(
                 Err(error) => write_failure(output, id, "fork", format!("{error:#}")),
             }
         }
-        RpcCommand::Clone { id } => match agent.fork_session(None, SessionForkPosition::At).await {
-            Ok(result) => write_response(
-                output,
-                RpcResponse::success(
-                    id,
-                    "clone",
-                    Some(json!({
-                        "cancelled": false,
-                        "sessionId": result.session_id.to_string(),
-                    })),
-                ),
-            ),
-            Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
-        },
+        RpcCommand::Clone { id } => {
+            let previous_thinking = effective_thinking_level(agent);
+            let result = agent.fork_session(None, SessionForkPosition::At).await;
+            queue_updates.emit_if_changed(output, false)?;
+            match result {
+                Ok(result) => {
+                    close_pending_interactions(pending, output, true)?;
+                    model_snapshot.refresh_active(agent);
+                    let thinking_level = effective_thinking_level(agent);
+                    if thinking_level != previous_thinking {
+                        write_record(
+                            output,
+                            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                        )?;
+                    }
+                    write_response(
+                        output,
+                        RpcResponse::success(
+                            id,
+                            "clone",
+                            Some(json!({
+                                "cancelled": false,
+                                "sessionId": result.session_id.to_string(),
+                            })),
+                        ),
+                    )
+                }
+                Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
+            }
+        }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }
         | RpcCommand::GetForkMessages { .. }

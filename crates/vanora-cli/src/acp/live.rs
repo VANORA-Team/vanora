@@ -292,9 +292,7 @@ impl LiveSession {
                 }
             }
         };
-        if token.is_cancelled() {
-            self.drain_interactions().await;
-        }
+        self.drain_interactions().await;
         let completion = lock(&self.events).complete(token.is_cancelled());
         for update in completion.updates {
             let _ = notify(&self.connection, self.id, update);
