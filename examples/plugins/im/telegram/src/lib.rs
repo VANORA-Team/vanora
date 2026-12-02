@@ -107,7 +107,7 @@ pub async fn run() -> Result<()> {
     let (outbound, inbox) = mpsc::channel(EVENT_CAPACITY);
     let adapter = Adapter::new(client, outbound);
     let mut poller = Poller::new(adapter.clone(), bot, spool, filter);
-    poller.journal = journal;
+    poller.journal = journal.map(Arc::new);
     let polling_adapter = adapter.clone();
     tokio::spawn(async move {
         if let Err(error) = poller.run().await {
@@ -428,7 +428,7 @@ struct Poller {
     filter: InboundFilter,
     lanes: ChatLanes,
     downloads: Arc<Semaphore>,
-    journal: Option<InboundJournal>,
+    journal: Option<Arc<InboundJournal>>,
 }
 
 impl Poller {
@@ -546,6 +546,7 @@ impl Poller {
                     self.adapter.client.clone(),
                     self.spool.clone(),
                     Arc::clone(&self.downloads),
+                    self.journal.clone(),
                     *event,
                     media,
                 ));
@@ -561,6 +562,7 @@ async fn message_records(
     client: TelegramClient,
     spool: PathBuf,
     downloads: Arc<Semaphore>,
+    journal: Option<Arc<InboundJournal>>,
     mut event: MessageEvent,
     media: Vec<MediaRequest>,
 ) -> Vec<AdapterRecord> {
@@ -588,6 +590,9 @@ async fn message_records(
         }
     }
     if event.text.trim().is_empty() && event.attachments.is_empty() {
+        if let Some(journal) = journal.as_deref() {
+            let _ = journal.complete(&event.event_id);
+        }
         return notices;
     }
     notices.insert(0, AdapterRecord::Message(Box::new(event)));
@@ -1092,7 +1097,9 @@ mod tests {
         let (first_adapter, mut first_queue) = adapter(&mock).await;
         let spool = temp_spool("inbound-journal");
         let mut first = poller(&first_adapter, &spool, InboundFilter::pass_all());
-        first.journal = Some(InboundJournal::open(&spool, "telegram").expect("journal"));
+        first.journal = Some(Arc::new(
+            InboundJournal::open(&spool, "telegram").expect("journal"),
+        ));
         let _hold_downloads = Arc::clone(&first.downloads)
             .acquire_many_owned(DOWNLOAD_CONCURRENCY as u32)
             .await
@@ -1134,7 +1141,7 @@ mod tests {
         mock.file("documents/recovered.pdf", b"%PDF");
         let (second_adapter, mut second_queue) = adapter(&mock).await;
         let mut second = poller(&second_adapter, &spool, InboundFilter::pass_all());
-        second.journal = Some(journal);
+        second.journal = Some(Arc::new(journal));
         let restarted = tokio::spawn(second.run());
         let AdapterRecord::Message(message) = next_record(&mut second_queue).await else {
             panic!("expected a recovered message");
@@ -1260,6 +1267,35 @@ mod tests {
             "the stranger's attachment was not fetched"
         );
         assert!(queue.try_recv().is_err());
+        let _ = fs::remove_dir_all(&spool);
+    }
+
+    #[tokio::test]
+    async fn skipped_media_only_update_settles_inbound_journal() {
+        let mock = MockTelegram::start(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "description": "boom" }),
+        )
+        .await;
+        let (adapter, mut queue) = adapter(&mock).await;
+        let spool = temp_spool("skipped-media-journal");
+        let journal = Arc::new(InboundJournal::open(&spool, "telegram").expect("journal"));
+        let mut poller = poller(&adapter, &spool, InboundFilter::pass_all());
+        poller.journal = Some(Arc::clone(&journal));
+        poller
+            .dispatch(document_update(91, 77, 77))
+            .expect("dispatch");
+        let AdapterRecord::Notice(warn) = next_record(&mut queue).await else {
+            panic!("expected a download failure notice");
+        };
+        assert!(warn.message.contains("download attachment"), "{warn:?}");
+        let pending = journal
+            .pending::<PendingUpdate>()
+            .expect("read pending journal");
+        assert!(
+            pending.is_empty(),
+            "skipped media-only update must be settled in the inbound journal"
+        );
         let _ = fs::remove_dir_all(&spool);
     }
 }

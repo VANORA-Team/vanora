@@ -133,6 +133,8 @@ pub struct RawInteraction {
     #[serde(default)]
     pub channel_id: Option<String>,
     #[serde(default)]
+    pub channel: Option<RawChannel>,
+    #[serde(default)]
     pub guild_id: Option<String>,
     #[serde(default)]
     pub member: Option<RawMember>,
@@ -282,6 +284,9 @@ impl Normalizer {
 
     /// Normalize one `INTERACTION_CREATE` payload for a button press.
     pub fn interaction(&mut self, raw: &RawInteraction) -> Option<NormalizedAction> {
+        if let Some(channel) = &raw.channel {
+            self.observe_channel(channel);
+        }
         if raw.kind != INTERACTION_MESSAGE_COMPONENT {
             return None;
         }
@@ -765,5 +770,35 @@ mod tests {
         let timestamp = snowflake_timestamp_ms("1180000000000000001").expect("timestamp");
         assert!(timestamp > 1_700_000_000_000);
         assert!(snowflake_timestamp_ms("not-a-snowflake").is_none());
+    }
+
+    #[test]
+    fn interaction_observes_embedded_thread_channel_metadata() {
+        let mut normalizer = normalizer();
+        let fixture = json!({
+            "id": "1180000000000000601",
+            "type": 3,
+            "channel_id": THREAD_ID,
+            "guild_id": GUILD_ID,
+            "channel": {
+                "id": THREAD_ID,
+                "type": 11,
+                "owner_id": BOT_ID
+            },
+            "data": { "custom_id": "allow-8" },
+            "member": {
+                "user": {
+                    "id": VERIFIED_USER_ID,
+                    "username": "alice",
+                    "global_name": "Alice",
+                    "bot": false
+                }
+            }
+        });
+        let normalized = normalizer
+            .interaction(&interaction(fixture))
+            .expect("thread interaction");
+        assert_eq!(normalized.event.chat.thread_id.as_deref(), Some(THREAD_ID));
+        assert_eq!(normalized.event.chat.kind, ChatKind::Thread);
     }
 }

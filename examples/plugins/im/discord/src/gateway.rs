@@ -847,6 +847,9 @@ fn random_fraction() -> f64 {
 /// A spool file name that cannot escape the spool directory and stays unique
 /// per message and attachment.
 pub fn spool_file_name(message_id: &str, attachment_id: &str, name: &str) -> String {
+    const MAX_STEM_BYTES: usize = 100;
+    const MAX_EXT_BYTES: usize = 16;
+
     let stem: String = name
         .chars()
         .map(|character| {
@@ -861,7 +864,24 @@ pub fn spool_file_name(message_id: &str, attachment_id: &str, name: &str) -> Str
     if stem.is_empty() {
         return format!("{message_id}-{attachment_id}-attachment");
     }
-    format!("{message_id}-{attachment_id}-{stem}")
+    let bounded = if stem.len() <= MAX_STEM_BYTES {
+        stem.to_owned()
+    } else if let Some((base, ext)) = stem.rsplit_once('.')
+        && !base.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= MAX_EXT_BYTES
+    {
+        let keep = MAX_STEM_BYTES.saturating_sub(ext.len() + 1);
+        let prefix = base[..base.len().min(keep)].trim_end_matches('.');
+        if prefix.is_empty() {
+            stem[..MAX_STEM_BYTES].to_owned()
+        } else {
+            format!("{prefix}.{ext}")
+        }
+    } else {
+        stem[..MAX_STEM_BYTES].to_owned()
+    };
+    format!("{message_id}-{attachment_id}-{bounded}")
 }
 
 #[cfg(test)]
@@ -1528,5 +1548,17 @@ mod tests {
 
         task.abort();
         let _ = std::fs::remove_dir_all(&spool);
+    }
+
+    #[test]
+    fn spool_file_name_bounds_long_attachment_names() {
+        let long_name = format!("{}.tar.gz", "a".repeat(300));
+        let file = spool_file_name("1180000000000000001", "1180000000000000002", &long_name);
+        assert!(
+            file.len() < 160,
+            "spool file name must fit well under 255 bytes: len={}",
+            file.len()
+        );
+        assert!(file.ends_with(".gz"), "extension preserved: {file}");
     }
 }
