@@ -351,6 +351,12 @@ impl WaylandBackend {
         }
     }
 
+    fn clear_clipboard(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            self.runtime.block_on(session.clear_clipboard());
+        }
+    }
+
     fn release_held(&mut self) -> Result<()> {
         let mut result = Ok(());
         for button in self.held_buttons.clone().into_iter().rev() {
@@ -570,14 +576,22 @@ impl Backend for WaylandBackend {
         self.runtime
             .block_on(session.set_clipboard_text(text, cancelled))
             .map_err(|_| clipboard_changed(Delivery::NotSent))?;
-        self.runtime
-            .block_on(session.validate(&self.connection))
-            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
-        self.prime_keyboard(cancelled)
-            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
-        self.check_output_before_input(Delivery::NotSent)
-            .map_err(|_| clipboard_changed(Delivery::NotSent))?;
-        if !self.session(target)?.owns_clipboard() || cancelled.load(Ordering::Acquire) {
+        let pre_send = (|| -> Result<()> {
+            let session = self
+                .session
+                .as_mut()
+                .context("Wayland portal session is closed")?;
+            self.runtime.block_on(session.validate(&self.connection))?;
+            self.prime_keyboard(cancelled)?;
+            self.check_output_before_input(Delivery::NotSent)?;
+            ensure!(
+                self.session(target)?.owns_clipboard() && !cancelled.load(Ordering::Acquire),
+                "Wayland clipboard ownership lost or cancelled"
+            );
+            Ok(())
+        })();
+        if pre_send.is_err() {
+            self.clear_clipboard();
             return Err(clipboard_changed(Delivery::NotSent));
         }
         if let Err(error) = self.press(
@@ -587,6 +601,7 @@ impl Backend for WaylandBackend {
             Delivery::NotSent,
             cancelled,
         ) {
+            self.clear_clipboard();
             let _ = self.release_held();
             return Err(clipboard_changed(input_failure_delivery(&error)));
         }
@@ -616,6 +631,8 @@ impl Backend for WaylandBackend {
     }
 
     fn release(&mut self) -> Result<()> {
+        // Stop serving clipboard selections while paused or recovering from input errors.
+        self.clear_clipboard();
         self.release_held()
     }
 

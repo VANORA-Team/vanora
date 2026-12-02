@@ -248,6 +248,12 @@ impl Session {
             .is_some_and(Clipboard::owns_selection)
     }
 
+    pub(super) async fn clear_clipboard(&mut self) {
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            clipboard.clear().await;
+        }
+    }
+
     pub(super) async fn notify(&self, connection: &Connection, event: Notification) -> Result<()> {
         let proxy = desktop(connection, REMOTE_DESKTOP).await?;
         let options = Options::new();

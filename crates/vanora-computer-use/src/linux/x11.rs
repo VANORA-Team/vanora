@@ -837,7 +837,10 @@ impl Backend for X11Backend {
             );
             check_cancelled(cancelled)
         };
-        validate().map_err(|_| clipboard_changed(Delivery::NotSent))?;
+        if validate().is_err() {
+            self.clipboard = None;
+            return Err(clipboard_changed(Delivery::NotSent));
+        }
         if self.press_key(&key, 0, cancelled).is_err() {
             let _ = self.release();
             return Err(clipboard_changed(Delivery::Unknown));

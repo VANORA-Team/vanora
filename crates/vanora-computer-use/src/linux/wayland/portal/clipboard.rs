@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use futures_util::StreamExt;
 use tokio::{
     io::AsyncWriteExt,
@@ -160,11 +160,29 @@ impl Clipboard {
                 }
             }
         };
-        tokio::select! {
+        let confirmed = tokio::select! {
             biased;
-            () = wait_for_cancel(cancelled) => bail!("Wayland paste was cancelled"),
-            result = timeout(CALL_TIMEOUT, confirm) => result
-                .context("Wayland clipboard ownership was not confirmed")?,
+            () = wait_for_cancel(cancelled) => Err(anyhow::anyhow!("Wayland paste was cancelled")),
+            result = timeout(CALL_TIMEOUT, confirm) => match result {
+                Ok(inner) => inner,
+                Err(_) => Err(anyhow::anyhow!("Wayland clipboard ownership was not confirmed")),
+            },
+        };
+        if let Err(error) = confirmed {
+            self.clear().await;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn clear(&mut self) {
+        *self.text.lock().await = None;
+        if self.is_available() {
+            let _ = timeout(
+                CALL_TIMEOUT,
+                call::<_, ()>(&self.proxy, "SetSelection", &(&self.path, Options::new())),
+            )
+            .await;
         }
     }
 }
