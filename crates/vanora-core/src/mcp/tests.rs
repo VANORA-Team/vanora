@@ -616,6 +616,8 @@ struct MockHttpState {
     drop_first_stream: AtomicBool,
     stream_connections: AtomicU64,
     stream_tx: tokio::sync::broadcast::Sender<MockStreamEvent>,
+    session_seq: AtomicU64,
+    expired_sessions: std::sync::Mutex<HashSet<String>>,
 }
 
 struct MockHttpServer {
@@ -643,6 +645,8 @@ impl MockHttpServer {
             drop_first_stream: AtomicBool::new(false),
             stream_connections: AtomicU64::new(0),
             stream_tx,
+            session_seq: AtomicU64::new(1),
+            expired_sessions: std::sync::Mutex::new(HashSet::new()),
         });
         let task_state = state.clone();
         let task = tokio::spawn(async move {
@@ -732,6 +736,14 @@ impl MockHttpServer {
     fn requests(&self) -> Vec<MockHttpRequest> {
         self.state.requests.lock().expect("requests lock").clone()
     }
+
+    fn expire_session(&self, session_id: &str) {
+        self.state
+            .expired_sessions
+            .lock()
+            .expect("expired sessions lock")
+            .insert(session_id.to_owned());
+    }
 }
 
 async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
@@ -759,7 +771,21 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
     } else {
         serde_json::from_slice(&request.body).unwrap_or(Value::Null)
     };
-    match message.get("method").and_then(Value::as_str) {
+    let method_name = message.get("method").and_then(Value::as_str);
+    if !matches!(
+        method_name,
+        Some("initialize" | "notifications/initialized")
+    ) && request.header("mcp-session-id").is_some_and(|sid| {
+        state
+            .expired_sessions
+            .lock()
+            .expect("expired sessions lock")
+            .contains(sid)
+    }) {
+        write_mock_response(&mut stream, 404, Vec::new(), b"session expired").await;
+        return;
+    }
+    match method_name {
         Some("initialize") => {
             if state.unauthorized_initialize.load(Ordering::Acquire) {
                 write_mock_unauthorized(
@@ -773,6 +799,15 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
                 .await;
                 return;
             }
+            let seq = state.session_seq.fetch_add(1, Ordering::AcqRel);
+            if seq > 1 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let session_id = if seq == 1 {
+                "mock-session".to_owned()
+            } else {
+                format!("mock-session-{seq}")
+            };
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             write_mock_json(
                 &mut stream,
@@ -786,7 +821,7 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
                         "serverInfo": {"name": "mock", "version": "1.0"}
                     }
                 }),
-                Some(("mcp-session-id", "mock-session")),
+                Some(("mcp-session-id", session_id.as_str())),
             )
             .await;
         }
@@ -1624,4 +1659,154 @@ fn sse_stream_parser_resets_size_limit_per_event_and_rejects_oversized_event() {
         .feed(oversized.as_bytes(), &mut cursor, &mut ignore_message)
         .expect_err("single oversized event must fail");
     assert!(format!("{err:#}").contains("exceeds 32 bytes"), "{err:#}");
+}
+
+#[tokio::test]
+async fn http_tools_list_changed_removes_all_tools_when_server_returns_empty_list() {
+    let server = MockHttpServer::start().await;
+    server.set_tools(vec![mock_tool("alpha")]);
+    let mut config = McpConfig::default();
+    let mut server_config = http_server_config(&server.url);
+    server_config.exposure = Some(McpToolExposure::Direct);
+    config.servers.insert("remote".to_owned(), server_config);
+    let mut manager = McpClientManager::new(config, PathBuf::from("."));
+    let permissions = SessionPermissions::new(
+        crate::permissions::PermissionPreset::FullAccess,
+        crate::permissions::PermissionRules::empty(),
+        true,
+    );
+    manager.connect(&permissions, None).await;
+    assert_eq!(manager.definitions().len(), 1);
+
+    server.set_tools(Vec::new());
+    server.send_stream_event(MockStreamEvent::new(
+        Some("empty-tools"),
+        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            manager.connect(&permissions, None).await;
+            if manager.definitions().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("withdrawing all MCP HTTP tools must clear definitions");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_tools_list_changed_refreshes_definitions_on_connect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("stdio-list-changed.sh");
+    let state_file = directory.path().join("phase");
+    fs::write(&state_file, "1").unwrap();
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1.0"}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      phase=$(cat "$STATE_FILE")
+      if [ "$phase" = "1" ]; then
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"first\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      else
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"second\",\"description\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      fi
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '2' > "$STATE_FILE"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script, permissions).unwrap();
+
+    let server_config: McpServerConfig = serde_json::from_value(json!({
+        "command": "/bin/sh",
+        "args": [script.to_str().unwrap()],
+        "env": {"STATE_FILE": state_file.to_str().unwrap()},
+        "exposure": "direct",
+        "timeout": 5.0
+    }))
+    .unwrap();
+    let mut config = McpConfig::default();
+    config.servers.insert("stdio".to_owned(), server_config);
+    let mut manager = McpClientManager::new(config, directory.path().to_path_buf());
+    let session_permissions = SessionPermissions::new(
+        crate::permissions::PermissionPreset::FullAccess,
+        crate::permissions::PermissionRules::empty(),
+        true,
+    );
+    manager.connect(&session_permissions, None).await;
+    assert_eq!(manager.definitions().len(), 1);
+    assert!(manager.definitions()[0].name.ends_with("first"));
+
+    let cancel = crate::CancellationToken::new();
+    let call_result = manager
+        .call_tool(&manager.definitions()[0].name.clone(), &json!({}), &cancel)
+        .await;
+    assert!(!call_result.is_error, "{}", call_result.content);
+    manager.connect(&session_permissions, None).await;
+    assert_eq!(manager.definitions().len(), 1);
+    assert!(
+        manager.definitions()[0].name.ends_with("second"),
+        "stdio tools/list_changed must refresh tool list: {:?}",
+        manager.definitions()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_http_404_recovery_reinitializes_session_only_once() {
+    let server = MockHttpServer::start().await;
+    server.set_tools(vec![mock_tool("alpha")]);
+    let client = McpHttpClient::connect("remote", &http_server_config(&server.url))
+        .await
+        .unwrap();
+    let _ = client
+        .request("initialize", initialize_params())
+        .await
+        .unwrap();
+    let initial_inits = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.json().get("method") == Some(&json!("initialize")))
+        .count();
+    assert_eq!(initial_inits, 1);
+
+    // Expire the server session so both concurrent calls observe 404.
+    server.expire_session("mock-session");
+    let cancel = crate::CancellationToken::new();
+    let (a, b) = tokio::join!(
+        client.call_tool("alpha", json!({}), &cancel),
+        client.call_tool("alpha", json!({}), &cancel)
+    );
+    assert!(a.is_ok(), "{a:?}");
+    assert!(b.is_ok(), "{b:?}");
+    let total_inits = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.json().get("method") == Some(&json!("initialize")))
+        .count();
+    assert_eq!(
+        total_inits, 2,
+        "concurrent 404 recoveries must share a single reinitialization"
+    );
 }

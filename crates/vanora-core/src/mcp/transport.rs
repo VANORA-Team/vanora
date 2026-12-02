@@ -132,7 +132,7 @@ impl McpClient {
 
     pub(super) fn cached_http_tools(&self) -> Option<Vec<Value>> {
         match self {
-            Self::Http(client) => Some(client.cached_tools()),
+            Self::Http(client) => client.cached_tools(),
             Self::Stdio(_) => None,
         }
     }
@@ -656,6 +656,7 @@ struct HttpSession {
     session_id: Option<String>,
     protocol_version: Option<String>,
     needs_initialize: bool,
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -738,7 +739,7 @@ pub(super) struct McpHttpClient {
     reinitialize: Arc<Mutex<()>>,
     pub(super) auth_provider: Option<McpProviderAuth>,
     pub(super) state: Arc<HttpTransportState>,
-    tools: Arc<std::sync::Mutex<Vec<Value>>>,
+    tools: Arc<std::sync::Mutex<Option<Vec<Value>>>>,
     stream_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     closed: Arc<AtomicBool>,
     owner: Arc<()>,
@@ -788,7 +789,7 @@ impl McpHttpClient {
             reinitialize: Arc::new(Mutex::new(())),
             auth_provider,
             state: Arc::new(HttpTransportState::default()),
-            tools: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tools: Arc::new(std::sync::Mutex::new(None)),
             stream_task: Arc::new(std::sync::Mutex::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
             owner: Arc::new(()),
@@ -808,6 +809,13 @@ impl McpHttpClient {
             .unwrap_or(true)
     }
 
+    fn session_generation(&self) -> u64 {
+        self.session
+            .lock()
+            .map(|session| session.generation)
+            .unwrap_or(0)
+    }
+
     fn next_id(&self) -> u64 {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -820,11 +828,8 @@ impl McpHttpClient {
         self.state.needs_auth.load(Ordering::Acquire)
     }
 
-    fn cached_tools(&self) -> Vec<Value> {
-        self.tools
-            .lock()
-            .map(|tools| tools.clone())
-            .unwrap_or_default()
+    fn cached_tools(&self) -> Option<Vec<Value>> {
+        self.tools.lock().ok().and_then(|tools| tools.clone())
     }
 
     pub(super) fn take_list_changes(&self) -> McpListChanges {
@@ -872,7 +877,7 @@ impl McpHttpClient {
     async fn refresh_tools(&self) -> Result<()> {
         let tools = self.list_tools().await?;
         if let Ok(mut cached) = self.tools.lock() {
-            *cached = tools;
+            *cached = Some(tools);
         }
         self.state.tools_changed.store(false, Ordering::Release);
         Ok(())
@@ -883,7 +888,7 @@ impl McpHttpClient {
         let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         match timeout(self.timeout, async {
             if self.needs_initialize() {
-                self.reinitialize_session().await?;
+                self.ensure_reinitialized(None).await?;
             }
             self.request_with_recovery(&message, id, None).await
         })
@@ -920,7 +925,7 @@ impl McpHttpClient {
                     }
                     .into());
                 }
-                result = self.reinitialize_session() => result?,
+                result = self.ensure_reinitialized(None) => result?,
             }
         }
         if cancellation.is_cancelled() {
@@ -999,7 +1004,7 @@ impl McpHttpClient {
         let message = json!({"jsonrpc":"2.0","method":method});
         match timeout(self.timeout, async {
             if self.needs_initialize() {
-                self.reinitialize_session().await?;
+                self.ensure_reinitialized(None).await?;
             }
             self.post(&message, None, None).await
         })
@@ -1025,11 +1030,11 @@ impl McpHttpClient {
         id: u64,
         progress: Option<Arc<ProgressState>>,
     ) -> Result<Option<Value>> {
+        let generation = self.session_generation();
         let first = self.post(message, Some(id), progress.clone()).await;
         match first {
             Err(error) if error.downcast_ref::<McpSessionExpiredError>().is_some() => {
-                let _guard = self.reinitialize.lock().await;
-                self.reinitialize_session().await?;
+                self.ensure_reinitialized(Some(generation)).await?;
                 self.post(message, Some(id), progress).await
             }
             Err(mut error)
@@ -1076,7 +1081,19 @@ impl McpHttpClient {
         }
     }
 
-    async fn reinitialize_session(&self) -> Result<()> {
+    async fn ensure_reinitialized(&self, failed_generation: Option<u64>) -> Result<()> {
+        let _guard = self.reinitialize.lock().await;
+        if let Some(failed) = failed_generation {
+            if self.session_generation() != failed && !self.needs_initialize() {
+                return Ok(());
+            }
+        } else if !self.needs_initialize() {
+            return Ok(());
+        }
+        self.reinitialize_session_locked().await
+    }
+
+    async fn reinitialize_session_locked(&self) -> Result<()> {
         {
             let mut session = self
                 .session
@@ -1108,6 +1125,7 @@ impl McpHttpClient {
             .context("send notifications/initialized after MCP HTTP session recovery")?;
         if let Ok(mut session) = self.session.lock() {
             session.needs_initialize = false;
+            session.generation = session.generation.wrapping_add(1);
         }
         Ok(())
     }

@@ -1002,25 +1002,34 @@ impl McpClientManager {
             }
             let cached_changed = cached
                 .as_ref()
-                .is_some_and(|tools| !tools.is_empty() && *tools != self.server_tools[index]);
+                .is_some_and(|tools| *tools != self.server_tools[index]);
             if let Some(cached) = cached
                 && cached_changed
             {
                 self.server_tools[index] = cached;
                 changed = true;
             }
-            if list_changes.tools || cached_changed {
-                let mut http = http;
-                let Some(http) = http.as_mut() else {
-                    continue;
+            if list_changes.tools {
+                let refreshed = if let Some(mut http) = http {
+                    let result = http.list_tools().await;
+                    if result.is_ok() {
+                        http.take_list_changes();
+                    }
+                    result
+                } else {
+                    let mut client = self.clients[index].lock().await;
+                    let result = client.list_tools().await;
+                    if result.is_ok() {
+                        client.take_list_changes();
+                    }
+                    result
                 };
-                match http.list_tools().await {
+                match refreshed {
                     Ok(tools) => {
                         if tools != self.server_tools[index] {
                             self.server_tools[index] = tools;
                             changed = true;
                         }
-                        http.take_list_changes();
                     }
                     Err(error) => self.diagnostics.push(format!(
                         "MCP tools from server {:?} could not be refreshed: {error:#}",
