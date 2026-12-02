@@ -171,7 +171,6 @@ impl ToolShell {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn kind(&self) -> ToolShellKind {
         self.kind
     }

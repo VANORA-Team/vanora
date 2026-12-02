@@ -362,21 +362,28 @@ impl PluginActions {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(allowed);
 
-        let output = self
-            .command_executor
-            .execute(ToolCommandRequest {
+        let output = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {
+                return Err(PluginError::new(
+                    PluginErrorCode::Timeout,
+                    "plugin exec was cancelled",
+                ));
+            }
+            result = self.command_executor.execute(ToolCommandRequest {
                 command: command_line,
                 working_directory: ToolPath::new(cwd.to_string_lossy().into_owned()),
                 timeout: Some(Duration::from_millis(timeout_ms)),
                 sandbox_permissions: SandboxPermissions::UseDefault,
-            })
-            .await
-            .map_err(|error| {
-                PluginError::new(
-                    PluginErrorCode::Io,
-                    format!("plugin exec failed: {error:#}"),
-                )
-            })?;
+            }) => {
+                result.map_err(|error| {
+                    PluginError::new(
+                        PluginErrorCode::Io,
+                        format!("plugin exec failed: {error:#}"),
+                    )
+                })?
+            }
+        };
         Ok(json!({
             "stdout": String::from_utf8_lossy(&output.stdout),
             "stderr": String::from_utf8_lossy(&output.stderr),
@@ -387,19 +394,29 @@ impl PluginActions {
 }
 
 fn shell_command(command: &str, args: &[String]) -> String {
+    shell_command_for(command, args, crate::tool_shell::tool_shell().kind())
+}
+
+fn shell_command_for(
+    command: &str,
+    args: &[String],
+    kind: crate::tool_shell::ToolShellKind,
+) -> String {
     let mut parts = Vec::with_capacity(args.len() + 1);
-    parts.push(shell_quote(command));
-    parts.extend(args.iter().map(|arg| shell_quote(arg)));
+    parts.push(shell_quote_for(command, kind));
+    parts.extend(args.iter().map(|arg| shell_quote_for(arg, kind)));
     parts.join(" ")
 }
 
-fn shell_quote(value: &str) -> String {
+fn shell_quote_for(value: &str, kind: crate::tool_shell::ToolShellKind) -> String {
     if !value.is_empty()
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_./:@".contains(character))
     {
         value.to_owned()
+    } else if matches!(kind, crate::tool_shell::ToolShellKind::WindowsPowerShell) {
+        format!("'{}'", value.replace('\'', "''"))
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -553,5 +570,60 @@ mod tests {
             .await
             .expect_err("deny rule must block plugin exec");
         assert_eq!(err.code, PluginErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn shell_quote_for_uses_powershell_single_quote_escaping() {
+        assert_eq!(
+            shell_quote_for("a'b", crate::tool_shell::ToolShellKind::UnixBash),
+            "'a'\\''b'"
+        );
+        assert_eq!(
+            shell_quote_for("a'b", crate::tool_shell::ToolShellKind::WindowsPowerShell),
+            "'a''b'"
+        );
+        assert_eq!(
+            shell_command_for(
+                "echo",
+                &["it's ok".to_owned()],
+                crate::tool_shell::ToolShellKind::WindowsPowerShell
+            ),
+            "echo 'it''s ok'"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_exec_honors_cancellation_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let actions = make_actions(
+            &root,
+            SessionPermissions::new(
+                PermissionPreset::FullAccess,
+                PermissionRules::empty(),
+                false,
+            ),
+        );
+        let cancel = actions.cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+        });
+        let plugin_perms = PluginPermissions {
+            exec: true,
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            actions.call(
+                "exec",
+                json!({ "command": "sh", "args": ["-c", "sleep 5"] }),
+                &plugin_perms,
+            ),
+        )
+        .await
+        .expect("cancelled plugin exec must return promptly")
+        .expect_err("cancelled plugin exec must error");
+        assert_eq!(err.code, PluginErrorCode::Timeout);
     }
 }
