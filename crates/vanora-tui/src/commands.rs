@@ -2507,10 +2507,41 @@ fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(
     written.map_err(|error| format!("could not write the payload: {error}"))
 }
 
-fn write_clipboard_with_arboard(text: &str) -> std::result::Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
-        .map_err(|error| error.to_string())
+pub(crate) struct SystemClipboard {
+    #[cfg(target_os = "linux")]
+    native: Arc<Mutex<Option<arboard::Clipboard>>>,
+}
+
+impl SystemClipboard {
+    pub(crate) fn acquire() -> Self {
+        #[cfg(target_os = "linux")]
+        let native = {
+            // The TUI and its blocking copy tasks share ownership. The weak reference lets
+            // the last holder drop the handle and hand the contents to a clipboard manager.
+            static CURRENT: Mutex<std::sync::Weak<Mutex<Option<arboard::Clipboard>>>> =
+                Mutex::new(std::sync::Weak::new());
+            let mut current = CURRENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            current.upgrade().unwrap_or_else(|| {
+                let native = Arc::new(Mutex::new(None));
+                *current = Arc::downgrade(&native);
+                native
+            })
+        };
+        Self {
+            #[cfg(target_os = "linux")]
+            native,
+        }
+    }
+}
+
+fn open_and_write_clipboard(text: &str) -> std::result::Result<arboard::Clipboard, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    clipboard
+        .set_text(text.to_owned())
+        .map_err(|error| error.to_string())?;
+    Ok(clipboard)
 }
 
 fn clipboard_mode(read_env: impl Fn(&str) -> Option<OsString>) -> ClipboardMode {
@@ -2558,30 +2589,45 @@ fn try_system_clipboard_copy(
     }
 }
 
-/// Writes `text` to the system clipboard.
-///
-/// On Linux the local helpers run first: `wl-copy` and `xclip` fork a process
-/// that keeps owning the selection, while arboard can return success and lose
-/// the contents when its clipboard object drops. Other platforms have a
-/// persistent system clipboard, so arboard is the primary path there.
 #[cfg(target_os = "linux")]
-fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
-    let tools = clipboard_fallback_tools();
-    match write_clipboard_with_tools(&tools, text, run_clipboard_tool) {
-        Ok(()) => Ok(()),
-        Err(helper_error) => write_clipboard_with_arboard(text)
-            .map_err(|arboard_error| format!("{helper_error}; {arboard_error}")),
+impl SystemClipboard {
+    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+        // The helpers keep their clipboard ownership even after Vanora exits.
+        let tools = clipboard_fallback_tools();
+        match write_clipboard_with_tools(&tools, text, run_clipboard_tool) {
+            Ok(()) => Ok(()),
+            Err(helper_error) => self
+                .write_native(text)
+                .map_err(|arboard_error| format!("{helper_error}; {arboard_error}")),
+        }
+    }
+
+    fn write_native(&self, text: &str) -> std::result::Result<(), String> {
+        let mut owner = self
+            .native
+            .lock()
+            .map_err(|_| "could not lock the native clipboard".to_owned())?;
+        if let Some(clipboard) = owner.as_mut() {
+            clipboard
+                .set_text(text.to_owned())
+                .map_err(|error| error.to_string())
+        } else {
+            *owner = Some(open_and_write_clipboard(text)?);
+            Ok(())
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn write_clipboard_system(text: &str) -> std::result::Result<(), String> {
-    match write_clipboard_with_arboard(text) {
-        Ok(()) => Ok(()),
-        Err(arboard_error) => {
-            let tools = clipboard_fallback_tools();
-            write_clipboard_with_tools(&tools, text, run_clipboard_tool)
-                .map_err(|fallback_error| format!("{arboard_error}; {fallback_error}"))
+impl SystemClipboard {
+    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+        match open_and_write_clipboard(text) {
+            Ok(_) => Ok(()),
+            Err(arboard_error) => {
+                let tools = clipboard_fallback_tools();
+                write_clipboard_with_tools(&tools, text, run_clipboard_tool)
+                    .map_err(|fallback_error| format!("{arboard_error}; {fallback_error}"))
+            }
         }
     }
 }
@@ -3022,7 +3068,7 @@ fn finish_clipboard_copy(
 pub(crate) fn copy_text_to_clipboard(subject: &str, text: &str) -> String {
     let (text, truncated) = clipboard_copy_request(text.to_owned(), false);
     let mode = clipboard_mode(|name| env::var_os(name));
-    let attempt = try_system_clipboard_copy(mode, || write_clipboard_system(&text));
+    let attempt = try_system_clipboard_copy(mode, || SystemClipboard::acquire().write_text(&text));
     clipboard_copy_outcome(subject, &text, truncated, attempt).0
 }
 
@@ -3036,13 +3082,14 @@ pub(crate) fn spawn_clipboard_copy(
     let (text, truncated) = clipboard_copy_request(text, truncated);
     let event_tx = event_tx.clone();
     let mode = clipboard_mode(|name| env::var_os(name));
+    let clipboard = SystemClipboard::acquire();
     tokio::spawn(async move {
         let attempt = if mode == ClipboardMode::Terminal {
             ClipboardCopyAttempt::SendToTerminal { system_error: None }
         } else {
             let write_text = text.clone();
             tokio::task::spawn_blocking(move || {
-                try_system_clipboard_copy(mode, || write_clipboard_system(&write_text))
+                try_system_clipboard_copy(mode, || clipboard.write_text(&write_text))
             })
             .await
             .unwrap_or_else(|error| {

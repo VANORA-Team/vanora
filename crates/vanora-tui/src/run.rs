@@ -636,6 +636,7 @@ async fn run_with_args(
     start_lan_host: hosts::StartLanHost,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
+    let _clipboard_owner = SystemClipboard::acquire();
     if let Some(agent_dir) = args.agent_dir.clone() {
         vanora_core::set_agent_dir_override(Some(agent_dir));
     }
