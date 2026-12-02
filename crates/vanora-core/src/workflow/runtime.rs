@@ -1376,6 +1376,10 @@ async fn run_workflow_job<S: WorkflowEventSink>(
     let runtime_stopped = Arc::new(AtomicBool::new(false));
     let (stop_sender, stop_receiver) = oneshot::channel();
     let _stop_on_drop = StopRuntimeOnDrop(Arc::clone(&runtime_stopped));
+    let script_cancellation = CancellationToken::new();
+    if job.cancellation.is_cancelled() {
+        script_cancellation.cancel();
+    }
     let runtime_input = ScriptRuntimeInput {
         source: rendered_source,
         call_id_prefix: "workflow",
@@ -1388,7 +1392,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
         started: Arc::clone(&started),
         last_activity: Arc::clone(&last_activity),
         activity_epoch,
-        cancellation: job.cancellation.clone(),
+        cancellation: script_cancellation.clone(),
         deadline,
         runtime_stopped: Arc::clone(&runtime_stopped),
         stop_receiver,
@@ -1435,7 +1439,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
         tokio::select! {
             biased;
             _ = approval_lifetime.cancelled() => {
-                job.cancellation.cancel();
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Sandbox("the session's permission settings changed".to_owned()));
             }
@@ -1487,7 +1491,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         &mut calls[record_index],
                         result,
                         nested_started_at,
-                        job.cancellation.is_cancelled(),
+                        script_cancellation.is_cancelled(),
                     );
                     let _ = reply_sender.send(reply);
                 }
@@ -1505,7 +1509,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         &mut calls[record_index],
                         result,
                         nested_started_at,
-                        job.cancellation.is_cancelled(),
+                        script_cancellation.is_cancelled(),
                     );
                     for grant in grants {
                         job.session_allowed_tools.insert(grant);
@@ -1552,11 +1556,18 @@ async fn run_workflow_job<S: WorkflowEventSink>(
 
                 let authorized = tokio::select! {
                     biased;
+                    _ = approval_lifetime.cancelled() => {
+                        script_cancellation.cancel();
+                        stop_runtime(&runtime_stopped, &mut stop_sender);
+                        break Err(ScriptFailure::Sandbox("the session's permission settings changed".to_owned()));
+                    }
                     _ = job.cancellation.cancelled() => {
+                        script_cancellation.cancel();
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Aborted);
                     }
                     _ = until_deadline(deadline) => {
+                        script_cancellation.cancel();
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Timeout);
                     }
@@ -1566,7 +1577,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         &mut job.permissions,
                         job.interaction.as_ref(),
                         &mut job.session_allowed_tools,
-                        &job.cancellation,
+                        &script_cancellation,
                         reviewer,
                     ) => result,
                 };
@@ -1578,7 +1589,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             &mut calls[record_index],
                             result,
                             nested_started_at,
-                            job.cancellation.is_cancelled(),
+                            script_cancellation.is_cancelled(),
                         );
                         let _ = nested.reply.send(reply);
                         continue;
@@ -1641,7 +1652,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     let allowed_snapshot = job.session_allowed_tools.clone();
                     let config = job.subagent_config.clone();
                     let background = job.background_subagents.clone();
-                    let cancellation = job.cancellation.clone();
+                    let cancellation = script_cancellation.clone();
                     let resume_meta = job.resume_meta.clone();
                     let mut subagent_permission = crate::tools::ChildPermission::inherit(&job.permissions);
                     subagent_permission.workflow = Some(job.workflow.clone());
@@ -1698,7 +1709,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                 let workspace = job.workspace.clone();
                 let command_executor = Arc::clone(&job.command_executor);
                 let interaction = job.interaction.clone();
-                let cancellation = job.cancellation.clone();
+                let cancellation = script_cancellation.clone();
                 let model_image_resize = job.model_image_resize.clone();
                 running.push(Box::pin(async move {
                     let mut nested_emit_event = |event| {
@@ -1723,10 +1734,12 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                 }));
             }
             _ = job.cancellation.cancelled() => {
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Aborted);
             }
             _ = until_deadline(deadline) => {
+                script_cancellation.cancel();
                 stop_runtime(&runtime_stopped, &mut stop_sender);
                 break Err(ScriptFailure::Timeout);
             }
@@ -1738,6 +1751,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         .min(u128::from(u64::MAX)) as u64;
                     let last = last_activity.load(Ordering::Acquire);
                     if idle.saturating_sub(last) >= STALLED_IDLE_GRACE.as_millis() as u64 {
+                        script_cancellation.cancel();
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Script(
                             "The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.".to_owned(),
@@ -1747,6 +1761,9 @@ async fn run_workflow_job<S: WorkflowEventSink>(
             }
         }
     };
+    script_cancellation.cancel();
+    drop(running);
+    drop(subagent_running);
 
     for call in &mut calls {
         if call.status == "running" {

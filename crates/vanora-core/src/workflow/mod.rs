@@ -2038,4 +2038,75 @@ mod tests {
         assert!(!persisted.is_error, "{}", persisted.content);
         assert_eq!(persisted.details.as_ref().unwrap()["status"], "completed");
     }
+
+    #[tokio::test]
+    async fn approval_lifetime_revocation_fails_workflow_without_cancelling_parent_turn() {
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "test-key".to_owned();
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let started_notify = Arc::clone(&request_started);
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_handler(move |_request| {
+                started_notify.notify_one();
+                MockResponse::stalled(200)
+            }));
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::new()),
+            ..TestSession::default()
+        };
+        let mut permissions = crate::permissions::SessionPermissions::new(
+            crate::legacy_permission_preset(PermissionMode::Allow),
+            crate::permissions::PermissionRules::empty(),
+            false,
+        );
+        let approval_lifetime = permissions.approval_lifetime.clone();
+        let turn_cancellation = CancellationToken::new();
+
+        let revoker = tokio::spawn(async move {
+            request_started.notified().await;
+            approval_lifetime.cancel();
+        });
+
+        let mut emit_event = |_event: AgentEvent| Ok(());
+        let result = super::start(
+            &mut session.workflows,
+            "test-workflow-revoke",
+            &json!({
+                "script": "return await agent({ agent: 'reviewer', task: 'Wait for revocation' });"
+            }),
+            &host.root,
+            &host.workspace,
+            &host.command_executor,
+            &mut permissions,
+            None,
+            session.queue.as_ref(),
+            &mut session.allowed,
+            &mut host.mcp,
+            &mut emit_event,
+            &host.subagent_config,
+            session.subagents.as_ref(),
+            &turn_cancellation,
+            None,
+            None,
+            None,
+        )
+        .await;
+        revoker.await.unwrap();
+
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("permission settings changed"),
+            "{}",
+            result.content
+        );
+        assert_eq!(
+            result.details.as_ref().unwrap()["status"],
+            "failed",
+            "revocation should fail the workflow rather than marking the turn cancelled"
+        );
+        assert!(
+            !turn_cancellation.is_cancelled(),
+            "workflow permission revocation must not cancel the caller's turn token"
+        );
+    }
 }
