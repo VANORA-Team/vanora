@@ -2312,6 +2312,53 @@ fn draw_card_frame(app: &mut App, tabs: &[Tab]) -> (Vec<String>, DrawnRows) {
 }
 
 #[test]
+fn a_read_result_image_appears_inline_when_it_arrives() {
+    init_test_theme();
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.transcript.record_tool_start(
+        "read-1".to_owned(),
+        "read".to_owned(),
+        json!({"path": "shot.png"}),
+    );
+    app.transcript.record_tool_end(
+        "read-1",
+        "Read image file [image/png]\n[Image resized from 12x8 to 6x4.]".to_owned(),
+        false,
+        None,
+        None,
+    );
+    // The resize notice can already have an open viewport when the image arrives.
+    let id = app.transcript.call_detail_ids["read-1"];
+    assert!(app.focus_card_viewport(id));
+    let (_, drawn) = draw_card_frame(&mut app, &[]);
+    assert!(drawn.tool_cards[0].viewport.is_some());
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: json!({
+            "role": "toolResult",
+            "toolCallId": "read-1",
+            "content": [{"type": "image", "mimeType": "image/png", "data": test_png_base64()}],
+        }),
+    });
+
+    let (rows, drawn) = draw_card_frame(&mut app, &[]);
+    let hit = drawn.tool_cards.first().expect("the read card is visible");
+    let card = &rows[usize::from(hit.first_row)..=usize::from(hit.last_row)];
+    assert!(card[0].contains("read shot.png"), "{card:?}");
+    assert!(card.iter().any(|row| row.contains('▀')), "{card:?}");
+    assert!(!hit.scrollable);
+    let wheel = mouse_event(MouseEventKind::ScrollDown, hit.first_row + 1, 4);
+    assert!(crate::conversation::card_wheel(&mut app, &drawn, wheel).is_none());
+    app.toggle_tool_detail_by_id(hit.id);
+    assert!(app.expanded_tool_details.is_empty());
+
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
+    let mut frame = terminal.get_frame();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert_eq!(drawn.images.len(), 1);
+}
+
+#[test]
 fn a_card_scrollbar_thumb_drags_the_window_with_it() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(

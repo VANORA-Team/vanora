@@ -111,6 +111,8 @@ In the TUI transcript, a reply that starts with a `<thinking>` block shows its
 summary in the collapsible thinking section. Text after `</thinking>` stays
 visible when you collapse the summary. Resumed sessions use the same layout.
 
+The TUI displays images returned by `read` directly in their tool cards.
+
 ### Commands while the agent works
 
 Most commands work while the agent works:

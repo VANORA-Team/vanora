@@ -19,6 +19,12 @@ pub(crate) struct ToolCallDetails {
     pub(crate) duration_ms: Option<u64>,
 }
 
+impl ToolCallDetails {
+    pub(crate) fn shows_image_inline(&self) -> bool {
+        self.name == "read" && !self.is_error && !self.image_previews.is_empty()
+    }
+}
+
 /// One finished `!` command, painted as pi's bordered block.
 #[derive(Clone, Debug)]
 pub(crate) struct BashBlock {

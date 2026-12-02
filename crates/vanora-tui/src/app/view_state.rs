@@ -24,6 +24,13 @@ impl App {
             .and_then(|index| self.tool_detail_ids().get(index).copied())
     }
 
+    fn tool_detail_shows_image_inline(&self, id: u64) -> bool {
+        self.transcript
+            .tool_details
+            .get(&id)
+            .is_some_and(ToolCallDetails::shows_image_inline)
+    }
+
     /// The anchor that keeps card `id` on the window row the last frame painted its top border
     /// on, when that border was on screen.
     fn card_anchor_for(&self, id: u64) -> Option<(u64, usize)> {
@@ -109,6 +116,9 @@ impl App {
         let Some(id) = self.focused_tool_detail_id() else {
             return;
         };
+        if self.tool_detail_shows_image_inline(id) {
+            return;
+        }
         if !self.expanded_tool_details.remove(&id) {
             self.expanded_tool_details.insert(id);
         }
@@ -293,7 +303,7 @@ impl App {
     /// every key until Esc, so the reader can keep typing after toggling a card. The card stays on
     /// the row it was clicked on and grows or shrinks below it.
     pub(crate) fn toggle_tool_detail_by_id(&mut self, id: u64) {
-        if !self.tool_detail_ids().contains(&id) {
+        if self.tool_detail_shows_image_inline(id) || !self.tool_detail_ids().contains(&id) {
             return;
         }
         self.card_anchor = self.card_anchor_for(id);
@@ -388,6 +398,9 @@ impl App {
         let Some(id) = self.focused_tool_detail_id() else {
             return;
         };
+        if self.tool_detail_shows_image_inline(id) {
+            return;
+        }
         if expanded {
             self.expanded_tool_details.insert(id);
         } else {

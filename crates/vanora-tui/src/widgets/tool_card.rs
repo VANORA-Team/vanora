@@ -1,9 +1,10 @@
 //! The collapsed and expanded tool card rows.
 //!
 //! A collapsed card summarises the call and previews its output per tool, an
-//! expanded card shows the full result in its place. A tool without a renderer
-//! falls back to its JSON arguments. Both are rows of spans, so the transcript
-//! wraps and paints them without re-parsing ANSI.
+//! expanded card shows the full result in its place, and an image read shows the
+//! result inline. A tool without a renderer falls back to its JSON arguments.
+//! Cards are rows of spans, so the transcript wraps and paints them without
+//! re-parsing ANSI.
 
 use std::{borrow::Cow, path::Path};
 
@@ -333,9 +334,22 @@ pub(crate) fn render_card(
             viewport_rows: None,
         };
     }
-    if view.show_details {
+    let inline_image = detail.shows_image_inline();
+    if inline_image || view.show_details {
+        let lines = if inline_image {
+            frame_card(
+                collapsed_title(detail, workspace_root, &card),
+                full_body(detail, &card),
+                None,
+                &card,
+                view.focused,
+                width,
+            )
+        } else {
+            expanded(detail, view.focused, &card, width)
+        };
         return CardRows {
-            lines: expanded(detail, view.focused, &card, width),
+            lines,
             scrollable: false,
             viewport: None,
             viewport_rows: None,
@@ -392,7 +406,7 @@ fn viewport(
     collapsed_body: usize,
     focused: bool,
 ) -> (Vec<Line<'static>>, ViewportGeometry, Vec<Line<'static>>) {
-    let rows = text::wrap_lines(&expanded_body(detail, card), inner);
+    let rows = text::wrap_lines(&full_body(detail, card), inner);
     let total = rows.len().max(1);
     let height = collapsed_body
         .clamp(VIEWPORT_MIN_ROWS, VIEWPORT_MAX_ROWS)
@@ -640,13 +654,13 @@ fn expanded(
         text::decoration(card.row("muted")),
         " · − Hide details",
     ));
-    let body = expanded_body(detail, card);
+    let body = full_body(detail, card);
     frame_card(title, body, bash_timer(detail), card, focused, width)
 }
 
-/// The expanded card's body: the call's result (or its input and result for a tool without a
+/// The full card body: the call's result (or its input and result for a tool without a
 /// result renderer), its details, notices and image previews.
-fn expanded_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static>> {
+fn full_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static>> {
     let mut rows = Rows::new();
     let result_only = shows_result_only(&detail.name);
     if result_only {
@@ -1501,7 +1515,7 @@ fn collapsed_read_summary(
     tool_details_key: &str,
 ) -> Option<(Line<'static>, bool)> {
     let output = detail.output.as_deref()?;
-    if output.is_empty() && detail.image_previews.is_empty() {
+    if output.is_empty() {
         // Wait for the call to finish before calling an empty buffer an empty file.
         return detail
             .finished
@@ -1514,9 +1528,7 @@ fn collapsed_read_summary(
         )
     };
     if let Some(header) = read_image_header(output) {
-        let viewable = !detail.image_previews.is_empty()
-            || output.contains('\n')
-            || detail.result_details.is_some();
+        let viewable = output.contains('\n') || detail.result_details.is_some();
         let mut spans = vec![text::span(theme::fg("muted"), sanitize_single_line(header))];
         if viewable {
             spans.push(view_hint());
@@ -2089,6 +2101,9 @@ mod tests {
         assert!(!card.scrollable);
 
         let mut preview_image = plain_image;
+        preview_image.output = Some(
+            "Read image file [image/png]\n[Image resized from 1200x2670 to 899x2000.]".to_owned(),
+        );
         preview_image
             .image_previews
             .push(vec![text::line(vec![text::plain("▀")])]);
@@ -2097,11 +2112,24 @@ mod tests {
             card_texts(&card.lines),
             [
                 "read shot.png",
-                "Read image file [image/png] · ctrl+o to view",
+                "Read image file [image/png]",
+                "[Image resized from 1200x2670 to 899x2000.]",
+                "▀",
                 ""
             ]
         );
-        assert!(card.scrollable);
+        assert!(!card.scrollable);
+        let expanded = render_card(
+            &preview_image,
+            CardView {
+                show_details: true,
+                ..CardView::default()
+            },
+            80,
+            None,
+            "Ctrl+O",
+        );
+        assert_eq!(expanded.lines, card.lines);
     }
 
     #[test]

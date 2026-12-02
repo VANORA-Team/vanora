@@ -423,7 +423,7 @@ pub(crate) fn card_wheel(app: &mut App, rows: &DrawnRows, mouse: MouseEvent) -> 
         .transcript
         .focused_card
         .and_then(|id| rows.tool_cards.iter().find(|hit| hit.id == id))
-        .is_some_and(|hit| hit.contains(mouse.row));
+        .is_some_and(|hit| hit.viewport.is_some() && hit.contains(mouse.row));
     over_card.then(|| app.scroll_card_viewport(direction))
 }
 
