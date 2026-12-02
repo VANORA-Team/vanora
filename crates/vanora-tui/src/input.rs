@@ -2060,7 +2060,7 @@ pub(crate) enum PickerMouseEvent {
 
 /// Routes a mouse event over the docked picker, which is hit before the transcript and its links.
 ///
-/// The wheel over a picker panel moves the picker the keyboard owns one row, a left press selects
+/// The wheel over the active panel moves its selection or scrolls its contents, a left press selects
 /// the row it lands on, and a press on the row that is already selected hands back the picker's
 /// confirm key. A row of a picker the keyboard does not own only selects, because the confirm key
 /// runs the picker `handle_key` checks first.
@@ -2069,7 +2069,7 @@ pub(crate) fn handle_picker_mouse(
     hits: &PickerMouseHits,
     mouse: MouseEvent,
 ) -> PickerMouseEvent {
-    let owner = active_picker(app);
+    let owner = active_picker(app, hits);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             let (Some(owner), Some((_, row))) = (
@@ -2130,9 +2130,10 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 ///
 /// `None` while something above the picker owns the keys: a login prompt, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
-fn active_picker(app: &App) -> Option<PickerMouseTarget> {
+fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget> {
     if let Some(login) = &app.login {
-        return login.picker_len().map(|_| PickerMouseTarget::Login);
+        return (login.picker_len().is_some() || hits.login_scroll.is_some())
+            .then_some(PickerMouseTarget::Login);
     }
     if app.im_setup.is_some()
         || app.tree_label_edit.is_some()

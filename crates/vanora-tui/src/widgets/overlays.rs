@@ -85,6 +85,7 @@ pub(crate) struct DockPickerRows {
     panels: Vec<(std::ops::Range<usize>, PickerMouseTarget)>,
     /// The dock row of every selectable item row, with the picker row it stands for.
     items: Vec<(usize, PickerMouseRow)>,
+    login_scroll: Option<login::LoginScroll>,
 }
 
 impl DockPickerRows {
@@ -124,6 +125,7 @@ impl DockPickerRows {
                 .iter()
                 .filter_map(|(dock_row, row)| Some((screen_row(*dock_row)?, *row)))
                 .collect(),
+            login_scroll: self.login_scroll,
         }
     }
 }
@@ -154,7 +156,14 @@ fn wrap_dock_rows(
         .iter()
         .filter_map(|(dock_row, row)| Some((start_of(*dock_row)?, *row)))
         .collect();
-    (wrapped, DockPickerRows { panels, items })
+    (
+        wrapped,
+        DockPickerRows {
+            panels,
+            items,
+            login_scroll: rows.login_scroll,
+        },
+    )
 }
 /// The fingerprint of every input the dock rows read, one section per picker.
 /// Appends the rows that stay in the scrolling document.
@@ -393,21 +402,7 @@ fn push_dock_blocks(
         lines,
         block(undo_dialog_block(app, width).framed(width).rows),
     );
-    let login_rows = max_rows.saturating_sub(lines.len().saturating_sub(1));
-    let login = login_panel(app, width, login_rows);
-    if login.items.is_empty() {
-        push_block(lines, block(login.framed(width).rows));
-    } else {
-        push_picker_block(
-            lines,
-            &mut rows,
-            PickerMouseTarget::Login,
-            PickerMouseActivate::Confirm,
-            login,
-            width,
-            max_rows,
-        );
-    }
+    push_login_panel(lines, &mut rows, app, width, max_rows);
     let panel_rows_left = |lines: &[Line<'static>]| {
         // These renderers include the leading separator that the dock removes.
         dock_rows_left(lines, max_rows).saturating_add(1)
@@ -571,6 +566,16 @@ fn push_picker_block(
 ) {
     let available = dock_rows_left(lines, max_rows);
     let picker = picker.fit_height(available).framed(width);
+    push_dock_picker(lines, rows, target, activate, picker);
+}
+
+fn push_dock_picker(
+    lines: &mut Vec<Line<'static>>,
+    rows: &mut DockPickerRows,
+    target: PickerMouseTarget,
+    activate: PickerMouseActivate,
+    picker: PickerBlock,
+) {
     if picker.rows.is_empty() {
         return;
     }
@@ -3312,15 +3317,20 @@ fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-/// Converts the login panel's content into a dock block with its selectable row offsets.
-fn login_panel(app: &App, width: u16, max_rows: usize) -> PickerBlock {
-    // The frame adds two borders and the dock drops the first separator row.
-    let Some(panel) = login::render_panel(app, usize::from(width), max_rows.saturating_sub(1))
-    else {
-        return PickerBlock::default();
+/// Docks the login panel and records its selectable rows or scroll bounds.
+fn push_login_panel(
+    lines: &mut Vec<Line<'static>>,
+    rows: &mut DockPickerRows,
+    app: &App,
+    width: u16,
+    max_rows: usize,
+) {
+    let available = dock_rows_left(lines, max_rows);
+    let Some(panel) = login::render_panel(app, usize::from(width), available) else {
+        return;
     };
     let content_rows = panel.lines.len().saturating_sub(2);
-    PickerBlock {
+    let picker = PickerBlock {
         rows: panel.lines.into_iter().skip(1).take(content_rows).collect(),
         items: panel
             .items
@@ -3328,7 +3338,20 @@ fn login_panel(app: &App, width: u16, max_rows: usize) -> PickerBlock {
             .map(|(row, item)| (row - 1, item))
             .collect(),
         selected_row: panel.selected_row.map(|row| row - 1),
-    }
+    };
+    let picker = if panel.framed {
+        picker.fit_height(available).framed(width)
+    } else {
+        picker
+    };
+    rows.login_scroll = panel.scroll;
+    push_dock_picker(
+        lines,
+        rows,
+        PickerMouseTarget::Login,
+        PickerMouseActivate::Confirm,
+        picker,
+    );
 }
 
 #[cfg(test)]
@@ -4268,7 +4291,9 @@ mod tests {
 
         let closed = test_app();
         assert!(
-            login_panel(&closed, width, usize::MAX).rows.is_empty(),
+            transcript_dock(&closed, width, usize::from(width), usize::MAX)
+                .0
+                .is_empty(),
             "a closed login panel paints no frame"
         );
     }

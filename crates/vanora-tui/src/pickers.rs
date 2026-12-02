@@ -497,6 +497,8 @@ pub(crate) struct PickerMouseHits {
     pub(crate) panels: Vec<PickerMousePanel>,
     /// The selectable rows, in screen order.
     pub(crate) items: Vec<(u16, PickerMouseRow)>,
+    /// The scroll bounds of the currently painted sign-in details.
+    pub(crate) login_scroll: Option<crate::login::LoginScroll>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

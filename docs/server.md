@@ -285,8 +285,11 @@ credentials. The mobile Relay's workspace adapter remains scoped to
 sessions. Use the host TUI or a paired TUI to sign in for that workspace.
 
 Enter an API key in the masked input, or open the OAuth URL in your browser.
-Long OAuth URLs wrap inside the login panel. Use the copy shortcut shown there
-to copy the full URL.
+Sign-in, verification, and credential help URLs wrap inside the login panel.
+Each row links to the full URL. The sign-in and verification copy shortcut
+copies the full address. In short terminals, use the mouse wheel, arrow keys,
+or Page Up and Page Down to scroll the login details. The panel reserves
+space for the credential input, callback input, or device code.
 If login fails, the panel closes and the error appears in the conversation.
 If login succeeds but the model catalog cannot be loaded, the conversation
 shows a warning with the failure details.
