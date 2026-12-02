@@ -26,7 +26,7 @@ use crate::{
         PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
         normalize_tool_call_arguments,
     },
-    model_catalog::find_model,
+    model_catalog::{ModelRecord, find_model},
 };
 
 use super::callbacks::{StreamEventCallback, TextCallback};
@@ -75,6 +75,7 @@ impl GoogleGenAiProvider {
             bail!("Google Generative AI request was aborted");
         }
         let model_record = find_model(&self.provider, &self.model)
+            .or_else(|| find_model("google", &self.model))
             .or_else(|| find_model("google-generative-ai", &self.model));
         let supports_images = model_record.as_ref().is_none_or(|model| {
             model
@@ -106,7 +107,9 @@ impl GoogleGenAiProvider {
         if let Some(max_tokens) = options.max_tokens {
             config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
-        if let Some(thinking_config) = google_thinking_config(&self.model, options)? {
+        if let Some(thinking_config) =
+            google_thinking_config(&self.model, model_record.as_ref(), options)?
+        {
             config.insert("thinkingConfig".to_owned(), thinking_config);
         }
         if !tools.is_empty() {
@@ -1572,11 +1575,10 @@ pub(super) fn supports_google_strict_tool_sampling(model_id: &str) -> bool {
 /// Build Gemini's generation configuration from the request options supported by Pi.
 fn google_thinking_config(
     model_id: &str,
+    model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
 ) -> Result<Option<Value>> {
-    let model = find_model("google-generative-ai", model_id);
     let supports_reasoning = model
-        .as_ref()
         .map(|model| model.capabilities.reasoning)
         .unwrap_or_else(|| infer_google_reasoning_support(model_id));
     if !supports_reasoning {
@@ -1584,9 +1586,7 @@ fn google_thinking_config(
         return Ok(None);
     }
 
-    let level_map = model
-        .as_ref()
-        .and_then(|model| model.thinking_level_map.as_ref());
+    let level_map = model.and_then(|model| model.thinking_level_map.as_ref());
     if let Some(thinking) = options.google_thinking.as_ref() {
         if !thinking.enabled {
             return disabled_google_thinking_config(model_id, level_map).map(Some);
@@ -1904,6 +1904,8 @@ fn google_contents(
     let mut normalized_ids = HashMap::<String, String>::new();
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut tool_results = HashMap::<String, ()>::new();
+    let mut dropped_tool_call_ids = std::collections::HashSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in messages {
         match message {
@@ -1917,6 +1919,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": crate::model::developer_turn_text(text)}]
@@ -1934,6 +1937,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": message.text_for_provider(content)}],
@@ -1949,6 +1953,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 let image_parts = if supports_images {
                     images.len()
                 } else {
@@ -1996,8 +2001,20 @@ fn google_contents(
                 // Pi's transcript transformer drops incomplete assistant turns
                 // so they are not replayed as model input.
                 if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
 
                 let parts = google_assistant_parts(GoogleAssistantPartsParams {
                     replay: replay.as_ref(),
@@ -2021,6 +2038,11 @@ fn google_contents(
                 is_error,
                 replay,
             } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 let name = replay
                     .as_ref()
                     .map(|replay| replay.tool_name.as_str())
@@ -2823,5 +2845,55 @@ mod tests {
             "VALIDATED"
         );
         crate::model_catalog::replace_dynamic_provider_models("google", Vec::new());
+    }
+
+    #[test]
+    fn google_thinking_config_uses_catalog_model_and_contents_drop_orphaned_tool_results() {
+        let model = find_model("google", "gemini-3.1-pro-preview")
+            .expect("gemini-3.1-pro-preview in catalog");
+        let default_cfg = google_thinking_config(
+            "gemini-3.1-pro-preview",
+            Some(&model),
+            &ProviderRequestOptions::default(),
+        )
+        .unwrap()
+        .expect("thinking config");
+        assert!(
+            default_cfg.get("thinkingBudget").is_none(),
+            "Gemini 3.1 Pro must clamp default off to a supported thinkingLevel, got {default_cfg}"
+        );
+        assert!(default_cfg.get("thinkingLevel").is_some(), "{default_cfg}");
+
+        let messages = vec![
+            Message::User("hi".to_owned()),
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![crate::model::ToolCall {
+                    id: "call-err".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                    arguments_error: None,
+                }],
+                usage: None,
+                stop_reason: Some("aborted".to_owned()),
+                response_id: None,
+                replay: None,
+            },
+            Message::ToolResult {
+                id: "call-err".to_owned(),
+                content: "cancelled".to_owned(),
+                is_error: true,
+                replay: None,
+            },
+        ];
+        let contents = google_contents(
+            &messages,
+            "google",
+            "google-generative-ai",
+            "gemini-2.5-flash",
+            true,
+        )
+        .expect("orphaned tool result after aborted assistant must be skipped");
+        assert_eq!(contents.len(), 1);
     }
 }

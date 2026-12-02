@@ -746,6 +746,7 @@ async fn send_anthropic_body(
         let wire_headers = anthropic_wire_headers(&attempt_headers)?;
 
         let attempt = if let Some(transport) = options.http_transport.as_ref() {
+            let deadline = tokio::time::Instant::now() + timeout;
             let send = transport.send(ProviderHttpRequest {
                 method: ProviderHttpMethod::Post,
                 url: endpoint.to_owned(),
@@ -757,12 +758,12 @@ async fn send_anthropic_body(
                 Some(signal) => tokio::select! {
                     biased;
                     _ = signal.cancelled() => bail!("Anthropic request was aborted"),
-                    result = tokio::time::timeout(timeout, send) => result,
+                    result = tokio::time::timeout_at(deadline, send) => result,
                 },
-                None => tokio::time::timeout(timeout, send).await,
+                None => tokio::time::timeout_at(deadline, send).await,
             };
             match result {
-                Ok(Ok(response)) => Ok(AnthropicResponse::Injected(response)),
+                Ok(Ok(response)) => Ok(AnthropicResponse::Injected { response, deadline }),
                 Ok(Err(error)) => Err((error, true)),
                 Err(_) => Err((anyhow::anyhow!("Anthropic request timed out"), true)),
             }
@@ -2023,6 +2024,9 @@ fn anthropic_messages(
             append_tool_results(result, synthetic, last_is_tool_result);
         };
 
+    let mut dropped_tool_call_ids = std::collections::HashSet::<String>::new();
+    let mut after_dropped_assistant = false;
+
     let mut index = 0;
     while index < messages.len() {
         match &messages[index] {
@@ -2034,6 +2038,7 @@ fn anthropic_messages(
                     &mut last_wire_message_is_tool_result,
                 );
                 last_wire_message_is_tool_result = false;
+                after_dropped_assistant = false;
                 result.push(json!({
                     "role": "user",
                     "content": crate::model::developer_turn_text(text)
@@ -2050,6 +2055,7 @@ fn anthropic_messages(
                     &mut last_wire_message_is_tool_result,
                 );
                 last_wire_message_is_tool_result = false;
+                after_dropped_assistant = false;
                 if !anthropic_js_trim(content).is_empty() {
                     result.push(json!({"role": "user", "content": messages[index].text_for_provider(content)}));
                 }
@@ -2063,6 +2069,7 @@ fn anthropic_messages(
                     &mut last_wire_message_is_tool_result,
                 );
                 last_wire_message_is_tool_result = false;
+                after_dropped_assistant = false;
                 let mut content = Vec::new();
                 if !anthropic_js_trim(text).is_empty() {
                     content.push(json!({"type": "text", "text": text}));
@@ -2111,9 +2118,23 @@ fn anthropic_messages(
                 );
                 last_wire_message_is_tool_result = false;
                 if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                        dropped_tool_call_ids.insert(normalize_tool_call_id(&call.id));
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                                dropped_tool_call_ids.insert(normalize_tool_call_id(&call.id));
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     index += 1;
                     continue;
                 }
+                after_dropped_assistant = false;
                 let mut content = Vec::new();
                 if let Some(replay) = replay {
                     let is_same_source = replay.provider == provider
@@ -2241,6 +2262,13 @@ fn anthropic_messages(
                 {
                     let normalized_id =
                         tool_call_ids.get(id).cloned().unwrap_or_else(|| id.clone());
+                    if (after_dropped_assistant && pending_tool_calls.is_empty())
+                        || dropped_tool_call_ids.contains(id.as_str())
+                        || dropped_tool_call_ids.contains(normalized_id.as_str())
+                    {
+                        index += 1;
+                        continue;
+                    }
                     let replay_content = replay
                         .as_ref()
                         .map(|message| message.content.as_slice())
@@ -2301,7 +2329,13 @@ fn anthropic_messages(
                     index += 1;
                 }
                 content.extend(error_images);
-                append_tool_results(&mut result, content, &mut last_wire_message_is_tool_result);
+                if !content.is_empty() {
+                    append_tool_results(
+                        &mut result,
+                        content,
+                        &mut last_wire_message_is_tool_result,
+                    );
+                }
             }
         }
     }
@@ -3065,14 +3099,17 @@ fn has_explicit_authorization_header(
 
 enum AnthropicResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: tokio::time::Instant,
+    },
 }
 
 impl AnthropicResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected(response) => response.metadata.status,
+            Self::Injected { response, .. } => response.metadata.status,
         }
     }
 
@@ -3092,7 +3129,7 @@ impl AnthropicResponse {
                     })
                     .collect(),
             },
-            Self::Injected(response) => ProviderResponse {
+            Self::Injected { response, .. } => ProviderResponse {
                 status: response.metadata.status,
                 status_text: response.metadata.status_text.clone(),
                 headers: response
@@ -3112,7 +3149,7 @@ impl AnthropicResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected(response) => response
+            Self::Injected { response, .. } => response
                 .metadata
                 .headers
                 .iter()
@@ -3140,12 +3177,12 @@ impl AnthropicResponse {
                     .await
                     .context("read Anthropic stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected(response) => response
-                    .body
-                    .next_chunk()
-                    .await
-                    .transpose()
-                    .context("read injected Anthropic stream"),
+                Self::Injected { response, deadline } => {
+                    match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
+                        Ok(chunk) => chunk.transpose().context("read injected Anthropic stream"),
+                        Err(_) => bail!("Anthropic request timed out"),
+                    }
+                }
             }
         };
         match signal {
@@ -4295,5 +4332,97 @@ mod tests {
                 .is_some_and(|message| message.contains("connection dropped"))
         );
         assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
+    }
+
+    #[tokio::test]
+    async fn injected_stream_honors_timeout_and_skips_orphaned_tool_results() {
+        struct HangingBodyTransport;
+
+        impl ProviderTransport for HangingBodyTransport {
+            fn send<'a>(
+                &'a self,
+                _request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    let (sender, body) = ProviderResponseBody::channel(1);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(sender);
+                    });
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 200,
+                            status_text: Some("OK".to_owned()),
+                            headers: BTreeMap::new(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let messages = vec![
+            Message::User("hi".to_owned()),
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![crate::model::ToolCall {
+                    id: "toolu_err".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                    arguments_error: None,
+                }],
+                usage: None,
+                stop_reason: Some("error".to_owned()),
+                response_id: None,
+                replay: None,
+            },
+            Message::ToolResult {
+                id: "toolu_err".to_owned(),
+                content: "failed".to_owned(),
+                is_error: true,
+                replay: None,
+            },
+        ];
+        let encoded = anthropic_messages(
+            &messages,
+            false,
+            "anthropic",
+            "claude-sonnet-4-5",
+            true,
+            false,
+            None,
+        );
+        assert_eq!(encoded.len(), 1, "orphaned tool result must be skipped");
+
+        let completion = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider().complete_with_stream_events(
+                &[Message::User("hi".to_owned())],
+                "",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(Arc::new(HangingBodyTransport)),
+                    timeout_ms: Some(40),
+                    ..Default::default()
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            ),
+        )
+        .await
+        .expect("injected body read must time out promptly");
+        match completion {
+            Ok(done) => {
+                assert_eq!(done.stop_reason.as_deref(), Some("error"));
+                assert!(
+                    done.error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("timed out")),
+                    "{done:?}"
+                );
+            }
+            Err(err) => assert!(format!("{err:#}").contains("timed out"), "{err:#}"),
+        }
     }
 }

@@ -1290,12 +1290,15 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
     let mut transformed = Vec::with_capacity(messages.len());
     let mut pending_tool_calls = Vec::<ToolCall>::new();
     let mut existing_tool_result_ids = BTreeSet::<String>::new();
+    let mut dropped_tool_call_ids = BTreeSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in messages {
         match message {
             Message::Assistant {
                 tool_calls,
                 stop_reason,
+                replay,
                 ..
             } => {
                 close_pending_tool_calls(
@@ -1307,8 +1310,22 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                     .as_deref()
                     .is_some_and(|reason| matches!(reason, "error" | "aborted"))
                 {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                        dropped_tool_call_ids.insert(normalize_tool_call_id(&call.id));
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                                dropped_tool_call_ids.insert(normalize_tool_call_id(&call.id));
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
                 if !tool_calls.is_empty() {
                     pending_tool_calls.clone_from(tool_calls);
                     existing_tool_result_ids.clear();
@@ -1316,11 +1333,18 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                 transformed.push(message.clone());
             }
             Message::ToolResult { id, .. } => {
+                let normalized = normalize_tool_call_id(id);
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                    || dropped_tool_call_ids.contains(normalized.as_str())
+                {
+                    continue;
+                }
                 // Tool calls are normalized before they're sent to Bedrock, so
                 // match results against that same ID. A persisted result may
                 // already carry the normalized ID while its assistant call
                 // still carries the original provider ID.
-                existing_tool_result_ids.insert(normalize_tool_call_id(id));
+                existing_tool_result_ids.insert(normalized);
                 transformed.push(message.clone());
             }
             Message::User(_)
@@ -1333,6 +1357,7 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 transformed.push(message.clone());
             }
         }

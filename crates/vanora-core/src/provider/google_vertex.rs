@@ -1172,6 +1172,8 @@ fn google_contents(
     let mut normalized_ids = HashMap::<String, String>::new();
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut tool_results = HashMap::<String, ()>::new();
+    let mut dropped_tool_call_ids = std::collections::HashSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in messages {
         match message {
@@ -1185,6 +1187,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": crate::model::developer_turn_text(text)}]
@@ -1202,6 +1205,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 contents.push(json!({"role": "user", "parts": [{"text": message.text_for_provider(content)}]}));
             }
             Message::UserWithImages { text, images, .. } => {
@@ -1214,6 +1218,7 @@ fn google_contents(
                 );
                 pending_tool_calls.clear();
                 tool_results.clear();
+                after_dropped_assistant = false;
                 let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -1258,8 +1263,20 @@ fn google_contents(
 
                 // Pi excludes incomplete assistant turns from provider replay.
                 if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
 
                 let parts = google_assistant_parts(GoogleAssistantPartsParams {
                     replay: replay.as_ref(),
@@ -1283,6 +1300,11 @@ fn google_contents(
                 is_error,
                 replay,
             } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 let name = replay
                     .as_ref()
                     .map(|replay| replay.tool_name.as_str())

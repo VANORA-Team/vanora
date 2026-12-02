@@ -1196,14 +1196,17 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 
 enum CompletionsResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: tokio::time::Instant,
+    },
 }
 
 impl CompletionsResponse {
     fn status(&self) -> u16 {
         match self {
             Self::Reqwest(response) => response.status().as_u16(),
-            Self::Injected(response) => response.metadata.status,
+            Self::Injected { response, .. } => response.metadata.status,
         }
     }
 
@@ -1223,7 +1226,7 @@ impl CompletionsResponse {
                     })
                     .collect(),
             },
-            Self::Injected(response) => ProviderResponse {
+            Self::Injected { response, .. } => ProviderResponse {
                 status: response.metadata.status,
                 status_text: response.metadata.status_text.clone(),
                 headers: response
@@ -1243,7 +1246,7 @@ impl CompletionsResponse {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            Self::Injected(response) => response
+            Self::Injected { response, .. } => response
                 .metadata
                 .headers
                 .iter()
@@ -1263,12 +1266,14 @@ impl CompletionsResponse {
                     .await
                     .context("read OpenAI Chat Completions stream")
                     .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-                Self::Injected(response) => response
-                    .body
-                    .next_chunk()
-                    .await
-                    .transpose()
-                    .context("read injected OpenAI Chat Completions stream"),
+                Self::Injected { response, deadline } => {
+                    match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
+                        Ok(chunk) => chunk
+                            .transpose()
+                            .context("read injected OpenAI Chat Completions stream"),
+                        Err(_) => bail!("OpenAI Chat Completions request timed out"),
+                    }
+                }
             }
         };
         match signal {
@@ -1344,22 +1349,26 @@ async fn send_completions_request(
                 body: Some(body.to_vec()),
                 timeout_ms: Some(timeout_ms),
             };
+            let deadline = tokio::time::Instant::now() + timeout;
             let send = transport.send(request);
             let send_result = match options.signal.as_ref() {
                 Some(signal) => tokio::select! {
                     biased;
                     _ = signal.cancelled() => bail!("OpenAI Chat Completions request was aborted"),
-                    result = tokio::time::timeout(timeout, send) => match result {
+                    result = tokio::time::timeout_at(deadline, send) => match result {
                         Ok(result) => result,
                         Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
                     },
                 },
-                None => match tokio::time::timeout(timeout, send).await {
+                None => match tokio::time::timeout_at(deadline, send).await {
                     Ok(result) => result,
                     Err(_) => Err(anyhow::anyhow!("OpenAI Chat Completions request timed out")),
                 },
             };
-            (send_result.map(CompletionsResponse::Injected), true)
+            (
+                send_result.map(|response| CompletionsResponse::Injected { response, deadline }),
+                true,
+            )
         } else {
             let send = client
                 .post(url)
@@ -2771,6 +2780,8 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
     let mut result = Vec::with_capacity(messages.len());
     let mut pending_tool_calls = Vec::<String>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
+    let mut dropped_tool_call_ids = HashSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in &normalized_messages {
         match message {
@@ -2787,8 +2798,20 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                     &mut existing_tool_result_ids,
                 );
                 if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
                 let calls = replay_assistant_content(
                     text,
                     tool_calls,
@@ -2811,6 +2834,11 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                 result.push(message.clone());
             }
             Message::ToolResult { id, .. } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
@@ -2824,6 +2852,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 result.push(message.clone());
             }
         }
@@ -3680,5 +3709,102 @@ mod tests {
         let assistant = &bodies[1]["messages"][1];
         assert_eq!(assistant["reasoning_text"], "step 1");
         assert_eq!(assistant["reasoning_opaque"], "opaque-sig-abc");
+    }
+
+    #[tokio::test]
+    async fn injected_stream_honors_timeout_and_skips_orphaned_tool_results() {
+        struct HangingBodyTransport;
+
+        impl ProviderTransport for HangingBodyTransport {
+            fn send<'a>(
+                &'a self,
+                _request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    let (sender, body) = ProviderResponseBody::channel(1);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(sender);
+                    });
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 200,
+                            status_text: Some("OK".to_owned()),
+                            headers: BTreeMap::new(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let transformed = transform_transcript(
+            &[
+                Message::User("hi".to_owned()),
+                Message::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![crate::model::ToolCall {
+                        id: "call_err".to_owned(),
+                        name: "read".to_owned(),
+                        input: json!({}),
+                        arguments_error: None,
+                    }],
+                    usage: None,
+                    stop_reason: Some("aborted".to_owned()),
+                    response_id: None,
+                    replay: None,
+                },
+                Message::ToolResult {
+                    id: "call_err".to_owned(),
+                    content: "cancelled".to_owned(),
+                    is_error: true,
+                    replay: None,
+                },
+            ],
+            "openai",
+            "gpt-4o",
+        );
+        assert_eq!(transformed.len(), 1, "orphaned tool result must be skipped");
+
+        let provider = OpenAiCompletionsProvider {
+            client: Client::new(),
+            provider: "openai".to_owned(),
+            model: "gpt-4o".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: "test-key".to_owned(),
+            model_headers: HeaderMap::new(),
+            compat: None,
+            model_record: None,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.complete_with_stream_events(
+                &[Message::User("hi".to_owned())],
+                "",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(Arc::new(HangingBodyTransport)),
+                    timeout_ms: Some(40),
+                    ..Default::default()
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            ),
+        )
+        .await
+        .expect("injected completions body read must time out promptly");
+        match outcome {
+            Ok(done) => {
+                assert_eq!(done.stop_reason.as_deref(), Some("error"));
+                assert!(
+                    done.error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("timed out")),
+                    "{done:?}"
+                );
+            }
+            Err(err) => assert!(format!("{err:#}").contains("timed out"), "{err:#}"),
+        }
     }
 }

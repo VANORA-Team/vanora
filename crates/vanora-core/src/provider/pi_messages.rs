@@ -927,6 +927,8 @@ fn pi_context(
     let mut tool_names = BTreeMap::<String, String>::new();
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut existing_tool_result_ids = BTreeSet::<String>::new();
+    let mut dropped_tool_call_ids = BTreeSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in messages {
         match message {
@@ -936,6 +938,7 @@ fn pi_context(
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 transcript.push(json!({
                     "role": "user",
                     "content": crate::model::developer_turn_text(text),
@@ -948,6 +951,7 @@ fn pi_context(
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 transcript.push(json!({
                     "role": "user",
                     "content": content,
@@ -960,6 +964,7 @@ fn pi_context(
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 transcript.push(json!({
                     "role": "user",
                     "content": message.text_for_provider(text),
@@ -976,6 +981,7 @@ fn pi_context(
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
                 let content = if images.is_empty() {
                     json!(text)
                 } else {
@@ -1052,8 +1058,13 @@ fn pi_context(
                 // Pi's transformMessages excludes incomplete failed turns before they
                 // are sent back as conversation history.
                 if matches!(assistant_stop_reason.as_str(), "error" | "aborted") {
+                    for (call_id, _) in &calls {
+                        dropped_tool_call_ids.insert(call_id.clone());
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
 
                 for (id, name) in &calls {
                     tool_names.insert(id.clone(), name.clone());
@@ -1068,6 +1079,11 @@ fn pi_context(
                 is_error,
                 replay,
             } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 existing_tool_result_ids.insert(id.clone());
                 if let Some(replay) = replay {
                     transcript.push(
