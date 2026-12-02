@@ -1303,7 +1303,7 @@ fn session_tree_entry_is_tool_call_only(entry: &Value) -> bool {
         }
         let payload = data.get("payload").unwrap_or(&Value::Null);
         let has_text = !session_tree_payload_text(payload).trim().is_empty();
-        let stop = data
+        let stop = payload
             .get("stop_reason")
             .and_then(Value::as_str)
             .unwrap_or_default();
@@ -7021,5 +7021,31 @@ mod tests {
     fn hotkeys_escape_pipes_in_table_cells() {
         assert_eq!(markdown_table_cell("Ctrl+|Split"), "Ctrl+\\|Split");
         assert_eq!(markdown_table_cell("Next model"), "Next model");
+    }
+
+    #[test]
+    fn tree_keeps_errored_and_aborted_tool_call_only_assistant_entries_visible() {
+        let errored = json!({
+            "kind": "message",
+            "data": {
+                "type": "assistant",
+                "payload": {
+                    "text": "",
+                    "stop_reason": "error"
+                }
+            }
+        });
+        assert!(!session_tree_entry_is_tool_call_only(&errored));
+        let normal = json!({
+            "kind": "message",
+            "data": {
+                "type": "assistant",
+                "payload": {
+                    "text": "",
+                    "stop_reason": "tool_use"
+                }
+            }
+        });
+        assert!(session_tree_entry_is_tool_call_only(&normal));
     }
 }

@@ -6,19 +6,25 @@ pub(crate) fn tool_detail_marker(detail_id: u64) -> String {
     format!("{TOOL_DETAIL_MARKER_PREFIX}{detail_id}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
+pub(crate) fn bash_block_marker(bash_id: u64) -> String {
+    format!("{BASH_BLOCK_MARKER_PREFIX}{bash_id}{TOOL_DETAIL_MARKER_SUFFIX}")
+}
+
 pub(crate) fn transcript_image_marker(index: usize) -> String {
     format!("{TRANSCRIPT_IMAGE_MARKER_PREFIX}{index}{TOOL_DETAIL_MARKER_SUFFIX}")
 }
 
-/// `text` with every tool detail marker named in `detail_ids` moved to its new id, and every image
-/// marker below `preview_count` moved up by `preview_offset`, in one pass.
+/// `text` with every tool detail marker named in `detail_ids` and bash block marker named in
+/// `bash_ids` moved to its new id, and every image marker below `preview_count` moved up by
+/// `preview_offset`, in one pass.
 ///
 /// Each marker is read once from the old numbering, so a new id that an old marker still holds is
-/// never renamed a second time. Markers outside both ranges, and bodies that are not the canonical
+/// never renamed a second time. Markers outside all ranges, and bodies that are not the canonical
 /// number a marker is written with, are copied unchanged, the way an exact replace left them.
 pub(crate) fn renumber_transcript_markers(
     text: &str,
     detail_ids: &HashMap<u64, u64>,
+    bash_ids: &HashMap<u64, u64>,
     preview_offset: usize,
     preview_count: usize,
 ) -> String {
@@ -33,9 +39,13 @@ pub(crate) fn renumber_transcript_markers(
     while let Some(lead) = rest.find(TRANSCRIPT_MARKER_LEAD) {
         renumbered.push_str(&rest[..lead]);
         let from_lead = &rest[lead..];
-        let prefix = [TOOL_DETAIL_MARKER_PREFIX, TRANSCRIPT_IMAGE_MARKER_PREFIX]
-            .into_iter()
-            .find(|prefix| from_lead.starts_with(prefix));
+        let prefix = [
+            TOOL_DETAIL_MARKER_PREFIX,
+            BASH_BLOCK_MARKER_PREFIX,
+            TRANSCRIPT_IMAGE_MARKER_PREFIX,
+        ]
+        .into_iter()
+        .find(|prefix| from_lead.starts_with(prefix));
         // Only a whole marker with a canonical number is one; anything else is text, and the scan
         // resumes right after its lead so a marker that follows is still found.
         let marker = prefix.and_then(|prefix| {
@@ -47,6 +57,11 @@ pub(crate) fn renumber_transcript_markers(
                 detail_ids
                     .get(&old_id)
                     .map(|new_id| tool_detail_marker(*new_id))
+            } else if prefix == BASH_BLOCK_MARKER_PREFIX {
+                let old_id = canonical_number::<u64>(&body[..end])?;
+                bash_ids
+                    .get(&old_id)
+                    .map(|new_id| bash_block_marker(*new_id))
             } else {
                 let index = canonical_number::<usize>(&body[..end])?;
                 (index < preview_count).then(|| transcript_image_marker(preview_offset + index))

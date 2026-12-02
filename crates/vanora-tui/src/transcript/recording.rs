@@ -813,6 +813,13 @@ impl Transcript {
                 self.call_detail_ids.insert(call_id, *new_id);
             }
         }
+        let mut bash_ids = HashMap::new();
+        for (old_id, block) in history.bash_blocks {
+            self.next_bash_id = self.next_bash_id.saturating_add(1).max(1);
+            let new_id = self.next_bash_id;
+            bash_ids.insert(old_id, new_id);
+            self.bash_blocks.insert(new_id, block);
+        }
         self.process_commands.extend(history.process_commands);
         let preview_offset = self.inline_previews.len();
         let history_preview_count = history.inline_previews.len();
@@ -823,6 +830,7 @@ impl Transcript {
         let history_text = renumber_transcript_markers(
             &history.text,
             &detail_ids,
+            &bash_ids,
             preview_offset,
             history_preview_count,
         );
@@ -832,6 +840,7 @@ impl Transcript {
                 let before = renumber_transcript_markers(
                     &history.text[..anchor],
                     &detail_ids,
+                    &bash_ids,
                     preview_offset,
                     history_preview_count,
                 );

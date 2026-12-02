@@ -2372,20 +2372,74 @@ fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
 #[test]
 fn renumbering_markers_moves_overlapping_image_indexes_once() {
     let text = format!(
-        "a{}b{}c{}d\u{e000}vanora-image:01\u{e001}",
+        "a{}b{}c{}d{}e\u{e000}vanora-image:01\u{e001}",
         transcript_image_marker(0),
         transcript_image_marker(1),
         tool_detail_marker(7),
+        bash_block_marker(3),
     );
-    let renumbered = renumber_transcript_markers(&text, &HashMap::from([(7, 2)]), 1, 2);
+    let renumbered = renumber_transcript_markers(
+        &text,
+        &HashMap::from([(7, 2)]),
+        &HashMap::from([(3, 9)]),
+        1,
+        2,
+    );
     assert_eq!(
         renumbered,
         format!(
-            "a{}b{}c{}d\u{e000}vanora-image:01\u{e001}",
+            "a{}b{}c{}d{}e\u{e000}vanora-image:01\u{e001}",
             transcript_image_marker(1),
             transcript_image_marker(2),
             tool_detail_marker(2),
+            bash_block_marker(9),
         ),
         "every marker moves once and a non-canonical body stays text"
     );
+}
+
+#[test]
+fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
+    let mut live = Transcript::default();
+    live.record_bash_block(BashBlock {
+        command: "echo live".to_owned(),
+        output: "live\n".to_owned(),
+        is_error: false,
+        cancelled: false,
+        exit_code: Some(0),
+        full_output_path: None,
+        full_output_error: None,
+        exclude_from_context: false,
+        truncated: false,
+    });
+
+    let mut history = Transcript::default();
+    history.record_bash_block(BashBlock {
+        command: "echo old".to_owned(),
+        output: "old\n".to_owned(),
+        is_error: false,
+        cancelled: false,
+        exit_code: Some(0),
+        full_output_path: None,
+        full_output_error: None,
+        exclude_from_context: false,
+        truncated: false,
+    });
+
+    live.merge_history_after_header(history);
+
+    assert_eq!(live.bash_blocks.len(), 2);
+    let commands: Vec<&str> = live
+        .bash_blocks
+        .values()
+        .map(|block| block.command.as_str())
+        .collect();
+    assert!(commands.contains(&"echo live"), "{commands:?}");
+    assert!(commands.contains(&"echo old"), "{commands:?}");
+    for id in live.bash_blocks.keys() {
+        assert!(
+            live.text.contains(&bash_block_marker(*id)),
+            "merged transcript text must reference renumbered bash block {id}"
+        );
+    }
 }
