@@ -482,8 +482,8 @@ fn format_location(
         return format!(
             "{}:{}:{}",
             location.uri,
-            location.range.start.line + 1,
-            location.range.start.character + 1
+            location.range.start.line.saturating_add(1),
+            location.range.start.character.saturating_add(1)
         );
     };
     let display = display_file(workspace, &path);
@@ -494,21 +494,29 @@ fn format_location(
         .as_deref()
         .and_then(|text| encoding.decode_position(text, &location.range.start))
         .map(|(_, character)| character)
-        .unwrap_or(location.range.start.character + 1);
-    format!("{display}:{}:{character}", location.range.start.line + 1)
+        .unwrap_or(location.range.start.character.saturating_add(1));
+    format!(
+        "{display}:{}:{character}",
+        location.range.start.line.saturating_add(1)
+    )
 }
 
 fn read_text_for_positions(path: &Path) -> Option<String> {
     // A server-supplied location is display-only, but it still reads file
-    // contents, so it follows the same protected-path rule as the read tool.
+    // contents, so it follows the same protected-path rule as the read tool,
+    // including canonicalizing symlinks before checking and reading.
     if crate::permissions::is_protected_path(path) {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if crate::permissions::is_protected_path(&canonical) {
+        return None;
+    }
+    let metadata = std::fs::metadata(&canonical).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LOCATION_FILE_BYTES {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    std::fs::read_to_string(&canonical).ok()
 }
 
 fn render_hover(value: &Value) -> String {
@@ -739,8 +747,11 @@ fn format_symbol_location(
         .as_deref()
         .and_then(|text| encoding.decode_position(text, &range.start))
         .map(|(_, character)| character)
-        .unwrap_or(range.start.character + 1);
-    Some(format!("{display}:{}:{character}", range.start.line + 1))
+        .unwrap_or(range.start.character.saturating_add(1));
+    Some(format!(
+        "{display}:{}:{character}",
+        range.start.line.saturating_add(1)
+    ))
 }
 
 fn render_diagnostics(
@@ -770,8 +781,8 @@ fn render_diagnostics(
         let (line, character) = encoding
             .decode_position(text, &diagnostic.range.start)
             .unwrap_or((
-                diagnostic.range.start.line + 1,
-                diagnostic.range.start.character + 1,
+                diagnostic.range.start.line.saturating_add(1),
+                diagnostic.range.start.character.saturating_add(1),
             ));
         let message = limit_text(
             &diagnostic
@@ -1324,5 +1335,49 @@ mod tests {
             object.insert(key.clone(), value.clone());
         }
         base
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_text_for_positions_rejects_symlink_to_protected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join(".env");
+        fs::write(&secret, "SECRET=top-secret\n").unwrap();
+        let alias = dir.path().join("public.rs");
+        std::os::unix::fs::symlink(&secret, &alias).unwrap();
+        assert!(
+            read_text_for_positions(&alias).is_none(),
+            "symlink to protected .env must not be read"
+        );
+    }
+
+    #[test]
+    fn render_diagnostics_and_locations_saturate_u32_max_positions() {
+        let diag = Diagnostic {
+            range: Range {
+                start: crate::lsp::protocol::Position {
+                    line: u32::MAX,
+                    character: u32::MAX,
+                },
+                end: crate::lsp::protocol::Position {
+                    line: u32::MAX,
+                    character: u32::MAX,
+                },
+            },
+            severity: Some(1),
+            source: None,
+            message: "overflow test".to_owned(),
+        };
+        let rendered = render_diagnostics(
+            "a.rs",
+            "",
+            PositionEncoding::Utf16,
+            &[diag],
+            SeverityFilter::All,
+        );
+        assert!(
+            rendered.contains(&format!("a.rs:{}:{}:", u32::MAX, u32::MAX)),
+            "{rendered}"
+        );
     }
 }

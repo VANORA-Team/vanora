@@ -57,13 +57,24 @@ pub(crate) fn uri_to_path(uri: &str) -> Result<PathBuf> {
 fn normalize_path(path: &str) -> String {
     #[cfg(windows)]
     {
-        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-        path.replace('\\', "/")
+        normalize_windows_verbatim_path(path)
     }
     #[cfg(not(windows))]
     {
         path.to_owned()
     }
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_verbatim_path(path: &str) -> String {
+    if let Some(rest) = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\unc\"))
+    {
+        return format!("//{}", rest.replace('\\', "/"));
+    }
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    path.replace('\\', "/")
 }
 
 fn percent_decode(input: &str) -> Result<String> {
@@ -141,6 +152,22 @@ mod tests {
         assert_eq!(
             uri_to_path("file:///a/%E4%B8%AD.rs").unwrap(),
             PathBuf::from("/a/中.rs")
+        );
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_and_unc_paths() {
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\C:\work\a.rs"),
+            "C:/work/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\UNC\server\share\a.rs"),
+            "//server/share/a.rs"
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(r"\\?\unc\server\share\a.rs"),
+            "//server/share/a.rs"
         );
     }
 }

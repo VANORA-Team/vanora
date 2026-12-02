@@ -24,7 +24,7 @@ use crate::lsp::protocol::{
     Diagnostic, PublishDiagnosticsParams, ServerCapabilities, error_message, read_message,
     response_error, response_result, write_message,
 };
-use crate::lsp::uri::path_to_uri;
+use crate::lsp::uri::{path_to_uri, uri_to_path};
 
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const DIAGNOSTIC_QUIET: Duration = Duration::from_millis(250);
@@ -658,12 +658,15 @@ impl ServerHandle {
         match (id, method) {
             (Some(id), Some(method)) => {
                 let response = self.server_request_response(&method, &id, message.get("params"));
-                if let Err(error) = self
-                    .send_value(response, Instant::now() + CONTROL_WRITE_TIMEOUT, None)
-                    .await
-                {
-                    self.push_stderr(&format!("could not answer `{method}`: {error:#}"));
-                }
+                let server = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(error) = server
+                        .send_value(response, Instant::now() + CONTROL_WRITE_TIMEOUT, None)
+                        .await
+                    {
+                        server.push_stderr(&format!("could not answer `{method}`: {error:#}"));
+                    }
+                });
             }
             (Some(id), None) => {
                 let Some(id) = id.as_i64() else {
@@ -750,8 +753,11 @@ impl ServerHandle {
                 else {
                     return;
                 };
+                let uri = uri_to_path(&params.uri)
+                    .and_then(|path| path_to_uri(&path))
+                    .unwrap_or(params.uri);
                 self.published.lock().unwrap().insert(
-                    params.uri,
+                    uri,
                     PublishedDiagnostics {
                         version: params.version,
                         items: params.diagnostics,
@@ -1975,6 +1981,60 @@ mod tests {
             captured.contains("still alive"),
             "stderr should keep draining after invalid UTF-8 bytes: {captured:?}"
         );
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn publish_diagnostics_normalizes_percent_encoding_for_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let (client, server) = duplex();
+        let (client_read, client_write) = tokio::io::split(client);
+        let (server_read, server_write) = tokio::io::split(server);
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(server_read);
+            let mut writer = server_write;
+            let Some(message) = read_message(&mut reader).await.unwrap() else {
+                return;
+            };
+            let id = message.get("id").cloned().unwrap();
+            respond_initialize(&mut writer, id, json!({})).await;
+            std::future::pending::<()>().await;
+        });
+        let handle = ServerHandle::connect(
+            server_config(root.path()),
+            root.path(),
+            Box::new(client_write),
+            Box::new(client_read),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let file = root.path().join("my file.rs");
+        let canonical_uri = path_to_uri(&file).unwrap();
+        // Server emits lowercase hex percent-encoding (`%20` -> still `%20`, or `%23` -> `%23` vs `%23` / unencoded).
+        let unnormalized_uri = format!(
+            "file://{}/my%20file%2ers",
+            root.path().to_str().unwrap().trim_end_matches('/')
+        );
+        handle.handle_notification(
+            "textDocument/publishDiagnostics",
+            Some(&json!({
+                "uri": unnormalized_uri,
+                "diagnostics": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "message": "unused variable"
+                }]
+            })),
+        );
+        let stored = handle.published.lock().unwrap();
+        assert!(
+            stored.contains_key(&canonical_uri),
+            "published diagnostics must be keyed under normalized URI {canonical_uri}; keys: {:?}",
+            stored.keys().collect::<Vec<_>>()
+        );
+        drop(stored);
         drop(handle);
     }
 }
