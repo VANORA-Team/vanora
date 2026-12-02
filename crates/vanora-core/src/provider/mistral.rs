@@ -342,7 +342,9 @@ impl MistralProvider {
         }
         let mut response = response;
         if !(200..300).contains(&metadata.status) {
-            let body = response.read_all_body().await?;
+            let body = response
+                .read_all_body(options.signal.as_ref(), timeout_ms)
+                .await?;
             let body = truncate_chars(
                 body.trim_matches(is_ecmascript_whitespace),
                 MAX_MISTRAL_ERROR_BODY_CHARS,
@@ -630,9 +632,49 @@ impl MistralResponse {
         }
     }
 
-    async fn read_all_body(&mut self) -> Result<String> {
+    async fn read_all_body(
+        &mut self,
+        signal: Option<&crate::CancellationToken>,
+        timeout_ms: u64,
+    ) -> Result<String> {
         let mut body = Vec::new();
-        while let Some(chunk) = self.next_chunk().await? {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if signal.is_some_and(|signal| signal.is_cancelled()) {
+                bail!("Mistral request was aborted");
+            }
+            let chunk = match self {
+                Self::Reqwest(_) => {
+                    if let Some(signal) = signal {
+                        tokio::select! {
+                            biased;
+                            _ = signal.cancelled() => bail!("Mistral request was aborted"),
+                            chunk = self.next_chunk() => chunk?,
+                        }
+                    } else {
+                        self.next_chunk().await?
+                    }
+                }
+                Self::Injected(_) => {
+                    let wait = tokio::time::timeout_at(deadline, self.next_chunk());
+                    let result = if let Some(signal) = signal {
+                        tokio::select! {
+                            biased;
+                            _ = signal.cancelled() => bail!("Mistral request was aborted"),
+                            result = wait => result,
+                        }
+                    } else {
+                        wait.await
+                    };
+                    match result {
+                        Ok(chunk) => chunk?,
+                        Err(_) => bail!("Mistral request timed out after {timeout_ms}ms"),
+                    }
+                }
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             body.extend_from_slice(&chunk);
         }
         Ok(String::from_utf8_lossy(&body).into_owned())
@@ -2000,6 +2042,67 @@ mod tests {
         let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["prompt_cache_key"], "session-1");
         assert!(events.is_empty(), "HTTP errors must not start the stream");
+    }
+
+    #[tokio::test]
+    async fn non_2xx_error_body_read_honors_cancellation() {
+        struct HangingErrorTransport;
+
+        impl ProviderTransport for HangingErrorTransport {
+            fn send<'a>(
+                &'a self,
+                _request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    let (sender, body) = ProviderResponseBody::channel(1);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(sender);
+                    });
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 500,
+                            status_text: Some("Internal Server Error".to_owned()),
+                            headers: BTreeMap::new(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let provider = provider();
+        let signal = crate::CancellationToken::new();
+        let cancel_handle = signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_handle.cancel();
+        });
+        let options = ProviderRequestOptions {
+            http_transport: Some(Arc::new(HangingErrorTransport)),
+            signal: Some(signal),
+            timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.complete_with_stream_events(
+                &[Message::User("hi".to_owned())],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            ),
+        )
+        .await
+        .expect("abort must interrupt stalled error body read")
+        .expect_err("aborted error read must fail");
+        assert!(
+            error.to_string().contains("aborted"),
+            "unexpected error: {error:#}"
+        );
     }
 }
 
