@@ -4308,6 +4308,7 @@ where
                         } else {
                             if let Some(content) = payload.get("content").and_then(Value::as_str) {
                                 result.content = content.to_owned();
+                                result = tools::finalize_tool_result(result);
                             }
                             result.details = payload
                                 .get("details")

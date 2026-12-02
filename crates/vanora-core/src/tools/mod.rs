@@ -818,8 +818,8 @@ pub(crate) fn definitions_for_with_plugins(
         return Ok(definitions);
     };
     for name in allowed_tools {
-        if name == "subagent" {
-            bail!("child agents cannot invoke the subagent tool recursively");
+        if PARENT_ONLY_TOOL_NAMES.contains(&name.as_str()) {
+            bail!("child agents cannot invoke the parent-only tool {name:?}");
         }
         if name != crate::computer_use::TOOL_NAME
             && !definitions.iter().any(|tool| tool.name == *name)
@@ -1558,7 +1558,10 @@ where
             };
         }
         "task_list" => {
-            return match list_subagent_runs(background_subagents) {
+            return match list_subagent_runs(
+                background_subagents,
+                subagent_config.request_options.session_id.as_deref(),
+            ) {
                 Ok((content, is_error)) => {
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
@@ -1580,7 +1583,7 @@ where
                     )
                     .await
                 {
-                    Ok(result) => result,
+                    Ok(result) => finalize_tool_result(result),
                     Err(error) => error_result(format!("tool error: {error:#}")),
                 };
             }
@@ -3113,14 +3116,27 @@ async fn run_subagents(
             validate_background_control_input(input, "status")?;
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
-            let snapshot = manager.snapshot(background_task_id(input)?)?;
+            let task_id = background_task_id(input)?;
+            let snapshot = manager.snapshot(task_id)?;
+            ensure_subagent_belongs_to_session(
+                task_id,
+                snapshot.parent_session_id.as_deref(),
+                config.request_options.session_id.as_deref(),
+            )?;
             return Ok((format_background_snapshot(&snapshot, false), false));
         }
         Some("cancel") => {
             validate_background_control_input(input, "cancel")?;
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
-            let snapshot = manager.cancel(background_task_id(input)?)?;
+            let task_id = background_task_id(input)?;
+            let existing = manager.snapshot(task_id)?;
+            ensure_subagent_belongs_to_session(
+                task_id,
+                existing.parent_session_id.as_deref(),
+                config.request_options.session_id.as_deref(),
+            )?;
+            let snapshot = manager.cancel(task_id)?;
             let content = if snapshot.status == BackgroundSubagentStatus::Cancelling {
                 format!(
                     "Cancellation requested for background subagent task {}.",
@@ -3136,6 +3152,12 @@ async fn run_subagents(
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
             let task_id = background_task_id(input)?;
+            let existing = manager.snapshot(task_id)?;
+            ensure_subagent_belongs_to_session(
+                task_id,
+                existing.parent_session_id.as_deref(),
+                config.request_options.session_id.as_deref(),
+            )?;
             let message = input
                 .get("message")
                 .and_then(Value::as_str)
@@ -3152,6 +3174,12 @@ async fn run_subagents(
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
             let task_id = background_task_id(input)?;
+            let existing = manager.snapshot(task_id)?;
+            ensure_subagent_belongs_to_session(
+                task_id,
+                existing.parent_session_id.as_deref(),
+                config.request_options.session_id.as_deref(),
+            )?;
             let timeout_ms = input
                 .get("timeoutMs")
                 .map(|value| {
@@ -3166,7 +3194,7 @@ async fn run_subagents(
                 .unwrap_or_default()
                 .min(1_000);
             let snapshot = if timeout_ms == 0 {
-                manager.snapshot(task_id)?
+                existing
             } else {
                 match manager
                     .wait(
@@ -3601,12 +3629,40 @@ async fn subagent_completion(
     }
 }
 
+fn subagent_belongs_to_session(owner: Option<&str>, caller: Option<&str>) -> bool {
+    match (
+        owner.filter(|id| !id.is_empty()),
+        caller.filter(|id| !id.is_empty()),
+    ) {
+        (Some(owner), Some(caller)) => owner == caller,
+        _ => true,
+    }
+}
+
+fn ensure_subagent_belongs_to_session(
+    task_id: &str,
+    owner: Option<&str>,
+    caller: Option<&str>,
+) -> Result<()> {
+    if !subagent_belongs_to_session(owner, caller) {
+        bail!("subagent task {task_id:?} belongs to another session");
+    }
+    Ok(())
+}
+
 fn list_subagent_runs(
     background_subagents: Option<&BackgroundSubagentManager>,
+    caller_session_id: Option<&str>,
 ) -> Result<(String, bool)> {
     let manager = background_subagents
         .context("background subagent lifecycle is unavailable in this agent")?;
-    let runs = manager.runs();
+    let runs: Vec<_> = manager
+        .runs()
+        .into_iter()
+        .filter(|run| {
+            subagent_belongs_to_session(run.parent_session_id.as_deref(), caller_session_id)
+        })
+        .collect();
     let mut output = format!("Subagent runs ({}):", runs.len());
     for run in runs {
         let status = match run.status {
@@ -4358,8 +4414,16 @@ fn definition_permission_mode(
     }
 }
 
-fn sibling_roster(manager: &BackgroundSubagentManager) -> String {
-    let runs = manager.subscribe().borrow().clone();
+fn sibling_roster(manager: &BackgroundSubagentManager, caller_session_id: Option<&str>) -> String {
+    let runs: Vec<_> = manager
+        .subscribe()
+        .borrow()
+        .iter()
+        .filter(|run| {
+            subagent_belongs_to_session(run.parent_session_id.as_deref(), caller_session_id)
+        })
+        .cloned()
+        .collect();
     if runs.is_empty() {
         return String::new();
     }
@@ -4629,7 +4693,7 @@ async fn run_child_agent(
     };
 
     let system_prompt = background_subagents
-        .map(sibling_roster)
+        .map(|manager| sibling_roster(manager, config.request_options.session_id.as_deref()))
         .filter(|roster| !roster.is_empty())
         .map_or(system_prompt.clone(), |roster| {
             format!("{system_prompt}\n\n{roster}")
@@ -8019,7 +8083,7 @@ mod flat_tool_tests {
             origin: None,
         };
         let registration = manager.begin_run(start, false).expect("run registration");
-        let roster = super::sibling_roster(&manager);
+        let roster = super::sibling_roster(&manager, None);
         assert!(roster.contains(registration.run.task_id()), "{roster}");
         assert!(roster.contains("worker"), "{roster}");
         assert!(roster.contains("running"), "{roster}");
@@ -8038,14 +8102,38 @@ mod flat_tool_tests {
                 model_source: None,
                 schema: None,
             }],
-            parent_session_id: None,
+            parent_session_id: Some("session-a".to_owned()),
             origin: None,
         };
         let owned_registration = manager.begin_run(owned, false).expect("owned registration");
-        let roster = super::sibling_roster(&manager);
+        let roster = super::sibling_roster(&manager, Some("session-a"));
         assert!(
             roster.contains("owns=[crates/vanora-core]"),
             "sibling roster should include owns: {roster}"
+        );
+        let foreign_roster = super::sibling_roster(&manager, Some("session-b"));
+        assert!(
+            !foreign_roster.contains(owned_registration.run.task_id()),
+            "sibling roster must exclude runs belonging to another session: {foreign_roster}"
+        );
+        let (foreign_list, _) =
+            super::list_subagent_runs(Some(&manager), Some("session-b")).unwrap();
+        assert!(
+            !foreign_list.contains(owned_registration.run.task_id()),
+            "task_list must exclude runs belonging to another session: {foreign_list}"
+        );
+        assert!(
+            super::ensure_subagent_belongs_to_session(
+                owned_registration.run.task_id(),
+                Some("session-a"),
+                Some("session-b"),
+            )
+            .is_err()
+        );
+        let allowed = HashSet::from(["agent".to_owned()]);
+        assert!(
+            super::definitions_for_with_plugins(Some(&allowed), None, true).is_err(),
+            "definitions_for_with_plugins must reject parent-only tool names"
         );
         let snapshot = manager.snapshot(owned_registration.run.task_id()).unwrap();
         let progress = super::format_subagent_step_progress(&snapshot.steps[0], snapshot.status);
