@@ -32,6 +32,28 @@ fn model_catalog_warning_renders_in_the_transcript_above_the_unchanged_draft() {
 }
 
 #[test]
+fn long_command_feedback_wraps_in_the_document_while_the_editor_stays_visible() {
+    init_test_theme();
+    let mut app = test_app();
+    let draft = "Keep this draft";
+    app.set_prompt(draft.to_owned());
+    app.status =
+        "Model switch failed\nThe provider requested a different model. Please retry with an available model."
+            .to_owned();
+    let (rows, drawn) = draw_rows(&app, &[], 34, 18);
+    let input_row = usize::from(drawn.editor_input.unwrap().first_row);
+    let output = rows[..usize::from(drawn.band.unwrap().0)]
+        .iter()
+        .flat_map(|row| row.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let expected = app.status.replace('\n', " ");
+    assert!(output.contains(&expected), "{rows:?}");
+    assert!(rows[input_row].contains(draft), "{rows:?}");
+    assert_eq!(app.expanded_prompt(), draft);
+}
+
+#[test]
 fn retry_status_counts_down_and_clears_at_the_deadline() {
     let mut app = test_app();
     app.start_retry_status(2, 3, 2_500);

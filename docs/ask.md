@@ -64,6 +64,10 @@ The user can always answer in their own words instead of, or (for a
 multi-select question) as well as, picking options, so the agent never adds an
 "Other" option.
 
+The TUI wraps questions and option descriptions. When the question panel
+exceeds the space above the editor, scroll the conversation with Page Up and
+Page Down to read the full text while the answer controls stay at the bottom.
+
 ### The answers
 
 The model reads one line per question. A blocking call returns:

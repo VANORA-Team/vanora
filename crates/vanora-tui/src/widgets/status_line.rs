@@ -35,7 +35,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     App, InteractionKind, ModelSpeed, RunState, ThinkingLevel, ThinkingSelection, display_width,
-    format_token_count, keymap, sanitize_single_line, theme, thinking_theme_token, widgets::text,
+    format_token_count, keymap, sanitize_single_line, sanitize_terminal_text, theme,
+    thinking_theme_token, widgets::text,
 };
 
 /// The braille spinner the activity mark and the working row cycle through.
@@ -1068,10 +1069,12 @@ pub(crate) fn format_elapsed(seconds: u64) -> String {
     }
 }
 
-/// The row above the band: the spinner, the working label, the elapsed time, the interrupt key and
-/// the model turns since the reader's message on the left while the tab works, and the session
-/// name on the right.
-pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static> {
+/// The working row and any feedback that needs the scrollable document to display it.
+pub(crate) fn working_row_layout(
+    app: &App,
+    width: usize,
+    now: Instant,
+) -> (Line<'static>, Vec<Line<'static>>) {
     let name = app.session_name.as_deref().map(sanitize_single_line);
     let reserved_for_name = name
         .as_ref()
@@ -1149,9 +1152,10 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
     let waiting_on = app.host_tasks.awaiting_reply_on();
     let status = match waiting_on {
         Some(host) => format!("/host-task · {} needs a reply", sanitize_single_line(host)),
-        None => sanitize_single_line(&app.status),
+        None => sanitize_terminal_text(&app.status),
     };
-    if !status.is_empty() && !working_label(app).is_some_and(|label| status.starts_with(label)) {
+    let mut feedback = Vec::new();
+    if !status.is_empty() && !working_label(app).is_some_and(|label| status == label) {
         let has_activity = !left.is_empty();
         let separator = if has_activity { " · " } else { " " };
         let used = left
@@ -1159,16 +1163,20 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
             .map(|span| display_width(&span.content))
             .sum::<usize>();
         let room = width.saturating_sub(used + display_width(separator) + reserved_for_name);
-        if room >= 4 {
+        let color = theme::fg(if waiting_on.is_some() {
+            "warning"
+        } else {
+            "muted"
+        });
+        if !status.contains('\n') && display_width(&status) <= room {
             left.push(text::span(theme::fg("dim"), separator));
-            left.push(text::span(
-                theme::fg(if waiting_on.is_some() {
-                    "warning"
-                } else {
-                    "muted"
-                }),
-                truncate_right(&status, room),
-            ));
+            left.push(text::span(color, status));
+        } else {
+            feedback.extend(
+                status
+                    .split('\n')
+                    .map(|row| text::line(vec![text::span(color, row.to_owned())])),
+            );
         }
     }
 
@@ -1189,7 +1197,15 @@ pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static
             line.spans.push(text::plain(" "));
         }
     }
-    text::clip(line, u16::try_from(width).unwrap_or(u16::MAX))
+    (
+        text::clip(line, u16::try_from(width).unwrap_or(u16::MAX)),
+        feedback,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn working_row(app: &App, width: usize, now: Instant) -> Line<'static> {
+    working_row_layout(app, width, now).0
 }
 
 #[cfg(test)]
@@ -1231,7 +1247,7 @@ mod tests {
     #[test]
     fn working_row_displays_command_feedback_and_keeps_the_session_name() {
         let mut app = App::new("test", None, "model", String::new(), None);
-        app.status = "Model switch failed: server rejected the selected model".to_owned();
+        app.status = "Model switch failed: request rejected".to_owned();
         app.session_name = Some("Release".to_owned());
         let row = crate::line_text(&working_row(&app, 60, Instant::now()));
         assert!(row.contains("Model switch failed"), "{row:?}");

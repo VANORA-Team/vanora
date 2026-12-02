@@ -2351,12 +2351,44 @@ fn fork_message_runs(message: &str, selected: bool, width: u16) -> Vec<RowRun> {
     } else {
         row_run(None, "  ")
     };
+    let first = message.lines().next().unwrap_or_default();
     let mut message_run = row_run(
         None,
-        text::clip_text(message, usize::from(width.max(1)).saturating_sub(2)),
+        text::clip_text(first, usize::from(width.max(1)).saturating_sub(2)),
     );
     message_run.bold = selected;
     selected_entry_band(vec![cursor, message_run], selected, width)
+}
+
+/// Gives the currently selected fork message the document's full width and scrollback.
+pub(crate) fn fork_message_details(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(picker) = app
+        .branch_picker
+        .as_ref()
+        .filter(|picker| matches!(picker.kind, BranchPickerKind::Fork))
+    else {
+        return Vec::new();
+    };
+    let Some(BranchPickerRow::Fork(message)) =
+        picker.items.get(picker.selected).map(|item| &item.row)
+    else {
+        return Vec::new();
+    };
+    let preview_width = usize::from(picker_inner_width(width)).saturating_sub(2);
+    if !message.contains('\n') && display_width(message) <= preview_width {
+        return Vec::new();
+    }
+    let mut rows = vec![
+        blank_row(),
+        header_row(format!(
+            "Message {} of {}",
+            picker.selected + 1,
+            picker.items.len()
+        )),
+    ];
+    rows.extend(message.split('\n').map(|line| Line::from(line.to_owned())));
+    rows.push(dim_row("Shift+PgUp/PgDn scroll"));
+    rows
 }
 
 /// The counter under a fork entry, `Message 2 of 5`, banded with its message when it is selected.
@@ -6420,7 +6452,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_picker_windows_messages_and_clips_them_to_the_width() {
+    fn fork_picker_keeps_the_full_selected_message_available() {
         init_test_theme();
         let app = app_with(|app| {
             let mut items = fork_items(13);
@@ -6451,8 +6483,11 @@ mod tests {
         assert_eq!(
             text::line_width(&rows[selected]),
             40,
-            "a long message is clipped to the terminal width"
+            "the selection row fits the picker"
         );
+        let details = fork_message_details(&app, 40);
+        let full = details.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        assert!(full.contains(&"x".repeat(200)), "{full}");
         assert!(
             rows.iter().any(|row| row_text(row) == "  (13/13)"),
             "the window counter follows the messages"

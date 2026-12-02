@@ -102,6 +102,11 @@ with the context its model request carries, and a response that is still
 streaming updates it at most every three seconds with what it has written so
 far. When the run ends, the session's own figure replaces the estimate.
 
+Command feedback that exceeds the working row wraps above the input in the
+scrollable conversation. Queued messages wrap in the dock. When the queue is
+taller than the dock, the conversation shows the full messages above the
+queue count.
+
 In the TUI transcript, a reply that starts with a `<thinking>` block shows its
 summary in the collapsible thinking section. Text after `</thinking>` stays
 visible when you collapse the summary. Resumed sessions use the same layout.
@@ -139,6 +144,10 @@ moving the session and restoring workspace files. See
 You can browse `/tree` while a response streams. Confirming a jump interrupts
 the active response, returns queued messages to the editor, and then moves the
 session to the selected entry.
+
+When a selected `/fork` message exceeds its preview row, its full text wraps
+above the picker. Use the mouse wheel over the text or Shift+Page Up and
+Shift+Page Down to read it.
 
 These wait for the run to end, because they would change the work in
 progress:

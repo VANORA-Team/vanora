@@ -191,13 +191,17 @@ pub(crate) fn shorten_paths_in_text(
     shortened
 }
 
-fn tool_render_path(input: &Value, workspace_root: Option<&Path>) -> String {
+fn tool_render_path(
+    input: &Value,
+    workspace_root: Option<&Path>,
+    render_value: fn(&str) -> String,
+) -> String {
     input
         .get("path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
         .map(|path| {
-            compact_tool_summary(&shorten_display_path(
+            render_value(&shorten_display_path(
                 path,
                 workspace_root,
                 home_dir().as_deref(),
@@ -221,10 +225,17 @@ pub(crate) fn tool_title_segments(
     detail: &ToolCallDetails,
     workspace_root: Option<&Path>,
 ) -> Vec<ToolTitleSegment> {
+    tool_title_segments_with(detail, workspace_root, compact_tool_summary)
+}
+
+fn tool_title_segments_with(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    render_value: fn(&str) -> String,
+) -> Vec<ToolTitleSegment> {
     let home = home_dir();
-    let shorten = |path: &str| {
-        compact_tool_summary(&shorten_display_path(path, workspace_root, home.as_deref()))
-    };
+    let shorten =
+        |path: &str| render_value(&shorten_display_path(path, workspace_root, home.as_deref()));
     let name = |name: &str| ToolTitleSegment {
         token: "toolTitle",
         bold: true,
@@ -248,7 +259,7 @@ pub(crate) fn tool_title_segments(
             .input
             .get("pattern")
             .and_then(Value::as_str)
-            .map(compact_tool_summary)
+            .map(render_value)
             .unwrap_or_else(|| "?".to_owned())
     };
     let limit = |prefix: &str, suffix: &str| {
@@ -266,7 +277,7 @@ pub(crate) fn tool_title_segments(
         }]
     };
     match detail.name.as_str() {
-        "bash" => plain(bash_call_summary(detail, workspace_root)),
+        "bash" => plain(bash_call_summary(detail, workspace_root, render_value)),
         "write_stdin" => {
             let terminate = detail
                 .input
@@ -297,7 +308,7 @@ pub(crate) fn tool_title_segments(
                     bold: false,
                     text: format!(
                         " · {}",
-                        compact_tool_summary(&shorten_paths_in_text(
+                        render_value(&shorten_paths_in_text(
                             command,
                             workspace_root,
                             home.as_deref()
@@ -313,7 +324,7 @@ pub(crate) fn tool_title_segments(
                 segments.push(ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" {}", compact_tool_summary(&summary)),
+                    text: format!(" {}", render_value(&summary)),
                 });
             }
             segments
@@ -324,7 +335,7 @@ pub(crate) fn tool_title_segments(
                 segments.push(ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" {}", compact_tool_summary(&summary)),
+                    text: format!(" {}", render_value(&summary)),
                 });
             }
             segments
@@ -337,7 +348,7 @@ pub(crate) fn tool_title_segments(
                 [question] => segments.push(ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" {}", compact_tool_summary(&question.question)),
+                    text: format!(" {}", render_value(&question.question)),
                 }),
                 many => segments.push(ToolTitleSegment {
                     token: "toolOutput",
@@ -371,7 +382,10 @@ pub(crate) fn tool_title_segments(
                 ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                    text: format!(
+                        " in {}",
+                        tool_render_path(&detail.input, workspace_root, render_value)
+                    ),
                 },
             ];
             segments.extend(limit(" (limit ", ")"));
@@ -388,7 +402,10 @@ pub(crate) fn tool_title_segments(
                 ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" in {}", tool_render_path(&detail.input, workspace_root)),
+                    text: format!(
+                        " in {}",
+                        tool_render_path(&detail.input, workspace_root, render_value)
+                    ),
                 },
             ];
             if let Some(glob) = detail
@@ -400,7 +417,7 @@ pub(crate) fn tool_title_segments(
                 segments.push(ToolTitleSegment {
                     token: "toolOutput",
                     bold: false,
-                    text: format!(" ({})", compact_tool_summary(glob)),
+                    text: format!(" ({})", render_value(glob)),
                 });
             }
             segments.extend(limit(" limit ", ""));
@@ -412,7 +429,10 @@ pub(crate) fn tool_title_segments(
                 ToolTitleSegment {
                     token: "accent",
                     bold: false,
-                    text: format!(" {}", tool_render_path(&detail.input, workspace_root)),
+                    text: format!(
+                        " {}",
+                        tool_render_path(&detail.input, workspace_root, render_value)
+                    ),
                 },
             ];
             segments.extend(limit(" (limit ", ")"));
@@ -502,8 +522,23 @@ pub(crate) fn tool_call_title(
     detail: &ToolCallDetails,
     workspace_root: Option<&Path>,
 ) -> Line<'static> {
+    tool_title_row(tool_title_segments(detail, workspace_root))
+}
+
+pub(crate) fn approval_call_title(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+) -> Line<'static> {
+    tool_title_row(tool_title_segments_with(
+        detail,
+        workspace_root,
+        sanitize_single_line,
+    ))
+}
+
+fn tool_title_row(segments: Vec<ToolTitleSegment>) -> Line<'static> {
     text::line(
-        tool_title_segments(detail, workspace_root)
+        segments
             .into_iter()
             .map(|segment| {
                 let style = theme::fg(segment.token);
@@ -527,7 +562,11 @@ pub(crate) fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option
         .collect()
 }
 
-fn bash_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
+fn bash_call_summary(
+    detail: &ToolCallDetails,
+    workspace_root: Option<&Path>,
+    render_value: fn(&str) -> String,
+) -> String {
     let home = home_dir();
     detail
         .input
@@ -536,7 +575,7 @@ fn bash_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) ->
         .map(|command| {
             format!(
                 "$ {}",
-                compact_tool_summary(&shorten_paths_in_text(
+                render_value(&shorten_paths_in_text(
                     command,
                     workspace_root,
                     home.as_deref()

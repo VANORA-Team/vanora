@@ -2355,6 +2355,9 @@ fn select_picker_row(app: &mut App, row: PickerMouseRow) -> Option<bool> {
     let selected = picker_selection(app, row.target)?;
     let already_selected = *selected == row.item;
     *selected = row.item;
+    if !already_selected && row.target == PickerMouseTarget::Fork {
+        app.follow_output();
+    }
     Some(already_selected)
 }
 
@@ -4052,6 +4055,14 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 
     if let Some(mut picker) = app.branch_picker.take() {
         let is_tree = matches!(picker.kind, BranchPickerKind::Tree);
+        if !is_tree
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            page_transcript(app, key.code == KeyCode::PageUp);
+            app.branch_picker = Some(picker);
+            return Action::None;
+        }
         if is_tree {
             if keymap.matches(&key, keymap::TREE_EDIT_LABEL) {
                 if app.is_view_only() {
@@ -4195,6 +4206,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::None;
         }
 
+        let previous = picker.selected;
         let len = picker.items.len();
         if keymap.matches(&key, keymap::SELECT_UP) || (!is_tree && key.code == KeyCode::Char('k')) {
             picker.selected = if picker.selected == 0 {
@@ -4298,6 +4310,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 }
                 refresh_branch_picker_tree(&mut picker);
             }
+        }
+        if !is_tree && previous != picker.selected {
+            app.follow_output();
         }
         app.branch_picker = Some(picker);
         return Action::None;
@@ -4731,11 +4746,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_PAGE_UP) {
-                app.set_transcript_scroll(app.scroll_from_bottom.saturating_add(5));
+                page_transcript(app, true);
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_PAGE_DOWN) {
-                app.set_transcript_scroll(app.scroll_from_bottom.saturating_sub(5));
+                page_transcript(app, false);
                 return Action::None;
             }
             if keymap.matches(&key, keymap::EDITOR_CURSOR_UP) {
@@ -4858,6 +4873,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             if cancels {
                 return Action::Cancel;
             }
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                page_transcript(app, key.code == KeyCode::PageUp);
+                return Action::None;
+            }
             let kind = app.current_interaction().map(UiInteractionRequest::kind);
             match kind {
                 Some(InteractionKind::Question { .. }) => {
@@ -4898,14 +4917,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         KeyCode::Enter => Action::Respond(InteractionResponse::Permission(
                             choices[app.interaction_choice.min(last_choice)],
                         )),
-                        KeyCode::PageUp => {
-                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                            Action::None
-                        }
-                        KeyCode::PageDown => {
-                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                            Action::None
-                        }
                         _ => Action::None,
                     }
                 }
@@ -4935,14 +4946,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         KeyCode::Enter => Action::Respond(InteractionResponse::Plan(
                             plan_approval_decision(app.interaction_choice),
                         )),
-                        KeyCode::PageUp => {
-                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-                            Action::None
-                        }
-                        KeyCode::PageDown => {
-                            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
-                            Action::None
-                        }
                         _ => Action::None,
                     }
                 }
@@ -4978,6 +4981,16 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => Action::None,
         },
     }
+}
+
+fn page_transcript(app: &mut App, older: bool) {
+    let page = app.transcript_rows.clamp(1, 5);
+    let offset = if older {
+        app.scroll_from_bottom.saturating_add(page)
+    } else {
+        app.scroll_from_bottom.saturating_sub(page)
+    };
+    app.set_transcript_scroll(offset);
 }
 
 /// A key while an `ask` form waits for answers, whether the agent waits on it or keeps working.
@@ -5112,14 +5125,6 @@ fn handle_question_key(
                 KeyCode::Home => app.move_interaction_cursor_to_line_boundary(true),
                 _ => app.move_interaction_cursor_to_line_boundary(false),
             }
-            Action::None
-        }
-        KeyCode::PageUp => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
-            Action::None
-        }
-        KeyCode::PageDown => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
             Action::None
         }
         _ => Action::None,

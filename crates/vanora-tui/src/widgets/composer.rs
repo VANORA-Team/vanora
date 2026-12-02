@@ -15,8 +15,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     AccessConfirmation, AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout,
     PromptSelection, RemoteAccess, RemoteGrantPermission, RunState, display_width,
-    highlight_selection_columns, keymap, prompt_selection_columns, sanitize_single_line, theme,
-    widgets::text,
+    highlight_selection_columns, keymap, prompt_selection_columns, sanitize_single_line,
+    sanitize_terminal_text, theme, widgets::text,
 };
 
 /// Attachment labels are part of the editor presentation, independent of
@@ -462,25 +462,36 @@ pub(crate) fn hint_row(app: &App) -> Option<Line<'static>> {
     }
 }
 
-/// The most rows a question, or the call an approval names, takes inside the interaction panel.
-const PANEL_TEXT_ROWS: usize = 4;
-
-/// The interaction panel docked above the working row: the question the agent asked or the call it
-/// wants to make, the answers as selectable options, and the keys in the bottom border.
-///
-/// It is framed like a tool card, a blank row away from the transcript above it and from the
-/// working row below it, in the warning color for an approval and the accent color for a
-/// question. A terminal without `max_rows` rows to spare gets the two-row compact form instead,
-/// and the panel never takes the row the reader types an answer on.
-pub(crate) fn interaction_banner(app: &App, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+/// Keeps the answers docked while the document supplies room for the full text of a tall panel.
+pub(crate) fn interaction_layout(
+    app: &App,
+    width: usize,
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let Some(request) = app.current_interaction() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let panel = interaction_panel(app, request.kind(), width);
     if panel.len() <= max_rows {
-        return panel;
+        return (panel, Vec::new());
     }
-    compact_interaction_banner(app, request.kind())
+    let mut controls = compact_interaction_banner(app, request.kind());
+    let page_hint = " · PgUp/PgDn details";
+    if let Some(keys) = controls.get_mut(1) {
+        if text::line_width(keys) + display_width(page_hint) <= width {
+            keys.spans.push(text::span(theme::fg("dim"), page_hint));
+        } else {
+            keys.spans
+                .insert(0, text::span(theme::fg("dim"), " PgUp details ·"));
+        }
+    }
+    controls.truncate(max_rows);
+    (controls, panel)
+}
+
+#[cfg(test)]
+pub(crate) fn interaction_banner(app: &App, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+    interaction_layout(app, width, max_rows).0
 }
 
 /// One answer an approval offers: the key that picks it, what it does, and its color.
@@ -517,14 +528,11 @@ fn option_row(options: &[PanelOption], selected: usize) -> Line<'static> {
     text::line(spans)
 }
 
-/// `rows` wrapped to `width`, cut to `limit` rows with an ellipsis row when there were more.
-fn capped_rows(rows: &[Line<'static>], width: usize, limit: usize) -> Vec<Line<'static>> {
-    let mut wrapped = text::wrap_lines(rows, width.max(1));
-    if wrapped.len() > limit {
-        wrapped.truncate(limit);
-        wrapped.push(text::line(vec![text::span(theme::fg("dim"), "…")]));
-    }
-    wrapped
+fn panel_text(value: &str, style: Style) -> Vec<Line<'static>> {
+    sanitize_terminal_text(value)
+        .split('\n')
+        .map(|row| text::line(vec![text::span(style, row.to_owned())]))
+        .collect()
 }
 
 /// The most columns a question's tab takes in the panel title.
@@ -678,11 +686,7 @@ fn question_panel_body(
 ) -> (Vec<Line<'static>>, String) {
     let question = &questions[current];
     let draft = app.ask_form.draft(current);
-    let text_row = text::line(vec![text::span(
-        theme::fg("text"),
-        sanitize_single_line(&question.question),
-    )]);
-    let mut body = capped_rows(&[text_row], inner, PANEL_TEXT_ROWS);
+    let mut body = panel_text(&question.question, theme::fg("text"));
     let own_row = crate::own_answer_row(question);
     let highlighted = app.interaction_choice.min(own_row);
     body.push(text::line(Vec::new()));
@@ -722,16 +726,10 @@ fn question_panel_body(
         ]));
         if let Some(description) = &option.description {
             let indent = 2 + marker_width;
-            body.push(text::line(vec![
-                text::plain(" ".repeat(indent)),
-                text::span(
-                    theme::fg("dim"),
-                    clip_with_ellipsis(
-                        &sanitize_single_line(description),
-                        inner.saturating_sub(indent),
-                    ),
-                ),
-            ]));
+            for mut row in panel_text(description, theme::fg("dim")) {
+                row.spans.insert(0, text::plain(" ".repeat(indent)));
+                body.push(row);
+            }
         }
     }
     body.push(own_answer_row_line(
@@ -821,29 +819,27 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 is_error: false,
                 duration_ms: None,
             };
-            let call = crate::tool_call_title(&detail, app.workspace_root.as_deref());
-            let mut body = capped_rows(&[call], inner, PANEL_TEXT_ROWS);
+            let command = (tool_name == "bash")
+                .then(|| input.get("command").and_then(serde_json::Value::as_str))
+                .flatten();
+            let mut body = if let Some(command) = command {
+                panel_text(&format!("$ {command}"), theme::fg("toolTitle"))
+            } else {
+                vec![crate::approval_call_title(
+                    &detail,
+                    app.workspace_root.as_deref(),
+                )]
+            };
             if let Some(reason) = reason {
-                body.extend(capped_rows(
-                    &[Line::from(format!(
-                        "Reason: {}",
-                        sanitize_single_line(reason)
-                    ))],
-                    inner,
-                    PANEL_TEXT_ROWS,
-                ));
+                body.extend(panel_text(&format!("Reason: {reason}"), theme::fg("text")));
             }
             if let Some(justification) = input
                 .get("justification")
                 .and_then(serde_json::Value::as_str)
             {
-                body.extend(capped_rows(
-                    &[Line::from(format!(
-                        "Justification: {}",
-                        sanitize_single_line(justification)
-                    ))],
-                    inner,
-                    PANEL_TEXT_ROWS,
+                body.extend(panel_text(
+                    &format!("Justification: {justification}"),
+                    theme::fg("text"),
                 ));
             }
             let mut options = vec![
@@ -864,13 +860,9 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 },
             ];
             if let Some(prefix) = prefix_rule {
-                body.extend(capped_rows(
-                    &[Line::from(format!(
-                        "Command prefix: {}",
-                        sanitize_single_line(&prefix.join(" "))
-                    ))],
-                    inner,
-                    PANEL_TEXT_ROWS,
+                body.extend(panel_text(
+                    &format!("Command prefix: {}", prefix.join(" ")),
+                    theme::fg("text"),
                 ));
                 options.push(PanelOption {
                     key: "p",
@@ -1163,52 +1155,25 @@ pub(crate) fn autocomplete_rows(app: &App, rows: usize, width: usize) -> Vec<Lin
     lines
 }
 
-/// The message rows the queued block always reserves while the queue is non-empty, so the editor,
-/// the status row and the transcript do not move when the second or third message arrives. The
-/// block never grows past that height either: a longer queue shows its head and folds the rest
-/// into one summary row, so it cannot push the transcript off the dock.
-const PENDING_MESSAGE_ROWS: usize = 3;
+/// The space a short queue reserves in the dock, including its heading and separator.
+const PENDING_MESSAGE_ROWS: usize = 5;
 
 /// The columns of a queued message's tag, the longer of `Steering` and `Follow-up`, so the
 /// messages after the tags line up.
 const QUEUE_TAG_COLUMNS: usize = 9;
 
-/// The queued-message block above the working row: what the reader sent while the agent works,
-/// which the agent has not read yet.
-///
-/// The messages are the reader's own words on their way in, so they look like the reader's
-/// messages in the transcript: each sits on the user-message band behind a tag that says when it
-/// goes out (steering at the next turn, before the follow-ups that wait for the run to end). A
-/// heading names the block, counts it and gives the key that takes the messages back into the
-/// editor. That sets them apart from the plan pinned above, whose steps are the agent's own list
-/// in plain marked rows.
-///
-/// Every entry collapses to one row, and the block keeps one height while the queue is non-empty:
-/// a short queue gives its spare rows to the gap above the heading, so the messages stay next to
-/// the editor. An empty queue yields no rows, leaving the layout unchanged.
-pub(crate) fn pending_rows(
+/// Wraps the pending messages. A queue too tall for the dock is readable in the conversation.
+pub(crate) fn pending_layout(
     app: &App,
     steering: &[String],
     follow_up: &[String],
     width: usize,
-) -> Vec<Line<'static>> {
+    max_rows: usize,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     let total = steering.len() + follow_up.len();
     if total == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    // A queue longer than the block shows one entry per row for all but its last row, which
-    // counts the entries it could not show.
-    let summarised = total > PENDING_MESSAGE_ROWS;
-    let shown = if summarised {
-        PENDING_MESSAGE_ROWS - 1
-    } else {
-        total
-    };
-    let used = shown + usize::from(summarised);
-    let mut rows = Vec::with_capacity(PENDING_MESSAGE_ROWS + 2);
-    // The separator from the rows above, and the rows a short queue leaves free.
-    rows.extend((used..=PENDING_MESSAGE_ROWS).map(|_| text::line(Vec::new())));
-    rows.push(queue_heading(app, total, width));
     let entries = steering
         .iter()
         .map(|message| ("Steering", "accent", message))
@@ -1217,21 +1182,35 @@ pub(crate) fn pending_rows(
                 .iter()
                 .map(|message| ("Follow-up", "muted", message)),
         );
-    for (tag, token, message) in entries.take(shown) {
-        rows.push(queued_row(
-            text::span(theme::fg(token), tag),
-            text::span(theme::fg("userMessageText"), sanitize_single_line(message)),
-            width,
-        ));
+    let heading = queue_heading(app, total, width);
+    let mut body = text::wrap_lines(&[heading], width);
+    for (tag, token, message) in entries {
+        body.extend(queued_message_rows(tag, token, message, width));
     }
-    if summarised {
-        rows.push(queued_row(
-            text::plain(""),
-            text::span(theme::fg("dim"), format!("+{} more queued", total - shown)),
-            width,
-        ));
+    let room = max_rows.min(PENDING_MESSAGE_ROWS);
+    if body.len() < room {
+        let mut rows = vec![text::line(Vec::new()); room - body.len()];
+        rows.extend(body);
+        return (rows, Vec::new());
     }
-    rows
+    let summary = text::line(vec![text::span(
+        theme::fg("accent"),
+        format!(" Queued · {total} · PgUp for details"),
+    )]);
+    let summary = text::clip(summary, u16::try_from(width).unwrap_or(u16::MAX));
+    let rows = (room > 0).then_some(summary).into_iter().collect();
+    body.insert(0, text::line(Vec::new()));
+    (rows, body)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_rows(
+    app: &App,
+    steering: &[String],
+    follow_up: &[String],
+    width: usize,
+) -> Vec<Line<'static>> {
+    pending_layout(app, steering, follow_up, width, PENDING_MESSAGE_ROWS).0
 }
 
 /// The queued block's heading: its name, how many messages wait, and the key that takes them
@@ -1247,49 +1226,52 @@ fn queue_heading(app: &App, total: usize, width: usize) -> Line<'static> {
         .current()
         .display_keys(keymap::MESSAGE_DEQUEUE)
         .to_lowercase();
-    // The heading starts in the column the tags below it start in.
-    let heading = text::line(vec![
+    let edit_hint = format!(" · {key} to edit");
+    let long_count = format!(" · {count} waiting for the agent");
+    let short_count = format!(" · {count}");
+    let title_width = display_width("  Queued");
+    let count = if title_width + display_width(&long_count) + display_width(&edit_hint) <= width {
+        long_count
+    } else {
+        short_count
+    };
+    let mut spans = vec![
         text::plain("  "),
         text::span(theme::fg("accent").add_modifier(Modifier::BOLD), "Queued"),
-        text::span(
-            theme::fg("muted"),
-            format!(" · {count} waiting for the agent"),
-        ),
-        text::span(theme::fg("dim"), format!(" · {key} to edit")),
-    ]);
-    text::clip(heading, u16::try_from(width).unwrap_or(u16::MAX))
+    ];
+    let hint_fits = title_width + display_width(&count) + display_width(&edit_hint) <= width;
+    spans.push(text::span(theme::fg("muted"), count));
+    if hint_fits {
+        spans.push(text::span(theme::fg("dim"), edit_hint));
+    }
+    text::line(spans)
 }
 
-/// One row of the queued block, marked the way the transcript marks the reader's messages (the
-/// bar in the margin and the user-message band): `tag` in the tag column, then `body` cut to the
-/// row with an ellipsis.
-fn queued_row(tag: Span<'static>, body: Span<'static>, width: usize) -> Line<'static> {
-    let width = u16::try_from(width).unwrap_or(u16::MAX);
-    let tag_width = display_width(&tag.content);
-    let mut spans = vec![
+/// Uses the user-message band for both the first and the continuation rows.
+fn queued_message_rows(
+    tag: &'static str,
+    token: &'static str,
+    message: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = panel_text(message, theme::fg("userMessageText"));
+    let mut prefix = vec![
         text::span(
             text::decoration(theme::fg("accent")),
             crate::draw::USER_MESSAGE_BAR,
         ),
         text::plain(" "),
-        tag,
+        text::span(theme::fg(token), tag),
     ];
-    spans.push(text::plain(
-        " ".repeat(QUEUE_TAG_COLUMNS.saturating_sub(tag_width) + 2),
+    prefix.push(text::plain(
+        " ".repeat(QUEUE_TAG_COLUMNS.saturating_sub(display_width(tag)) + 2),
     ));
-    let room = usize::from(width).saturating_sub(text::line_width(&text::line(spans.clone())));
-    let body = if display_width(&body.content) <= room {
-        body
-    } else if room == 0 {
-        text::span(body.style, "")
-    } else {
-        text::span(
-            body.style,
-            format!("{}…", text::clip_text(&body.content, room - 1)),
-        )
-    };
-    spans.push(body);
-    text::user_message_band_row(text::clip(text::line(spans), width), width)
+    lines[0].spans.splice(..0, prefix);
+    let band_width = u16::try_from(width).unwrap_or(u16::MAX);
+    text::wrap_lines(&lines, width)
+        .into_iter()
+        .map(|row| text::user_message_band_row(row, band_width))
+        .collect()
 }
 
 /// The controls row shown while the remote access panel is open.
@@ -1602,31 +1584,22 @@ mod tests {
     }
 
     #[test]
-    fn pending_rows_keep_every_entry_on_one_row() {
+    fn long_queued_messages_wrap_in_the_document() {
         init_test_theme();
         let app = test_app();
-        let steering = vec!["a\nb\tc".to_owned(), "x".repeat(200)];
+        let steering = vec!["first line\nsecond line".to_owned(), "x".repeat(200)];
         for width in [20usize, 40, 120] {
-            let rows = pending_rows(&app, &steering, &[], width);
-            assert_eq!(rows.len(), PENDING_MESSAGE_ROWS + 2);
+            let (dock, rows) = pending_layout(&app, &steering, &[], width, 3);
+            assert_eq!(dock.len(), 1);
+            assert!(row_text(&dock[0]).contains("Queued"));
             for row in &rows {
                 let rendered = row_text(row);
-                assert!(
-                    !rendered.contains('\n') && !rendered.contains('\t'),
-                    "{rendered:?}"
-                );
+                assert!(!rendered.contains('\n'), "{rendered:?}");
                 assert!(display_width(&rendered) <= width, "{rendered:?}");
             }
-            assert_eq!(row_text(&rows[3]).trim_end(), "▌ Steering   a b c");
-            assert_eq!(display_width(&row_text(&rows[4])), width);
-            assert!(
-                row_text(&rows[4]).ends_with('…'),
-                "{:?}",
-                row_text(&rows[4])
-            );
-            for row in &rows[..2] {
-                assert_eq!(row_text(row), "", "the short queue keeps the block height");
-            }
+            let rendered = rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+            assert!(rendered.contains("second line"), "{rendered}");
+            assert_eq!(rendered.matches('x').count(), 200);
         }
     }
 
@@ -1642,13 +1615,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             heights,
-            vec![PENDING_MESSAGE_ROWS + 2; 4],
+            vec![PENDING_MESSAGE_ROWS; 4],
             "one to three queued messages take the same dock rows"
         );
     }
 
     #[test]
-    fn pending_rows_fold_a_long_queue_into_the_block_height() {
+    fn every_entry_in_a_long_queue_remains_readable() {
         init_test_theme();
         let app = test_app();
         let long = (1..=6).map(|n| format!("message {n}")).collect::<Vec<_>>();
@@ -1657,25 +1630,16 @@ mod tests {
             ("both queues", &long[..2], &long[2..]),
             ("follow-ups only", &[][..], &long[..]),
         ] {
-            let rows = pending_rows(&app, steering, follow_up, 80);
-            assert_eq!(
-                rows.len(),
-                PENDING_MESSAGE_ROWS + 2,
-                "{label}: the block never grows past its height"
-            );
-            assert!(
-                row_text(&rows[1]).starts_with("  Queued · 6 messages"),
-                "{label}"
-            );
-            assert_eq!(
-                row_text(&rows[4]).trim_end(),
-                format!("▌{}+4 more queued", " ".repeat(12)),
-                "{label}: the count lines up with the messages"
-            );
+            let (dock, rows) = pending_layout(&app, steering, follow_up, 80, PENDING_MESSAGE_ROWS);
+            assert_eq!(dock.len(), 1, "{label}");
+            assert!(row_text(&dock[0]).contains("Queued · 6"), "{label}");
+            for message in &long {
+                assert!(
+                    rows.iter().any(|row| row_text(row).contains(message)),
+                    "{label}: {message}"
+                );
+            }
         }
-        let rows = pending_rows(&app, &long, &[], 80);
-        assert_eq!(row_text(&rows[2]).trim_end(), "▌ Steering   message 1");
-        assert_eq!(row_text(&rows[3]).trim_end(), "▌ Steering   message 2");
     }
 
     fn row_text(line: &Line<'static>) -> String {
@@ -2187,6 +2151,55 @@ mod tests {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0], " ! Allow tool bash?");
         assert!(rows[1].contains("a Allow once"));
+    }
+
+    #[test]
+    fn a_short_approval_exposes_the_entire_command_and_explanation() {
+        init_test_theme();
+        let app = waiting_on(InteractionKind::Permission {
+            reason: Some(format!("{} Policy end", "Review this reason. ".repeat(20))),
+            prefix_rule: Some(vec!["example".to_owned(), "prefix-end".to_owned()]),
+            tool_name: "bash".to_owned(),
+            input: json!({
+                "command": format!("example {}\ncommand-end", "argument ".repeat(40)),
+                "justification": "Further explanation\nJustification end",
+            }),
+        });
+        let (controls, details) = interaction_layout(&app, 32, 2);
+        assert_eq!(controls.len(), 2);
+        let output = panel_texts(&details).join("\n");
+        assert_eq!(output.matches("argument").count(), 40);
+        for end in [
+            "command-end",
+            "Policy end",
+            "Justification end",
+            "prefix-end",
+        ] {
+            assert!(output.contains(end), "{end} is missing from {output}");
+        }
+    }
+
+    #[test]
+    fn a_short_question_exposes_the_entire_question_and_option_description() {
+        init_test_theme();
+        let mut question = vanora_core::AskQuestion::with_choices(
+            format!("{}\nQuestion end", "Long question. ".repeat(20)),
+            &["Example option".to_owned()],
+        );
+        question.options[0].description = Some(format!(
+            "{}\nDescription end",
+            "Long description. ".repeat(20)
+        ));
+        let app = waiting_on(InteractionKind::Question {
+            question: String::new(),
+            choices: Vec::new(),
+            questions: vec![question],
+        });
+        let (controls, details) = interaction_layout(&app, 32, 2);
+        assert_eq!(controls.len(), 2);
+        let output = panel_texts(&details).join("\n");
+        assert!(output.contains("Question end"), "{output}");
+        assert!(output.contains("Description end"), "{output}");
     }
 
     #[test]

@@ -1122,31 +1122,44 @@ fn draw_inner(
     });
     let now = Instant::now();
     let (band_rows, bottom_border_rows, working_rows) = status_rows_for_height(safe_height);
+    let status_width = if working_rows > 0 { safe_width } else { 0 };
+    let (working_line, status_details) =
+        widgets::status_line::working_row_layout(app, status_width, now);
     let tip_line = (working_rows > 0 && safe_height >= 14)
         .then(|| widgets::tips::working_tip_row(app, safe_width, now))
         .flatten();
     let tip_rows = usize::from(tip_line.is_some());
     // The queued-message area sits above the working row, so its rows come out of the dock
     // the same way the input and autocomplete rows do.
-    let pending_lines = tabs
+    let panel_minimum = if app.login.is_some() || app.current_interaction().is_some() {
+        2
+    } else {
+        0
+    };
+    let pending_room = usize::from(safe_height).saturating_sub(
+        3 + band_rows + bottom_border_rows + working_rows + tip_rows + panel_minimum,
+    );
+    let (pending_lines, queue_details) = tabs
         .get(active_tab)
         .and_then(|tab| tab.queue_control.as_ref())
         .map(|queue| queue.snapshot())
         .map_or_else(
             || {
-                widgets::composer::pending_rows(
+                widgets::composer::pending_layout(
                     app,
                     &app.remote_queue_steering,
                     &app.remote_queue_follow_up,
                     safe_width,
+                    pending_room,
                 )
             },
             |queued| {
-                widgets::composer::pending_rows(
+                widgets::composer::pending_layout(
                     app,
                     &queued.steering,
                     &queued.follow_up,
                     safe_width,
+                    pending_room,
                 )
             },
         );
@@ -1210,7 +1223,7 @@ fn draw_inner(
     // The interaction panel owns rows above the working row, so an ask or a permission prompt
     // never takes the row the answer is typed on. It leaves the tab strip, one transcript row and
     // the queued messages their rows, and folds to its compact form when they would not fit.
-    let interaction_rows_ = widgets::composer::interaction_banner(
+    let (interaction_rows_, interaction_details) = widgets::composer::interaction_layout(
         app,
         safe_width,
         working_row.saturating_sub(2 + pending_rows),
@@ -1260,12 +1273,24 @@ fn draw_inner(
     // An open picker or login panel is docked above the queued messages and the editor instead of
     // being appended to the document, so scrolling the history cannot carry it off the screen.
     // The rows come out of the transcript window, which keeps at least one row of history.
-    let (dock_overlay, dock_picker_rows) =
+    let (dock_overlay, dock_picker_rows, fork_details) =
         if base_lines.is_none() && !todos_body && !info_body && !goal_body {
             let dock_room = pending_start_row.saturating_sub(transcript_start + 1);
-            widgets::overlays::transcript_dock(app, overlay_width, output_width, dock_room)
+            let details = widgets::overlays::fork_message_details(app, overlay_width);
+            let dock_room = if details.is_empty() {
+                dock_room
+            } else {
+                dock_room.div_ceil(2).max(3).min(dock_room)
+            };
+            let (dock, hits) =
+                widgets::overlays::transcript_dock(app, overlay_width, output_width, dock_room);
+            (dock, hits, details)
         } else {
-            (Vec::new(), widgets::overlays::DockPickerRows::default())
+            (
+                Vec::new(),
+                widgets::overlays::DockPickerRows::default(),
+                Vec::new(),
+            )
         };
     // The agent's plan is pinned under the transcript while the conversation shows, so its steps
     // stay in view instead of scrolling away with the history. A docked picker takes its rows
@@ -1317,16 +1342,25 @@ fn draw_inner(
         .saturating_sub(transcript_start)
         .max(1);
 
+    let with_dock_details = |mut content: Vec<Line<'static>>| {
+        if !status_details.is_empty() {
+            content.push(text::line(Vec::new()));
+            content.extend_from_slice(&status_details);
+        }
+        content.extend_from_slice(&queue_details);
+        content.extend_from_slice(&fork_details);
+        content.extend_from_slice(&interaction_details);
+        content
+    };
+    let wrap_dock_document =
+        |content| widgets::text::wrap_lines(&with_dock_details(content), output_width);
     let mut agent_page_frame = None;
     let hits = if let Some(base_lines) = base_lines {
         let mut content = base_lines;
         let overlay = widgets::overlays::transcript_overlay(app, overlay_width);
         widgets::text::append_rows(&mut content, &overlay);
         let prefix_rows = document_prefix.len();
-        let lines = TranscriptLines::from_text(
-            document_prefix,
-            widgets::text::wrap_lines(&content, output_width),
-        );
+        let lines = TranscriptLines::from_text(document_prefix, wrap_dock_document(content));
         if let Some(entries) = agent_page_entries {
             agent_page_frame = Some(crate::AgentPageFrame {
                 view: app.agent_view.clone(),
@@ -1357,7 +1391,7 @@ fn draw_inner(
     } else if team_body {
         let lines = TranscriptLines::from_text(
             document_prefix,
-            widgets::text::wrap_lines(&crate::render_team_panel(app), output_width),
+            wrap_dock_document(crate::render_team_panel(app)),
         );
         draw_transcript_lines(
             frame,
@@ -1377,7 +1411,7 @@ fn draw_inner(
     } else if todos_body {
         let lines = TranscriptLines::from_text(
             document_prefix,
-            widgets::text::wrap_lines(&render_todos_panel(app), output_width),
+            wrap_dock_document(render_todos_panel(app)),
         );
         draw_transcript_lines(
             frame,
@@ -1399,7 +1433,7 @@ fn draw_inner(
         // the transcript, and the page opens one row below the tab strip.
         let lines = TranscriptLines::from_text(
             vec![widgets::text::line(Vec::new())],
-            widgets::text::wrap_lines(&render_session_panel(app, output_width), output_width),
+            wrap_dock_document(render_session_panel(app, output_width)),
         );
         draw_transcript_lines(
             frame,
@@ -1417,10 +1451,8 @@ fn draw_inner(
             },
         )
     } else if goal_body {
-        let lines = TranscriptLines::from_text(
-            document_prefix,
-            widgets::text::wrap_lines(&render_goal_panel(app), output_width),
-        );
+        let lines =
+            TranscriptLines::from_text(document_prefix, wrap_dock_document(render_goal_panel(app)));
         draw_transcript_lines(
             frame,
             app,
@@ -1437,18 +1469,15 @@ fn draw_inner(
             },
         )
     } else {
-        let overlay_lines = overlay_lines(
-            &widgets::overlays::transcript_document(
-                app,
-                u16::try_from(output_width).unwrap_or(u16::MAX),
-            ),
-            output_width,
-        );
+        let overlay = with_dock_details(widgets::overlays::transcript_document(
+            app,
+            u16::try_from(output_width).unwrap_or(u16::MAX),
+        ));
         draw_conversation(
             frame,
             app,
             document_prefix,
-            overlay_lines,
+            overlay_lines(&overlay, output_width),
             output_width,
             TranscriptWindow {
                 start_row: transcript_start,
@@ -1520,11 +1549,7 @@ fn draw_inner(
         paint_line(frame, hint_row.saturating_add(offset), line);
     }
     if working_rows > 0 {
-        paint_line(
-            frame,
-            working_row,
-            widgets::status_line::working_row(app, safe_width, now),
-        );
+        paint_line(frame, working_row, working_line);
     }
     if let Some(tip_line) = tip_line {
         paint_line(frame, tip_row, tip_line);

@@ -1029,7 +1029,7 @@ pub(crate) fn install_fork_targets(
             };
             Some(BranchPickerItem {
                 entry_id: Some(entry_id),
-                row: BranchPickerRow::Fork(sanitize_single_line(text)),
+                row: BranchPickerRow::Fork(sanitize_terminal_text(text)),
             })
         })
         .collect();
@@ -1045,6 +1045,7 @@ pub(crate) fn install_fork_targets(
         last_selected: None,
         tree: None,
     });
+    app.follow_output();
     app.status = "Fork session".to_owned();
 }
 

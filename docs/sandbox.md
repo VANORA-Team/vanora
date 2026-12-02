@@ -134,6 +134,11 @@ permission settings, confinement, and escalation scope. The frontend shows
 the words to be approved. Compound commands and explicit ask rules keep
 their usual approval behavior.
 
+The TUI wraps the command, reason, justification, and proposed prefix. When
+the approval panel exceeds the space above the editor, Page Up and Page Down
+scroll the full details in the conversation while the approval keys stay at
+the bottom.
+
 An approval holds the tool call that requested it. Other calls in the same
 parallel batch can run while the prompt is open if they are already authorized.
 Approvals are handled one at a time so a new session or prefix grant can cover
