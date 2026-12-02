@@ -227,12 +227,22 @@ impl Chromium {
     async fn tabs(&mut self) -> Result<Reply, Failure> {
         let targets = self.targets().await?;
         let policy = self.policy;
-        Ok(Reply::Tabs {
-            tabs: targets
-                .iter()
-                .filter_map(|target| tab_from_target(target, policy))
-                .collect(),
-        })
+        let mut tabs = Vec::new();
+        for target in &targets {
+            let Some(tab) = tab_from_target(target, policy) else {
+                continue;
+            };
+            match validate_landing_url(&tab.url, policy).await {
+                Ok(()) => tabs.push(tab),
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::PermissionDenied | ErrorCode::TargetChanged
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Reply::Tabs { tabs })
     }
 
     async fn tab(&mut self, tab_id: &str) -> Result<Tab, Failure> {
@@ -245,7 +255,9 @@ impl Chromium {
                 ErrorCode::TargetChanged,
             )
             .await?;
-        tab_from_target(&result["targetInfo"], self.policy).ok_or_else(target_changed)
+        let tab = parse_page_target(&result["targetInfo"], self.policy)?;
+        validate_landing_url(&tab.url, self.policy).await?;
+        Ok(tab)
     }
 
     async fn open(&mut self, url: &str) -> Result<Reply, Failure> {
@@ -306,22 +318,25 @@ impl Chromium {
             }
             return Err(as_unknown(error));
         }
-        let tab = self.tab(tab_id).await.map_err(as_unknown)?;
-        if let Err(error) = validate_landing_url(&tab.url, self.policy).await {
-            if let Err(scrub_error) = self
-                .cdp()
-                .action(
-                    Some(&session),
-                    "Page.navigate",
-                    json!({"url":"about:blank"}),
-                    ErrorCode::NavigationFailed,
-                )
-                .await
-            {
-                return Err(as_unknown(scrub_error));
+        let tab = match self.tab(tab_id).await {
+            Ok(tab) => tab,
+            Err(error) if error.code == ErrorCode::PermissionDenied => {
+                if let Err(scrub_error) = self
+                    .cdp()
+                    .action(
+                        Some(&session),
+                        "Page.navigate",
+                        json!({"url":"about:blank"}),
+                        ErrorCode::NavigationFailed,
+                    )
+                    .await
+                {
+                    return Err(as_unknown(scrub_error));
+                }
+                return Err(finalize_post_navigation_error(error));
             }
-            return Err(finalize_post_navigation_error(error));
-        }
+            Err(error) => return Err(as_unknown(error)),
+        };
         Ok(Reply::Tab {
             tab,
             delivery: Delivery::Delivered,
@@ -674,16 +689,27 @@ fn download_behavior_params() -> Value {
     json!({"behavior": "deny"})
 }
 
-fn tab_from_target(target: &Value, policy: NavigationPolicy) -> Option<Tab> {
-    let url = target["url"].as_str()?;
-    if target["type"].as_str() != Some("page") || !is_controllable_url(url, policy) {
-        return None;
+fn parse_page_target(target: &Value, policy: NavigationPolicy) -> Result<Tab, Failure> {
+    if target["type"].as_str() != Some("page") {
+        return Err(target_changed());
     }
-    Some(Tab {
-        id: target["targetId"].as_str()?.to_owned(),
+    let id = target["targetId"].as_str().ok_or_else(target_changed)?;
+    let url = target["url"].as_str().ok_or_else(target_changed)?;
+    if !is_controllable_url(url, policy) {
+        return Err(Failure::new(
+            ErrorCode::PermissionDenied,
+            "This Chromium tab is outside the browser tool's web-page scope.",
+        ));
+    }
+    Ok(Tab {
+        id: id.to_owned(),
         url: url.to_owned(),
         title: truncate(target["title"].as_str().unwrap_or_default(), 512),
     })
+}
+
+fn tab_from_target(target: &Value, policy: NavigationPolicy) -> Option<Tab> {
+    parse_page_target(target, policy).ok()
 }
 
 fn truncate(text: &str, limit: usize) -> String {
@@ -708,7 +734,25 @@ mod tests {
             "title": "IMDS"
         });
         assert!(tab_from_target(&target, NavigationPolicy::default()).is_none());
+        assert_eq!(
+            parse_page_target(&target, NavigationPolicy::default())
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
         assert!(tab_from_target(&target, NavigationPolicy::allow_private_networks()).is_some());
+        let worker = json!({
+            "type": "service_worker",
+            "targetId": "sw-1",
+            "url": "https://example.com/sw.js",
+            "title": ""
+        });
+        assert_eq!(
+            parse_page_target(&worker, NavigationPolicy::default())
+                .unwrap_err()
+                .code,
+            ErrorCode::TargetChanged
+        );
     }
 
     #[tokio::test]
