@@ -20,6 +20,7 @@ use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
     retry_delay_from_seconds,
 };
+use crate::provider::retry::http_date_delay_ms;
 
 struct ClassifierError {
     message: String,
@@ -623,7 +624,10 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     headers.get("retry-after").and_then(|value| {
         parse_finite_float_prefix(value)
             .map(retry_delay_from_seconds)
-            .or_else(|| parse_http_date_delay(value))
+            .or_else(|| {
+                http_date_delay_ms(value.trim())
+                    .map(|millis| retry_delay_from_seconds(millis / 1000.0))
+            })
     })
 }
 
@@ -637,111 +641,6 @@ fn parse_finite_float_prefix(value: &str) -> Option<f64> {
         .rev()
         .find_map(|end| value[..end].trim_end().parse::<f64>().ok())
         .filter(|number| number.is_finite())
-}
-
-/// Parse the HTTP-date forms accepted by Pi's `Date.parse` retry handling without a date
-/// dependency. In addition to IMF-fixdate, JavaScript accepts the obsolete RFC 850 and asctime
-/// forms.
-fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    let (day, month, year, time) = parse_http_date_parts(value)?;
-    let mut clock = time.split(':');
-    let hour = clock.next()?.parse::<i64>().ok()?;
-    let minute = clock.next()?.parse::<i64>().ok()?;
-    let second = clock.next()?.parse::<i64>().ok()?;
-    if clock.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day)?;
-    let epoch_seconds = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3600 + minute * 60 + second)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    Some(Duration::from_secs(
-        epoch_seconds.saturating_sub(now).max(0) as u64,
-    ))
-}
-
-fn parse_http_date_parts(value: &str) -> Option<(i64, i64, i64, &str)> {
-    if let Some((_, date_time)) = value.split_once(", ") {
-        let mut fields = date_time.split_ascii_whitespace();
-        let date = fields.next()?;
-        if let Some((day, month_year)) = date.split_once('-') {
-            let (month, year) = month_year.split_once('-')?;
-            if year.len() != 2 {
-                return None;
-            }
-            let year = year.parse::<i64>().ok()?;
-            // Match Date.parse's interpretation of two-digit years.
-            let year = if year <= 49 { 2000 + year } else { 1900 + year };
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((
-                day.parse::<i64>().ok()?,
-                parse_http_month(month)?,
-                year,
-                time,
-            ))
-        } else {
-            let day = date.parse::<i64>().ok()?;
-            let month = parse_http_month(fields.next()?)?;
-            let year = fields.next()?.parse::<i64>().ok()?;
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((day, month, year, time))
-        }
-    } else {
-        // The asctime form has no timezone field; HTTP interprets it as GMT.
-        let mut fields = value.split_ascii_whitespace();
-        let _weekday = fields.next()?;
-        let month = parse_http_month(fields.next()?)?;
-        let day = fields.next()?.parse::<i64>().ok()?;
-        let time = fields.next()?;
-        let year = fields.next()?.parse::<i64>().ok()?;
-        if fields.next().is_some() {
-            return None;
-        }
-        Some((day, month, year, time))
-    }
-}
-
-fn parse_http_month(value: &str) -> Option<i64> {
-    match value {
-        "Jan" => Some(1),
-        "Feb" => Some(2),
-        "Mar" => Some(3),
-        "Apr" => Some(4),
-        "May" => Some(5),
-        "Jun" => Some(6),
-        "Jul" => Some(7),
-        "Aug" => Some(8),
-        "Sep" => Some(9),
-        "Oct" => Some(10),
-        "Nov" => Some(11),
-        "Dec" => Some(12),
-        _ => None,
-    }
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    let year = year.checked_sub(i64::from(month <= 2))?;
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era.checked_mul(146_097)?
-        .checked_add(day_of_era)?
-        .checked_sub(719_468)
 }
 
 async fn pause_before_retry(
@@ -1184,5 +1083,17 @@ mod tests {
             Some("System One API error (500): server down")
         );
         assert_eq!(transport.request_count(), 1);
+    }
+
+    #[test]
+    fn retry_after_rejects_invalid_calendar_http_dates() {
+        for invalid in [
+            "Sun, 31 Feb 2099 00:00:00 GMT",
+            "Sun, 31 Apr 2099 00:00:00 GMT",
+            "Mon, 29 Feb 2099 00:00:00 GMT",
+        ] {
+            let headers = BTreeMap::from([("retry-after".to_owned(), invalid.to_owned())]);
+            assert_eq!(retry_after(&headers), None, "expected None for {invalid}");
+        }
     }
 }

@@ -20,6 +20,7 @@ use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
     retry_delay_from_seconds,
 };
+use crate::provider::retry::http_date_delay_ms;
 
 const LABEL: &str = "Cloudflare Workers AI";
 const ACCOUNT_ID_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
@@ -652,7 +653,7 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
     if let Some(seconds) = parse_finite_f64(value) {
         Some(retry_delay_from_seconds(seconds))
     } else {
-        parse_http_date_delay(value)
+        http_date_delay_ms(value.trim()).map(|millis| retry_delay_from_seconds(millis / 1000.0))
     }
 }
 
@@ -671,109 +672,6 @@ fn parse_finite_f64(value: &str) -> Option<f64> {
                 .ok()
                 .filter(|number| number.is_finite())
         })
-}
-
-fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    // Match Date.parse used by pi-ai: IMF-fixdate plus the two obsolete HTTP-date forms.
-    let (day, month, year, time) = parse_http_date_parts(value)?;
-    let mut time = time.split(':');
-    let hour = time.next()?.parse::<u32>().ok()?;
-    let minute = time.next()?.parse::<u32>().ok()?;
-    let second = time.next()?.parse::<u32>().ok()?;
-    if !(1601..=9999).contains(&year)
-        || day == 0
-        || day > 31
-        || time.next().is_some()
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-
-    let timestamp = days_from_civil(year, month, day) * 86_400
-        + i64::from(hour) * 3_600
-        + i64::from(minute) * 60
-        + i64::from(second.min(59));
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs_f64();
-    Some(Duration::from_secs_f64((timestamp as f64 - now).max(0.0)))
-}
-
-fn parse_http_date_parts(value: &str) -> Option<(u32, u32, i64, &str)> {
-    if let Some((_, date_time)) = value.split_once(", ") {
-        let mut fields = date_time.split_ascii_whitespace();
-        let date = fields.next()?;
-        if let Some((day, month_year)) = date.split_once('-') {
-            let (month, year) = month_year.split_once('-')?;
-            if year.len() != 2 {
-                return None;
-            }
-            let year = year.parse::<i64>().ok()?;
-            let year = if year <= 49 { 2000 + year } else { 1900 + year };
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((
-                day.parse::<u32>().ok()?,
-                parse_http_month(month)?,
-                year,
-                time,
-            ))
-        } else {
-            let day = date.parse::<u32>().ok()?;
-            let month = parse_http_month(fields.next()?)?;
-            let year = fields.next()?.parse::<i64>().ok()?;
-            let time = fields.next()?;
-            if fields.next()? != "GMT" || fields.next().is_some() {
-                return None;
-            }
-            Some((day, month, year, time))
-        }
-    } else {
-        // asctime-date has no timezone token; HTTP defines it as GMT.
-        let mut fields = value.split_ascii_whitespace();
-        let _weekday = fields.next()?;
-        let month = parse_http_month(fields.next()?)?;
-        let day = fields.next()?.parse::<u32>().ok()?;
-        let time = fields.next()?;
-        let year = fields.next()?.parse::<i64>().ok()?;
-        if fields.next().is_some() {
-            return None;
-        }
-        Some((day, month, year, time))
-    }
-}
-
-fn parse_http_month(value: &str) -> Option<u32> {
-    Some(match value {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month = i64::from(month);
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 async fn pause_before_retry(
@@ -1245,5 +1143,17 @@ mod tests {
             Some("Cloudflare Workers AI error (500): server down")
         );
         assert_eq!(transport.request_count(), 1);
+    }
+
+    #[test]
+    fn retry_after_rejects_invalid_calendar_http_dates() {
+        for invalid in [
+            "Sun, 31 Feb 2099 00:00:00 GMT",
+            "Sun, 31 Apr 2099 00:00:00 GMT",
+            "Mon, 29 Feb 2099 00:00:00 GMT",
+        ] {
+            let headers = BTreeMap::from([("retry-after".to_owned(), invalid.to_owned())]);
+            assert_eq!(retry_after(&headers), None, "expected None for {invalid}");
+        }
     }
 }

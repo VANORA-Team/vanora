@@ -29,6 +29,7 @@ use crate::classifier_transport::{
     ClassifierRequestErrorKind, post_classifier_json, prepare_classifier_payload,
     retry_delay_from_seconds,
 };
+use crate::provider::retry::http_date_delay_ms;
 
 const LABEL: &str = "llama.cpp";
 const CHOICE_LABELS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -388,7 +389,10 @@ fn retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
         .and_then(|value| {
             parse_finite_float(value)
                 .map(retry_delay_from_seconds)
-                .or_else(|| parse_http_date_delay(value))
+                .or_else(|| {
+                    http_date_delay_ms(value.trim())
+                        .map(|millis| retry_delay_from_seconds(millis / 1000.0))
+                })
         })
 }
 
@@ -470,116 +474,6 @@ fn parse_finite_float(value: &str) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
-}
-
-/// Parse the HTTP-date forms accepted by Pi's `Date.parse` without adding a
-/// runtime date/time dependency.
-fn parse_http_date_delay(value: &str) -> Option<Duration> {
-    parse_imf_fixdate_delay(value)
-        .or_else(|| parse_rfc850_date_delay(value))
-        .or_else(|| parse_asctime_date_delay(value))
-}
-
-fn parse_imf_fixdate_delay(value: &str) -> Option<Duration> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let month = parse_month(parts.next()?)?;
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
-    http_date_delay(year, month, day, time)
-}
-
-fn parse_rfc850_date_delay(value: &str) -> Option<Duration> {
-    let (_, date_time) = value.split_once(',')?;
-    let mut parts = date_time.split_ascii_whitespace();
-    let mut date = parts.next()?.split('-');
-    let day = date.next()?.parse::<i64>().ok()?;
-    let month = parse_month(date.next()?)?;
-    let short_year = date.next()?.parse::<i64>().ok()?;
-    if date.next().is_some() || !(0..=99).contains(&short_year) {
-        return None;
-    }
-    let year = if short_year >= 50 {
-        1900 + short_year
-    } else {
-        2000 + short_year
-    };
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
-    http_date_delay(year, month, day, time)
-}
-
-fn parse_asctime_date_delay(value: &str) -> Option<Duration> {
-    let mut parts = value.split_ascii_whitespace();
-    let _weekday = parts.next()?;
-    let month = parse_month(parts.next()?)?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    let time = parts.next()?;
-    let year = parts.next()?.parse::<i64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    http_date_delay(year, month, day, time)
-}
-
-fn parse_month(month: &str) -> Option<i64> {
-    Some(match month {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    })
-}
-
-fn http_date_delay(year: i64, month: i64, day: i64, time: &str) -> Option<Duration> {
-    let mut clock = time.split(':');
-    let hour = clock.next()?.parse::<i64>().ok()?;
-    let minute = clock.next()?.parse::<i64>().ok()?;
-    let second = clock.next()?.parse::<i64>().ok()?;
-    if clock.next().is_some()
-        || !(1601..=9999).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day)?;
-    let epoch_seconds = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3600 + minute * 60 + second)?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    Some(Duration::from_secs(
-        epoch_seconds.saturating_sub(now).max(0) as u64,
-    ))
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    // Howard Hinnant's Gregorian calendar conversion, with checked arithmetic.
-    let year = year.checked_sub(i64::from(month <= 2))?;
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era.checked_mul(146_097)?.checked_add(day_of_era)?;
-    days.checked_sub(719_468)
 }
 
 async fn retry_sleep(
@@ -1549,5 +1443,17 @@ mod tests {
             "retry delay errors use the provider error message, not the formatted body"
         );
         assert_eq!(transport.request_count(), 1);
+    }
+
+    #[test]
+    fn retry_after_rejects_invalid_calendar_http_dates() {
+        for invalid in [
+            "Sun, 31 Feb 2099 00:00:00 GMT",
+            "Sun, 31 Apr 2099 00:00:00 GMT",
+            "Mon, 29 Feb 2099 00:00:00 GMT",
+        ] {
+            let headers = BTreeMap::from([("retry-after".to_owned(), invalid.to_owned())]);
+            assert_eq!(retry_after(&headers), None, "expected None for {invalid}");
+        }
     }
 }
