@@ -8,9 +8,12 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Environment variable that overrides the discovery file location.
 pub const DAEMON_FILE_ENV: &str = "VANORA_DAEMON_FILE";
@@ -72,8 +75,12 @@ pub fn write_daemon_endpoint(path: &Path, endpoint: &DaemonEndpoint) -> Result<(
 
     let mut temporary_path = PathBuf::new();
     let mut staged = None;
-    for _ in 0..16 {
-        temporary_path = parent.join(format!(".{file_name}.vanora-{}.tmp", std::process::id()));
+    for attempt in 0..16 {
+        let nonce = NEXT_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        temporary_path = parent.join(format!(
+            ".{file_name}.vanora-{}-{attempt}-{nonce}.tmp",
+            std::process::id()
+        ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -581,5 +588,20 @@ mod tests {
             daemon_file_path().unwrap(),
             PathBuf::from(home).join(".vanora").join("daemon.json")
         );
+    }
+
+    #[test]
+    fn write_daemon_endpoint_recovers_from_existing_temp_file_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let next = NEXT_TEMP_NONCE.load(Ordering::Relaxed);
+        let collider = directory.path().join(format!(
+            ".daemon.json.vanora-{}-0-{next}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&collider, b"stale").unwrap();
+
+        write_daemon_endpoint(&path, &endpoint()).unwrap();
+        assert_eq!(read_daemon_endpoint(&path).unwrap(), Some(endpoint()));
     }
 }
