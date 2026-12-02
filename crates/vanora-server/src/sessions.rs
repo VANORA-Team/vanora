@@ -146,6 +146,7 @@ pub(crate) struct SessionWorker {
     session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
     computer_use: ComputerUseControl,
+    team: vanora_core::TeamMembership,
     subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -589,6 +590,7 @@ impl SessionSupervisor {
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
         let computer_use = agent.computer_use_control();
+        let team = agent.team_membership();
         let host_coordination = Arc::new(HostCoordinator::default());
         let handle = SessionHandle {
             session_id,
@@ -601,6 +603,7 @@ impl SessionSupervisor {
             session_reader: session_reader.clone(),
             subagent_runs: subagent_runs.clone(),
             computer_use: computer_use.clone(),
+            team: team.clone(),
             shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
@@ -629,6 +632,7 @@ impl SessionSupervisor {
                 session_reader,
                 bash_control,
                 computer_use,
+                team,
                 subagent_runs,
                 shutdown,
                 task,
@@ -658,6 +662,7 @@ impl SessionSupervisor {
             session_reader: worker.session_reader.clone(),
             subagent_runs: worker.subagent_runs.clone(),
             computer_use: worker.computer_use.clone(),
+            team: worker.team.clone(),
             shutdown: worker.shutdown.subscribe(),
         })
     }
@@ -1672,6 +1677,7 @@ impl SessionManager {
         &self,
         jsonl: impl AsRef<[u8]> + Send + 'static,
         grants: Arc<SessionGrantStore>,
+        restrict_desktop: bool,
     ) -> std::result::Result<SessionId, SessionImportError> {
         let import = tokio::task::spawn_blocking(move || SessionImport::read_jsonl(jsonl.as_ref()))
             .await
@@ -1683,7 +1689,7 @@ impl SessionManager {
         tokio::task::spawn_blocking(move || {
             // Let a committing import keep the gate if its HTTP caller disconnects.
             let _attached = attached;
-            sessions.persist_session_import(import, &grants)
+            sessions.persist_session_import(import, &grants, restrict_desktop)
         })
         .await
         .context("join session import")
@@ -1723,11 +1729,17 @@ impl SessionManager {
         &self,
         import: SessionImport,
         grants: &SessionGrantStore,
+        restrict_desktop: bool,
     ) -> std::result::Result<SessionId, SessionImportError> {
         let id = import.session_id();
         self.check_session_import_slot(id, grants)?;
         match self.store.import_session(import) {
-            Ok(_) => Ok(id),
+            Ok(_) => {
+                if restrict_desktop {
+                    grants.record_desktop_shared_session(id)?;
+                }
+                Ok(id)
+            }
             Err(SessionError::SessionAlreadyExists(_)) => {
                 Err(SessionImportError::AlreadyExists(id))
             }
@@ -1745,8 +1757,28 @@ impl SessionManager {
         position: Option<SessionForkPosition>,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
-        self.fork_session_with_target(source_id, entry_id, position, None)
+        self.fork_session_with_target(source_id, entry_id, position, None, None, false)
             .await
+    }
+
+    pub(crate) async fn fork_session_restricted(
+        &self,
+        source_id: SessionId,
+        entry_id: Option<EntryId>,
+        position: Option<SessionForkPosition>,
+        grants: &SessionGrantStore,
+        force_restrict_desktop: bool,
+    ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
+    {
+        self.fork_session_with_target(
+            source_id,
+            entry_id,
+            position,
+            None,
+            Some(grants),
+            force_restrict_desktop,
+        )
+        .await
     }
 
     pub(crate) async fn fork_session_with_target(
@@ -1755,6 +1787,8 @@ impl SessionManager {
         entry_id: Option<EntryId>,
         position: Option<SessionForkPosition>,
         target_session_id: Option<SessionId>,
+        grants: Option<&SessionGrantStore>,
+        force_restrict_desktop: bool,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
         let change = self.workspace_gate.lock().await;
@@ -1764,10 +1798,13 @@ impl SessionManager {
             entry_id,
             position,
             target_session_id,
+            grants,
+            force_restrict_desktop,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fork_session_with_target_locked(
         &self,
         _workspace_guard: &tokio::sync::MutexGuard<'_, ()>,
@@ -1775,6 +1812,8 @@ impl SessionManager {
         entry_id: Option<EntryId>,
         position: Option<SessionForkPosition>,
         target_session_id: Option<SessionId>,
+        grants: Option<&SessionGrantStore>,
+        force_restrict_desktop: bool,
     ) -> std::result::Result<(SessionHandle, Option<String>, Vec<ImageContent>), ForkSessionError>
     {
         let attach_gate = self.supervisor.attach_gate(source_id);
@@ -1840,8 +1879,26 @@ impl SessionManager {
                 initial_entry,
             )
             .map_err(|error| ForkSessionError::Failed(error.into()))?;
+        let restrict_desktop = force_restrict_desktop
+            || source_worker
+                .as_ref()
+                .is_some_and(|session| !session.computer_use.is_available())
+            || grants
+                .map(|grants| grants.desktop_access_restricted(source_id))
+                .transpose()
+                .map_err(ForkSessionError::Failed)?
+                .unwrap_or(false);
+        let forked_id = branch.id;
         let agent = AgentSession::start_branch(config, self.store.clone(), branch)
             .map_err(ForkSessionError::Failed)?;
+        if restrict_desktop {
+            agent.computer_use_control().disable_for_shared_session();
+            if let Some(grants) = grants {
+                grants
+                    .record_desktop_shared_session(forked_id)
+                    .map_err(ForkSessionError::Failed)?;
+            }
+        }
         let session = self
             .register_worker(agent, true, resources)
             .map_err(ForkSessionError::Failed)?;
@@ -2499,6 +2556,7 @@ pub struct SessionHandle {
     pub(crate) session_reader: SessionReadHandle,
     pub(crate) subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     pub(crate) computer_use: ComputerUseControl,
+    pub(crate) team: vanora_core::TeamMembership,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 
@@ -3054,5 +3112,106 @@ mod tests {
             serde_json::from_str(bg_shared.json()).expect("parse bg settled json");
         assert_eq!(bg_json["type"], "session_settled");
         assert_eq!(bg_json["automatic"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn fork_and_paired_import_propagate_desktop_restrictions() {
+        use vanora_core::SessionMetadata;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let store = SessionStore::project(workspace);
+        let source_id = store
+            .create(SessionMetadata::new(serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+            })))
+            .unwrap()
+            .id;
+        store
+            .append(
+                source_id,
+                "message",
+                serde_json::json!({"type": "user", "payload": "hello"}),
+            )
+            .unwrap();
+        let sessions = SessionManager::new(
+            store.clone(),
+            test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                vanora_core::ThinkingSelection::Unspecified,
+            ),
+        );
+        let grants = Arc::new(
+            SessionGrantStore::open(workspace.join("grants.sqlite")).expect("grant store"),
+        );
+        grants
+            .record_desktop_shared_session(source_id)
+            .expect("mark source restricted");
+
+        let (forked, _, _) = sessions
+            .fork_session_restricted(
+                source_id,
+                None,
+                Some(SessionForkPosition::At),
+                &grants,
+                false,
+            )
+            .await
+            .expect("fork succeeds");
+        assert!(
+            !forked.computer_use.is_available(),
+            "forked worker must inherit desktop restriction"
+        );
+        assert!(
+            grants
+                .desktop_access_restricted(forked.session_id())
+                .unwrap(),
+            "forked session must be persisted as desktop-restricted"
+        );
+
+        // Paired import marks the newly imported session restricted, while a colliding
+        // import does not taint an existing unrestricted owner session.
+        let owner_id = store
+            .create(SessionMetadata::new(serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+            })))
+            .unwrap()
+            .id;
+        let owner_jsonl = std::fs::read(store.session_path(owner_id)).unwrap();
+        assert!(matches!(
+            sessions
+                .import_session(owner_jsonl, Arc::clone(&grants), true)
+                .await,
+            Err(SessionImportError::AlreadyExists(id)) if id == owner_id
+        ));
+        assert!(
+            !grants.desktop_access_restricted(owner_id).unwrap(),
+            "conflicting paired import must not restrict an existing owner session"
+        );
+
+        let foreign_dir = tempfile::tempdir().unwrap();
+        let foreign_store = SessionStore::project(foreign_dir.path());
+        let imported_id = foreign_store
+            .create(SessionMetadata::new(serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+            })))
+            .unwrap()
+            .id;
+        let imported_jsonl = std::fs::read(foreign_store.session_path(imported_id)).unwrap();
+        let saved_id = sessions
+            .import_session(imported_jsonl, Arc::clone(&grants), true)
+            .await
+            .expect("paired import succeeds");
+        assert_eq!(saved_id, imported_id);
+        assert!(
+            grants.desktop_access_restricted(imported_id).unwrap(),
+            "paired import must persist desktop restriction"
+        );
+
+        sessions.shutdown_workers().await.unwrap();
     }
 }

@@ -695,13 +695,14 @@ async fn import_session(
     State(state): State<ServerState>,
     request: Request,
 ) -> Result<Response, SessionHttpError> {
-    authorize_host_session(request.headers(), &state)?;
+    let principal = authenticate_host(request.headers(), &state)?;
+    let restrict_desktop = matches!(principal, AuthenticatedPrincipal::Paired(_));
     let jsonl = Bytes::from_request(request, &state)
         .await
         .map_err(|error| error.status())?;
     let response = match state
         .sessions
-        .import_session(jsonl, Arc::clone(&state.grants))
+        .import_session(jsonl, Arc::clone(&state.grants), restrict_desktop)
         .await
     {
         Ok(id) => (StatusCode::CREATED, created_session_response(id)).into_response(),
@@ -847,7 +848,13 @@ pub(crate) async fn fork_session(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let (session, selected_text, selected_images) = state
         .sessions
-        .fork_session(source_id, entry_id, request.position)
+        .fork_session_restricted(
+            source_id,
+            entry_id,
+            request.position,
+            &state.grants,
+            matches!(principal, AuthenticatedPrincipal::Paired(_)),
+        )
         .await
         .map_err(|error| fork_session_http_error(source_id, error))?;
     Ok(forked_session_response(

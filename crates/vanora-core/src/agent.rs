@@ -1482,6 +1482,9 @@ async fn run_prompt_inner(
             && let Some((_, root)) = subagent_config.team.current(session_id)
         {
             for message in crate::team::drain(&root, session_id).unwrap_or_default() {
+                if message.restricted_desktop {
+                    subagent_config.team.disable_desktop_if_restricted();
+                }
                 match message.mode.as_str() {
                     "steer" => {
                         queue.steer(crate::team::format_message(&message));

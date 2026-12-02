@@ -253,7 +253,9 @@ pub use subagents::{
     SubagentModelSource, SubagentModels, SubagentRoleModel, available_subagents_prompt,
     discover_agents, strip_subagent_catalog, validate_definition_isolation,
 };
-pub use team::{TeamSession, TeamSessionHistory, TeamSessionStatus, TeamSnapshot, TeamTask};
+pub use team::{
+    TeamMembership, TeamSession, TeamSessionHistory, TeamSessionStatus, TeamSnapshot, TeamTask,
+};
 pub use todo::{TodoItem, TodoState, TodoStatus};
 pub use tool_command::{
     DesktopLaunch, LocalToolCommandExecutor, ToolCommandExecutor, ToolCommandFuture,

@@ -188,6 +188,8 @@ pub(super) async fn request_session(
                         entry_id,
                         position,
                         Some(id),
+                        Some(&state.grants),
+                        matches!(principal, crate::access::AuthenticatedPrincipal::Paired(_)),
                     )
                     .await
                     .map_err(|error| fork_session_http_error(source_session_id, error))?;

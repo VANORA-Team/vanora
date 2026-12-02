@@ -515,6 +515,7 @@ impl AgentSession {
             .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let session_name = Arc::new(Mutex::new(SessionNameState::default()));
         let queue = AgentQueueHandle::new(defaults);
+        let computer_use = crate::ComputerUseControl::default();
         // The session joins no team until it is asked to; its registration carries its workspace
         // and its name.
         subagent_config.team = crate::team::TeamMembership::new(
@@ -525,6 +526,7 @@ impl AgentSession {
                 read_snapshot: Arc::clone(&read_snapshot),
             },
             queue.clone(),
+            Some(computer_use.clone()),
         );
         let session = Self {
             provider,
@@ -596,7 +598,7 @@ impl AgentSession {
             },
             retry_control: RetryControlHandle::default(),
             bash_control: BashControlHandle::default(),
-            computer_use: crate::ComputerUseControl::default(),
+            computer_use,
             browser: None,
             queue,
             pending_switch: PendingSwitchHandle::default(),
@@ -619,6 +621,11 @@ impl AgentSession {
     /// Observe and revoke the foreground desktop grant without waiting for the agent loop.
     pub fn computer_use_control(&self) -> crate::ComputerUseControl {
         self.computer_use.clone()
+    }
+
+    /// Cloneable team membership handle used to inspect team state and resolve peers.
+    pub fn team_membership(&self) -> crate::team::TeamMembership {
+        self.subagent_config.team.clone()
     }
 
     /// Enable a managed browser for the local TUI session that owns this handle.

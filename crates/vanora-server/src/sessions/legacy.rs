@@ -71,7 +71,7 @@ impl SessionManager {
         }
         // The attachment and workspace gates are held by the caller. A recovery
         // must pass the same identity checks as an explicit session import.
-        match self.persist_session_import(import, grants) {
+        match self.persist_session_import(import, grants, false) {
             Ok(_) | Err(SessionImportError::AlreadyExists(_)) => {
                 self.store.load_shared(id).map_err(SessionAccessError::from)
             }

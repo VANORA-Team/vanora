@@ -61,6 +61,7 @@ struct SocketRpcRequest {
 struct SocketDispatchAccess {
     host_coordination: Option<HostCoordinationTicket>,
     desktop_opt_in: bool,
+    grants: Arc<SessionGrantStore>,
     paired_input_store: Option<Arc<SessionGrantStore>>,
     desktop_connection: Option<CancellationToken>,
 }
@@ -787,6 +788,7 @@ async fn websocket_connection(
         SocketDispatchAccess {
             host_coordination: host_coordination.cloned(),
             desktop_opt_in,
+            grants: Arc::clone(&grants),
             paired_input_store,
             desktop_connection: desktop_connection
                 .as_ref()
@@ -1155,6 +1157,7 @@ async fn dispatch_requests(
     let SocketDispatchAccess {
         host_coordination,
         desktop_opt_in,
+        grants,
         paired_input_store,
         desktop_connection,
     } = access;
@@ -1342,6 +1345,50 @@ async fn dispatch_requests(
                 continue;
             }
         }
+        if let RpcInputRecord::Command(RpcCommand::SendTeamMessage {
+            session: target, ..
+        }) = &record
+        {
+            let source_id = session.session_id();
+            let source_restricted =
+                paired_input_store.is_some() || !session.computer_use.is_available() || {
+                    let grants = Arc::clone(&grants);
+                    matches!(
+                        tokio::task::spawn_blocking(move || {
+                            grants.desktop_access_restricted(source_id)
+                        })
+                        .await,
+                        Ok(Ok(true))
+                    )
+                };
+            if source_restricted
+                && let Some(target_id) = session
+                    .team
+                    .resolve_target_session_id(&source_id.to_string(), target)
+            {
+                if let Some(target_handle) = sessions.supervisor.get(target_id) {
+                    target_handle.computer_use.disable_for_shared_session();
+                }
+                let grants = Arc::clone(&grants);
+                if !matches!(
+                    tokio::task::spawn_blocking(move || {
+                        grants.record_desktop_shared_session(target_id)
+                    })
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                        id,
+                        command,
+                        "Could not record the team target session's desktop restrictions",
+                    ));
+                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         if session.is_busy()
             && matches!(
                 &record,
@@ -1362,10 +1409,12 @@ async fn dispatch_requests(
             RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
                 let result = match entry_id.parse::<EntryId>() {
                     Ok(entry_id) => sessions
-                        .fork_session(
+                        .fork_session_restricted(
                             session.session_id(),
                             Some(entry_id),
                             Some(SessionForkPosition::Before),
+                            &grants,
+                            paired_input_store.is_some(),
                         )
                         .await
                         .map_err(fork_session_error_text),
@@ -1375,7 +1424,13 @@ async fn dispatch_requests(
             }
             RpcInputRecord::Command(RpcCommand::Clone { .. }) => {
                 let result = sessions
-                    .fork_session(session.session_id(), None, Some(SessionForkPosition::At))
+                    .fork_session_restricted(
+                        session.session_id(),
+                        None,
+                        Some(SessionForkPosition::At),
+                        &grants,
+                        paired_input_store.is_some(),
+                    )
                     .await
                     .map_err(fork_session_error_text);
                 Some((result, false))

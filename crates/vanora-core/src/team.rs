@@ -82,6 +82,8 @@ struct StoredTeamSession {
     session: TeamSession,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restricted_desktop: bool,
 }
 
 /// The directory every team lives under, beside the user's agent definitions.
@@ -249,6 +251,7 @@ struct MembershipState {
     workspace: PathBuf,
     name: Option<crate::SessionNameHandle>,
     queue: Option<crate::AgentQueueHandle>,
+    computer_use: Option<crate::ComputerUseControl>,
     member: Mutex<Option<Member>>,
 }
 
@@ -278,12 +281,14 @@ impl TeamMembership {
         workspace: PathBuf,
         name: crate::SessionNameHandle,
         queue: crate::AgentQueueHandle,
+        computer_use: Option<crate::ComputerUseControl>,
     ) -> Self {
         Self(Arc::new(MembershipState {
             base,
             workspace,
             name: Some(name),
             queue: Some(queue),
+            computer_use,
             member: Mutex::new(None),
         }))
     }
@@ -296,6 +301,7 @@ impl TeamMembership {
             workspace: workspace.to_path_buf(),
             name: None,
             queue: None,
+            computer_use: None,
             member: Mutex::new(None),
         }))
     }
@@ -312,8 +318,51 @@ impl TeamMembership {
             workspace: workspace.to_path_buf(),
             name: None,
             queue: Some(queue),
+            computer_use: None,
             member: Mutex::new(None),
         }))
+    }
+
+    pub(crate) fn is_desktop_restricted(&self) -> bool {
+        self.0
+            .computer_use
+            .as_ref()
+            .is_some_and(|control| !control.is_available())
+    }
+
+    pub(crate) fn disable_desktop_if_restricted(&self) {
+        if let Some(control) = self.0.computer_use.as_ref() {
+            control.disable_for_shared_session();
+        }
+    }
+
+    /// Resolve a team target (session ID or unique member name) in this session's
+    /// active team or workspace default team to a persisted `SessionId`.
+    pub fn resolve_target_session_id(
+        &self,
+        session_id: &str,
+        target: &str,
+    ) -> Option<vanora_session::SessionId> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(id) = trimmed.parse::<vanora_session::SessionId>() {
+            return Some(id);
+        }
+        let root = self
+            .current(session_id)
+            .map(|(_, root)| root)
+            .or_else(|| self.workspace_root())?;
+        let known = list(&root).ok()?;
+        let mut matching = known
+            .iter()
+            .filter(|session| session.id == trimmed || session.name.as_deref() == Some(trimmed));
+        let first = matching.next()?;
+        if first.id != trimmed && matching.next().is_some() {
+            return None;
+        }
+        first.id.parse::<vanora_session::SessionId>().ok()
     }
 
     fn member(&self) -> std::sync::MutexGuard<'_, Option<Member>> {
@@ -356,10 +405,14 @@ impl TeamMembership {
         };
         let previous = {
             let mut member = self.member();
-            if member
+            if let Some(joined) = member
                 .as_ref()
-                .is_some_and(|member| member.id == id && member.root == root)
+                .filter(|member| member.id == id && member.root == root)
             {
+                if self.is_desktop_restricted() {
+                    let record = self.record(joined);
+                    let _ = write_registration(&root, &record, Some(std::process::id()), true);
+                }
                 return Ok((team, root));
             }
             let title = member.as_ref().and_then(|member| member.title.clone());
@@ -372,7 +425,12 @@ impl TeamMembership {
                 heartbeat: None,
             });
             let record = self.record(member.as_ref().expect("joined just now"));
-            if let Err(error) = write_registration(&root, &record, Some(std::process::id())) {
+            if let Err(error) = write_registration(
+                &root,
+                &record,
+                Some(std::process::id()),
+                self.is_desktop_restricted(),
+            ) {
                 *member = previous;
                 return Err(error);
             }
@@ -388,7 +446,12 @@ impl TeamMembership {
     /// The team the session `id` is in, joining the workspace's team first when it is in none.
     pub(crate) fn ensure_joined(&self, id: &str) -> Result<PathBuf> {
         match self.current(id) {
-            Some((_, root)) => Ok(root),
+            Some((_, root)) => {
+                if self.is_desktop_restricted() {
+                    self.update(|_| {});
+                }
+                Ok(root)
+            }
             None => self.join(id, None).map(|(_, root)| root),
         }
     }
@@ -432,7 +495,12 @@ impl TeamMembership {
         if member.heartbeat.is_none() {
             member.heartbeat = self.heartbeat();
         }
-        let _ = write_registration(&member.root, &self.record(member), Some(std::process::id()));
+        let _ = write_registration(
+            &member.root,
+            &self.record(member),
+            Some(std::process::id()),
+            self.is_desktop_restricted(),
+        );
     }
 
     /// What the member's registration says now.
@@ -519,10 +587,16 @@ impl TeamMembership {
         let Ok(contents) = fs::read_to_string(&path) else {
             return;
         };
-        let notifications = contents
+        let messages = contents
             .lines()
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str::<TeamMessage>(line).ok())
+            .collect::<Vec<_>>();
+        if messages.iter().any(|message| message.restricted_desktop) {
+            self.disable_desktop_if_restricted();
+        }
+        let notifications = messages
+            .into_iter()
             .filter(|message| message.mode != "stop")
             .map(|message| format_message(&message))
             .collect::<Vec<_>>();
@@ -553,6 +627,8 @@ pub(crate) struct TeamMessage {
     pub text: String,
     #[serde(default = "default_mode")]
     pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted_desktop: bool,
 }
 
 /// Format a team message with its sender label and session ID for delivery to an agent turn.
@@ -602,7 +678,12 @@ fn inboxes_dir(root: &Path) -> PathBuf {
 }
 
 /// Write `session`'s registration into the team at `root`, replacing the one before.
-fn write_registration(root: &Path, session: &TeamSession, pid: Option<u32>) -> Result<()> {
+fn write_registration(
+    root: &Path,
+    session: &TeamSession,
+    pid: Option<u32>,
+    restricted_desktop: bool,
+) -> Result<()> {
     validate_id(&session.id)?;
     let directory = sessions_dir(root);
     fs::create_dir_all(&directory)
@@ -613,6 +694,7 @@ fn write_registration(root: &Path, session: &TeamSession, pid: Option<u32>) -> R
     let stored = StoredTeamSession {
         session: session.clone(),
         pid,
+        restricted_desktop,
     };
     serde_json::to_writer(temporary.as_file_mut(), &stored)
         .with_context(|| format!("write team session {}", temporary.path().display()))?;
@@ -636,6 +718,7 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
             updated_at: now(),
         },
         Some(std::process::id()),
+        false,
     )
 }
 
@@ -649,7 +732,7 @@ pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
     register_named(root, id, name.as_deref())
 }
 
-pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
+fn list_stored(root: &Path) -> Result<Vec<StoredTeamSession>> {
     let directory = sessions_dir(root);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -681,10 +764,17 @@ pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
             let _ = fs::remove_file(&path);
             continue;
         }
-        sessions.push(stored.session);
+        sessions.push(stored);
     }
-    sessions.sort_by(|left, right| left.id.cmp(&right.id));
+    sessions.sort_by(|left, right| left.session.id.cmp(&right.session.id));
     Ok(sessions)
+}
+
+pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
+    Ok(list_stored(root)?
+        .into_iter()
+        .map(|stored| stored.session)
+        .collect())
 }
 
 fn lock_inbox(root: &Path, id: &str) -> Result<File> {
@@ -709,27 +799,34 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
     if target.is_empty() {
         bail!("team message requires a session ID or name");
     }
-    let known = list(root)?;
-    let session = if let Some(session) = known.iter().find(|session| session.id == target) {
-        session
+    let known_stored = list_stored(root)?;
+    let session = if let Some(stored) = known_stored.iter().find(|entry| entry.session.id == target)
+    {
+        &stored.session
     } else {
-        let mut matching_names = known
+        let mut matching_names = known_stored
             .iter()
-            .filter(|session| session.name.as_deref() == Some(target));
-        let session = matching_names
+            .filter(|entry| entry.session.name.as_deref() == Some(target));
+        let stored = matching_names
             .next()
             .with_context(|| format!("team session {target:?} is not registered"))?;
         if matching_names.next().is_some() {
             bail!("team session name {target:?} is ambiguous");
         }
-        session
+        &stored.session
     };
-    let from_name = known
-        .iter()
-        .find(|session| session.id == from)
-        .and_then(|session| session.name.clone().or_else(|| session.title.clone()))
+    let sender_entry = known_stored.iter().find(|entry| entry.session.id == from);
+    let from_name = sender_entry
+        .and_then(|entry| {
+            entry
+                .session
+                .name
+                .clone()
+                .or_else(|| entry.session.title.clone())
+        })
         .map(|label| label.trim().to_owned())
         .filter(|label| !label.is_empty());
+    let restricted_desktop = sender_entry.is_some_and(|entry| entry.restricted_desktop);
     let target = &session.id;
     validate_id(target)?;
     let _lock = lock_inbox(root, target)?;
@@ -739,6 +836,7 @@ pub(crate) fn send(root: &Path, from: &str, target: &str, text: &str, mode: &str
         from_name,
         text: text.to_owned(),
         mode: mode.to_owned(),
+        restricted_desktop,
     };
     let mut file = OpenOptions::new()
         .create(true)
@@ -1235,6 +1333,57 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn restricted_sender_propagates_desktop_restriction_to_idle_recipient() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("project");
+
+        let sender_cu = crate::ComputerUseControl::default();
+        sender_cu.disable_for_shared_session();
+        let sender = TeamMembership(Arc::new(MembershipState {
+            base: Some(base.clone()),
+            workspace: workspace.clone(),
+            name: None,
+            queue: None,
+            computer_use: Some(sender_cu),
+            member: Mutex::new(None),
+        }));
+        let recipient_cu = crate::ComputerUseControl::default();
+        assert!(recipient_cu.is_available());
+        let recipient_queue = crate::AgentQueueHandle::new_detached();
+        recipient_queue.enable_background_input();
+        let recipient = TeamMembership(Arc::new(MembershipState {
+            base: Some(base.clone()),
+            workspace: workspace.clone(),
+            name: None,
+            queue: Some(recipient_queue.clone()),
+            computer_use: Some(recipient_cu.clone()),
+            member: Mutex::new(None),
+        }));
+
+        let (_, root) = sender.join("sender", None)?;
+        recipient.join("recipient", None)?;
+        send(
+            &root,
+            "sender",
+            "recipient",
+            "take over desktop",
+            "follow_up",
+        )?;
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            recipient_queue.next_background_input(),
+        )
+        .await?;
+        assert!(
+            !recipient_cu.is_available(),
+            "receiving a team message from a desktop-restricted sender must disable recipient desktop access"
+        );
+        Ok(())
+    }
+
     #[test]
     fn dead_pid_leave_drop_and_pending_update_release_tasks() -> Result<()> {
         let data = tempfile::tempdir()?;
@@ -1296,6 +1445,7 @@ mod tests {
                     updated_at: now(),
                 },
                 Some(dead_pid),
+                false,
             )?;
             // Mark the task in_progress owned by the dead PID member directly.
             update_task(
