@@ -290,7 +290,7 @@ impl Chromium {
             && let Err(error) = self.wait_for_navigation(&session, loader).await
         {
             if error.code == ErrorCode::PermissionDenied {
-                let _ = self
+                if let Err(scrub_error) = self
                     .cdp()
                     .action(
                         Some(&session),
@@ -298,14 +298,17 @@ impl Chromium {
                         json!({"url":"about:blank"}),
                         ErrorCode::NavigationFailed,
                     )
-                    .await;
+                    .await
+                {
+                    return Err(as_unknown(scrub_error));
+                }
                 return Err(error);
             }
             return Err(as_unknown(error));
         }
         let tab = self.tab(tab_id).await.map_err(as_unknown)?;
         if let Err(error) = validate_landing_url(&tab.url, self.policy).await {
-            let _ = self
+            if let Err(scrub_error) = self
                 .cdp()
                 .action(
                     Some(&session),
@@ -313,8 +316,11 @@ impl Chromium {
                     json!({"url":"about:blank"}),
                     ErrorCode::NavigationFailed,
                 )
-                .await;
-            return Err(error);
+                .await
+            {
+                return Err(as_unknown(scrub_error));
+            }
+            return Err(finalize_post_navigation_error(error));
         }
         Ok(Reply::Tab {
             tab,
@@ -631,6 +637,14 @@ fn as_unknown(mut failure: Failure) -> Failure {
     failure
 }
 
+fn finalize_post_navigation_error(error: Failure) -> Failure {
+    if error.code == ErrorCode::PermissionDenied {
+        error
+    } else {
+        as_unknown(error)
+    }
+}
+
 async fn finalize_open_navigation<CloseFut>(
     nav: Result<Reply, Failure>,
     close: impl FnOnce() -> CloseFut,
@@ -719,5 +733,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::TargetChanged);
         assert_eq!(err.delivery, Delivery::Unknown);
+
+        let post_nav = finalize_post_navigation_error(Failure::new(
+            ErrorCode::NavigationFailed,
+            "dns resolution failed after redirect",
+        ));
+        assert_eq!(post_nav.code, ErrorCode::NavigationFailed);
+        assert_eq!(post_nav.delivery, Delivery::Unknown);
     }
 }

@@ -80,6 +80,9 @@ impl Firefox {
     }
 
     pub(crate) async fn execute(&mut self, request: Request) -> Result<Reply, Failure> {
+        if !self.is_running() {
+            return Err(Failure::new(ErrorCode::Disconnected, "Firefox has exited."));
+        }
         match request {
             Request::Tabs => self.tabs().await,
             Request::Open { url } => self.open(&url).await,
@@ -252,25 +255,31 @@ impl Firefox {
             ));
         };
         if let Err(error) = validate_landing_url(confirmed_url, self.policy).await {
-            let _ = self
+            if let Err(scrub_error) = self
                 .bidi
                 .command(
                     "browsingContext.navigate",
                     json!({"context": context, "url": "about:blank", "wait": "interactive"}),
                 )
-                .await;
-            return Err(error);
+                .await
+            {
+                return Err(after_dispatch(scrub_error));
+            }
+            return Err(finalize_post_navigation_error(error));
         }
         let tab = match self.tab(context).await {
             Ok(tab) => tab,
             Err(error) if error.code == ErrorCode::PermissionDenied => {
-                let _ = self
+                if let Err(scrub_error) = self
                     .bidi
                     .command(
                         "browsingContext.navigate",
                         json!({"context": context, "url": "about:blank", "wait": "interactive"}),
                     )
-                    .await;
+                    .await
+                {
+                    return Err(after_dispatch(scrub_error));
+                }
                 return Err(error);
             }
             Err(error) => return Err(operation_failed(error, ErrorCode::NavigationFailed)),
@@ -328,6 +337,7 @@ impl Firefox {
             .ok_or_else(|| protocol_error("Firefox did not return the page snapshot"))?;
         let data = parse_script_json(&values[0])?;
         let tab = self.tab_from(context, &data)?;
+        validate_landing_url(&tab.url, self.policy).await?;
         let document = self.document_from(context, &values[1])?;
         let entries = data["elements"]
             .as_array()
@@ -737,6 +747,14 @@ fn after_dispatch(error: Failure) -> Failure {
     Failure::unknown(error.code, error.message)
 }
 
+fn finalize_post_navigation_error(error: Failure) -> Failure {
+    if error.code == ErrorCode::PermissionDenied {
+        error
+    } else {
+        after_dispatch(error)
+    }
+}
+
 async fn finalize_open_navigation<CloseFut>(
     nav: Result<Reply, Failure>,
     close: impl FnOnce() -> CloseFut,
@@ -752,7 +770,7 @@ where
             }
             Err(error)
         }
-        Err(error) => Err(error),
+        Err(error) => Err(after_dispatch(error)),
     }
 }
 
@@ -870,5 +888,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::ProtocolError);
         assert_eq!(err.delivery, Delivery::Unknown);
+
+        // Non-PermissionDenied errors after creating the context must report Delivery::Unknown.
+        let nav_err = Failure::new(ErrorCode::NavigationFailed, "dns lookup failed");
+        let err = finalize_open_navigation(Err(nav_err), || async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NavigationFailed);
+        assert_eq!(err.delivery, Delivery::Unknown);
+
+        let post_nav = finalize_post_navigation_error(Failure::new(
+            ErrorCode::InvalidRequest,
+            "redirected to unsupported scheme",
+        ));
+        assert_eq!(post_nav.code, ErrorCode::InvalidRequest);
+        assert_eq!(post_nav.delivery, Delivery::Unknown);
     }
 }

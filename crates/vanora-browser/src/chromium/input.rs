@@ -167,15 +167,7 @@ impl Chromium {
             )
             .await?;
         let viewport = &viewport["cssVisualViewport"];
-        let (Some(width), Some(height)) = (
-            viewport["clientWidth"].as_f64(),
-            viewport["clientHeight"].as_f64(),
-        ) else {
-            return Err(Failure::new(
-                ErrorCode::InputFailed,
-                "Chromium returned no visible viewport.",
-            ));
-        };
+        let (width, height) = parse_scroll_viewport_dimensions(viewport)?;
         self.ensure_document(&session, &document).await?;
         self.cdp().action(Some(&session), "Input.dispatchMouseEvent", json!({"type":"mouseWheel","x":width / 2.0,"y":height / 2.0,"deltaX":delta_x,"deltaY":delta_y}), ErrorCode::InputFailed).await?;
         Ok(delivered())
@@ -392,9 +384,54 @@ fn named_key(key: &str) -> Option<u8> {
     }
 }
 
+fn parse_scroll_viewport_dimensions(viewport: &Value) -> Result<(f64, f64), Failure> {
+    let (Some(width), Some(height)) = (
+        viewport["clientWidth"].as_f64(),
+        viewport["clientHeight"].as_f64(),
+    ) else {
+        return Err(Failure::new(
+            ErrorCode::InputFailed,
+            "Chromium returned no visible viewport.",
+        ));
+    };
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
+        return Err(Failure::new(
+            ErrorCode::InputFailed,
+            "Chromium viewport is too small to scroll.",
+        ));
+    }
+    Ok((width, height))
+}
+
 fn unsupported_key() -> Failure {
     Failure::new(
         ErrorCode::UnsupportedAction,
         "Use a single character or a named browser key, optionally with Ctrl, Alt, Shift, or Meta.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use vanora_protocol::browser::Delivery;
+
+    use super::*;
+
+    #[test]
+    fn parse_scroll_viewport_dimensions_rejects_zero_and_missing_sizes() {
+        assert_eq!(
+            parse_scroll_viewport_dimensions(&json!({"clientWidth": 800.0, "clientHeight": 600.0}))
+                .unwrap(),
+            (800.0, 600.0)
+        );
+        for invalid in [
+            json!({"clientWidth": 0.0, "clientHeight": 600.0}),
+            json!({"clientWidth": 800.0, "clientHeight": 0.0}),
+            json!({"clientWidth": -10.0, "clientHeight": 600.0}),
+            json!({"clientWidth": null, "clientHeight": 600.0}),
+        ] {
+            let err = parse_scroll_viewport_dimensions(&invalid).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InputFailed, "{invalid}");
+            assert_eq!(err.delivery, Delivery::NotSent, "{invalid}");
+        }
+    }
 }
