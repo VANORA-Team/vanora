@@ -523,6 +523,28 @@ impl App {
         self.transcript_frozen_row = None;
     }
 
+    pub(crate) fn append_transcript_notice(&mut self, foreground: &'static str, message: String) {
+        self.pending_transcript_notices.push((foreground, message));
+        self.flush_transcript_notices();
+    }
+
+    pub(crate) fn flush_transcript_notices(&mut self) -> bool {
+        // A streaming reply can replace its transcript tail on a retry or correction.
+        if self.pending_transcript_notices.is_empty()
+            || !matches!(self.state, RunState::Editing | RunState::Unavailable)
+        {
+            return false;
+        }
+        for (foreground, message) in self.pending_transcript_notices.drain(..) {
+            self.transcript.separate_message();
+            self.transcript
+                .push_theme_style(foreground, None, &sanitize_terminal_text(&message));
+            self.transcript.push('\n');
+        }
+        self.follow_stream_output();
+        true
+    }
+
     /// Follow streamed model output only while the reader is already at the bottom and is not
     /// selecting text. An explicit scroll-up or drag must not be pulled back by a delta.
     pub(crate) fn follow_stream_output(&mut self) {

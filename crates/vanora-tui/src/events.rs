@@ -89,6 +89,7 @@ pub(crate) enum UiEvent {
         announce: bool,
     },
     CommandRefreshFailed(String),
+    ModelCatalogWarning(String),
     ModelCatalogRefreshed {
         request_id: u64,
         provider: String,

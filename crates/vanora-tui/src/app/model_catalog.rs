@@ -18,6 +18,14 @@ pub(crate) struct ModelCatalogRefreshSink {
     pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 }
 
+impl ModelCatalogRefreshSink {
+    pub(crate) fn report_warning(&self, warning: String) {
+        let _ = self
+            .event_tx
+            .send((self.tab_id, UiEvent::ModelCatalogWarning(warning)));
+    }
+}
+
 fn autocomplete_value_provider(value: &str) -> Option<&str> {
     value
         .split_once('/')
@@ -65,16 +73,22 @@ fn merge_model_autocomplete_items(
     merged
 }
 
-async fn refresh_model_catalog_items(provider: &str) -> ModelCatalogRefreshResult {
+async fn refresh_model_catalog_items(
+    provider: &str,
+    report_warning: impl FnMut(String),
+) -> ModelCatalogRefreshResult {
     // Core's default refresh options are network-enabled and non-forcing; the explicit
     // timeout keeps this interactive refresh bounded like the startup refresh.
     let timeout = Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS);
-    let completed =
-        vanora_core::refresh_provider_model_catalog_with_timeout(provider, None, None, timeout)
-            .await;
-    if !completed {
-        return Err(format!("timed out after {} ms", timeout.as_millis()));
-    }
+    vanora_core::refresh_provider_model_catalog_with_diagnostics(
+        provider,
+        None,
+        None,
+        timeout,
+        report_warning,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
     let (config, _) = ModelConfig::load_default_lenient();
     let records = config
         .chat_models(provider)
@@ -133,7 +147,10 @@ impl App {
             return;
         };
         tokio::spawn(async move {
-            let result = refresh_model_catalog_items(&request.provider).await;
+            let result = refresh_model_catalog_items(&request.provider, |warning| {
+                sink.report_warning(warning);
+            })
+            .await;
             let _ = sink.event_tx.send((
                 sink.tab_id,
                 UiEvent::ModelCatalogRefreshed {

@@ -232,6 +232,7 @@ pub(crate) struct App {
     pub(crate) pending_image_previews: RefCell<PromptImagePreviews>,
     pub(crate) pending_image_source_bytes: usize,
     pub(crate) transcript: Transcript,
+    pending_transcript_notices: Vec<(&'static str, String)>,
     pub(crate) status: String,
     pub(crate) last_cache_hit_rate: Option<f64>,
     /// How fast the model wrote its last timed response.
@@ -693,6 +694,7 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
+            pending_transcript_notices: Vec::new(),
             status: String::new(),
             last_cache_hit_rate: None,
             token_speed: TokenSpeed::default(),

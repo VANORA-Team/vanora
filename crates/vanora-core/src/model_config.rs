@@ -1218,6 +1218,34 @@ pub fn strip_json_comments(input: &str) -> String {
 /// Timeout for the best-effort startup model catalog refresh.
 pub const MODEL_CATALOG_REFRESH_TIMEOUT_MS: u64 = 5_000;
 
+/// Failure of a bounded provider model catalog refresh.
+#[derive(Debug)]
+pub enum ModelCatalogRefreshError {
+    TimedOut(u128),
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for ModelCatalogRefreshError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(ms) => write!(
+                formatter,
+                "timed out after {ms} ms; using the cached catalog"
+            ),
+            Self::Failed(error) => std::fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for ModelCatalogRefreshError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TimedOut(_) => None,
+            Self::Failed(error) => Some(error.as_ref()),
+        }
+    }
+}
+
 /// Refresh one provider's remote catalog metadata with the default bounded
 /// startup timeout. Failures are reported but never abort the caller.
 pub async fn refresh_provider_model_catalog(
@@ -1234,55 +1262,87 @@ pub async fn refresh_provider_model_catalog(
     .await;
 }
 
-/// Bounded form used by CLI, TUI, and server startup.
+/// Report refresh diagnostics on stderr and indicate whether the attempt finished before the timeout.
 pub async fn refresh_provider_model_catalog_with_timeout(
     provider_id: &str,
     credential: Option<&str>,
     base_url: Option<&str>,
     timeout: std::time::Duration,
 ) -> bool {
-    await_bounded(
-        refresh_provider_model_catalog_inner(provider_id, credential, base_url),
-        timeout,
+    match refresh_provider_model_catalog_with_diagnostics(
         provider_id,
+        credential,
+        base_url,
+        timeout,
+        |warning| eprintln!("vanora: {warning}"),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(error @ ModelCatalogRefreshError::TimedOut(_)) => {
+            eprintln!("vanora: model catalog refresh for {provider_id} {error}");
+            false
+        }
+        Err(error) => {
+            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+            true
+        }
+    }
+}
+
+/// Refresh with a timeout, returning failures and routing recoverable warnings through the caller.
+pub async fn refresh_provider_model_catalog_with_diagnostics(
+    provider_id: &str,
+    credential: Option<&str>,
+    base_url: Option<&str>,
+    timeout: std::time::Duration,
+    mut report_warning: impl FnMut(String),
+) -> Result<(), ModelCatalogRefreshError> {
+    await_bounded(
+        refresh_provider_model_catalog_inner(
+            provider_id,
+            credential,
+            base_url,
+            &mut report_warning,
+        ),
+        timeout,
     )
     .await
 }
 
-async fn await_bounded<F>(future: F, timeout: std::time::Duration, provider_id: &str) -> bool
+async fn await_bounded<F>(
+    future: F,
+    timeout: std::time::Duration,
+) -> Result<(), ModelCatalogRefreshError>
 where
-    F: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = Result<()>>,
 {
-    match tokio::time::timeout(timeout, future).await {
-        Ok(()) => true,
-        Err(_) => {
-            eprintln!(
-                "vanora: model catalog refresh for {provider_id} timed out after {} ms; using the cached catalog",
-                timeout.as_millis()
-            );
-            false
-        }
-    }
+    tokio::time::timeout(timeout, future)
+        .await
+        .map_err(|_| ModelCatalogRefreshError::TimedOut(timeout.as_millis()))?
+        .map_err(ModelCatalogRefreshError::Failed)
 }
 
 /// Read the cached model catalog store, reusing a parsed copy while the file's
 /// size and modification time are unchanged.
 ///
-/// A missing file is an empty store that may be persisted. An unreadable or
-/// malformed file keeps the prior behavior: the error is reported on stderr,
-/// the store is empty, and nothing is persisted. Callers share the parse and
+/// A missing file is an empty store that may be persisted. An unreadable or malformed file
+/// produces a warning and an empty store that cannot be persisted. Callers share the parse and
 /// clone it with [`Arc::make_mut`] only when they write an entry.
-fn load_model_catalog_store_shared(store_path: &Path) -> (Arc<BTreeMap<String, Value>>, bool) {
+fn load_model_catalog_store_shared(
+    store_path: &Path,
+    report_warning: &mut impl FnMut(String),
+) -> (Arc<BTreeMap<String, Value>>, bool) {
     let metadata = match fs::metadata(store_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return (Arc::new(BTreeMap::new()), true);
         }
         Err(error) => {
-            eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
+            report_warning(format!(
+                "cannot read model catalog cache {}: {error}",
                 store_path.display()
-            );
+            ));
             return (Arc::new(BTreeMap::new()), false);
         }
     };
@@ -1300,10 +1360,10 @@ fn load_model_catalog_store_shared(store_path: &Path) -> (Arc<BTreeMap<String, V
                 (Arc::new(store), true)
             }
             Err(error) => {
-                eprintln!(
-                    "vanora: cannot parse model catalog cache {}: {error}",
+                report_warning(format!(
+                    "cannot parse model catalog cache {}: {error}",
                     store_path.display()
-                );
+                ));
                 (Arc::new(BTreeMap::new()), false)
             }
         },
@@ -1311,10 +1371,10 @@ fn load_model_catalog_store_shared(store_path: &Path) -> (Arc<BTreeMap<String, V
             (Arc::new(BTreeMap::new()), true)
         }
         Err(error) => {
-            eprintln!(
-                "vanora: cannot read model catalog cache {}: {error}",
+            report_warning(format!(
+                "cannot read model catalog cache {}: {error}",
                 store_path.display()
-            );
+            ));
             (Arc::new(BTreeMap::new()), false)
         }
     }
@@ -1323,7 +1383,7 @@ fn load_model_catalog_store_shared(store_path: &Path) -> (Arc<BTreeMap<String, V
 /// Owned wrapper over [`load_model_catalog_store_shared`] for the store tests.
 #[cfg(test)]
 fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool) {
-    let (store, can_persist) = load_model_catalog_store_shared(store_path);
+    let (store, can_persist) = load_model_catalog_store_shared(store_path, &mut |_| {});
     (Arc::unwrap_or_clone(store), can_persist)
 }
 
@@ -1337,7 +1397,9 @@ pub fn restore_cached_model_catalogs() {
         return;
     };
     let store_path = data_dir.join("models-store.json");
-    let (store, _) = load_model_catalog_store_shared(&store_path);
+    let (store, _) = load_model_catalog_store_shared(&store_path, &mut |warning| {
+        eprintln!("vanora: {warning}");
+    });
     let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
 
     // Restore Radius from its authoritative models-store entry (or legacy auth.json fallback).
@@ -1388,13 +1450,13 @@ async fn refresh_provider_model_catalog_inner(
     provider_id: &str,
     credential: Option<&str>,
     base_url: Option<&str>,
-) {
+    report_warning: &mut impl FnMut(String),
+) -> Result<()> {
     if provider_id == "radius" {
-        refresh_radius_model_catalog_inner(credential, base_url).await;
-        return;
+        return refresh_radius_model_catalog_inner(credential, base_url, report_warning).await;
     }
     if provider_id == crate::provider::VANORA_PROVIDER_ID {
-        let result = match credential.filter(|key| !key.is_empty()) {
+        return match credential.filter(|key| !key.is_empty()) {
             Some(key) if crate::provider::vanora_oauth_session_id(key).is_none() => {
                 crate::provider::refresh_vanora_catalog(key).await
             }
@@ -1406,28 +1468,23 @@ async fn refresh_provider_model_catalog_inner(
                 Err(error) => Err(error),
             },
         };
-        if let Err(error) = result {
-            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
-        }
-        return;
     }
 
     let Ok(data_dir) = crate::resolve_agent_dir() else {
-        eprintln!("vanora: cannot locate the home directory; using bundled model catalog");
         replace_dynamic_provider_models(provider_id, Vec::new());
         replace_dynamic_provider_image_models(provider_id, Vec::new());
         replace_dynamic_provider_classifier_models(provider_id, Vec::new());
-        return;
+        bail!("cannot locate the home directory; using bundled model catalog");
     };
     let store_path = data_dir.join("models-store.json");
-    let (mut store, can_persist) = load_model_catalog_store_shared(&store_path);
+    let (mut store, can_persist) = load_model_catalog_store_shared(&store_path, report_warning);
     let stored = store.get(provider_id).cloned().and_then(|value| {
         match parse_remote_model_catalog_cache(provider_id, value) {
             Ok(cache) => Some(cache),
             Err(error) => {
-                eprintln!(
-                    "vanora: ignoring invalid model catalog entry for {provider_id}: {error}"
-                );
+                report_warning(format!(
+                    "ignoring invalid model catalog entry for {provider_id}: {error}"
+                ));
                 None
             }
         }
@@ -1440,11 +1497,8 @@ async fn refresh_provider_model_catalog_inner(
             RemoteCatalogRefreshOptions::default(),
         )
         .await;
-    let catalog = match result {
+    let (catalog, result) = match result {
         Ok(refresh) => {
-            if let Some(error) = refresh.error.as_deref() {
-                eprintln!("vanora: model catalog refresh for {provider_id} failed: {error}");
-            }
             if let Some(cache) = refresh.cache {
                 match serde_json::to_value(cache) {
                     Ok(cache) => {
@@ -1453,28 +1507,33 @@ async fn refresh_provider_model_catalog_inner(
                             && let Err(error) =
                                 persist_model_catalog_store(&data_dir, &store_path, &store)
                         {
-                            eprintln!("vanora: cannot save model catalog cache: {error}");
+                            report_warning(format!("cannot save model catalog cache: {error}"));
                         }
                     }
                     Err(error) => {
-                        eprintln!("vanora: cannot serialize model catalog cache: {error}")
+                        report_warning(format!("cannot serialize model catalog cache: {error}"));
                     }
                 }
             }
-            TypedProviderCatalog {
+            let catalog = TypedProviderCatalog {
                 models: refresh.models,
                 images: refresh.images,
                 classifiers: refresh.classifiers,
                 raw_typed_models: refresh.raw_typed_models,
-            }
+            };
+            let result = match refresh.error {
+                Some(error) => Err(anyhow::Error::msg(error)),
+                None => Ok(()),
+            };
+            (catalog, result)
         }
-        Err(error) => {
-            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+        Err(error) => (
             stored
                 .as_ref()
                 .map(|cache| cache.catalog_newer_than(0))
-                .unwrap_or_default()
-        }
+                .unwrap_or_default(),
+            Err(error),
+        ),
     };
     let TypedProviderCatalog {
         models: remote_models,
@@ -1499,9 +1558,9 @@ async fn refresh_provider_model_catalog_inner(
                 personalized.classifiers,
             ),
             Err(error) => {
-                eprintln!(
-                    "vanora: OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
-                );
+                report_warning(format!(
+                    "OpenRouter model catalog personalization failed; using the unpersonalized catalog: {error:#}"
+                ));
                 (unpersonalized_models, images, classifiers)
             }
         }
@@ -1513,19 +1572,24 @@ async fn refresh_provider_model_catalog_inner(
     replace_dynamic_provider_models(provider_id, models);
     replace_dynamic_provider_image_models(provider_id, image_models);
     replace_dynamic_provider_classifier_models(provider_id, classifier_models);
+    result
 }
 
-async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: Option<&str>) {
+async fn refresh_radius_model_catalog_inner(
+    credential: Option<&str>,
+    gateway: Option<&str>,
+    report_warning: &mut impl FnMut(String),
+) -> Result<()> {
     let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
     let store_paths = crate::resolve_agent_dir().ok().map(|data_dir| {
         let store_path = data_dir.join("models-store.json");
         (data_dir, store_path)
     });
     let (mut store, can_persist) = match &store_paths {
-        Some((_, store_path)) => load_model_catalog_store_shared(store_path),
+        Some((_, store_path)) => load_model_catalog_store_shared(store_path, report_warning),
         None => {
-            eprintln!(
-                "vanora: cannot locate the home directory; Radius models will not be persisted"
+            report_warning(
+                "cannot locate the home directory; Radius models will not be persisted".to_owned(),
             );
             (Arc::new(BTreeMap::new()), false)
         }
@@ -1539,7 +1603,9 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
             Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
             Ok(_) => None,
             Err(error) => {
-                eprintln!("vanora: ignoring invalid Radius model catalog cache: {error}");
+                report_warning(format!(
+                    "ignoring invalid Radius model catalog cache: {error}"
+                ));
                 None
             }
         }
@@ -1568,7 +1634,9 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
             }
             Ok(None) => (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog),
             Err(error) => {
-                eprintln!("vanora: cannot read legacy Radius model catalog: {error:#}");
+                report_warning(format!(
+                    "cannot read legacy Radius model catalog: {error:#}"
+                ));
                 (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog)
             }
         }
@@ -1588,36 +1656,36 @@ async fn refresh_radius_model_catalog_inner(credential: Option<&str>, gateway: O
             "radius".to_owned(),
             radius_typed_models_store_entry(&models, &images, &classifiers, checked_at),
         );
-        persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
+        persist_radius_model_catalog_store(
+            store_paths.as_ref(),
+            can_persist,
+            &store,
+            report_warning,
+        );
     }
 
     if credential.is_none_or(str::is_empty) {
-        return;
+        return Ok(());
     }
 
-    match fetch_radius_gateway_config(gateway, credential).await {
-        Ok(config) => {
-            let models = radius_gateway_models("radius", &config);
-            let images = radius_gateway_image_models("radius", &config);
-            let classifiers = radius_gateway_classifier_models("radius", &config);
-            replace_authoritative_dynamic_provider_models("radius", models.clone());
-            replace_dynamic_provider_image_models("radius", images.clone());
-            replace_dynamic_provider_classifier_models("radius", classifiers.clone());
-            Arc::make_mut(&mut store).insert(
-                "radius".to_owned(),
-                radius_typed_models_store_entry(
-                    &models,
-                    &images,
-                    &classifiers,
-                    radius_catalog_checked_at(),
-                ),
-            );
-            persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store);
-        }
-        Err(error) => {
-            eprintln!("vanora: Radius model catalog refresh failed: {error:#}");
-        }
-    }
+    let config = fetch_radius_gateway_config(gateway, credential).await?;
+    let models = radius_gateway_models("radius", &config);
+    let images = radius_gateway_image_models("radius", &config);
+    let classifiers = radius_gateway_classifier_models("radius", &config);
+    replace_authoritative_dynamic_provider_models("radius", models.clone());
+    replace_dynamic_provider_image_models("radius", images.clone());
+    replace_dynamic_provider_classifier_models("radius", classifiers.clone());
+    Arc::make_mut(&mut store).insert(
+        "radius".to_owned(),
+        radius_typed_models_store_entry(
+            &models,
+            &images,
+            &classifiers,
+            radius_catalog_checked_at(),
+        ),
+    );
+    persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store, report_warning);
+    Ok(())
 }
 
 fn radius_gateway_uses_default_catalog(gateway: Option<&str>) -> bool {
@@ -1654,12 +1722,13 @@ fn persist_radius_model_catalog_store(
     paths: Option<&(PathBuf, PathBuf)>,
     can_persist: bool,
     store: &BTreeMap<String, serde_json::Value>,
+    report_warning: &mut impl FnMut(String),
 ) {
     let Some((data_dir, store_path)) = paths else {
         return;
     };
     if can_persist && let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
-        eprintln!("vanora: cannot save Radius model catalog cache: {error}");
+        report_warning(format!("cannot save Radius model catalog cache: {error}"));
     }
 }
 
@@ -1910,28 +1979,28 @@ mod model_config_tests {
     }
 
     #[test]
-    fn bounded_catalog_refresh_returns_false_on_timeout_and_true_when_ready() {
+    fn bounded_catalog_refresh_distinguishes_completion_failure_and_timeout() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
         runtime.block_on(async {
+            let timeout = std::time::Duration::from_millis(1);
+            assert!(matches!(
+                await_bounded(std::future::pending(), timeout).await,
+                Err(ModelCatalogRefreshError::TimedOut(1))
+            ));
             assert!(
-                !await_bounded(
-                    std::future::pending::<()>(),
-                    std::time::Duration::from_millis(1),
-                    "fixture"
-                )
-                .await
+                await_bounded(std::future::ready(Ok(())), timeout)
+                    .await
+                    .is_ok()
             );
-            assert!(
-                await_bounded(
-                    std::future::ready(()),
-                    std::time::Duration::from_millis(1),
-                    "fixture"
-                )
+            let failure = Err(anyhow::anyhow!("bad response").context("decode model catalog"));
+            let error = await_bounded(std::future::ready(failure), timeout)
                 .await
-            );
+                .unwrap_err();
+            assert!(matches!(error, ModelCatalogRefreshError::Failed(_)));
+            assert_eq!(format!("{error:#}"), "decode model catalog: bad response");
         });
     }
 }

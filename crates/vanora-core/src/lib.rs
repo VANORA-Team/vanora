@@ -153,7 +153,8 @@ pub use model_catalog::{
     static_models,
 };
 pub use model_config::{
-    MODEL_CATALOG_REFRESH_TIMEOUT_MS, ModelConfig, refresh_provider_model_catalog,
+    MODEL_CATALOG_REFRESH_TIMEOUT_MS, ModelCatalogRefreshError, ModelConfig,
+    refresh_provider_model_catalog, refresh_provider_model_catalog_with_diagnostics,
     refresh_provider_model_catalog_with_timeout, restore_cached_model_catalogs,
     strip_json_comments,
 };

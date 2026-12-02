@@ -686,6 +686,7 @@ async fn run_with_args(
     };
     let mut startup = StartupDraft::new(terminal_options, keyboard_support);
     let mut startup_warnings = Vec::new();
+    let initial_tab_id = 1;
     let (mode, mut initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
         || args.host.is_some()
     {
@@ -779,7 +780,9 @@ async fn run_with_args(
             )
             .await?;
         }
-        let tab = remote.open_tab(1, &session_id, event_tx.clone()).await?;
+        let tab = remote
+            .open_tab(initial_tab_id, &session_id, event_tx.clone())
+            .await?;
         (SessionMode::Remote(Box::new(remote)), tab, None, Vec::new())
     } else {
         if args.server_token.is_some() || args.new_session || args.remote_workspace.is_some() {
@@ -1165,13 +1168,24 @@ async fn run_with_args(
             let catalog_provider = provider.id().to_owned();
             let catalog_key = (!api_key.is_empty()).then(|| api_key.clone());
             let catalog_base = base_url.clone();
+            let sink = ModelCatalogRefreshSink {
+                tab_id: initial_tab_id,
+                event_tx: event_tx.clone(),
+            };
             tokio::spawn(async move {
-                vanora_core::refresh_provider_model_catalog(
+                if let Err(error) = vanora_core::refresh_provider_model_catalog_with_diagnostics(
                     &catalog_provider,
                     catalog_key.as_deref(),
                     catalog_base.as_deref(),
+                    Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+                    |warning| sink.report_warning(warning),
                 )
-                .await;
+                .await
+                {
+                    sink.report_warning(format!(
+                        "Model catalog refresh for {catalog_provider} failed: {error:#}"
+                    ));
+                }
             });
         }
         let thinking_selection = args
@@ -1357,7 +1371,7 @@ async fn run_with_args(
         };
         session.set_plugins(Arc::clone(&settings.plugins));
         let tab = Tab::new(NewTabParams {
-            id: 1,
+            id: initial_tab_id,
             session,
             settings: settings.clone(),
             provider: provider.clone(),
@@ -1471,7 +1485,7 @@ async fn run_with_args(
             .set_flash(sanitize_single_line(warning), Duration::from_secs(8));
     }
     let mut active_tab = 0usize;
-    let mut next_tab_id = 2usize;
+    let mut next_tab_id = initial_tab_id + 1;
     let mut next_agent_setting_sync_id = 1_u64;
     let mut deferred_events = VecDeque::new();
     let mut clock = FrameClock::new();
@@ -1643,10 +1657,8 @@ async fn run_with_args(
                     ClipboardCopySource::ImSetup(label),
                 );
             }
-            // `poll` closes the panel and writes `app.status` when a login finishes
-            // or disconnects; catching the transition here paints the last login
-            // frame and the status line on the iteration that made the change.
-            if login_open != tab.app.login.is_some() {
+            // A completed login closes its panel and can add a notice to the transcript.
+            if tab.app.flush_transcript_notices() || login_open != tab.app.login.is_some() {
                 changed = true;
             }
         }

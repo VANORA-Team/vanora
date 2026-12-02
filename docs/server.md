@@ -287,6 +287,9 @@ sessions. Use the host TUI or a paired TUI to sign in for that workspace.
 Enter an API key in the masked input, or open the OAuth URL in your browser.
 Long OAuth URLs wrap inside the login panel. Use the copy shortcut shown there
 to copy the full URL.
+If login fails, the panel closes and the error appears in the conversation.
+If login succeeds but the model catalog cannot be loaded, the conversation
+shows a warning with the failure details.
 The OAuth callback page follows the browser's light or dark appearance.
 For browser OAuth, paste the final redirect URL or authorization code into
 the prompt if the browser cannot reach the host's loopback callback. The

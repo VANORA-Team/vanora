@@ -102,6 +102,9 @@ impl App {
             UiEvent::CommandRefreshFailed(message) => {
                 self.status = sanitize_terminal_text(&message);
             }
+            UiEvent::ModelCatalogWarning(message) => {
+                self.append_transcript_notice("warning", message);
+            }
             UiEvent::ModelCatalogRefreshed {
                 request_id,
                 provider,

@@ -4,6 +4,34 @@
 use super::*;
 
 #[test]
+fn model_catalog_warning_renders_in_the_transcript_above_the_unchanged_draft() {
+    init_test_theme();
+    let mut app = test_app();
+    let draft = "My pending prompt";
+    app.set_prompt(draft.to_owned());
+    let warning = "Model catalog refresh for vanora failed: Vanora OAuth refresh failed (400 Bad Request); sign in again with /login vanora";
+
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::ModelCatalogWarning(warning.to_owned()));
+    assert!(!app.transcript.text.contains(warning));
+    app.state = RunState::Editing;
+    assert!(app.flush_transcript_notices());
+    assert_eq!(app.expanded_prompt(), draft);
+
+    let (rows, drawn) = draw_rows(&app, &[], 54, 20);
+    let band_row = usize::from(drawn.band.unwrap().0);
+    let output = rows[..band_row]
+        .iter()
+        .map(|row| row.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(output.contains(warning), "{rows:?}");
+    let input_row = usize::from(drawn.editor_input.unwrap().first_row);
+    assert!(rows[input_row].contains(draft), "{rows:?}");
+    assert!(!rows[input_row].contains("failed"), "{rows:?}");
+}
+
+#[test]
 fn retry_status_counts_down_and_clears_at_the_deadline() {
     let mut app = test_app();
     app.start_retry_status(2, 3, 2_500);

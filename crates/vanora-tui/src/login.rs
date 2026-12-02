@@ -277,9 +277,9 @@ fn show_catalog(app: &mut App, action: CatalogAction, result: Result<Vec<LoginPr
     let providers = match result {
         Ok(providers) => providers,
         Err(error) => {
-            app.status = format!(
-                "Could not read provider credentials: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
+            show_login_error(
+                app,
+                format!("Could not read provider credentials: {error:#}"),
             );
             return;
         }
@@ -496,9 +496,9 @@ fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
         match login_device_id() {
             Ok(device_id) => Some(device_id),
             Err(error) => {
-                app.status = format!(
-                    "Could not prepare the OpenAI device ID: {}",
-                    sanitize_terminal_text(&format!("{error:#}"))
+                show_login_error(
+                    app,
+                    format!("Could not prepare the OpenAI device ID: {error:#}"),
                 );
                 return;
             }
@@ -816,22 +816,28 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
             set_remote_model_catalog(app, models);
             format!("Logged in to {name} with {auth} on the Core host · {count} model(s) available")
         }
-        Err(_) => {
-            format!("Logged in to {name} with {auth} on the Core host · model refresh failed")
+        Err(error) => {
+            app.append_transcript_notice(
+                "warning",
+                format!("Model catalog refresh after login failed: {error:#}"),
+            );
+            format!("Logged in to {name} with {auth} on the Core host")
         }
     };
 }
 
+fn show_login_error(app: &mut App, message: String) {
+    app.status.clear();
+    app.append_transcript_notice("error", message);
+}
+
 fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
     if let Some(error) = completion.error {
-        app.status = format!(
-            "Login to {provider} failed: {}",
-            sanitize_terminal_text(&error)
-        );
+        show_login_error(app, format!("Login to {provider} failed: {error}"));
         return;
     }
     let Some(outcome) = completion.outcome else {
-        app.status = "Login finished without a credential".to_owned();
+        show_login_error(app, "Login finished without a credential".to_owned());
         return;
     };
     if app.needs_login {
@@ -867,10 +873,10 @@ fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
         status.push_str(&format!(" · {}", sanitize_single_line(&model.id)));
     }
     if let Some(error) = completion.refresh_error {
-        status.push_str(&format!(
-            " · model refresh failed: {}",
-            sanitize_terminal_text(&error)
-        ));
+        app.append_transcript_notice(
+            "warning",
+            format!("Model catalog refresh after login failed: {error}"),
+        );
     }
     app.status = status;
 }
@@ -3014,6 +3020,56 @@ mod tests {
             app.login.as_ref().map(|login| &login.phase),
             Some(Phase::Running { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn login_failure_wraps_in_the_transcript_and_preserves_the_draft() {
+        init_theme();
+        let draft = "Keep this draft";
+        let mut app = App::new("Vanora API", None, "model", draft.to_owned(), None);
+        spawn_worker(
+            &mut app,
+            "Vanora API",
+            AuthOperation::Login,
+            "Starting login…",
+            |events, _, _| async move {
+                let error = "decode Vanora API /v1/config response: error decoding response body";
+                let _ = events.send(LoginEvent::Finished(Box::new(LoginCompletion {
+                    outcome: None,
+                    models: Vec::new(),
+                    error: Some(error.to_owned()),
+                    refresh_error: None,
+                })));
+            },
+        );
+        let worker = app.login.as_mut().unwrap().worker.as_mut().unwrap();
+        (&mut worker.task).await.unwrap();
+        poll(&mut app);
+
+        assert!(app.login.is_none());
+        assert!(app.status.is_empty());
+        assert_eq!(app.expanded_prompt(), draft);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 20)).unwrap();
+        let mut frame = terminal.get_frame();
+        let drawn = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+        let band_row = drawn.band.unwrap().0;
+        let input_row = drawn.editor_input.unwrap().first_row;
+        let buffer = frame.buffer_mut();
+        let text_at = |row| {
+            (0..50)
+                .map(|column| buffer[(column, row)].symbol())
+                .collect::<String>()
+        };
+        let output = (0..band_row).map(text_at).collect::<Vec<_>>().join(" ");
+        let output = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            output.contains("Login to Vanora API failed: decode Vanora API /v1/config response: error decoding response body"),
+            "{output}"
+        );
+        let input = text_at(input_row);
+        assert!(input.contains(draft), "{input}");
+        assert!(!input.contains("failed"), "{input}");
     }
 
     #[test]
