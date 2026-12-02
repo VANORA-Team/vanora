@@ -173,6 +173,8 @@ impl PluginActions {
             .local_root()
             .ok_or_else(|| invalid("plugin actions require a local workspace"))?;
         let mut permissions = self.permissions.clone();
+        permissions.sandbox_active = self.command_executor.confinement().is_sandboxed();
+        permissions.sandbox_refusal = self.command_executor.sandbox_refusal().map(str::to_owned);
         // `authorize` may await an interactive decision. Clone the approval
         // set instead of holding a non-Send std::sync guard across that await.
         let mut allowed = self
@@ -333,9 +335,9 @@ impl PluginActions {
         };
         let mut session_permissions = self.permissions.clone();
         // Never assume confinement if the actual executor is unconfined.
-        if !self.command_executor.confinement().is_sandboxed() {
-            session_permissions.sandbox_active = false;
-        }
+        session_permissions.sandbox_active = self.command_executor.confinement().is_sandboxed();
+        session_permissions.sandbox_refusal =
+            self.command_executor.sandbox_refusal().map(str::to_owned);
         let mut allowed = self
             .allowed_tools
             .lock()
@@ -405,18 +407,38 @@ fn shell_command_for(
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(shell_quote_for(command, kind));
     parts.extend(args.iter().map(|arg| shell_quote_for(arg, kind)));
-    parts.join(" ")
+    if matches!(kind, crate::tool_shell::ToolShellKind::WindowsPowerShell) {
+        format!("& {}", parts.join(" "))
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn is_powershell_single_quote(character: char) -> bool {
+    matches!(
+        character,
+        '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}'
+    )
 }
 
 fn shell_quote_for(value: &str, kind: crate::tool_shell::ToolShellKind) -> String {
-    if !value.is_empty()
+    if matches!(kind, crate::tool_shell::ToolShellKind::WindowsPowerShell) {
+        let mut quoted = String::with_capacity(value.len() + 2);
+        quoted.push('\'');
+        for character in value.chars() {
+            quoted.push(character);
+            if is_powershell_single_quote(character) {
+                quoted.push(character);
+            }
+        }
+        quoted.push('\'');
+        quoted
+    } else if !value.is_empty()
         && value
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_./:@".contains(character))
     {
         value.to_owned()
-    } else if matches!(kind, crate::tool_shell::ToolShellKind::WindowsPowerShell) {
-        format!("'{}'", value.replace('\'', "''"))
     } else {
         format!("'{}'", value.replace('\'', "'\\''"))
     }
@@ -583,12 +605,19 @@ mod tests {
             "'a''b'"
         );
         assert_eq!(
-            shell_command_for(
-                "echo",
-                &["it's ok".to_owned()],
+            shell_quote_for(
+                "it\u{2019}s $(calc)",
                 crate::tool_shell::ToolShellKind::WindowsPowerShell
             ),
-            "echo 'it''s ok'"
+            "'it\u{2019}\u{2019}s $(calc)'"
+        );
+        assert_eq!(
+            shell_command_for(
+                r"C:\Program Files\Git\bin\git.exe",
+                &["@types/node".to_owned(), "it's ok".to_owned()],
+                crate::tool_shell::ToolShellKind::WindowsPowerShell
+            ),
+            r"& 'C:\Program Files\Git\bin\git.exe' '@types/node' 'it''s ok'"
         );
     }
 
