@@ -70,6 +70,10 @@ pub struct VanoraSettings {
     pub session_dir: Option<PathBuf>,
     /// Per-model compaction token overrides from `compaction.modelOverrides`.
     pub compaction_model_overrides: BTreeMap<String, CompactionModelOverride>,
+    /// Optional trigger as a percentage of the active model's context window.
+    pub compaction_trigger_percent: Option<u8>,
+    /// Whether this threshold comes from a trusted project's settings file.
+    pub compaction_trigger_percent_from_project: bool,
     /// Model patterns for cycling, in the same format as `--models`.
     /// `None` leaves every authenticated model in the cycle.
     pub enabled_models: Option<Vec<String>>,
@@ -131,6 +135,8 @@ impl Default for VanoraSettings {
             model_thinking_levels: BTreeMap::new(),
             session_dir: None,
             compaction_model_overrides: BTreeMap::new(),
+            compaction_trigger_percent: None,
+            compaction_trigger_percent_from_project: false,
             enabled_models: None,
             skills: None,
             prompts: None,
@@ -655,6 +661,22 @@ impl VanoraSettings {
             }
         }
         if let Some(compaction) = fields.get("compaction").and_then(Value::as_object) {
+            if let Some(trigger_percent) = read_setting(
+                path,
+                "compaction.triggerPercent",
+                compaction.get("triggerPercent"),
+                "an integer from 1 to 100 or null",
+                |value| {
+                    if value.is_null() {
+                        return Some(None);
+                    }
+                    let percent = u8::try_from(value.as_u64()?).ok()?;
+                    (1..=100).contains(&percent).then_some(Some(percent))
+                },
+            ) {
+                self.compaction_trigger_percent = trigger_percent;
+                self.compaction_trigger_percent_from_project = workspace.is_some();
+            }
             if let Some(reserve_tokens) = read_setting(
                 path,
                 "compaction.reserveTokens",
@@ -2145,7 +2167,8 @@ mod tests {
                 "compaction": {
                     "enabled": false,
                     "reserveTokens": 12000,
-                    "keepRecentTokens": 8000
+                    "keepRecentTokens": 8000,
+                    "triggerPercent": 90
                 },
                 "retry": {
                     "enabled": false,
@@ -2158,7 +2181,7 @@ mod tests {
         write_settings(
             workspace.join(".vanora/settings.json"),
             r#"{
-                "compaction": {"enabled": true},
+                "compaction": {"enabled": true, "triggerPercent": 80},
                 "retry": {"maxRetries": 2}
             }"#,
         )?;
@@ -2171,9 +2194,17 @@ mod tests {
             settings.session_defaults.compaction_keep_recent_tokens,
             8_000
         );
+        assert_eq!(settings.compaction_trigger_percent, Some(80));
         assert_eq!(settings.session_defaults.retry_max_retries, 2);
         assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
         assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);
+
+        write_settings(
+            workspace.join(".vanora/settings.json"),
+            r#"{"compaction":{"triggerPercent":null}}"#,
+        )?;
+        let settings = VanoraSettings::load(&workspace, &user);
+        assert_eq!(settings.compaction_trigger_percent, None);
         Ok(())
     }
 
@@ -2185,7 +2216,11 @@ mod tests {
         write_settings(
             user.join("settings.json"),
             r#"{
-                "compaction": {"reserveTokens": 12000, "keepRecentTokens": 8000},
+                "compaction": {
+                    "reserveTokens": 12000,
+                    "keepRecentTokens": 8000,
+                    "triggerPercent": 85
+                },
                 "retry": {"maxRetries": 5, "baseDelayMs": 500, "maxAgentDelayMs": 5000}
             }"#,
         )?;
@@ -2194,7 +2229,8 @@ mod tests {
             r#"{
                 "compaction": {
                     "reserveTokens": "12000",
-                    "keepRecentTokens": -1
+                    "keepRecentTokens": -1,
+                    "triggerPercent": 101
                 },
                 "retry": {
                     "maxRetries": 1.5,
@@ -2210,6 +2246,7 @@ mod tests {
             settings.session_defaults.compaction_keep_recent_tokens,
             8_000
         );
+        assert_eq!(settings.compaction_trigger_percent, Some(85));
         assert_eq!(settings.session_defaults.retry_max_retries, 5);
         assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
         assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);

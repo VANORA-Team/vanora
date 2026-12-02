@@ -3575,6 +3575,26 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         && let Some(mut picker) = app.settings_picker.take()
     {
         let key = remap_selection_key(&keymap, &key);
+        if let Some(draft) = app.compaction_threshold_draft.as_mut() {
+            app.settings_picker = Some(picker);
+            match key.code {
+                KeyCode::Left => draft.adjust(-1),
+                KeyCode::Right => draft.adjust(1),
+                KeyCode::PageDown => draft.adjust(-10),
+                KeyCode::PageUp => draft.adjust(10),
+                KeyCode::Home => draft.percent = None,
+                KeyCode::End => draft.percent = Some(100),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    return Action::SaveCompactionThreshold(draft.percent);
+                }
+                KeyCode::Esc => {
+                    app.compaction_threshold_draft = None;
+                    app.status = "Settings".to_owned();
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         let len = picker.items.len();
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if len > 0 => {

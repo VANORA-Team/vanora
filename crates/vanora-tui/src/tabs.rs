@@ -194,6 +194,8 @@ impl Tab {
             session.auto_compaction_enabled(),
             session.auto_retry_enabled(),
         );
+        app.compaction_trigger_percent = settings.settings.compaction_trigger_percent;
+        app.compaction_threshold_path = settings.compaction_threshold_path();
         app.permission_preset = Some(session.permission_preset());
         let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
         let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();

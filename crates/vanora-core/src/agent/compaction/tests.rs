@@ -316,8 +316,14 @@ fn configured_compaction_threshold_does_not_clamp_reserve_to_half_the_window() {
     // Pi computes `contextWindow - reserveTokens` directly. A reserve larger
     // than a small model window therefore leaves no positive headroom instead
     // of being silently reduced to half the window.
-    assert_eq!(compaction_threshold(100_000, settings), 83_616);
-    assert_eq!(compaction_threshold(1_000, settings), 0);
+    assert_eq!(compaction_threshold(100_000, settings, None), 83_616);
+    assert_eq!(compaction_threshold(1_000, settings, None), 0);
+    assert_eq!(compaction_threshold(1_000, settings, Some(85)), 849);
+    assert_eq!(compaction_threshold(1_001, settings, Some(85)), 850);
+    assert_eq!(
+        compaction_threshold(u64::MAX, settings, Some(100)),
+        u64::MAX - 1
+    );
 }
 
 #[test]

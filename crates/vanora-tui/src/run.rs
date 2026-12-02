@@ -557,6 +557,55 @@ pub(crate) fn set_install_telemetry(
     }
 }
 
+fn save_compaction_threshold(
+    tabs: &mut [Tab],
+    active_tab: usize,
+    mode: &mut SessionMode,
+    percent: Option<u8>,
+) {
+    let active = &mut tabs[active_tab];
+    let Some(path) = active.app.compaction_threshold_path.clone() else {
+        active.app.status = "Compaction settings unavailable for this session".to_owned();
+        return;
+    };
+    if active.app.compaction_trigger_percent == percent {
+        active.app.compaction_threshold_draft = None;
+        active.app.status = "Settings".to_owned();
+        return;
+    }
+    if let Err(error) =
+        preferences::persist_nested_value(&path, &["compaction", "triggerPercent"], json!(percent))
+    {
+        active.app.status = format!(
+            "Could not save compaction threshold · {}",
+            sanitize_terminal_text(&format!("{error:#}")),
+        );
+        return;
+    }
+
+    if let SessionMode::Local(local) = mode
+        && local.settings.compaction_threshold_path().as_ref() == Some(&path)
+    {
+        Arc::make_mut(&mut local.settings.settings).compaction_trigger_percent = percent;
+    }
+    for tab in tabs.iter_mut() {
+        if tab.app.compaction_threshold_path.as_ref() == Some(&path)
+            && tab
+                .setting_tx
+                .send(SessionSettingRequest::CompactionTriggerPercent(percent))
+                .is_ok()
+        {
+            tab.app.compaction_trigger_percent = percent;
+        }
+    }
+    let app = &mut tabs[active_tab].app;
+    app.compaction_threshold_draft = None;
+    app.status = format!(
+        "Auto-compact threshold saved · {}",
+        compaction_threshold_value(percent),
+    );
+}
+
 /// Rewrites `--daemon` into the remote path it stands for: the daemon's URL and
 /// owner token as `--server` and `--server-token`, with a new session unless the
 /// user chose one.
@@ -2700,6 +2749,9 @@ async fn run_with_args(
                             cycle_tui_model(&mut tabs[active_tab].app, &setting_tx, direction);
                         }
                         Action::OpenModelPicker => open_model_picker(&mut tabs[active_tab].app),
+                        Action::SaveCompactionThreshold(percent) => {
+                            save_compaction_threshold(&mut tabs, active_tab, mode, percent);
+                        }
                         Action::Settings(row) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             let queue_control = tabs[active_tab].queue_control.clone();
@@ -2765,6 +2817,15 @@ async fn run_with_args(
                                         &mut tabs[active_tab].app,
                                         &setting_tx,
                                     );
+                                }
+                                SettingsRow::CompactionThreshold => {
+                                    let app = &mut tabs[active_tab].app;
+                                    if app.compaction_threshold_path.is_some() {
+                                        app.compaction_threshold_draft =
+                                            Some(CompactionThresholdDraft {
+                                                percent: app.compaction_trigger_percent,
+                                            });
+                                    }
                                 }
                                 SettingsRow::AutoCompaction | SettingsRow::AutoRetry => {
                                     let setting = if row == SettingsRow::AutoCompaction {

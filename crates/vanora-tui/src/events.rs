@@ -710,6 +710,7 @@ pub(crate) enum SessionSettingRequest {
     RefreshAgentSettings {
         sync_id: u64,
     },
+    CompactionTriggerPercent(Option<u8>),
     Compact(ManualCompactionRequest),
     QueueInput(QueuedInputRequest),
     QueueMode {
@@ -867,6 +868,7 @@ pub(crate) enum Action {
     CycleThinkingLevel,
     OpenModelPicker,
     Settings(SettingsRow),
+    SaveCompactionThreshold(Option<u8>),
     SelectModel {
         value: String,
         speed: ModelSpeed,

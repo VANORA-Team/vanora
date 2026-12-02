@@ -2589,6 +2589,13 @@ fn settings_description_lines(description: &str, width: u16) -> Vec<String> {
 /// a value on either of them.
 fn settings_hint_content(app: &App) -> String {
     let keymap = app.keymap.current();
+    if app.compaction_threshold_draft.is_some() {
+        return format!(
+            "  {}/Space save · {} cancel",
+            primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
+            primary_display_keys(&keymap, keymap::SELECT_CANCEL),
+        );
+    }
     format!(
         "  {}/Space to change · {} to cancel",
         primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
@@ -2655,6 +2662,13 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
                 .into_iter()
                 .map(dim_row),
         );
+    }
+    if app.compaction_threshold_draft.is_some() {
+        rows.items.clear();
+        rows.push(dim_row(text::clip_text(
+            "  ←/→ 1% · PgUp/PgDn 10% · Home default",
+            usize::from(width.max(1)),
+        )));
     }
     rows.push(blank_row());
     rows.push(dim_row(text::clip_text(

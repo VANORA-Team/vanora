@@ -546,6 +546,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::ReloadResources { .. }
                         | SessionSettingRequest::SubagentRoleModel { .. }
                         | SessionSettingRequest::Transport(_)
+                        | SessionSettingRequest::CompactionTriggerPercent(_)
                         | SessionSettingRequest::InstallTelemetry(_) => {}
                     }
                 }
@@ -1371,6 +1372,7 @@ pub(crate) async fn run_remote_session_connection(
                         // The TUI persists the transport locally for remote tabs
                         // and never asks their server session to change it.
                         SessionSettingRequest::Transport(_) => {}
+                        SessionSettingRequest::CompactionTriggerPercent(_) => {}
                         // The TUI persists install telemetry locally for remote
                         // tabs and never asks their server session to change it.
                         SessionSettingRequest::InstallTelemetry(_) => {}
@@ -4468,6 +4470,9 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                             event_tx
                                 .send((tab_id, UiEvent::TransportFinished { transport }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                        SessionSettingRequest::CompactionTriggerPercent(percent) => {
+                            session.set_compaction_trigger_percent(percent);
                         }
                         SessionSettingRequest::InstallTelemetry(enabled) => {
                             session.set_install_telemetry(enabled);

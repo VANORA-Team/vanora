@@ -294,6 +294,18 @@ pub(crate) struct SettingsPicker {
     pub(crate) selected: usize,
 }
 
+pub(crate) struct CompactionThresholdDraft {
+    pub(crate) percent: Option<u8>,
+}
+
+impl CompactionThresholdDraft {
+    pub(crate) fn adjust(&mut self, step: i16) {
+        self.percent = Some(self.percent.map_or(85, |percent| {
+            (i16::from(percent) + step).clamp(1, 100) as u8
+        }));
+    }
+}
+
 /// The `Warnings` submenu. It opens from the settings list and leaves it
 /// underneath; Escape returns to the list.
 pub(crate) struct WarningsPicker {
@@ -496,6 +508,7 @@ pub(crate) enum SettingsRow {
     FullscreenExitOutput,
     DefaultProjectTrust,
     AutoCompaction,
+    CompactionThreshold,
     AutoRetry,
     TaskCompletionNotifications,
     SteeringMode,
@@ -542,6 +555,7 @@ impl SettingsRow {
             Self::FullscreenExitOutput => "Fullscreen exit output",
             Self::DefaultProjectTrust => "Default project trust",
             Self::AutoCompaction => "Auto-compact",
+            Self::CompactionThreshold => "Auto-compact threshold",
             Self::AutoRetry => "Auto-retry",
             Self::TaskCompletionNotifications => "Task completion notifications",
             Self::SteeringMode => "Steering mode",
@@ -594,6 +608,7 @@ impl SettingsRow {
                 "Project plugin trust at startup: ask, always trust, or never load project plugins"
             }
             Self::AutoCompaction => "Automatically compact context when it gets too large",
+            Self::CompactionThreshold => "Context usage that triggers automatic compaction",
             Self::AutoRetry => "Automatically retry transient provider errors",
             Self::TaskCompletionNotifications => {
                 "Notify when a task settles: always, in the background, or never"

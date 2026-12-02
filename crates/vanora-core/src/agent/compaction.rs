@@ -107,6 +107,7 @@ pub(super) async fn compact_if_needed<P>(
     auto_retry_enabled: bool,
     retry_policy: super::RetryPolicy,
     settings: super::CompactionSettings,
+    trigger_percent: Option<u8>,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     persist: &mut P,
@@ -119,6 +120,7 @@ where
     if !enabled {
         return Ok(CompactionOutcome::Unchanged);
     }
+    let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
     compact_context(
         provider,
         messages,
@@ -132,7 +134,7 @@ where
         compaction_active,
         excluded_messages,
         None,
-        false,
+        Some(threshold),
         persist,
         CompactionReason::Threshold,
         false,
@@ -177,7 +179,7 @@ where
         compaction_active,
         excluded_messages,
         None,
-        true,
+        None,
         persist,
         CompactionReason::Overflow,
         will_retry,
@@ -228,7 +230,7 @@ where
         compaction_active,
         excluded_messages,
         custom_instructions,
-        true,
+        None,
         persist,
         CompactionReason::Manual,
         false,
@@ -243,11 +245,19 @@ where
     }
 }
 
-/// Pi compares estimated context against `contextWindow - reserveTokens`.
-/// Tokens are non-negative, so saturating the threshold at zero preserves that
-/// comparison when a configured reserve exceeds the model window.
-fn compaction_threshold(context_window: u64, settings: super::CompactionSettings) -> u64 {
-    context_window.saturating_sub(settings.reserve_tokens)
+/// The largest token count below the trigger. A percentage triggers as soon
+/// as the model reaches it, while the reserve rule uses Pi's strict comparison.
+fn compaction_threshold(
+    context_window: u64,
+    settings: super::CompactionSettings,
+    trigger_percent: Option<u8>,
+) -> u64 {
+    let Some(percent @ 1..=100) = trigger_percent else {
+        return context_window.saturating_sub(settings.reserve_tokens);
+    };
+    (u128::from(context_window) * u128::from(percent))
+        .div_ceil(100)
+        .saturating_sub(1) as u64
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,7 +274,7 @@ async fn compact_context<P>(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
-    force: bool,
+    threshold: Option<u64>,
     persist: &mut P,
     reason: CompactionReason,
     will_retry: bool,
@@ -278,6 +288,7 @@ where
         custom_instructions.filter(|instructions| !instructions.trim().is_empty());
     let identity = provider.history_identity();
     let context_window = provider.context_window();
+    let force = threshold.is_none();
     if context_window == 0 {
         if force {
             anyhow::bail!("the selected model does not have a known context window");
@@ -289,8 +300,7 @@ where
     // clone the context only once compaction actually runs.
     let view = ContextView::new(messages, identity, excluded_messages);
     let tokens_before = view.estimated_tokens(messages, excluded_messages);
-    let threshold = compaction_threshold(context_window, settings);
-    if !force && tokens_before <= threshold {
+    if threshold.is_some_and(|threshold| tokens_before <= threshold) {
         *request_view = Some(view);
         return Ok(CompactionOutcome::Unchanged);
     }

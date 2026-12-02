@@ -70,6 +70,13 @@ pub(crate) struct SessionSettings {
 }
 
 impl SessionSettings {
+    pub(crate) fn compaction_threshold_path(&self) -> Option<PathBuf> {
+        if self.workspace_trusted && self.settings.compaction_trigger_percent_from_project {
+            return Some(self.tool_dir.join(".vanora/settings.json"));
+        }
+        Some(self.agent_user_dir.parent()?.join("settings.json"))
+    }
+
     pub(crate) fn run_config(&self) -> RunConfig {
         RunConfig {
             provider: self.provider.clone(),

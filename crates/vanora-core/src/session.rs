@@ -837,6 +837,12 @@ impl AgentSession {
         self.auto_compaction_enabled
     }
 
+    /// Use the configured percentage on the next prompt's compaction checks.
+    pub fn set_compaction_trigger_percent(&mut self, percent: Option<u8>) {
+        Arc::make_mut(self.settings.get_or_insert_with(Default::default))
+            .compaction_trigger_percent = percent.filter(|value| (1..=100).contains(value));
+    }
+
     /// Whether automatic retries are enabled for this session.
     pub fn auto_retry_enabled(&self) -> bool {
         self.auto_retry_enabled

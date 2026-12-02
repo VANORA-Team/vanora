@@ -420,6 +420,24 @@ request model, including models discovered with a Vanora API credential.
 Automatic compaction triggers when estimated usage exceeds that window minus
 `reserveTokens`.
 
+Set `compaction.triggerPercent` to an integer from 1 to 100 to start automatic
+compaction when estimated context usage reaches that percentage of the active
+model's window. This takes precedence over `reserveTokens` for the trigger.
+
+```json
+{
+  "compaction": {
+    "triggerPercent": 85
+  }
+}
+```
+
+Use `null` to select the reserve-based threshold in the effective settings layer.
+In a local TUI session, select **Auto-compact threshold** in `/settings`.
+Use Left and Right to adjust it and Enter to save. Home selects the reserve-based
+default. The change applies on the next prompt. The TUI saves to the user
+settings file or to the trusted project file when it defines the threshold.
+
 `compaction.modelOverrides` sets per-model reserve and keep-recent token limits
 keyed by `provider/modelId`. Each entry may set `reserveTokens`,
 `keepRecentTokens`, or both; an absent field falls back to the global

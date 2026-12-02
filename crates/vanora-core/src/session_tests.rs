@@ -757,6 +757,7 @@ module.exports = function (vanora) {
         );
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::new(config)?;
+        session.set_compaction_trigger_percent(Some(50));
         session.compaction_settings = agent::CompactionSettings {
             reserve_tokens: 64,
             keep_recent_tokens: 1,
@@ -773,7 +774,7 @@ module.exports = function (vanora) {
 
         let mut automatic = None;
         session
-            .prompt("Continue. ".repeat(256), &mut |event| {
+            .prompt("Continue. ".repeat(128), &mut |event| {
                 if let AgentEvent::CompactionEnd {
                     reason: CompactionReason::Threshold,
                     result: Some(result),
@@ -787,7 +788,7 @@ module.exports = function (vanora) {
             .await?;
         let automatic = automatic.expect("threshold compaction");
         assert_eq!(automatic.summary.as_deref(), Some("Automatic checkpoint"));
-        assert!(automatic.tokens_before > 448);
+        assert!((256..=448).contains(&automatic.tokens_before));
         assert_eq!(transport.request_count(), 3);
         Ok(())
     }

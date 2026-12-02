@@ -230,6 +230,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::FullscreenExitOutput,
             SettingsRow::DefaultProjectTrust,
             SettingsRow::AutoCompaction,
+            SettingsRow::CompactionThreshold,
             SettingsRow::AutoRetry,
             SettingsRow::TaskCompletionNotifications,
             SettingsRow::SteeringMode,
@@ -266,7 +267,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 41);
+    assert_eq!(available_settings_rows(&app).len(), 42);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"
@@ -444,6 +445,44 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         expires_at_ms: None,
     });
     assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
+}
+
+#[test]
+fn compaction_threshold_uses_a_draft_until_confirmed() {
+    let mut app = test_app();
+    app.compaction_trigger_percent = Some(85);
+    app.settings_picker = Some(SettingsPicker {
+        items: vec![
+            SettingsRow::AutoCompaction,
+            SettingsRow::CompactionThreshold,
+        ],
+        selected: 1,
+    });
+    app.compaction_threshold_draft = Some(CompactionThresholdDraft { percent: Some(85) });
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    handle_key(&mut app, key(KeyCode::Right), 80);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::CompactionThreshold),
+        "‹ 86% ›"
+    );
+    assert_eq!(app.compaction_trigger_percent, Some(85));
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Enter), 80),
+        Action::SaveCompactionThreshold(Some(86))
+    ));
+    handle_key(&mut app, key(KeyCode::Home), 80);
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Enter), 80),
+        Action::SaveCompactionThreshold(None)
+    ));
+    handle_key(&mut app, key(KeyCode::Esc), 80);
+    assert_eq!(
+        settings_row_value(&app, SettingsRow::CompactionThreshold),
+        "85%"
+    );
+    assert!(app.settings_picker.is_some());
+    assert!(app.prompt.is_empty());
 }
 
 #[test]

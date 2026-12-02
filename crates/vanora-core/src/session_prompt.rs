@@ -534,11 +534,15 @@ impl AgentSession {
                 scoped_models,
                 auto_compaction_enabled,
                 auto_retry_enabled,
+                settings,
                 pending_switch,
                 live_permissions,
                 bash_control,
                 ..
             } = self;
+            let compaction_trigger_percent = settings
+                .as_deref()
+                .and_then(|settings| settings.compaction_trigger_percent);
             tracked_sink(AgentEvent::AgentStart)?;
             // MCP startup can spend up to the configured timeout per server.
             // Keep abort responsive during that setup, then let the normal
@@ -759,6 +763,7 @@ impl AgentSession {
                         auto_resize_images: Some(auto_resize_images.as_ref()),
                         auto_compaction_enabled: *auto_compaction_enabled,
                         compaction_settings,
+                        compaction_trigger_percent,
                         compaction_active: compaction_active.as_ref(),
                         auto_retry_enabled: *auto_retry_enabled,
                         retry_policy,

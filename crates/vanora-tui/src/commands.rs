@@ -4047,7 +4047,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
     if app.is_view_only() {
         return vec![SettingsRow::Theme];
     }
-    vec![
+    let mut rows = vec![
         SettingsRow::Model,
         SettingsRow::ThinkingLevel,
         SettingsRow::Theme,
@@ -4055,6 +4055,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::FullscreenExitOutput,
         SettingsRow::DefaultProjectTrust,
         SettingsRow::AutoCompaction,
+        SettingsRow::CompactionThreshold,
         SettingsRow::AutoRetry,
         SettingsRow::TaskCompletionNotifications,
         SettingsRow::SteeringMode,
@@ -4089,7 +4090,11 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::Mermaid,
         SettingsRow::ModelThinking,
         SettingsRow::CodeIndent,
-    ]
+    ];
+    if app.remote_access.is_some() {
+        rows.retain(|row| *row != SettingsRow::CompactionThreshold);
+    }
+    rows
 }
 
 /// Pi's transport choices, in picker order.
@@ -4180,6 +4185,10 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::ThinkingLevel => thinking_selection_label(app.thinking_selection).to_owned(),
         SettingsRow::Theme => theme::active_setting(),
         SettingsRow::AutoCompaction => bool_value(app.auto_compaction_enabled).to_owned(),
+        SettingsRow::CompactionThreshold => match &app.compaction_threshold_draft {
+            Some(draft) => format!("‹ {} ›", compaction_threshold_value(draft.percent)),
+            None => compaction_threshold_value(app.compaction_trigger_percent),
+        },
         SettingsRow::AutoRetry => bool_value(app.auto_retry_enabled).to_owned(),
         SettingsRow::TaskCompletionNotifications => {
             app.task_completion_notification_mode.as_str().to_owned()
@@ -4250,9 +4259,14 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
 pub(crate) fn open_settings_picker(app: &mut App) {
     let items = available_settings_rows(app);
     app.settings_picker = Some(SettingsPicker { items, selected: 0 });
+    app.compaction_threshold_draft = None;
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;
     app.status = "Settings".to_owned();
+}
+
+pub(crate) fn compaction_threshold_value(percent: Option<u8>) -> String {
+    percent.map_or_else(|| "Default".to_owned(), |percent| format!("{percent}%"))
 }
 
 /// Open the `Warnings` submenu against the user settings file.
