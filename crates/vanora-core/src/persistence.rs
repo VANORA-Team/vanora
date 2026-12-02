@@ -25,6 +25,10 @@ pub(crate) struct Persistence {
 pub(crate) struct AppendedSnapshotState {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
+    #[cfg(unix)]
+    pub(crate) dev: u64,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
     pub(crate) entry_count: usize,
     pub(crate) active_leaf: Option<EntryId>,
 }
@@ -103,7 +107,17 @@ impl Persistence {
             .as_ref()
             .copied()?;
         let metadata = std::fs::metadata(self.store.session_path(self.id)).ok()?;
-        if metadata.len() != appended.len || metadata.modified().ok() != appended.modified {
+        #[cfg(unix)]
+        let same_inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            metadata.dev() == appended.dev && metadata.ino() == appended.ino
+        };
+        #[cfg(not(unix))]
+        let same_inode = true;
+        if !same_inode
+            || metadata.len() != appended.len
+            || metadata.modified().ok() != appended.modified
+        {
             return None;
         }
         let snapshot = read_snapshot
@@ -124,6 +138,8 @@ impl Persistence {
         let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
             return;
         };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
         let snapshot = read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -133,6 +149,10 @@ impl Persistence {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AppendedSnapshotState {
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
             entry_count: snapshot.entries.len(),
             active_leaf: snapshot.active_leaf,
         });

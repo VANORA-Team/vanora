@@ -757,11 +757,36 @@ pub struct SessionStore {
     parsed: Arc<Mutex<ParsedSessionCache>>,
 }
 
+/// File identity used to detect appends or atomic inode replacements.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        }
+    }
+}
+
 /// The size and tail of a session file this store wrote, used to append without reading it.
 #[derive(Debug, Clone, Copy)]
 struct AppendedFileState {
-    len: u64,
-    modified: Option<SystemTime>,
+    stamp: FileStamp,
     entry_count: usize,
     active_leaf: Option<EntryId>,
 }
@@ -774,8 +799,7 @@ struct AppendedFileState {
 /// a replaced file is parsed again from the start.
 #[derive(Debug)]
 struct ParsedSession {
-    len: u64,
-    modified: Option<SystemTime>,
+    stamp: FileStamp,
     /// Bytes up to and including the last complete line. A torn final record
     /// stays unparsed, exactly as a full load leaves it.
     complete_len: u64,
@@ -789,8 +813,8 @@ struct ParsedSession {
 }
 
 impl ParsedSession {
-    fn is_current(&self, len: u64, modified: Option<SystemTime>) -> bool {
-        self.len == len && self.modified == modified
+    fn is_current(&self, stamp: FileStamp) -> bool {
+        self.stamp == stamp
     }
 }
 
@@ -1160,7 +1184,7 @@ impl SessionStore {
         let metadata = file
             .metadata()
             .map_err(|source| SessionError::io(path.clone(), source))?;
-        let (len, modified) = (metadata.len(), metadata.modified().ok());
+        let stamp = FileStamp::from_metadata(&metadata);
         let cached = self
             .parsed
             .lock()
@@ -1168,12 +1192,12 @@ impl SessionStore {
             .take(id);
         let was_cached = cached.is_some();
         let parsed = match cached {
-            Some(cached) if cached.is_current(len, modified) => cached,
-            Some(cached) => match Self::extend_parsed(cached, &mut file, &path, len, modified) {
+            Some(cached) if cached.is_current(stamp) => cached,
+            Some(cached) => match Self::extend_parsed(cached, &mut file, &path, stamp) {
                 Some(extended) => extended,
-                None => Self::parse_whole(&mut file, &path, id, len, modified)?,
+                None => Self::parse_whole(&mut file, &path, id, stamp)?,
             },
-            None => Self::parse_whole(&mut file, &path, id, len, modified)?,
+            None => Self::parse_whole(&mut file, &path, id, stamp)?,
         };
         self.remember_loaded(id, &parsed);
         let snapshot = Arc::clone(&parsed.snapshot);
@@ -1193,8 +1217,7 @@ impl SessionStore {
         file: &mut File,
         path: &Path,
         id: SessionId,
-        len: u64,
-        modified: Option<SystemTime>,
+        stamp: FileStamp,
     ) -> Result<ParsedSession, SessionError> {
         file.seek(SeekFrom::Start(0))
             .map_err(|source| SessionError::io(path.to_path_buf(), source))?;
@@ -1203,7 +1226,7 @@ impl SessionStore {
         let mut first_line = None;
         let mut last_line_tail = Vec::new();
         let complete_len = Self::read_record_lines(
-            BufReader::new(Read::take(&mut *file, len)),
+            BufReader::new(Read::take(&mut *file, stamp.len)),
             path,
             Some(id),
             &mut validator,
@@ -1217,8 +1240,7 @@ impl SessionStore {
         )?;
         let snapshot = validator.finish(snapshot, path)?;
         Ok(ParsedSession {
-            len,
-            modified,
+            stamp,
             complete_len,
             first_line: first_line
                 .filter(|line| !line.trim_ascii().is_empty())
@@ -1237,12 +1259,11 @@ impl SessionStore {
         cached: ParsedSession,
         file: &mut File,
         path: &Path,
-        len: u64,
-        modified: Option<SystemTime>,
+        stamp: FileStamp,
     ) -> Option<ParsedSession> {
         let tail_len = cached.last_line_tail.len() as u64;
         if cached.first_line.is_empty()
-            || len <= cached.complete_len
+            || stamp.len <= cached.complete_len
             || cached.complete_len < tail_len
         {
             return None;
@@ -1271,7 +1292,7 @@ impl SessionStore {
         let mut snapshot =
             Some(Arc::try_unwrap(snapshot).unwrap_or_else(|shared| (*shared).clone()));
         let appended = Self::read_record_lines(
-            BufReader::new(Read::take(&mut *file, len - complete_len)),
+            BufReader::new(Read::take(&mut *file, stamp.len - complete_len)),
             path,
             None,
             &mut validator,
@@ -1281,8 +1302,7 @@ impl SessionStore {
         .ok()?;
         let snapshot = validator.finish(snapshot, path).ok()?;
         Some(ParsedSession {
-            len,
-            modified,
+            stamp,
             complete_len: complete_len + appended,
             first_line,
             last_line_tail,
@@ -1295,7 +1315,7 @@ impl SessionStore {
     /// read the log again. A torn final record must be repaired by a rewrite
     /// first, so such a file is not recorded.
     fn remember_loaded(&self, id: SessionId, parsed: &ParsedSession) {
-        if parsed.complete_len != parsed.len {
+        if parsed.complete_len != parsed.stamp.len {
             return;
         }
         self.appended
@@ -1304,8 +1324,7 @@ impl SessionStore {
             .insert(
                 id,
                 AppendedFileState {
-                    len: parsed.len,
-                    modified: parsed.modified,
+                    stamp: parsed.stamp,
                     entry_count: parsed.snapshot.entries.len(),
                     active_leaf: parsed.snapshot.active_leaf,
                 },
@@ -1644,7 +1663,7 @@ impl SessionStore {
         let Ok(metadata) = fs::metadata(&path) else {
             return Ok(None);
         };
-        if metadata.len() != known.len || metadata.modified().ok() != known.modified {
+        if FileStamp::from_metadata(&metadata) != known.stamp {
             return Ok(None);
         }
         let entry = SessionEntry {
@@ -1675,9 +1694,8 @@ impl SessionStore {
         };
         let opened = file
             .metadata()
-            .map_err(|source| SessionError::io(path.clone(), source))?
-            .len();
-        if opened != known.len {
+            .map_err(|source| SessionError::io(path.clone(), source))?;
+        if FileStamp::from_metadata(&opened) != known.stamp {
             return Ok(None);
         }
         file.write_all(&buffer)
@@ -1687,16 +1705,21 @@ impl SessionStore {
         // length need to reach the disk; `sync_data` covers both.
         file.sync_data()
             .map_err(|source| SessionError::io(path.clone(), source))?;
+        let new_stamp = file
+            .metadata()
+            .or_else(|_| fs::metadata(&path))
+            .map(|metadata| FileStamp::from_metadata(&metadata))
+            .unwrap_or(FileStamp {
+                len: known.stamp.len.saturating_add(buffer.len() as u64),
+                ..known.stamp
+            });
         self.appended
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 id,
                 AppendedFileState {
-                    len: known.len.saturating_add(buffer.len() as u64),
-                    modified: fs::metadata(&path)
-                        .ok()
-                        .and_then(|file| file.modified().ok()),
+                    stamp: new_stamp,
                     entry_count: known.entry_count.saturating_add(1),
                     active_leaf: Some(entry.id),
                 },
@@ -1719,8 +1742,7 @@ impl SessionStore {
             .insert(
                 snapshot.id,
                 AppendedFileState {
-                    len: metadata.len(),
-                    modified: metadata.modified().ok(),
+                    stamp: FileStamp::from_metadata(&metadata),
                     entry_count: snapshot.entries.len(),
                     active_leaf: snapshot.active_leaf,
                 },
@@ -1966,6 +1988,12 @@ impl SessionStore {
             .map_err(|error| SessionError::io(path.clone(), error.error))?;
         sync_directory(&self.sessions_dir)
             .map_err(|source| SessionError::io(self.sessions_dir.clone(), source))?;
+        let evicted = self
+            .parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(snapshot.id);
+        drop(evicted);
         self.remember_written(snapshot);
         Ok(())
     }
@@ -3492,6 +3520,41 @@ mod tests {
         let reloaded = store.load_shared(session.id).unwrap();
         assert_eq!(reloaded.display_name(), Some("renamed"));
         assert_eq!(*reloaded, store.load_unlocked(session.id).unwrap());
+    }
+
+    #[test]
+    fn shared_loads_observe_same_length_atomic_rewrite_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path());
+        let other = SessionStore::from_data_dir(directory.path());
+        let session = store
+            .create(SessionMetadata::new(json!({"name": "alpha"})))
+            .unwrap();
+        store.append(session.id, "message", json!("entry")).unwrap();
+        assert_eq!(
+            store.load_shared(session.id).unwrap().display_name(),
+            Some("alpha")
+        );
+        assert_eq!(
+            other.load_shared(session.id).unwrap().display_name(),
+            Some("alpha")
+        );
+
+        // Same-length atomic rewrite keeps the exact byte size and may share the same mtime tick.
+        store.set_display_name(session.id, "bravo").unwrap();
+        assert_eq!(
+            store.load_shared(session.id).unwrap().display_name(),
+            Some("bravo")
+        );
+        assert_eq!(
+            store.load(session.id).unwrap().display_name(),
+            Some("bravo")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            other.load_shared(session.id).unwrap().display_name(),
+            Some("bravo")
+        );
     }
 
     #[test]

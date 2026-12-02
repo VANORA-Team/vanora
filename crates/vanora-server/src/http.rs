@@ -757,6 +757,7 @@ async fn rename_saved_session(
         .rename_saved_session(id, name.to_owned())
         .await
         .map_err(SessionHttpError::Access)?;
+    mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -773,6 +774,7 @@ async fn delete_saved_session(
         .delete_saved_session(id)
         .await
         .map_err(SessionHttpError::Access)?;
+    mutex_lock(&state.saved_sessions).invalidate(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1181,14 +1183,24 @@ pub(crate) async fn read_saved_http_session<T: Send + 'static>(
 struct SavedFileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 impl SavedFileStamp {
     fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
         let metadata = std::fs::metadata(path)?;
         Ok(Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
         })
     }
 }
@@ -1376,6 +1388,10 @@ mod tests {
         SavedFileStamp {
             len,
             modified: None,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
         }
     }
 
