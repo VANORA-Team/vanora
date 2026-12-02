@@ -94,9 +94,8 @@ impl RemoteServerClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
-        self.send_host_task_request(request)
-            .await?
-            .json()
+        let response = self.send_host_task_request(request).await?;
+        crate::read_json_with_limit(response, crate::MAX_JSON_RESPONSE_BYTES)
             .await
             .context("decode Host task response")
     }

@@ -261,7 +261,7 @@ const WEBSOCKET_SUBPROTOCOL: &str = "vanora.v4";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
+pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
 type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
@@ -1430,7 +1430,10 @@ struct RevokeSessionGrantResponse {
     revoked: bool,
 }
 
-async fn read_json_with_limit<T>(mut response: reqwest::Response, max_bytes: usize) -> Result<T>
+pub(crate) async fn read_json_with_limit<T>(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
@@ -1773,6 +1776,38 @@ mod tests {
         assert!(
             format!("{chunked_error:#}").contains("exceeds the 64-byte limit"),
             "unexpected chunked error: {chunked_error:#}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_task_json_enforces_response_size_limit() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let declared = MAX_JSON_RESPONSE_BYTES + 1;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
+        let error = client.host_tasks(None).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("exceeds the"),
+            "unexpected error: {error:#}"
         );
         server.await.unwrap();
     }
