@@ -131,6 +131,27 @@ fn longest_word_width(spans: &[Span<'static>], maximum: usize) -> usize {
     widest.max(word).min(maximum)
 }
 
+fn widest_grapheme_width(spans: &[Span<'static>]) -> usize {
+    glyphs(spans)
+        .into_iter()
+        .map(|glyph| glyph.width())
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
+fn render_raw_table_fallback(raw: &[String], width: usize) -> Vec<Row> {
+    raw.iter()
+        .flat_map(|line| {
+            let mut row = Styled::default();
+            row.plain(line);
+            wrap_styled(row.spans, width)
+                .into_iter()
+                .map(|wrapped| wrapped.spans)
+        })
+        .collect()
+}
+
 pub(super) fn render_markdown_table(
     table: &MarkdownTable,
     width: usize,
@@ -143,17 +164,7 @@ pub(super) fn render_markdown_table(
     let border_overhead = 3 * columns + 1;
     let available_for_cells = width.saturating_sub(border_overhead);
     if available_for_cells < columns {
-        return table
-            .raw
-            .iter()
-            .flat_map(|line| {
-                let mut row = Styled::default();
-                row.plain(line);
-                wrap_styled(row.spans, width)
-                    .into_iter()
-                    .map(|wrapped| wrapped.spans)
-            })
-            .collect();
+        return render_raw_table_fallback(&table.raw, width);
     }
     let rendered_header = table
         .header
@@ -171,33 +182,47 @@ pub(super) fn render_markdown_table(
         .collect::<Vec<_>>();
 
     let mut natural_widths = vec![0usize; columns];
+    let mut minimum_grapheme_widths = vec![1usize; columns];
     let mut minimum_word_widths = vec![1usize; columns];
     for (index, cell) in rendered_header.iter().enumerate() {
         natural_widths[index] = runs_width(cell);
-        minimum_word_widths[index] = longest_word_width(cell, 30).max(1);
+        minimum_grapheme_widths[index] = widest_grapheme_width(cell);
+        minimum_word_widths[index] = longest_word_width(cell, 30)
+            .max(minimum_grapheme_widths[index])
+            .max(1);
     }
     for row in &rendered_rows {
         for (index, cell) in row.iter().enumerate() {
             natural_widths[index] = natural_widths[index].max(runs_width(cell));
-            minimum_word_widths[index] =
-                minimum_word_widths[index].max(longest_word_width(cell, 30).max(1));
+            minimum_grapheme_widths[index] =
+                minimum_grapheme_widths[index].max(widest_grapheme_width(cell));
+            minimum_word_widths[index] = minimum_word_widths[index]
+                .max(longest_word_width(cell, 30))
+                .max(minimum_grapheme_widths[index]);
         }
+    }
+
+    let minimum_grapheme_total = minimum_grapheme_widths.iter().sum::<usize>();
+    if minimum_grapheme_total > available_for_cells {
+        return render_raw_table_fallback(&table.raw, width);
     }
 
     let mut minimum_widths = minimum_word_widths.clone();
     let mut minimum_cells_width = minimum_widths.iter().sum::<usize>();
     if minimum_cells_width > available_for_cells {
-        minimum_widths = vec![1usize; columns];
-        let remaining = available_for_cells.saturating_sub(columns);
+        minimum_widths = minimum_grapheme_widths.clone();
+        let remaining = available_for_cells.saturating_sub(minimum_grapheme_total);
         if remaining > 0 {
             let total_weight = minimum_word_widths
                 .iter()
-                .map(|width| width.saturating_sub(1))
+                .enumerate()
+                .map(|(index, width)| width.saturating_sub(minimum_grapheme_widths[index]))
                 .sum::<usize>();
             let growth = minimum_word_widths
                 .iter()
-                .map(|width| {
-                    let weight = width.saturating_sub(1);
+                .enumerate()
+                .map(|(index, width)| {
+                    let weight = width.saturating_sub(minimum_grapheme_widths[index]);
                     (weight * remaining).checked_div(total_weight).unwrap_or(0)
                 })
                 .collect::<Vec<_>>();
@@ -375,4 +400,56 @@ pub(super) fn render_markdown_table(
     border.foreground("mdCodeBlockBorder", &format!("└─{bottom}─┘"));
     lines.push(border.spans);
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_wide_grapheme_tables_keep_grapheme_floor_and_fall_back_when_impossible() {
+        crate::widgets::init_test_theme();
+        let table = MarkdownTable {
+            header: vec!["列".to_owned(), "值".to_owned()],
+            rows: vec![vec!["中文测试".to_owned(), "数据内容".to_owned()]],
+            raw: vec![
+                "| 列 | 值 |".to_owned(),
+                "| --- | --- |".to_owned(),
+                "| 中文测试 | 数据内容 |".to_owned(),
+            ],
+        };
+        let references = std::collections::BTreeMap::new();
+        let context = MarkdownInlineContext {
+            references: &references,
+            hyperlinks: false,
+        };
+        // Width 10 has border_overhead=7, leaving only 3 cells for two width-2 columns -> raw fallback.
+        let fallback = render_markdown_table(&table, 10, &context);
+        let fallback_text: String = fallback
+            .iter()
+            .flat_map(|row| row.iter().map(|span| span.content.as_ref()))
+            .collect();
+        assert!(fallback_text.contains("中文测试"), "{fallback_text}");
+        assert!(!fallback_text.contains('┌'), "{fallback_text}");
+
+        // Width 11 has available_for_cells=4 (exactly 2 per column): table renders without dropping CJK cells.
+        let rendered = render_markdown_table(&table, 11, &context);
+        let rendered_text: String = rendered
+            .iter()
+            .flat_map(|row| row.iter().map(|span| span.content.as_ref()))
+            .collect();
+        assert!(rendered_text.contains('┌'), "{rendered_text}");
+        for ch in ['列', '值', '中', '文', '测', '试', '数', '据', '内', '容'] {
+            assert!(
+                rendered_text.contains(ch),
+                "missing {ch} in {rendered_text}"
+            );
+        }
+        for row in &rendered {
+            assert!(
+                runs_width(row) <= 11,
+                "rendered row overflowed width 11: {row:?}"
+            );
+        }
+    }
 }

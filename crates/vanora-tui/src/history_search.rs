@@ -227,7 +227,10 @@ impl Page {
                 self.hits = hits;
                 self.selected = 0;
             }
-            Err(error) => self.status = sanitize_single_line(&format!("{error:#}")),
+            Err(error) => {
+                self.requested = None;
+                self.status = sanitize_single_line(&format!("{error:#}"));
+            }
         }
     }
 }
@@ -466,6 +469,26 @@ pub(crate) fn handle_command(
     true
 }
 
+fn drain_pending_startup_events(mut pending_input: VecDeque<u8>) -> VecDeque<Event> {
+    let mut deferred = VecDeque::new();
+    let (_tx, rx) = sync_mpsc::channel();
+    let mut events = VecDeque::new();
+    while !pending_input.is_empty() {
+        let Ok(batch) = vanora_tui_sdk::terminal_io::drain_terminal_events(
+            &mut deferred,
+            &mut pending_input,
+            &rx,
+        ) else {
+            break;
+        };
+        if batch.is_empty() {
+            break;
+        }
+        events.extend(batch);
+    }
+    events
+}
+
 /// Open the local history browser in the terminal. A picked match is returned for the session to
 /// open at, with its conversation search on the query.
 pub fn run_history_search(
@@ -485,6 +508,8 @@ pub fn run_history_search(
     )?;
     let io = session.terminal_io();
     let mut terminal = TerminalRuntime::new(&io)?;
+    let mut pending_events =
+        drain_pending_startup_events(crate::terminal_colors::take_pending_input().into());
     let mut size = terminal::size()?;
     let mut dirty = true;
     loop {
@@ -500,15 +525,19 @@ pub fn run_history_search(
             )?;
             dirty = false;
         }
-        // The poll ends early for a search whose debounce runs out first.
-        let wait = browser.wake_at().map_or(Duration::from_millis(50), |due| {
-            due.saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50))
-        });
-        if !crossterm::event::poll(wait)? {
-            continue;
-        }
-        let event = crossterm::event::read()?;
+        let event = if let Some(event) = pending_events.pop_front() {
+            event
+        } else {
+            // The poll ends early for a search whose debounce runs out first.
+            let wait = browser.wake_at().map_or(Duration::from_millis(50), |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50))
+            });
+            if !crossterm::event::poll(wait)? {
+                continue;
+            }
+            crossterm::event::read()?
+        };
         if let Event::Resize(width, height) = event {
             size = (width, height);
         }
@@ -1302,5 +1331,43 @@ mod tests {
             page.handle_event(press(10), &keymap),
             Step::Open(pick) if pick.query == "gap"
         ));
+    }
+
+    #[test]
+    fn failed_search_clears_requested_and_startup_bytes_drain_into_events() {
+        let keymap = keymap::Keymap::defaults();
+        let mut page = Page::default();
+        page.handle_key(
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &keymap,
+        );
+        let id = page.begin("a");
+        page.finish(id, Err(anyhow::anyhow!("transient io failure")));
+        assert!(page.requested.is_none());
+        assert!(page.status.contains("transient io failure"));
+
+        // Editing away and back to the failed query must schedule a fresh search.
+        page.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            &keymap,
+        );
+        page.handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &keymap,
+        );
+        assert_eq!(
+            page.due_search(Instant::now() + SEARCH_DEBOUNCE).as_deref(),
+            Some("a")
+        );
+
+        let drained =
+            drain_pending_startup_events(b"\x1b]11;rgb:0/0/0\x07hi".iter().copied().collect());
+        assert_eq!(
+            drained.into_iter().collect::<Vec<_>>(),
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+            ]
+        );
     }
 }
