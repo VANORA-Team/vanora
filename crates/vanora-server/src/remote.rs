@@ -1471,6 +1471,13 @@ fn can_influence_prompt(record: &RpcInputRecord) -> bool {
                     | RpcCommand::NavigateTree { .. }
                     | RpcCommand::Undo { .. }
                     | RpcCommand::Redo { .. }
+                    | RpcCommand::Compact { .. }
+                    | RpcCommand::SendSubagentMessage { .. }
+                    | RpcCommand::JoinTeam { .. }
+                    | RpcCommand::SendTeamMessage { .. }
+                    | RpcCommand::ReloadWorkspaceResources { .. }
+                    | RpcCommand::SetPermissionPreset { .. }
+                    | RpcCommand::SetPermissions { .. }
             )
     )
 }
@@ -1803,5 +1810,51 @@ mod tests {
         server.abort();
         let _ = server.await;
         sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[test]
+    fn can_influence_prompt_covers_mutating_and_permission_commands() {
+        for command in [
+            RpcCommand::Compact {
+                id: None,
+                custom_instructions: Some("summarize".to_owned()),
+            },
+            RpcCommand::SendSubagentMessage {
+                id: None,
+                task_id: "sub-1".to_owned(),
+                message: "hello".to_owned(),
+                mode: None,
+            },
+            RpcCommand::JoinTeam {
+                id: None,
+                team: Some("team".to_owned()),
+            },
+            RpcCommand::SendTeamMessage {
+                id: None,
+                session: "lead".to_owned(),
+                message: "hello".to_owned(),
+                mode: "steer".to_owned(),
+            },
+            RpcCommand::ReloadWorkspaceResources { id: None },
+            RpcCommand::SetPermissionPreset {
+                id: None,
+                preset: vanora_protocol::PermissionPreset::FullAccess,
+            },
+            RpcCommand::SetPermissions {
+                id: None,
+                preset: None,
+                sandbox_mode: None,
+                approval_policy: None,
+                auto_review: Some(true),
+            },
+        ] {
+            assert!(
+                can_influence_prompt(&RpcInputRecord::Command(command.clone())),
+                "{command:?} must mark paired session as shared"
+            );
+        }
+        assert!(!can_influence_prompt(&RpcInputRecord::Command(
+            RpcCommand::GetState { id: None }
+        )));
     }
 }

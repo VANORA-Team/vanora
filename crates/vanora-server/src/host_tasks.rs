@@ -444,7 +444,7 @@ async fn source_result(
     AxumPath(id): AxumPath<String>,
     Json(completion): Json<HostTaskCompletion>,
 ) -> std::result::Result<StatusCode, TaskError> {
-    authenticate_host(&headers, &state)?;
+    let principal = authenticate_host(&headers, &state)?;
     canonical_id(&completion.id)?;
     if !completion.status.is_terminal()
         || completion.host.trim().is_empty()
@@ -469,6 +469,13 @@ async fn source_result(
         .supervisor
         .get(id)
         .ok_or(StatusCode::NOT_FOUND)?;
+    if matches!(principal, AuthenticatedPrincipal::Paired(_)) {
+        handle.computer_use.disable_for_shared_session();
+        let grants = Arc::clone(&state.grants);
+        tokio::task::spawn_blocking(move || grants.record_desktop_shared_session(id))
+            .await
+            .context("record shared session desktop restrictions")??;
+    }
     handle.post_host_task_completion(completion)?;
     Ok(StatusCode::NO_CONTENT)
 }

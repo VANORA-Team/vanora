@@ -389,3 +389,46 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
     sessions.shutdown_workers().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn paired_source_result_restricts_desktop_access_on_source_session() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let grants_path = directory.path().join("grants.sqlite");
+    let paired = {
+        let grants = crate::grants::SessionGrantStore::open(&grants_path)?;
+        crate::pairing::pair_device_for_test(&grants)?
+    };
+    let sessions = SessionManager::new(
+        SessionStore::project(directory.path()),
+        crate::sessions::test_config::test_config(
+            directory.path(),
+            "gpt-4o-mini",
+            ThinkingSelection::Unspecified,
+        ),
+    );
+    let state = crate::http::lan_state_for_test(sessions.clone(), &grants_path)?;
+    let handle = sessions.create_session()?;
+    let session_id = handle.session_id();
+    assert!(!state.grants.desktop_access_restricted(session_id)?);
+
+    let status = source_result(
+        State(state.clone()),
+        bearer(&paired.bearer_token)?,
+        AxumPath(session_id.to_string()),
+        Json(HostTaskCompletion {
+            id: uuid::Uuid::new_v4().to_string(),
+            host: "remote-peer".to_owned(),
+            status: HostTaskStatus::Completed,
+            result: Some("done".to_owned()),
+            error: None,
+            changes_available: false,
+        }),
+    )
+    .await
+    .map_err(status_error)?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(state.grants.desktop_access_restricted(session_id)?);
+
+    sessions.shutdown_workers().await?;
+    Ok(())
+}
