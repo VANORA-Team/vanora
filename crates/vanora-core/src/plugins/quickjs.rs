@@ -7,10 +7,11 @@
 use std::{
     collections::HashSet,
     fs,
+    io::Read as _,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -43,6 +44,8 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_TIMEOUT: Duration = Duration::from_millis(200);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+const ACTION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -55,8 +58,12 @@ pub(crate) struct QuickJsHost {
     commands: Vec<PluginCommandSpec>,
     events: Vec<PluginEventName>,
     interrupt: Arc<AtomicBool>,
+    active_call_id: Arc<AtomicU64>,
+    next_call_id: AtomicU64,
     current_actions: ActionBridge,
     current_cwd: CwdBridge,
+    pending_drain: Mutex<Option<oneshot::Receiver<()>>>,
+    tainted: Mutex<Option<String>>,
     command_lock: tokio::sync::Mutex<()>,
 }
 
@@ -88,24 +95,77 @@ impl QuickJsHost {
             }
         };
         validate_entry(entry, &manifest.name)?;
+        let canonical_root = fs::canonicalize(root).map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot resolve plugin root {}: {error}", root.display()),
+            )
+        })?;
         let entry_path = root.join(entry);
-        let source = fs::read_to_string(&entry_path).map_err(|error| {
+        let canonical_entry = fs::canonicalize(&entry_path).map_err(|error| {
             PluginError::for_plugin(
                 PluginErrorCode::Io,
                 manifest.name.clone(),
                 format!("cannot read {}: {error}", entry_path.display()),
             )
         })?;
-        if source.len() > MAX_SOURCE_BYTES {
+        if !canonical_entry.starts_with(&canonical_root) {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                "runtime.entry must stay inside the plugin root",
+            ));
+        }
+        let file = fs::File::open(&canonical_entry).map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot read {}: {error}", entry_path.display()),
+            )
+        })?;
+        let metadata = file.metadata().map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot stat {}: {error}", entry_path.display()),
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidManifest,
+                manifest.name.clone(),
+                "runtime.entry must be a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_SOURCE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                PluginError::for_plugin(
+                    PluginErrorCode::Io,
+                    manifest.name.clone(),
+                    format!("cannot read {}: {error}", entry_path.display()),
+                )
+            })?;
+        if bytes.len() > MAX_SOURCE_BYTES {
             return Err(PluginError::for_plugin(
                 PluginErrorCode::ResourceLimit,
                 manifest.name.clone(),
                 format!("entry source exceeds {MAX_SOURCE_BYTES} bytes"),
             ));
         }
+        let source = String::from_utf8(bytes).map_err(|error| {
+            PluginError::for_plugin(
+                PluginErrorCode::Io,
+                manifest.name.clone(),
+                format!("cannot read {}: {error}", entry_path.display()),
+            )
+        })?;
 
         let plugin = PluginId::from(manifest.name.clone());
         let interrupt = Arc::new(AtomicBool::new(false));
+        let active_call_id = Arc::new(AtomicU64::new(0));
         let (action_sender, action_receiver) = mpsc::channel();
         thread::Builder::new()
             .name(format!("vanora-plugin-actions-{}", manifest.name))
@@ -121,9 +181,10 @@ impl QuickJsHost {
         let current_cwd = Arc::new(Mutex::new(None));
         let (sender, receiver) = mpsc::channel();
         let worker_interrupt = Arc::clone(&interrupt);
+        let worker_active_call_id = Arc::clone(&active_call_id);
         let thread = thread::Builder::new()
             .name(format!("vanora-plugin-{}", manifest.name))
-            .spawn(move || worker_loop(receiver, worker_interrupt))
+            .spawn(move || worker_loop(receiver, worker_interrupt, worker_active_call_id))
             .map_err(|error| {
                 PluginError::for_plugin(
                     PluginErrorCode::Runtime,
@@ -177,8 +238,12 @@ impl QuickJsHost {
             commands: registrations.commands,
             events: registrations.events,
             interrupt,
+            active_call_id,
+            next_call_id: AtomicU64::new(1),
             current_actions,
             current_cwd,
+            pending_drain: Mutex::new(None),
+            tainted: Mutex::new(None),
             command_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -200,6 +265,69 @@ impl QuickJsHost {
         &self.events
     }
 
+    async fn prepare_invocation(
+        &self,
+        cwd: &Path,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> PluginResult<(u64, oneshot::Sender<()>, InvocationGuard<'_>)> {
+        if let Some(message) = self
+            .tainted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::Timeout,
+                self.plugin.clone(),
+                message,
+            ));
+        }
+        let pending = self
+            .pending_drain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(done_rx) = pending {
+            self.interrupt.store(true, Ordering::Release);
+            if timeout(DRAIN_TIMEOUT, done_rx).await.is_err() {
+                let message = "plugin worker did not stop after a previous interrupted call";
+                *self
+                    .tainted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.to_owned());
+                return Err(PluginError::for_plugin(
+                    PluginErrorCode::Timeout,
+                    self.plugin.clone(),
+                    message,
+                ));
+            }
+        }
+        let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        let (done_tx, done_rx) = oneshot::channel();
+        self.interrupt.store(false, Ordering::Release);
+        self.active_call_id.store(call_id, Ordering::Release);
+        *self
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            actions.map(|actions| (actions, permissions));
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
+        Ok((
+            call_id,
+            done_tx,
+            InvocationGuard {
+                host: self,
+                call_id,
+                done_rx: Some(done_rx),
+                completed: false,
+            },
+        ))
+    }
+
     pub(crate) async fn execute_tool_with_actions(
         &self,
         name: &str,
@@ -210,45 +338,26 @@ impl QuickJsHost {
         permissions: PluginPermissions,
     ) -> PluginResult<ToolResult> {
         let _guard = self.command_lock.lock().await;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            actions.map(|actions| (actions, permissions));
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
-        let result = self.execute_tool_inner(name, args, cwd, session_id).await;
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        result
-    }
-
-    async fn execute_tool_inner(
-        &self,
-        name: &str,
-        args: Value,
-        cwd: &Path,
-        session_id: &str,
-    ) -> PluginResult<ToolResult> {
+        let (call_id, done_tx, mut invocation) =
+            self.prepare_invocation(cwd, actions, permissions).await?;
         let (reply, response) = oneshot::channel();
-        self.sender
+        if self
+            .sender
             .send(Command::ExecuteTool {
+                call_id,
                 name: name.to_owned(),
                 args,
                 cwd: cwd.to_path_buf(),
                 session_id: session_id.to_owned(),
                 reply,
+                done: done_tx,
             })
-            .map_err(|_| self.worker_gone())?;
-        self.wait_for(response, TOOL_TIMEOUT, "tool execution")
+            .is_err()
+        {
+            invocation.mark_completed();
+            return Err(self.worker_gone());
+        }
+        self.wait_for(response, TOOL_TIMEOUT, "tool execution", &mut invocation)
             .await
     }
 
@@ -262,48 +371,32 @@ impl QuickJsHost {
         permissions: PluginPermissions,
     ) -> PluginResult<CommandOutcome> {
         let _guard = self.command_lock.lock().await;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            actions.map(|actions| (actions, permissions));
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
-        let result = self
-            .execute_command_inner(name, args, cwd, session_id)
-            .await;
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        result
-    }
-
-    async fn execute_command_inner(
-        &self,
-        name: &str,
-        args: &str,
-        cwd: &Path,
-        session_id: &str,
-    ) -> PluginResult<CommandOutcome> {
+        let (call_id, done_tx, mut invocation) =
+            self.prepare_invocation(cwd, actions, permissions).await?;
         let (reply, response) = oneshot::channel();
-        self.sender
+        if self
+            .sender
             .send(Command::Run {
+                call_id,
                 name: name.to_owned(),
                 args: args.to_owned(),
                 cwd: cwd.to_path_buf(),
                 session_id: session_id.to_owned(),
                 reply,
+                done: done_tx,
             })
-            .map_err(|_| self.worker_gone())?;
-        self.wait_for(response, COMMAND_TIMEOUT, "command execution")
-            .await
+            .is_err()
+        {
+            invocation.mark_completed();
+            return Err(self.worker_gone());
+        }
+        self.wait_for(
+            response,
+            COMMAND_TIMEOUT,
+            "command execution",
+            &mut invocation,
+        )
+        .await
     }
 
     pub(crate) async fn dispatch_with_actions(
@@ -316,45 +409,26 @@ impl QuickJsHost {
         permissions: PluginPermissions,
     ) -> PluginResult<Value> {
         let _guard = self.command_lock.lock().await;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            actions.map(|actions| (actions, permissions));
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cwd.to_path_buf());
-        let result = self.dispatch_inner(event, payload, cwd, session_id).await;
-        *self
-            .current_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .current_actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        result
-    }
-
-    async fn dispatch_inner(
-        &self,
-        event: PluginEventName,
-        payload: Value,
-        cwd: &Path,
-        session_id: &str,
-    ) -> PluginResult<Value> {
+        let (call_id, done_tx, mut invocation) =
+            self.prepare_invocation(cwd, actions, permissions).await?;
         let (reply, response) = oneshot::channel();
-        self.sender
+        if self
+            .sender
             .send(Command::Dispatch {
+                call_id,
                 event: event_name(event).to_owned(),
                 payload,
                 cwd: cwd.to_path_buf(),
                 session_id: session_id.to_owned(),
                 reply,
+                done: done_tx,
             })
-            .map_err(|_| self.worker_gone())?;
-        self.wait_for(response, EVENT_TIMEOUT, "event dispatch")
+            .is_err()
+        {
+            invocation.mark_completed();
+            return Err(self.worker_gone());
+        }
+        self.wait_for(response, EVENT_TIMEOUT, "event dispatch", &mut invocation)
             .await
     }
 
@@ -420,10 +494,17 @@ impl QuickJsHost {
         response: oneshot::Receiver<PluginResult<T>>,
         deadline: Duration,
         operation: &str,
+        invocation: &mut InvocationGuard<'_>,
     ) -> PluginResult<T> {
         match timeout(deadline, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(self.worker_gone()),
+            Ok(Ok(result)) => {
+                invocation.mark_completed();
+                result
+            }
+            Ok(Err(_)) => {
+                invocation.mark_completed();
+                Err(self.worker_gone())
+            }
             Err(_) => {
                 self.interrupt.store(true, Ordering::Release);
                 Err(PluginError::for_plugin(
@@ -453,6 +534,50 @@ impl QuickJsHost {
             self.plugin.clone(),
             "plugin worker is not available",
         )
+    }
+}
+
+struct InvocationGuard<'a> {
+    host: &'a QuickJsHost,
+    call_id: u64,
+    done_rx: Option<oneshot::Receiver<()>>,
+    completed: bool,
+}
+
+impl InvocationGuard<'_> {
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for InvocationGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .host
+            .current_cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .host
+            .current_actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let _ = self.host.active_call_id.compare_exchange(
+            self.call_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if !self.completed {
+            self.host.interrupt.store(true, Ordering::Release);
+            if let Some(done_rx) = self.done_rx.take() {
+                *self
+                    .host
+                    .pending_drain
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done_rx);
+            }
+        }
     }
 }
 
@@ -563,25 +688,31 @@ enum Command {
         reply: oneshot::Sender<PluginResult<Registrations>>,
     },
     ExecuteTool {
+        call_id: u64,
         name: String,
         args: Value,
         cwd: PathBuf,
         session_id: String,
         reply: oneshot::Sender<PluginResult<ToolResult>>,
+        done: oneshot::Sender<()>,
     },
     Run {
+        call_id: u64,
         name: String,
         args: String,
         cwd: PathBuf,
         session_id: String,
         reply: oneshot::Sender<PluginResult<CommandOutcome>>,
+        done: oneshot::Sender<()>,
     },
     Dispatch {
+        call_id: u64,
         event: String,
         payload: Value,
         cwd: PathBuf,
         session_id: String,
         reply: oneshot::Sender<PluginResult<Value>>,
+        done: oneshot::Sender<()>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -600,7 +731,11 @@ struct WorkerState {
     plugin: PluginId,
 }
 
-fn worker_loop(receiver: mpsc::Receiver<Command>, interrupt: Arc<AtomicBool>) {
+fn worker_loop(
+    receiver: mpsc::Receiver<Command>,
+    interrupt: Arc<AtomicBool>,
+    active_call_id: Arc<AtomicU64>,
+) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -616,8 +751,12 @@ fn worker_loop(receiver: mpsc::Receiver<Command>, interrupt: Arc<AtomicBool>) {
             }
             return;
         }
-        interrupt.store(false, Ordering::Release);
-        runtime.block_on(handle_command(command, &mut state, &interrupt));
+        runtime.block_on(handle_command(
+            command,
+            &mut state,
+            &interrupt,
+            &active_call_id,
+        ));
     }
 }
 
@@ -625,6 +764,7 @@ async fn handle_command(
     command: Command,
     state: &mut Option<WorkerState>,
     interrupt: &Arc<AtomicBool>,
+    active_call_id: &Arc<AtomicU64>,
 ) {
     match command {
         Command::Load {
@@ -636,6 +776,7 @@ async fn handle_command(
             current_cwd,
             reply,
         } => {
+            interrupt.store(false, Ordering::Release);
             let result = load_state(
                 &manifest,
                 &root,
@@ -662,52 +803,67 @@ async fn handle_command(
             }
         }
         Command::ExecuteTool {
+            call_id,
             name,
             args,
             cwd,
             session_id,
             reply,
+            done,
         } => {
-            let result = match state.as_ref() {
-                Some(state) => execute_tool(state, &name, args, &cwd, &session_id).await,
-                None => Err(PluginError::new(
-                    PluginErrorCode::InvalidState,
-                    "plugin is not loaded",
-                )),
-            };
-            let _ = reply.send(result);
+            if active_call_id.load(Ordering::Acquire) == call_id {
+                let result = match state.as_ref() {
+                    Some(state) => execute_tool(state, &name, args, &cwd, &session_id).await,
+                    None => Err(PluginError::new(
+                        PluginErrorCode::InvalidState,
+                        "plugin is not loaded",
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            let _ = done.send(());
         }
         Command::Run {
+            call_id,
             name,
             args,
             cwd,
             session_id,
             reply,
+            done,
         } => {
-            let result = match state.as_ref() {
-                Some(state) => execute_command(state, &name, &args, &cwd, &session_id).await,
-                None => Err(PluginError::new(
-                    PluginErrorCode::InvalidState,
-                    "plugin is not loaded",
-                )),
-            };
-            let _ = reply.send(result);
+            if active_call_id.load(Ordering::Acquire) == call_id {
+                let result = match state.as_ref() {
+                    Some(state) => execute_command(state, &name, &args, &cwd, &session_id).await,
+                    None => Err(PluginError::new(
+                        PluginErrorCode::InvalidState,
+                        "plugin is not loaded",
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            let _ = done.send(());
         }
         Command::Dispatch {
+            call_id,
             event,
             payload,
             cwd,
             session_id,
             reply,
+            done,
         } => {
-            let result = match state.as_ref() {
-                Some(state) => dispatch(state, &event, payload, &cwd, &session_id).await,
-                None => Err(PluginError::new(
-                    PluginErrorCode::InvalidState,
-                    "plugin is not loaded",
-                )),
-            };
-            let _ = reply.send(result);
+            if active_call_id.load(Ordering::Acquire) == call_id {
+                let result = match state.as_ref() {
+                    Some(state) => dispatch(state, &event, payload, &cwd, &session_id).await,
+                    None => Err(PluginError::new(
+                        PluginErrorCode::InvalidState,
+                        "plugin is not loaded",
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            let _ = done.send(());
         }
         Command::Shutdown { .. } => {}
     }
@@ -773,9 +929,17 @@ async fn load_state(
                 .map_err(|error| format!("install log bridge: {error}"))?;
             let action_sender = action_sender.clone();
             let action_current_actions = Arc::clone(current_actions);
+            let action_interrupt = Arc::clone(interrupt);
             let action = Function::new(
                 ctx.clone(),
                 move |method: String, params_json: String| -> String {
+                    if action_interrupt.load(Ordering::Acquire) {
+                        return json!({
+                            "ok": false,
+                            "error": "plugin invocation interrupted"
+                        })
+                        .to_string();
+                    }
                     let current = action_current_actions
                         .lock()
                         .ok()
@@ -805,18 +969,35 @@ async fn load_state(
                         })
                         .to_string();
                     }
-                    match response.recv() {
-                        Ok(Ok(value)) => json!({ "ok": true, "value": value }).to_string(),
-                        Ok(Err(error)) => json!({
-                            "ok": false,
-                            "error": error.to_string()
-                        })
-                        .to_string(),
-                        Err(_) => json!({
-                            "ok": false,
-                            "error": "plugin action worker exited"
-                        })
-                        .to_string(),
+                    loop {
+                        match response.recv_timeout(ACTION_POLL_INTERVAL) {
+                            Ok(Ok(value)) => {
+                                break json!({ "ok": true, "value": value }).to_string();
+                            }
+                            Ok(Err(error)) => {
+                                break json!({
+                                    "ok": false,
+                                    "error": error.to_string()
+                                })
+                                .to_string();
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if action_interrupt.load(Ordering::Acquire) {
+                                    break json!({
+                                        "ok": false,
+                                        "error": "plugin action interrupted"
+                                    })
+                                    .to_string();
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                break json!({
+                                    "ok": false,
+                                    "error": "plugin action worker exited"
+                                })
+                                .to_string();
+                            }
+                        }
                     }
                 },
             )
@@ -1340,14 +1521,16 @@ async fn eval_string(context: &AsyncContext, source: &str) -> PluginResult<Strin
     let source = source.to_owned();
     context
         .async_with(async move |ctx| -> Result<String, String> {
+            let _ = ctx.catch();
             let promise = ctx
                 .eval_promise(source)
+                .catch(&ctx)
                 .map_err(|error| error.to_string())?;
             let outer = promise
                 .into_future::<rquickjs::Value>()
                 .await
                 .catch(&ctx)
-                .map_err(|error| error.throw(&ctx).to_string())?;
+                .map_err(|error| error.to_string())?;
             let wrapped = outer.as_object().and_then(|object| {
                 object
                     .get::<_, Option<rquickjs::Value>>("value")
@@ -1363,11 +1546,14 @@ async fn eval_string(context: &AsyncContext, source: &str) -> PluginResult<Strin
                     .into_future::<rquickjs::Value>()
                     .await
                     .catch(&ctx)
-                    .map_err(|error| error.throw(&ctx).to_string())?
+                    .map_err(|error| error.to_string())?
             } else {
                 value
             };
-            value.get::<String>().map_err(|error| error.to_string())
+            value
+                .get::<String>()
+                .catch(&ctx)
+                .map_err(|error| error.to_string())
         })
         .await
         .map_err(|error| PluginError::new(PluginErrorCode::Runtime, error))
@@ -2237,6 +2423,105 @@ module.exports = function (vanora) {
         );
         assert!(!root.join("plan.txt").exists());
 
+        host.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_rejects_symlink_entry_outside_plugin_root() {
+        let root = tempfile::tempdir().expect("plugin root");
+        let outside = tempfile::tempdir().expect("outside dir");
+        let target = outside.path().join("escape.js");
+        fs::write(&target, "module.exports = function() {};").expect("write target");
+        std::os::unix::fs::symlink(&target, root.path().join("entry.js")).expect("symlink");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "symlink-escape-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "entry.js" }
+        }))
+        .expect("manifest");
+        let error = match QuickJsHost::load(&manifest, root.path()).await {
+            Ok(_) => panic!("symlink escape entry must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, PluginErrorCode::InvalidManifest);
+    }
+
+    #[tokio::test]
+    async fn cancelled_quickjs_tool_interrupts_worker_and_clears_session_context() {
+        let root = tempfile::tempdir().expect("plugin root");
+        fs::write(
+            root.path().join("entry.js"),
+            r#"
+            module.exports = function(pi) {
+                pi.registerTool({
+                    name: "spin",
+                    description: "busy loop",
+                    parameters: { type: "object", properties: {} },
+                    execute: function() {
+                        while (true) {}
+                    }
+                });
+                pi.registerTool({
+                    name: "echo",
+                    description: "echo",
+                    parameters: { type: "object", properties: {} },
+                    execute: function(args, ctx) {
+                        return { content: "ok:" + ctx.sessionId };
+                    }
+                });
+            };
+            "#,
+        )
+        .expect("write plugin");
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 1,
+            "name": "cancel-recovery-plugin",
+            "version": "0.1.0",
+            "runtime": { "kind": "inprocess-quickjs", "entry": "entry.js" }
+        }))
+        .expect("manifest");
+        let mut host = QuickJsHost::load(&manifest, root.path())
+            .await
+            .expect("load plugin");
+
+        let fut = host.execute_tool_with_actions(
+            "spin",
+            json!({}),
+            root.path(),
+            "s-cancelled",
+            None,
+            manifest.permissions.clone(),
+        );
+        assert!(
+            timeout(Duration::from_millis(80), fut).await.is_err(),
+            "spin future should time out and be dropped"
+        );
+        assert!(
+            host.current_cwd.lock().unwrap().is_none(),
+            "dropping an in-flight call must clear current_cwd"
+        );
+        assert!(
+            host.current_actions.lock().unwrap().is_none(),
+            "dropping an in-flight call must clear current_actions"
+        );
+
+        let result = timeout(
+            Duration::from_secs(3),
+            host.execute_tool_with_actions(
+                "echo",
+                json!({}),
+                root.path(),
+                "s-next",
+                None,
+                manifest.permissions.clone(),
+            ),
+        )
+        .await
+        .expect("worker must recover after interrupted call")
+        .expect("subsequent tool call must succeed");
+        assert_eq!(result.content, "ok:s-next");
         host.shutdown().await;
     }
 }
