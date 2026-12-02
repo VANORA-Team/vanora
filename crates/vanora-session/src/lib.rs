@@ -781,6 +781,18 @@ impl FileStamp {
             ino: metadata.ino(),
         }
     }
+
+    fn same_file(self, other: Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = other;
+            true
+        }
+    }
 }
 
 /// The size and tail of a session file this store wrote, used to append without reading it.
@@ -1262,7 +1274,8 @@ impl SessionStore {
         stamp: FileStamp,
     ) -> Option<ParsedSession> {
         let tail_len = cached.last_line_tail.len() as u64;
-        if cached.first_line.is_empty()
+        if !cached.stamp.same_file(stamp)
+            || cached.first_line.is_empty()
             || stamp.len <= cached.complete_len
             || cached.complete_len < tail_len
         {
@@ -3554,6 +3567,17 @@ mod tests {
         assert_eq!(
             other.load_shared(session.id).unwrap().display_name(),
             Some("bravo")
+        );
+
+        // Longer atomic rewrite replacing a middle entry while keeping the header and tail
+        // identical at the prior offset must still force a full reparse across inodes.
+        let mut rewritten = store.load(session.id).unwrap();
+        rewritten.entries[0].data = json!("updated-middle-entry-with-more-bytes");
+        store.persist(&rewritten).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            other.load_shared(session.id).unwrap().entries[0].data,
+            json!("updated-middle-entry-with-more-bytes")
         );
     }
 
