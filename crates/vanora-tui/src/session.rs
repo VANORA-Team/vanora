@@ -439,6 +439,30 @@ pub(crate) struct PendingRemoteTab {
 }
 
 impl PendingRemoteTab {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &str) -> Self {
+        Self {
+            id: 1,
+            remote: RemoteSessionMode {
+                host: Some(Arc::from("build-host")),
+                client: RemoteServerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+                access: RemoteAccess::Owner,
+                model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(
+                    RemoteModelCatalog::default(),
+                ))),
+                keymap: keymap::KeymapCell::default(),
+            },
+            session_id: SessionId::new().to_string(),
+            workspace: Some(vanora_protocol::workspace::WorkspaceTrustStatus {
+                path: path.to_owned(),
+                trusted: None,
+            }),
+            prefill: None,
+            history_anchor: None,
+            importing: false,
+        }
+    }
+
     pub(crate) fn workspace_review(&self) -> Option<(Option<Arc<str>>, &str)> {
         let workspace = self.workspace.as_ref()?;
         Some((self.remote.host.clone(), &workspace.path))

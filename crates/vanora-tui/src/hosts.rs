@@ -281,7 +281,12 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                 // dismissing the gate while leaving the session active.
                 let restrict_path =
                     (*attached && matches!(mode, WorkspaceTrustMode::Open)).then(|| path.clone());
+                let had_pending = pending.is_some();
                 app.host_picker = None;
+                if had_pending {
+                    app.search_open = None;
+                    app.status.clear();
+                }
                 return Some(match restrict_path {
                     Some(path) => Action::HostWorkspace(HostWorkspaceAction::TrustAttached {
                         path,
@@ -1549,5 +1554,31 @@ mod tests {
             assert!(app.host_picker.is_none());
             assert!(matches!(action, Some(Action::None)));
         }
+    }
+
+    #[test]
+    fn cancelling_pending_workspace_trust_prompt_clears_search_open_and_loading_status() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.search_open = Some(crate::history_search::HistoryPick {
+            session_id: vanora_core::SessionId::new(),
+            entry_id: vanora_core::EntryId::new(),
+            query: "hello".to_owned(),
+        });
+        app.status = "Opening session...".to_owned();
+        review_pending_workspace(
+            &mut app,
+            Box::new(session::PendingRemoteTab::for_test("/srv/project")),
+        );
+        let action = handle_picker_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Some(Action::None)));
+        assert!(app.host_picker.is_none());
+        assert!(
+            app.search_open.is_none(),
+            "cancelling pending trust prompt must clear stale search_open"
+        );
+        assert!(
+            app.status.is_empty(),
+            "cancelling pending trust prompt must clear loading status"
+        );
     }
 }

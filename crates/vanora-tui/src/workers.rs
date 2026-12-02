@@ -3846,15 +3846,38 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
     let SessionWorkerParams {
         tab_id,
         mut session,
-        mut queue_rx,
-        mut dequeue_rx,
-        mut setting_rx,
-        mut cancel_rx,
+        queue_rx,
+        dequeue_rx,
+        setting_rx,
+        cancel_rx,
         event_tx,
     } = params;
+    let result = run_session_worker_loop(
+        tab_id,
+        &mut session,
+        queue_rx,
+        dequeue_rx,
+        setting_rx,
+        cancel_rx,
+        event_tx,
+    )
+    .await;
+    session.shutdown_plugins().await;
+    result
+}
+
+async fn run_session_worker_loop(
+    tab_id: usize,
+    session: &mut AgentSession,
+    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
+    mut dequeue_rx: mpsc::UnboundedReceiver<()>,
+    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
+    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
+    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
     let background_queue = session.queue_handle();
     background_queue.enable_background_input();
-    send_agent_state(tab_id, &session, &event_tx)?;
+    send_agent_state(tab_id, session, &event_tx)?;
     let subagent_control = session.subagent_control();
     event_tx
         .send((tab_id, UiEvent::SubagentControl(subagent_control.clone())))
@@ -3950,7 +3973,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                         }
                         // Likewise for an automatic title, which already named the session.
                         SessionSettingRequest::RecordSessionTitle(usage) => {
-                            if usage.record(&mut session).unwrap_or(false) {
+                            if usage.record(session).unwrap_or(false) {
                                 event_tx
                                     .send((
                                         tab_id,
@@ -4123,7 +4146,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 ) {
                                     tracked_queue_inputs = remaining;
                                 }
-                                send_agent_state(tab_id, &session, &event_tx)?;
+                                send_agent_state(tab_id, session, &event_tx)?;
                             }
                         }
                         SessionSettingRequest::NavigateTree {
@@ -4154,7 +4177,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if succeeded {
-                                send_agent_state(tab_id, &session, &event_tx)?;
+                                send_agent_state(tab_id, session, &event_tx)?;
                             }
                         }
                         SessionSettingRequest::LoadTree
@@ -4203,7 +4226,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if switched {
-                                spawn_plan_quota_fetch(tab_id, &session, &event_tx);
+                                spawn_plan_quota_fetch(tab_id, session, &event_tx);
                             }
                         }
                         SessionSettingRequest::Thinking(request) => {
@@ -4247,7 +4270,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             if switched {
-                                spawn_plan_quota_fetch(tab_id, &session, &event_tx);
+                                spawn_plan_quota_fetch(tab_id, session, &event_tx);
                             }
                         }
                         SessionSettingRequest::CycleThinkingLevel => {
@@ -4427,7 +4450,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            send_agent_state(tab_id, &session, &event_tx)?;
+                            send_agent_state(tab_id, session, &event_tx)?;
                         }
                         SessionSettingRequest::QueueInput(request) => {
                             let queue = session.queue_handle();
@@ -4506,7 +4529,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
         }
         // The run borrows the session until it ends, so `/btw` asks with what the session holds
         // as the run starts.
-        send_side_question_source(tab_id, &session, &event_tx)?;
+        send_side_question_source(tab_id, session, &event_tx)?;
         // The first message of an unnamed session names it. The title is asked for beside the
         // turn, so the turn waits for nothing.
         if let SessionRun::Prompt(prompt) = &run
@@ -4811,7 +4834,7 @@ pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()
                 }
             }
         }
-        send_agent_state(tab_id, &session, &event_tx)?;
+        send_agent_state(tab_id, session, &event_tx)?;
     }
 }
 

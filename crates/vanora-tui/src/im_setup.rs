@@ -674,6 +674,8 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
                 input.input.insert_str(pasted);
                 input.source = None;
                 ui.form_error = None;
+                ui.verified = None;
+                ui.owners.clear();
                 return true;
             }
             false
@@ -855,6 +857,8 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
             {
                 input.source = None;
                 ui.form_error = None;
+                ui.verified = None;
+                ui.owners.clear();
             }
         }
     }
@@ -2041,5 +2045,45 @@ mod tests {
         let text = panel_text(&app, 120);
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(!text.contains('\x07'), "{text:?}");
+    }
+
+    #[test]
+    fn editing_or_pasting_credentials_clears_stale_verification_and_owners() {
+        let mut app = App::new("openai", None, "gpt-4o", String::new(), None);
+        open(&mut app, PathBuf::from("/tmp/im.toml"), None);
+        {
+            let ui = app.im_setup.as_mut().expect("panel");
+            ui.choose(setup::platform("telegram").expect("telegram"));
+            ui.step = Step::Credentials;
+            ui.verified = Some(Verified {
+                identity: "@old_bot".to_owned(),
+                ..Verified::default()
+            });
+            ui.owners.push(PairedOwner {
+                entry: "owner-1".to_owned(),
+                name: None,
+            });
+        }
+        assert!(handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+        ));
+        {
+            let ui = app.im_setup.as_mut().expect("panel");
+            assert!(ui.verified.is_none());
+            assert!(ui.owners.is_empty());
+            ui.verified = Some(Verified {
+                identity: "@old_bot".to_owned(),
+                ..Verified::default()
+            });
+            ui.owners.push(PairedOwner {
+                entry: "owner-2".to_owned(),
+                name: None,
+            });
+        }
+        assert!(handle_paste(&mut app, "new-token"));
+        let ui = app.im_setup.as_ref().expect("panel");
+        assert!(ui.verified.is_none());
+        assert!(ui.owners.is_empty());
     }
 }
