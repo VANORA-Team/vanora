@@ -356,6 +356,11 @@ fn sampling_params_from_value(value: Option<&Value>) -> Option<SamplingParams> {
     })
 }
 
+fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
+    vanora_api::catalog_for_credential(credential)
+        .and_then(|models| models.iter().find(|record| record.id == model).cloned())
+}
+
 impl ProviderClient {
     pub(crate) fn new(
         kind: ProviderKind,
@@ -367,8 +372,7 @@ impl ProviderClient {
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
         let model_record = if kind.id() == vanora_api::ID {
-            vanora_api::catalog_for_credential(&api_key)
-                .and_then(|models| models.iter().find(|record| record.id == model).cloned())
+            vanora_model_record(&api_key, model)
         } else {
             kind.configured_runtime()
                 .and_then(|runtime| {
@@ -380,6 +384,27 @@ impl ProviderClient {
                 })
                 .or_else(|| find_model(kind.id(), model))
         };
+        Self::new_with_model_record(
+            kind,
+            requested_api,
+            (model, model_record),
+            api_key,
+            base_url,
+            google_cloud_project,
+            google_cloud_location,
+        )
+    }
+
+    fn new_with_model_record(
+        kind: ProviderKind,
+        requested_api: Option<ChatApi>,
+        request_model: (&str, Option<ModelRecord>),
+        api_key: String,
+        base_url: Option<String>,
+        google_cloud_project: Option<String>,
+        google_cloud_location: Option<String>,
+    ) -> Result<Self> {
+        let (model, model_record) = request_model;
         let model_api = model_record
             .as_ref()
             .map(|record| {
@@ -1103,6 +1128,30 @@ impl ProviderClient {
 
     pub(crate) fn model_record(&self) -> Option<&ModelRecord> {
         self.model_record.as_deref()
+    }
+
+    pub(crate) fn refresh_vanora_model(
+        &mut self,
+        kind: &ProviderKind,
+        requested_api: Option<ChatApi>,
+        api_key: &str,
+        base_url: Option<&str>,
+    ) -> Result<()> {
+        if kind.id() == vanora_api::ID
+            && let Some(record) = vanora_model_record(api_key, &self.model)
+            && Some(&record) != self.model_record()
+        {
+            *self = Self::new_with_model_record(
+                kind.clone(),
+                requested_api,
+                (&self.model, Some(record)),
+                api_key.to_owned(),
+                base_url.map(str::to_owned),
+                None,
+                None,
+            )?;
+        }
+        Ok(())
     }
 
     /// Catalog context window of the request model; 0 when it is unknown.

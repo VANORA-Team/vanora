@@ -168,12 +168,22 @@ pub async fn restore_session_run_config_with_auth(
         true,
     )
     .await?;
-    let api = selection
-        .api
-        .as_deref()
-        .unwrap_or(&model.api)
-        .parse::<ProviderApi>()?;
-    if !provider.chat_apis().contains(&api) {
+    let api = if provider.id() == crate::provider::VANORA_PROVIDER_ID {
+        // Older session headers record the API used at startup. Vanora's live catalog
+        // supplies the default for that model, with an explicit launch option taking precedence.
+        base.api.filter(|_| same_provider)
+    } else {
+        Some(
+            selection
+                .api
+                .as_deref()
+                .unwrap_or(&model.api)
+                .parse::<ProviderApi>()?,
+        )
+    };
+    if let Some(api) = api
+        && !provider.chat_apis().contains(&api)
+    {
         anyhow::bail!("provider {} does not use chat API {api}", provider.id());
     }
     let project_from_auth = auth
@@ -197,7 +207,7 @@ pub async fn restore_session_run_config_with_auth(
 
     let mut config = base.clone();
     config.provider = provider;
-    config.api = Some(api);
+    config.api = api;
     config.model = model.id;
     config.api_key = auth.api_key;
     config.api_key_override = if same_provider {

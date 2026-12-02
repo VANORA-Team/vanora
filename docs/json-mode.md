@@ -403,6 +403,9 @@ and falls back to automatic selection when the pair is unavailable.
 `--provider` or `VANORA_PROVIDER` limits model selection to that provider.
 The built-in `vanora` provider loads its model catalog and reasoning levels from
 its authenticated `/v1/config` endpoint.
+After a catalog refresh, an open session picks up the current entry for its
+selected Vanora model on the next prompt. An explicit `--api` takes precedence
+over the catalog's protocol.
 Vanora also bundles a snapshot of Pi's model catalog and refreshes supported
 provider metadata from `pi.dev`. The [snapshot manifest](../crates/vanora-core/src/model_catalog/pi-catalog-manifest.json)
 records its source URL, revision, and SHA-256.

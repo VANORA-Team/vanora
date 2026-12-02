@@ -484,9 +484,11 @@ pub(crate) async fn prepare_model_switch(
         .and_then(|overrides| overrides.google_cloud_location.clone())
         .or(location_from_auth)
         .or_else(|| std::env::var("GOOGLE_CLOUD_LOCATION").ok());
+    // Vanora's catalog can change the API for the same model while the session is open.
+    let requested_api = (provider.id() != crate::provider::VANORA_PROVIDER_ID).then_some(api);
     let provider_client = provider::ProviderClient::new(
         provider.clone(),
-        Some(api),
+        requested_api,
         model_id,
         auth.api_key.clone(),
         base_url.clone(),
@@ -497,7 +499,7 @@ pub(crate) async fn prepare_model_switch(
 
     let mut subagent_config = subagent_config.clone();
     subagent_config.provider = provider.clone();
-    subagent_config.api = Some(api);
+    subagent_config.api = requested_api;
     subagent_config.model = model_id.to_owned();
     subagent_config.api_key = auth.api_key;
     subagent_config.api_key_override =

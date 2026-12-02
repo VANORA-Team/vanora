@@ -45,28 +45,52 @@ struct CatalogEntry {
 
 struct CatalogStore {
     loaded_path: Option<PathBuf>,
+    loaded_stamp: Option<CatalogFileStamp>,
     entries: VecDeque<CatalogEntry>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CatalogFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl CatalogFileStamp {
+    fn from_metadata(metadata: fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
 }
 
 impl CatalogStore {
     const fn new() -> Self {
         Self {
             loaded_path: None,
+            loaded_stamp: None,
             entries: VecDeque::new(),
         }
     }
 
     fn ensure_loaded(&mut self, path: Option<&Path>) {
-        let target = path.map(Path::to_path_buf);
-        if self.loaded_path == target {
-            return;
+        if self.loaded_path.as_deref() != path {
+            self.loaded_path = path.map(Path::to_path_buf);
+            self.loaded_stamp = None;
+            self.entries.clear();
         }
-        self.loaded_path = target.clone();
-        self.entries.clear();
-        if let Some(path) = target.as_deref()
+        let Some(path) = path else {
+            return;
+        };
+        let stamp = fs::metadata(path).ok().map(CatalogFileStamp::from_metadata);
+        // `vanora update --models` can replace the cache while a TUI or server still
+        // holds the previous catalog. Keep the last usable entries if a read fails.
+        if stamp.is_some()
+            && stamp != self.loaded_stamp
             && let Some(entries) = read_disk_cache(path)
         {
             self.entries = entries;
+            self.loaded_stamp = stamp;
         }
     }
 
@@ -106,14 +130,17 @@ impl CatalogStore {
             models: models.into(),
         });
         self.entries.truncate(MAX_CATALOGS);
-        if let Some(path) = path {
-            let _ = write_disk_cache(path, &self.entries);
+        if let Some(path) = path
+            && let Ok(stamp) = write_disk_cache(path, &self.entries)
+        {
+            self.loaded_stamp = stamp;
         }
     }
 
     fn forget(&mut self, path: Option<&Path>) {
         self.entries.clear();
         self.loaded_path = None;
+        self.loaded_stamp = None;
         if let Some(path) = path {
             let _ = fs::remove_file(path);
         }
@@ -204,9 +231,12 @@ fn read_disk_cache(path: &Path) -> Option<VecDeque<CatalogEntry>> {
     Some(entries)
 }
 
-fn write_disk_cache(path: &Path, entries: &VecDeque<CatalogEntry>) -> Result<()> {
+fn write_disk_cache(
+    path: &Path,
+    entries: &VecDeque<CatalogEntry>,
+) -> Result<Option<CatalogFileStamp>> {
     let Some(parent) = path.parent() else {
-        return Ok(());
+        return Ok(None);
     };
     fs::create_dir_all(parent)?;
     let payload = DiskCatalogCache {
@@ -229,8 +259,13 @@ fn write_disk_cache(path: &Path, entries: &VecDeque<CatalogEntry>) -> Result<()>
     }
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
+    let stamp = temp
+        .as_file()
+        .metadata()
+        .ok()
+        .map(CatalogFileStamp::from_metadata);
     temp.persist(path)?;
-    Ok(())
+    Ok(stamp)
 }
 
 /// The synchronous picker can identify models without resolving a credential.
@@ -981,6 +1016,36 @@ mod tests {
                 .catalog_for_credential(Some(&cache_file), &oauth_v2)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn vanora_catalog_reloads_when_another_process_replaces_the_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CACHE_FILE_NAME);
+        let credential = "fixture-key";
+        let models = |api| {
+            parse_models(json!({
+                "models": [{ "id": "current-model", "api": api }]
+            }))
+            .unwrap()
+        };
+        let mut reader = CatalogStore::new();
+        let mut writer = CatalogStore::new();
+        writer.remember(Some(&path), credential, models("openai-completions"));
+        let cached_api = |reader: &mut CatalogStore| {
+            reader
+                .catalog_for_credential(Some(&path), credential)
+                .unwrap()[0]
+                .api
+                .clone()
+        };
+        assert_eq!(cached_api(&mut reader), "openai-completions");
+
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(cached_api(&mut reader), "openai-completions");
+
+        writer.remember(Some(&path), credential, models("openai-responses"));
+        assert_eq!(cached_api(&mut reader), "openai-responses");
     }
 
     #[test]
