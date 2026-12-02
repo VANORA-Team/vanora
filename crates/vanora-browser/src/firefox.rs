@@ -136,15 +136,7 @@ impl Firefox {
                         vec![],
                     )
                     .await?;
-                let center = parse_script_json(&viewport)?;
-                let x = center[0]
-                    .as_u64()
-                    .filter(|x| *x > 0)
-                    .ok_or_else(|| protocol_error("Firefox returned an invalid viewport width"))?;
-                let y = center[1]
-                    .as_u64()
-                    .filter(|y| *y > 0)
-                    .ok_or_else(|| protocol_error("Firefox returned an invalid viewport height"))?;
+                let (x, y) = parse_viewport_center(&viewport)?;
                 if before != self.document(&tab_id).await? {
                     return Err(target_changed());
                 }
@@ -230,7 +222,15 @@ impl Firefox {
             .map_err(after_dispatch)?
             .to_owned();
         self.bidi.watch(&context);
-        self.navigate(&context, url).await
+        let nav = self.navigate(&context, url).await;
+        finalize_open_navigation(nav, || async {
+            self.observations.remove(&context);
+            self.bidi
+                .command("browsingContext.close", json!({"context": context}))
+                .await
+                .map(|_| ())
+        })
+        .await
     }
 
     async fn navigate(&mut self, context: &str, url: &str) -> Result<Reply, Failure> {
@@ -626,6 +626,23 @@ fn parse_script_json(value: &Value) -> Result<Value, Failure> {
         .map_err(|_| protocol_error("Firefox returned invalid page metadata"))
 }
 
+fn parse_viewport_center(viewport: &Value) -> Result<(u64, u64), Failure> {
+    let center = parse_script_json(viewport)?;
+    let x = center[0]
+        .as_u64()
+        .ok_or_else(|| protocol_error("Firefox returned an invalid viewport width"))?;
+    let y = center[1]
+        .as_u64()
+        .ok_or_else(|| protocol_error("Firefox returned an invalid viewport height"))?;
+    if x == 0 || y == 0 {
+        return Err(Failure::new(
+            ErrorCode::InputFailed,
+            "Firefox viewport is too small to scroll",
+        ));
+    }
+    Ok((x, y))
+}
+
 fn key_event(kind: &str, key: &str) -> Value {
     json!({"type": kind, "value": key})
 }
@@ -720,6 +737,25 @@ fn after_dispatch(error: Failure) -> Failure {
     Failure::unknown(error.code, error.message)
 }
 
+async fn finalize_open_navigation<CloseFut>(
+    nav: Result<Reply, Failure>,
+    close: impl FnOnce() -> CloseFut,
+) -> Result<Reply, Failure>
+where
+    CloseFut: std::future::Future<Output = Result<(), Failure>>,
+{
+    match nav {
+        Ok(reply) => Ok(reply),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            if let Err(close_error) = close().await {
+                return Err(after_dispatch(close_error));
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn operation_failed(error: Failure, default: ErrorCode) -> Failure {
     let code = if error.code == ErrorCode::ProtocolError {
         default
@@ -793,5 +829,46 @@ mod tests {
             assert_eq!(error.delivery, Delivery::NotSent);
         }
         browser.stop().await.unwrap();
+    }
+
+    #[test]
+    fn parse_viewport_center_classifies_zero_dimensions_as_input_failed() {
+        assert_eq!(
+            parse_viewport_center(&json!({"value": "[400, 300]"})).unwrap(),
+            (400, 300)
+        );
+        for tiny in ["[0, 300]", "[400, 0]", "[0, 0]"] {
+            let err = parse_viewport_center(&json!({"value": tiny})).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InputFailed, "{tiny}");
+            assert_eq!(err.delivery, Delivery::NotSent, "{tiny}");
+        }
+        for malformed in ["[\"bad\", 300]", "[400, null]", "not-json"] {
+            let err = parse_viewport_center(&json!({"value": malformed})).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProtocolError, "{malformed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_closes_context_on_permission_denied_and_marks_close_failure_unknown() {
+        let mut closed = false;
+        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
+        let err = finalize_open_navigation(Err(denied), || {
+            closed = true;
+            async { Ok(()) }
+        })
+        .await
+        .unwrap_err();
+        assert!(closed);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
+        let err = finalize_open_navigation(Err(denied), || async {
+            Err(Failure::new(ErrorCode::ProtocolError, "close failed"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolError);
+        assert_eq!(err.delivery, Delivery::Unknown);
     }
 }

@@ -259,12 +259,11 @@ impl Chromium {
                 ErrorCode::NavigationFailed,
             )
             .await?;
-        let tab_id = required_string(&result, "targetId").map_err(as_unknown)?;
-        match self.navigate(tab_id, url).await {
-            Ok(reply) => Ok(reply),
-            Err(error) if error.code == ErrorCode::PermissionDenied => Err(error),
-            Err(error) => Err(as_unknown(error)),
-        }
+        let tab_id = required_string(&result, "targetId")
+            .map_err(as_unknown)?
+            .to_owned();
+        let nav = self.navigate(&tab_id, url).await;
+        finalize_open_navigation(nav, || self.close_target(&tab_id)).await
     }
 
     async fn navigate(&mut self, tab_id: &str, url: &str) -> Result<Reply, Failure> {
@@ -352,6 +351,11 @@ impl Chromium {
 
     async fn close(&mut self, tab_id: &str) -> Result<Reply, Failure> {
         self.tab(tab_id).await?;
+        self.close_target(tab_id).await?;
+        Ok(delivered())
+    }
+
+    async fn close_target(&mut self, tab_id: &str) -> Result<(), Failure> {
         let result = self
             .cdp()
             .action(
@@ -390,7 +394,7 @@ impl Chromium {
             sleep(Duration::from_millis(20)).await;
         }
         self.tabs.remove(tab_id);
-        Ok(delivered())
+        Ok(())
     }
 
     async fn attach(&mut self, tab_id: &str) -> Result<String, Failure> {
@@ -627,6 +631,25 @@ fn as_unknown(mut failure: Failure) -> Failure {
     failure
 }
 
+async fn finalize_open_navigation<CloseFut>(
+    nav: Result<Reply, Failure>,
+    close: impl FnOnce() -> CloseFut,
+) -> Result<Reply, Failure>
+where
+    CloseFut: std::future::Future<Output = Result<(), Failure>>,
+{
+    match nav {
+        Ok(reply) => Ok(reply),
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            if let Err(close_error) = close().await {
+                return Err(as_unknown(close_error));
+            }
+            Err(error)
+        }
+        Err(error) => Err(as_unknown(error)),
+    }
+}
+
 fn delivered() -> Reply {
     Reply::Done {
         delivery: Delivery::Delivered,
@@ -672,5 +695,29 @@ mod tests {
         });
         assert!(tab_from_target(&target, NavigationPolicy::default()).is_none());
         assert!(tab_from_target(&target, NavigationPolicy::allow_private_networks()).is_some());
+    }
+
+    #[tokio::test]
+    async fn open_closes_tab_on_permission_denied_and_marks_close_failure_unknown() {
+        let mut closed = false;
+        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
+        let err = finalize_open_navigation(Err(denied), || {
+            closed = true;
+            async { Ok(()) }
+        })
+        .await
+        .unwrap_err();
+        assert!(closed);
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
+        let err = finalize_open_navigation(Err(denied), || async {
+            Err(Failure::new(ErrorCode::TargetChanged, "close failed"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TargetChanged);
+        assert_eq!(err.delivery, Delivery::Unknown);
     }
 }
