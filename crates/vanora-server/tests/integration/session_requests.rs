@@ -744,6 +744,63 @@ async fn retry_finishes_a_reserved_session_after_restart() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn unsaved_live_session_can_be_deleted_without_resurrection() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let store = SessionStore::project(directory.path());
+    let server = TestServer::start(
+        directory.path(),
+        test_config(directory.path(), MODEL, ThinkingSelection::Unspecified),
+    )
+    .await;
+    let owner = server.client(OWNER_TOKEN);
+    let created = owner
+        .create_session_with_request_id("unsaved-delete-request")
+        .await
+        .expect("create unsaved lazy session");
+    let id: SessionId = created.parse().expect("valid session id");
+    assert!(
+        !store.session_path(id).exists(),
+        "new session should stay unsaved until its first message"
+    );
+
+    let grant = owner
+        .create_session_grant(&created, RemoteGrantPermission::View)
+        .await
+        .expect("grant access to unsaved live session");
+    let guest = server.client(&grant.bearer_token);
+    assert!(
+        guest
+            .list_session_summaries()
+            .await
+            .expect("list granted sessions")
+            .is_empty(),
+        "unsaved drafts stay out of history listings until persisted"
+    );
+    guest
+        .session_snapshot(&created)
+        .await
+        .expect("unsaved shared draft can be opened by ID");
+
+    owner
+        .delete_saved_session(&created)
+        .await
+        .expect("delete unsaved live session");
+    expect_http(
+        owner
+            .create_session_with_request_id("unsaved-delete-request")
+            .await,
+        404,
+        Some(RemoteServerHttpErrorCode::SessionNotFound),
+    );
+    expect_http(
+        owner.session_snapshot(&created).await,
+        404,
+        Some(RemoteServerHttpErrorCode::SessionNotFound),
+    );
+    server.stop().await;
+}
+
 fn assert_same_fork(actual: &RemoteForkedSession, expected: &RemoteForkedSession) {
     assert_eq!(actual.source_session_id, expected.source_session_id);
     assert_eq!(actual.session_id, expected.session_id);

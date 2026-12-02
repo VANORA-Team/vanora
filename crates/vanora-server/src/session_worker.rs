@@ -595,6 +595,10 @@ pub(crate) async fn run_worker(
                     let retirement = retirement.as_ref().expect("idle reclamation is enabled");
                     let status = queue.status();
                     let can_restore = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
+                        && session_reader
+                            .as_ref()
+                            .and_then(SessionReadHandle::session_file)
+                            .is_some()
                         && status.steering_mode == initial_queue.steering_mode
                         && status.follow_up_mode == initial_queue.follow_up_mode
                         && !agent.has_nonpersistent_runtime_state()

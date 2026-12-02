@@ -684,7 +684,7 @@ impl SessionSupervisor {
     async fn stop_closed_session(
         &self,
         session_id: SessionId,
-    ) -> std::result::Result<(), SessionAccessError> {
+    ) -> std::result::Result<bool, SessionAccessError> {
         let worker = {
             let mut sessions = write_lock(&self.sessions);
             self.retire_finished_worker(&mut sessions, session_id);
@@ -709,8 +709,9 @@ impl SessionSupervisor {
             }
             sessions.remove(&session_id)
         };
+        let had_worker = worker.is_some();
         Self::shutdown_session_worker(session_id, worker).await;
-        Ok(())
+        Ok(had_worker)
     }
 
     async fn shutdown_session_worker(session_id: SessionId, worker: Option<SessionWorker>) {
@@ -2105,19 +2106,25 @@ impl SessionManager {
             }
             // The attach gate prevents new clients. A detached worker may
             // still be busy and must finish before its file can be deleted.
-            sessions.supervisor.stop_closed_session(session_id).await?;
+            let stopped_live = sessions.supervisor.stop_closed_session(session_id).await?;
             let store = sessions.store.clone();
             let runtime = sessions
                 .runtime_store()
                 .map_err(SessionAccessError::Failed)?;
             tokio::task::spawn_blocking(move || {
-                store.session_summary(session_id)?;
+                let persisted = match store.session_summary(session_id) {
+                    Ok(_) => true,
+                    Err(vanora_core::SessionError::SessionNotFound(_)) if stopped_live => false,
+                    Err(error) => return Err(error.into()),
+                };
                 // Record the tombstone before unlinking so a retry cannot
                 // recreate this ID after a crash between the two writes.
                 runtime
                     .retire_session(session_id)
                     .map_err(SessionAccessError::Failed)?;
-                store.delete_session(session_id)?;
+                if persisted {
+                    store.delete_session(session_id)?;
+                }
                 Ok::<_, SessionAccessError>(())
             })
             .await
@@ -2826,6 +2833,39 @@ mod tests {
             .expect("reopen idle session");
         let snapshot = resumed.snapshot().await.expect("read stored session");
         assert_eq!(snapshot.state.session_name.as_deref(), Some("idle probe"));
+        manager.shutdown_workers().await.expect("shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsaved_lazy_session_worker_does_not_retire_while_idle() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let manager = SessionManager::with_prompt_resources_at(
+            SessionStore::project(directory.path()),
+            directory.path().to_path_buf(),
+            test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+            Arc::new(PromptTemplates::default()),
+            Arc::new(SkillCatalog::default()),
+        );
+        let session = manager.create_session().expect("create lazy session");
+        let id = session.session_id();
+        assert!(!manager.store.session_path(id).exists());
+        drop(session);
+
+        advance_past_idle_timeout().await;
+        assert_eq!(
+            manager.supervisor.session_ids(),
+            vec![id],
+            "unsaved lazy session worker must stay resident until persisted"
+        );
+        let resumed = manager
+            .resume_session(id)
+            .await
+            .expect("reopen unsaved lazy session");
+        assert_eq!(resumed.session_id(), id);
         manager.shutdown_workers().await.expect("shutdown");
     }
 
