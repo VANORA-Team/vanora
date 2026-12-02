@@ -101,26 +101,48 @@ pub(crate) const FRAME_LEFT_WIDTH: usize = 2;
 /// What an empty editor invites the reader to type.
 pub(crate) const PLACEHOLDER: &str = "Ask Vanora anything…";
 
-/// Whether an overlay, full-screen panel, view-only session, or the agents sidebar owns keyboard
-/// focus instead of the composer.
-fn composer_unfocused(app: &App) -> bool {
-    app.access_panel.is_some()
+/// Whether a modal, picker, overlay, full-screen page, or view-only mode is open over the composer.
+pub(crate) fn composer_overlay_open(app: &App) -> bool {
+    app.is_view_only()
+        || app.access_panel.is_some()
         || app.login.is_some()
+        || app.im_setup.is_some()
+        || app.mcp_picker.is_some()
+        || app.host_picker.is_some()
+        || app.host_tasks.is_open()
         || app.model_picker.is_some()
         || app.role_model_picker.is_some()
         || app.theme_picker.is_some()
+        || app.permission_preset_picker.is_some()
+        || app.thinking_picker.is_some()
+        || app.model_thinking_picker.is_some()
         || app.session_picker.is_some()
         || app.settings_picker.is_some()
+        || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
+        || app.local_workspace_trust.is_some()
+        || app.side_question_picker.is_some()
+        || app.compact_confirm.is_some()
+        || app.bug_report_prompt.is_some()
         || app.undo_dialog.is_some()
         || app.branch_picker.is_some()
+        || app.branch_summary_picker.is_some()
+        || app.branch_summary_editor.is_some()
+        || app.tree_label_edit.is_some()
         || app.scoped_models_editor.is_some()
         || app.durable_panel.is_some()
+        || crate::tui_plugins::is_open(app)
         || app.show_todos
         || app.show_info_page
         || app.show_goal
-        || app.sidebar_focused
-        || app.is_view_only()
+}
+
+/// Whether an overlay, full-screen panel, focused card, view-only session, or the agents sidebar
+/// owns keyboard focus instead of the composer.
+pub(crate) fn composer_unfocused(app: &App) -> bool {
+    composer_overlay_open(app)
+        || app.tool_detail_focus.is_some()
+        || (app.state != RunState::AwaitingInteraction && (app.sidebar_focused || app.show_team))
 }
 
 /// The border style of the composer's rounded frame.

@@ -2756,3 +2756,58 @@ fn a_working_tab_shows_a_tip_between_the_working_row_and_the_status_band() {
         "{compact_rows:#?}"
     );
 }
+
+#[test]
+fn modal_overlays_unfocus_composer_and_suppress_hardware_caret() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+
+    let mut search_app = test_app();
+    search_app.set_prompt("draft".to_owned());
+    input::open_transcript_search(&mut search_app, "needle");
+    let (_, drawn) = draw_rows(&search_app, &tabs, 80, 24);
+    assert_eq!(
+        drawn.caret, None,
+        "search overlay must suppress editor caret"
+    );
+
+    let mut compact_app = test_app();
+    compact_app.set_prompt("draft".to_owned());
+    compact_app.compact_confirm = Some(0);
+    assert!(widgets::composer::composer_unfocused(&compact_app));
+    let (_, drawn) = draw_rows(&compact_app, &tabs, 80, 24);
+    assert_eq!(
+        drawn.caret, None,
+        "compact confirmation overlay must suppress editor caret"
+    );
+
+    let mut trust_app = test_app();
+    trust_app.set_prompt("draft".to_owned());
+    trust_app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+        workspace: std::path::PathBuf::from("/tmp/example"),
+        answer: None,
+        mode: trust_prompt::WorkspaceTrustMode::Open,
+        selected: false,
+    });
+    assert!(widgets::composer::composer_unfocused(&trust_app));
+    let (_, drawn) = draw_rows(&trust_app, &tabs, 80, 24);
+    assert_eq!(
+        drawn.caret, None,
+        "local workspace trust prompt must suppress editor caret"
+    );
+
+    let mut mcp_tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Editing,
+    )];
+    mcp_tabs[0].app.set_prompt("draft".to_owned());
+    assert!(mcp_picker::open(&mut mcp_tabs[0], "/mcp", "user"));
+    assert!(widgets::composer::composer_unfocused(&mcp_tabs[0].app));
+    let (_, drawn) = draw_rows(&mcp_tabs[0].app, &mcp_tabs, 80, 24);
+    assert_eq!(drawn.caret, None, "MCP picker must suppress editor caret");
+}

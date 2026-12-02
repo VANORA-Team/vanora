@@ -953,22 +953,8 @@ pub(crate) fn draw(
     let safe_width = usize::from(content_width.max(1));
     let safe_height = height.max(1);
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
-        && app.access_panel.is_none()
-        && app.login.is_none()
-        && app.model_picker.is_none()
-        && app.role_model_picker.is_none()
-        && app.theme_picker.is_none()
-        && app.session_picker.is_none()
-        && app.settings_picker.is_none()
-        && app.trust_picker.is_none()
-        && app.undo_dialog.is_none()
-        && app.branch_picker.is_none()
-        && app.scoped_models_editor.is_none()
-        && app.durable_panel.is_none()
-        && !app.show_todos
-        && !app.show_info_page
-        && !app.show_goal
-        && !app.is_view_only();
+        && !widgets::composer::composer_overlay_open(app)
+        && !app.show_team;
     let output_padding = app.output_pad.min(1);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
@@ -985,22 +971,7 @@ pub(crate) fn draw(
     let prompt_layout =
         editing_prompt.then(|| layout_prompt_input(&app.prompt, app.cursor, prompt_input_width));
     let interaction_layout = (app.state == RunState::AwaitingInteraction
-        && app.access_panel.is_none()
-        && app.login.is_none()
-        && app.model_picker.is_none()
-        && app.role_model_picker.is_none()
-        && app.theme_picker.is_none()
-        && app.session_picker.is_none()
-        && app.settings_picker.is_none()
-        && app.trust_picker.is_none()
-        && app.undo_dialog.is_none()
-        && app.branch_picker.is_none()
-        && app.scoped_models_editor.is_none()
-        && app.durable_panel.is_none()
-        && !app.show_todos
-        && !app.show_info_page
-        && !app.show_goal
-        && !app.is_view_only()
+        && !widgets::composer::composer_overlay_open(app)
         && app
             .current_interaction()
             .is_some_and(|request| matches!(request.kind(), InteractionKind::Question { .. })))
@@ -1515,7 +1486,11 @@ pub(crate) fn draw(
     // hint in place of the input takes no typing and has no caret.
     let caret = input_rows_painted
         .as_ref()
-        .filter(|_| widgets::composer::hint_row(app).is_none())
+        .filter(|_| {
+            app.search.is_none()
+                && !widgets::composer::composer_unfocused(app)
+                && widgets::composer::hint_row(app).is_none()
+        })
         .and_then(|_| match app.state {
             RunState::Editing | RunState::Running => prompt_layout
                 .as_ref()
