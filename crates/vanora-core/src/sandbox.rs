@@ -663,6 +663,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
         let mut config = (*self.config).clone();
         config.workspace_root = local_root.to_path_buf();
+        config.settings.mode = self.current_mode();
         // Vanora cloned this repository for the subagent, and the sandbox
         // keeps its Git directory read-only or out of view, so its
         // configuration is Vanora's. On Windows sandboxed commands run as

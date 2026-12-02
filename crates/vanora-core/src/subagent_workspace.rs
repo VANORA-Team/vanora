@@ -17,10 +17,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    CancellationToken,
     tool_command::{
-        ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
-        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
-        ToolCommandSessionStart,
+        CommandConfinement, DesktopLaunch, ToolCommandCompletion, ToolCommandExecutor,
+        ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
+        ToolCommandSessionSnapshot, ToolCommandSessionStart,
     },
     tool_fs::{ToolPath, ToolWorkspace},
 };
@@ -547,8 +548,20 @@ impl GuardedToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for GuardedToolCommandExecutor {
+    fn confinement(&self) -> CommandConfinement {
+        self.inner.confinement()
+    }
+
     fn sandbox_refusal(&self) -> Option<&str> {
         self.inner.sandbox_refusal()
+    }
+
+    fn take_sandbox_notice(&self) -> Option<String> {
+        self.inner.take_sandbox_notice()
+    }
+
+    fn awaits_sandbox(&self) -> bool {
+        self.inner.awaits_sandbox()
     }
 
     fn isolated_for(
@@ -557,6 +570,14 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         git_checkout: &Path,
     ) -> Result<std::sync::Arc<dyn ToolCommandExecutor>> {
         self.inner.isolated_for(local_root, git_checkout)
+    }
+
+    fn for_workflow_step(
+        &self,
+        root: &Path,
+        mode: crate::SandboxMode,
+    ) -> Result<std::sync::Arc<dyn ToolCommandExecutor>> {
+        self.inner.for_workflow_step(root, mode)
     }
 
     fn working_directory<'a>(&'a self, local_path: &'a Path) -> ToolCommandFuture<'a, ToolPath> {
@@ -652,6 +673,31 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         })
     }
 
+    fn start_session_with_desktop<'a>(
+        &'a self,
+        request: ToolCommandSessionStart,
+        desktop: Option<(&'a DesktopLaunch, &'a CancellationToken)>,
+    ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+        let validation = self.check_request(&request.command, &request.working_directory);
+        let build = is_build_command(&request.command);
+        Box::pin(async move {
+            validation?;
+            let _permit = if build {
+                Some(
+                    child_build_semaphore()
+                        .acquire()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("child build semaphore closed"))?,
+                )
+            } else {
+                None
+            };
+            self.inner
+                .start_session_with_desktop(request, desktop)
+                .await
+        })
+    }
+
     fn session_available(&self, id: &str) -> bool {
         self.inner.session_available(id)
     }
@@ -679,6 +725,22 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         self.inner.terminate_session(id)
     }
 
+    fn mark_session_backgrounded(&self, id: &str) {
+        self.inner.mark_session_backgrounded(id);
+    }
+
+    fn discard_foreground_session(&self, id: &str) {
+        self.inner.discard_foreground_session(id);
+    }
+
+    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+        self.inner.background_processes()
+    }
+
+    fn stop_background_session(&self, id: &str) -> Result<bool> {
+        self.inner.stop_background_session(id)
+    }
+
     fn watch_session_completion<'a>(
         &'a self,
         id: &'a str,
@@ -689,6 +751,14 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
 
     fn reset_sessions(&self) {
         self.inner.reset_sessions();
+    }
+
+    fn settle_sessions(&self) -> ToolCommandFuture<'_, ()> {
+        self.inner.settle_sessions()
+    }
+
+    fn set_sandbox_mode(&self, mode: crate::SandboxMode) -> bool {
+        self.inner.set_sandbox_mode(mode)
     }
 }
 
@@ -3662,5 +3732,44 @@ mod command_guard_tests {
                 .check_request("cargo test", &ToolPath::new("/work/tree/../other"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn guarded_executor_delegates_confinement_and_sandbox_mode() {
+        struct SandboxedStubExecutor;
+
+        impl ToolCommandExecutor for SandboxedStubExecutor {
+            fn confinement(&self) -> CommandConfinement {
+                CommandConfinement::Sandbox(crate::SandboxMode::WorkspaceWrite)
+            }
+
+            fn set_sandbox_mode(&self, _mode: crate::SandboxMode) -> bool {
+                true
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _request: ToolCommandRequest,
+            ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+                Box::pin(async {
+                    Ok(ToolCommandOutput {
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        exit_code: Some(0),
+                    })
+                })
+            }
+        }
+
+        let guarded = GuardedToolCommandExecutor {
+            inner: std::sync::Arc::new(SandboxedStubExecutor),
+            worktree_root: PathBuf::from("/work/tree"),
+            forbidden_roots: vec![PathBuf::from("/parent/repo")],
+        };
+        assert_eq!(
+            guarded.confinement(),
+            CommandConfinement::Sandbox(crate::SandboxMode::WorkspaceWrite)
+        );
+        assert!(guarded.set_sandbox_mode(crate::SandboxMode::ReadOnly));
     }
 }
