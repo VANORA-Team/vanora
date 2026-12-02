@@ -118,7 +118,8 @@ Most commands work while the agent works:
   own, from an earlier message), `/import`, `/resume`, `/new`, `/login`,
   `/trust`, `/workspace-trust` and `/im`.
 - **The next message:** `/image` attaches an image to the next message, which
-  may be a steer or a follow-up.
+  may be a steer or a follow-up. Pasting a local image path or `file://` address
+  in the input opens the same image attachment preview.
 - **The name:** `/rename` opens the session name for editing, and
   `/rename <name>` changes it directly.
 - **Permissions:** `/permissions` updates the preset for subsequent tool calls

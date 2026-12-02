@@ -2929,6 +2929,9 @@ pub(crate) fn apply_clipboard_paste(
                                 .to_owned();
                         return false;
                     }
+                    if let Some(attached) = attach_pasted_image_path(app, &text) {
+                        return attached;
+                    }
                     app.insert_prompt_paste(&text);
                     app.pending_paste_autocomplete = true;
                     app.status = "Pasted clipboard text".to_owned();
@@ -3120,12 +3123,31 @@ fn clipboard_image_png(image: arboard::ImageData<'_>) -> Result<Vec<u8>> {
     Ok(png)
 }
 
-fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
+/// Returns the attachment outcome for a pasted image file and leaves other addresses to text paste.
+pub(crate) fn attach_pasted_image_path(app: &mut App, text: &str) -> Option<bool> {
+    let path = pasted_image_path(text)?;
+    if app.block_images {
+        app.status = "Clipboard images are disabled by the blockImages setting".to_owned();
+        return Some(false);
+    }
+    Some(match read_prompt_image_file(&path) {
+        Ok(bytes) => attach_clipboard_image(app, bytes),
+        Err(error) => {
+            app.status = format!(
+                "Could not attach the clipboard image: {}",
+                sanitize_terminal_text(&format!("{error:#}"))
+            );
+            false
+        }
+    })
+}
+
+fn attach_clipboard_image(app: &mut App, bytes: Vec<u8>) -> bool {
     if app.pending_images.len() >= MAX_PROMPT_IMAGES {
         app.status = format!("At most {MAX_PROMPT_IMAGES} images can be attached to one prompt");
         return false;
     }
-    let total_source_bytes = app.pending_image_source_bytes.saturating_add(png.len());
+    let total_source_bytes = app.pending_image_source_bytes.saturating_add(bytes.len());
     if total_source_bytes > MAX_PROMPT_IMAGE_SOURCE_BYTES {
         app.status = format!(
             "Attached images exceed the {} MiB combined source limit",
@@ -3133,7 +3155,7 @@ fn attach_clipboard_image(app: &mut App, png: Vec<u8>) -> bool {
         );
         return false;
     }
-    match RawImageContent::from_image_bytes(&png) {
+    match RawImageContent::from_image_bytes(&bytes) {
         Ok(image) => {
             app.pending_images.push(image);
             app.pending_image_source_bytes = total_source_bytes;

@@ -179,7 +179,18 @@ pub(crate) fn load_prompt_image(argument: &str) -> Result<(RawImageContent, Stri
         bail!("provide a file path");
     }
     let path = PathBuf::from(path_text);
-    let mut reader = File::open(&path)
+    let bytes = read_prompt_image_file(&path)?;
+    let image = RawImageContent::from_image_bytes(&bytes).context("read image attachment")?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(sanitize_single_line)
+        .unwrap_or_else(|| "image".to_owned());
+    Ok((image, name, bytes.len()))
+}
+
+pub(crate) fn read_prompt_image_file(path: &Path) -> Result<Vec<u8>> {
+    let mut reader = File::open(path)
         .with_context(|| format!("open {}", path.display()))?
         .take((MAX_PROMPT_IMAGE_RAW_BYTES as u64).saturating_add(1));
     let mut bytes = Vec::new();
@@ -195,15 +206,34 @@ pub(crate) fn load_prompt_image(argument: &str) -> Result<(RawImageContent, Stri
     if bytes.is_empty() {
         bail!("image file is empty");
     }
+    Ok(bytes)
+}
 
-    let image = RawImageContent::from_image_bytes(&bytes).context("read image attachment")?;
-    let source_bytes = bytes.len();
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(sanitize_single_line)
-        .unwrap_or_else(|| "image".to_owned());
-    Ok((image, name, source_bytes))
+/// Some terminals and file managers paste a copied image's file address.
+pub(crate) fn pasted_image_path(text: &str) -> Option<PathBuf> {
+    let text = unquote_image_path(text.trim());
+    if text.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    let path = if text.starts_with("file://") {
+        let url = url::Url::parse(text).ok()?;
+        url.to_file_path().ok()?
+    } else {
+        PathBuf::from(text)
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    let format = ImageFormat::from_path(&path).ok()?;
+    (matches!(
+        format,
+        ImageFormat::Png
+            | ImageFormat::Jpeg
+            | ImageFormat::Gif
+            | ImageFormat::WebP
+            | ImageFormat::Bmp
+    ) && path.is_file())
+    .then_some(path)
 }
 
 fn unquote_image_path(path: &str) -> &str {

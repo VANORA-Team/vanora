@@ -169,6 +169,9 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             false
         }
         BracketedPasteTarget::Prompt => {
+            if attach_pasted_image_path(app, text).is_some() {
+                return false;
+            }
             app.insert_prompt_paste(text);
             true
         }

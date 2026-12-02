@@ -55,6 +55,39 @@ fn draft_images_have_previews_and_labels_above_the_editor() {
 }
 
 #[test]
+fn pasted_local_image_addresses_use_composer_attachments() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pasted image.png");
+    let png = include_bytes!("../../tests/fixtures/preview.png");
+    std::fs::write(&path, png).unwrap();
+    let uri = url::Url::from_file_path(&path).unwrap();
+    let mut app = test_app();
+    app.show_images = true;
+    app.block_images = false;
+    app.set_prompt("Compare these images.".to_owned());
+
+    assert!(!route_bracketed_paste(&mut app, uri.as_str()));
+    assert!(apply_clipboard_paste(
+        &mut app,
+        ClipboardPasteTarget::Prompt,
+        ClipboardPayload::Text(format!("'{}'", path.display())),
+    ));
+    assert_eq!(app.pending_images.len(), 2);
+    assert_eq!(app.pending_image_source_bytes, png.len() * 2);
+    assert_eq!(app.expanded_prompt(), "Compare these images.");
+    let (rows, drawn) = draw_rows(&app, &[], 80, 20);
+    let input_row = usize::from(drawn.editor_input.unwrap().first_row);
+    assert!(rows[input_row - 1].contains("[Image #1] [Image #2]"));
+    assert!(!rows.iter().any(|row| row.contains("pasted image.png")));
+
+    let web_address = "https://example.test/image.png";
+    assert!(route_bracketed_paste(&mut app, web_address));
+    assert!(app.expanded_prompt().contains(web_address));
+    assert_eq!(app.pending_images.len(), 2);
+}
+
+#[test]
 fn the_session_page_leaves_the_welcome_block_to_the_transcript() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
