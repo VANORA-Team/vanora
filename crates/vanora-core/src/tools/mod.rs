@@ -731,6 +731,7 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     vanora_protocol::browser::TOOL_NAME,
 ];
 
+/// Resolve the legacy `process` entry in tool lists to the current shell tools.
 pub(crate) fn normalize_shell_tool_names(mut tools: HashSet<String>) -> HashSet<String> {
     if tools.remove("process") {
         tools.extend(["bash".to_owned(), "write_stdin".to_owned()]);

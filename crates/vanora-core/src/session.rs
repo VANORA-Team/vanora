@@ -1528,7 +1528,7 @@ impl AgentSession {
         self.invalidate_context_usage();
     }
 
-    /// Replace the executor used by the built-in bash and process tools.
+    /// Replace the executor used by `bash` and `write_stdin`.
     ///
     /// The executor may run processes locally or through a headless runtime.
     /// Pi's bash output formatting remains in the shared core.

@@ -37,8 +37,7 @@ from uuid import uuid4
 sys.dont_write_bytecode = True
 
 from installed_provider_smoke import (
-    ProviderHandler, Smoke, input_images, require, responses_event_stream, tool_output, tool_result,
-    verify_png,
+    ProviderHandler, Smoke, input_images, require, tool_result, verify_png,
 )
 
 
@@ -196,12 +195,6 @@ class BridgeSmoke(Smoke):
     def __init__(self, environment, window, focus_ready):
         super().__init__(environment, window)
         self.focus_ready = focus_ready
-        self.launch_error = None
-
-    def response(self, request):
-        action = self.respond(request)
-        tool = "process" if self.turn == 4 else "computer_use"
-        return responses_event_stream(self.turn, action, tool)
 
     def respond(self, request):
         # The provider fixture's first turn verifies the schema of the exact runtime.
@@ -209,18 +202,6 @@ class BridgeSmoke(Smoke):
             return {**super().respond(request), "access": "control"}
         self.turn += 1
         items = request["input"]
-        if self.turn == 5:
-            text, images = tool_output(items, 4)
-            prefix = "tool error: "
-            require(isinstance(text, str) and text.startswith(prefix) and not images,
-                    "The registered desktop launch did not return a structured error")
-            self.launch_error = json.loads(text.removeprefix(prefix))["error"]["code"]
-            require(self.launch_error == "capability_unavailable",
-                    "The service did not report that the registered desktop lacks a launcher")
-            require(self.focus_ready.is_file(), "The fixture lost foreground before the F2 hold")
-            return {"action": "act", "desktopSessionId": self.lease, "frameId": self.frame["frameId"],
-                    "actions": [{"type": "keypress", "key": "F2", "holdMs": HOLD_MS}],
-                    "observeAfter": False}
         result, images = tool_result(items, self.turn - 1)
         if self.turn == 2:
             session = result["session"]
@@ -246,10 +227,10 @@ class BridgeSmoke(Smoke):
             self.png = verify_png(images[0], self.frame)
             require(375 <= self.frame["width"] <= 1000 and 280 <= self.frame["height"] <= 1000,
                     "The captured frame does not have the expected fixture window bounds")
-            require(any(tool.get("name") == "process" for tool in request["tools"]),
-                    "The model did not receive the process tool")
-            return {"action": "start", "desktopSessionId": self.lease,
-                    "command": "echo Vanora desktop launch fixture"}
+            require(self.focus_ready.is_file(), "The fixture lost foreground before the F2 hold")
+            return {"action": "act", "desktopSessionId": self.lease, "frameId": self.frame["frameId"],
+                    "actions": [{"type": "keypress", "key": "F2", "holdMs": HOLD_MS}],
+                    "observeAfter": False}
         raise ValueError("The service stayed connected after the native F2 hold began")
 
 
@@ -450,8 +431,8 @@ def run_verify(args):
                     return keys[0]["monotonicNs"] if keys else None
 
                 began = wait_for(held, 25, "The interactive fixture did not receive the service's F2 down")
-                require(smoke.turn == 5 and smoke.png is not None and smoke.launch_error is not None,
-                        "The service screenshot and launch check must precede F2")
+                require(smoke.turn == 4 and smoke.png is not None,
+                        "The service screenshot must precede F2")
                 require((time.monotonic_ns() - began) < 1_500_000_000,
                         "The fixture reported F2 too late to verify disconnect cleanup")
                 if not kernel.TerminateProcess(runtime_handle, 1):
@@ -497,7 +478,7 @@ def run_verify(args):
         **info, "binarySha256": digest.hexdigest(), "servicePid": svc_pid,
         "runtimePid": runtime_pid, "runtimeSession": 0, "taskId": task,
         "frame": smoke.frame, "pngSha256": sha256(smoke.png).hexdigest(),
-        "desktopLaunchError": smoke.launch_error, "keyReleasedMs": elapsed,
+        "keyReleasedMs": elapsed,
     })
     print(f"Windows service bridge verified. Evidence saved in {directory}")
 

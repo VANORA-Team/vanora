@@ -610,7 +610,7 @@ pub enum RuleMatcher {
     Tool(String),
     /// A tokenized command prefix: `Bash(git status:*)`.
     BashPrefix(Vec<String>),
-    /// A tokenized command prefix for `process start`: `ProcessStart(cargo test:*)`.
+    /// The legacy command-start rule `ProcessStart(cargo test:*)`.
     ProcessStartPrefix(Vec<String>),
     /// A workspace-relative path pattern for a file tool: `Write(src/**)`.
     Path {

@@ -1,4 +1,4 @@
-//! Process execution boundary used by the built-in shell and process tools.
+//! Execution and lifecycle management for shell commands.
 
 #[cfg(windows)]
 mod windows_job;
@@ -238,7 +238,7 @@ impl CommandConfinement {
     }
 }
 
-/// Process execution backend used by the built-in shell and process tools.
+/// Runs shell commands and controls their sessions.
 pub trait ToolCommandExecutor: Send + Sync {
     /// What this executor actually enforces for the commands it runs.
     ///

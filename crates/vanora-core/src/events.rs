@@ -130,7 +130,7 @@ pub enum AgentEvent {
         id: String,
         details: Value,
     },
-    /// A bounded incremental chunk emitted while a Bash or Process tool runs.
+    /// A bounded chunk of incremental output from a shell command.
     ToolCallOutput {
         id: String,
         delta: String,

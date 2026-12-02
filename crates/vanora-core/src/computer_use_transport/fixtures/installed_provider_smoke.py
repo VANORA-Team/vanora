@@ -135,7 +135,7 @@ def smoke_window(args, workspace):
                     process.wait()
 
 
-def responses_event_stream(turn, action, tool="computer_use"):
+def responses_event_stream(turn, action):
     response = {"id": f"resp_desktop_smoke_{turn}", "model": MODEL}
     events = [{"type": "response.created", "response": response}]
     if action is None:
@@ -146,7 +146,7 @@ def responses_event_stream(turn, action, tool="computer_use"):
              "content_index": 0, "delta": COMPLETED},
         ]
     else:
-        call = {"type": "function_call", "name": tool,
+        call = {"type": "function_call", "name": "computer_use",
                 "id": f"fc_{turn}", "call_id": f"call_{turn}"}
         arguments = json.dumps(action)
         events += [
