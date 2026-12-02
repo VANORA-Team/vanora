@@ -344,8 +344,8 @@ fn unique_fields(fields: Vec<NamedValue>) -> Result<BTreeMap<String, String>> {
     Ok(configured)
 }
 
-pub(super) async fn close(agent: AgentSession) {
-    rpc::settle_outgoing_session(&agent).await;
+pub(super) async fn close(mut agent: AgentSession) {
+    rpc::settle_outgoing_session(&mut agent).await;
 }
 
 pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {

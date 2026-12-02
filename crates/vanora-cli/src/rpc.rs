@@ -553,7 +553,7 @@ async fn prepare_switched_agent(
     Ok(agent)
 }
 
-pub(crate) async fn settle_outgoing_session(agent: &AgentSession) {
+pub(crate) async fn settle_outgoing_session(agent: &mut AgentSession) {
     let queue = agent.queue_handle();
     queue.abort();
     queue.clear_queue();
@@ -561,6 +561,7 @@ pub(crate) async fn settle_outgoing_session(agent: &AgentSession) {
     let bash_control = agent.bash_control_handle();
     bash_control.abort_bash();
     bash_control.wait_for_idle().await;
+    agent.shutdown_plugins().await;
 }
 
 fn effective_thinking_level(agent: &AgentSession) -> RpcThinkingLevel {
@@ -1004,18 +1005,16 @@ fn rpc_permission_settings(axes: vanora_core::permissions::PermissionAxes) -> Pe
     }
 }
 
-/// Start from the preset when the client supplied one, then apply the explicit
-/// axes on top.
-fn apply_permission_settings(
-    agent: &mut AgentSession,
+fn updated_permission_axes(
+    current: vanora_core::permissions::PermissionAxes,
     preset: Option<vanora_protocol::PermissionPreset>,
     sandbox_mode: Option<vanora_protocol::SandboxMode>,
     approval_policy: Option<vanora_protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
-) -> Result<()> {
+) -> vanora_core::permissions::PermissionAxes {
     let mut axes = match preset {
+        Some(vanora_protocol::PermissionPreset::Custom) | None => current,
         Some(preset) => core_permission_preset(preset).axes(),
-        None => agent.permission_axes(),
     };
     if let Some(mode) = sandbox_mode {
         axes.sandbox_mode = core_sandbox_mode(mode);
@@ -1026,6 +1025,25 @@ fn apply_permission_settings(
     if let Some(auto_review) = auto_review {
         axes.auto_review = auto_review;
     }
+    axes
+}
+
+/// Start from the preset when the client supplied one, then apply the explicit
+/// axes on top.
+fn apply_permission_settings(
+    agent: &mut AgentSession,
+    preset: Option<vanora_protocol::PermissionPreset>,
+    sandbox_mode: Option<vanora_protocol::SandboxMode>,
+    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    auto_review: Option<bool>,
+) -> Result<()> {
+    let axes = updated_permission_axes(
+        agent.permission_axes(),
+        preset,
+        sandbox_mode,
+        approval_policy,
+        auto_review,
+    );
     agent.set_permission_axes(axes)
 }
 
@@ -1602,6 +1620,8 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         deferred_model_scope,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
+    let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
+    let permission = Some(rpc_permission_settings(agent.permission_axes()));
     let desktop_control = agent.computer_use_control();
     let mut event_mapper = PiJsonEventMapper::default();
     let mut sink = |event| {
@@ -1704,6 +1724,8 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                                 SessionReadOptions {
                                     is_compacting: true,
                                     active_model: model_snapshot.active_model(),
+                                    permission_preset,
+                                    permission,
                                     ..SessionReadOptions::default()
                                 },
                             )
@@ -2230,6 +2252,8 @@ async fn run_turn(
         relay,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
+    let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
+    let permission = Some(rpc_permission_settings(agent.permission_axes()));
     let desktop_control = agent.computer_use_control();
     let cancellation = CancellationToken::new();
     let mut pending_undo = Vec::new();
@@ -2354,6 +2378,8 @@ async fn run_turn(
                                     deferred_model_scope,
                                     pending_switch: &pending_switch,
                                     subagent_control: &subagent_control,
+                                    permission_preset,
+                                    permission,
                                 }).await?;
                                 if (is_new_session && new_session.is_some())
                                     || (is_session_switch && pending_session_switch.is_some())
@@ -2465,6 +2491,8 @@ struct CliHandleRunningCommandParams<'a> {
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     pending_switch: &'a vanora_core::PendingSwitchHandle,
     subagent_control: &'a vanora_core::SubagentControl,
+    permission_preset: Option<RpcPermissionPreset>,
+    permission: Option<PermissionSettings>,
 }
 
 /// Queue a prompt typed while a turn is already running and report how the
@@ -2543,6 +2571,8 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         deferred_model_scope,
         pending_switch,
         subagent_control,
+        permission_preset,
+        permission,
     } = params;
     match command {
         // Agents are usually watched, steered or stopped while the turn that
@@ -2924,6 +2954,8 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 queue,
                 SessionReadOptions {
                     active_model: model_snapshot.active_model(),
+                    permission_preset,
+                    permission,
                     ..SessionReadOptions::default()
                 },
             )
@@ -3336,5 +3368,24 @@ mod tests {
             .unwrap(),
             InteractionReplyStatus::NotPending
         );
+    }
+
+    #[test]
+    fn apply_permission_settings_preserves_axes_for_custom_preset() {
+        let initial = vanora_core::permissions::PermissionAxes {
+            sandbox_mode: vanora_core::permissions::SandboxMode::ReadOnly,
+            approval: vanora_core::permissions::ApprovalPolicy::Never,
+            auto_review: false,
+        };
+        let updated = updated_permission_axes(
+            initial,
+            Some(vanora_protocol::PermissionPreset::Custom),
+            None,
+            None,
+            Some(true),
+        );
+        assert_eq!(updated.sandbox_mode, initial.sandbox_mode);
+        assert_eq!(updated.approval, initial.approval);
+        assert!(updated.auto_review);
     }
 }

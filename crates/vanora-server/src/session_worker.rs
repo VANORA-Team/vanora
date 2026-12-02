@@ -1487,7 +1487,10 @@ fn updated_permission_axes(
     approval_policy: Option<vanora_protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
 ) -> vanora_core::permissions::PermissionAxes {
-    let mut axes = preset.map_or(current, |preset| core_permission_preset(preset).axes());
+    let mut axes = match preset {
+        Some(vanora_protocol::PermissionPreset::Custom) | None => current,
+        Some(preset) => core_permission_preset(preset).axes(),
+    };
     if let Some(mode) = sandbox_mode {
         axes.sandbox_mode = core_sandbox_mode(mode);
     }
@@ -3011,5 +3014,24 @@ mod permission_preset_tests {
 
         assert!(validate_export_html_request(None, true).is_err());
         assert!(validate_export_html_request(Some("report.html"), true).is_err());
+    }
+
+    #[test]
+    fn custom_permission_preset_preserves_existing_axes() {
+        let current = vanora_core::permissions::PermissionAxes {
+            sandbox_mode: vanora_core::permissions::SandboxMode::ReadOnly,
+            approval: vanora_core::permissions::ApprovalPolicy::Never,
+            auto_review: false,
+        };
+        let updated = updated_permission_axes(
+            current,
+            Some(vanora_protocol::PermissionPreset::Custom),
+            None,
+            None,
+            Some(true),
+        );
+        assert_eq!(updated.sandbox_mode, current.sandbox_mode);
+        assert_eq!(updated.approval, current.approval);
+        assert!(updated.auto_review);
     }
 }

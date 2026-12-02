@@ -1063,7 +1063,9 @@ async fn run_agent(
             agent.set_tool_allowlist(tools);
             session
         });
-        rpc::run(&mut agent, switch_context, relay_worker).await?;
+        let result = rpc::run(&mut agent, switch_context, relay_worker).await;
+        agent.shutdown_plugins().await;
+        result?;
         return Ok(ExitCode::SUCCESS);
     }
     let interaction_worker = if io::stdin().is_terminal() {

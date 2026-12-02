@@ -137,7 +137,7 @@ async fn serve(
                         if let Some(id) = previous_id { opening.remove(&id); }
                         let (responder, result) = *response;
                         match result {
-                            Ok(opened) => finish_open(&connection, &mut active, responder, previous_id, opened),
+                            Ok(opened) => finish_open(&connection, &mut active, &mut jobs, responder, previous_id, opened),
                             Err(error) => respond(responder, Err(error)),
                         }
                     }
@@ -497,16 +497,25 @@ async fn open(
 fn finish_open(
     connection: &Connection,
     active: &mut HashMap<SessionId, Arc<LiveSession>>,
+    jobs: &mut JoinSet<Finished>,
     responder: Responder,
     previous_id: Option<SessionId>,
     opened: Opened,
 ) {
     if responder.cancellation().is_cancelled() {
+        jobs.spawn(async move {
+            opened.session.close().await;
+            Finished::Other
+        });
         respond(responder, Err(Error::request_cancelled()));
         return;
     }
     for update in opened.history {
         if let Err(error) = notify(connection, opened.id, update) {
+            jobs.spawn(async move {
+                opened.session.close().await;
+                Finished::Other
+            });
             respond(responder, Err(error));
             return;
         }
