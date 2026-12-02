@@ -88,7 +88,17 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("workflow"),
-                "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. In a Git repository, workflow worker steps isolate in independent Git worktrees by default and deliver branches/diffs without modifying the parent checkout; keep that isolation for parallel or staged edits instead of setting isolation: 'direct' unless intentional in-place changes are required. Assign worker agents only bounded code changes with a clear deliverable, file scope, and checks; leave assigned files to their workers. When a reviewer stage inspects a worker's isolated output, pass the worker's delivered worktree path as cwd with isolation: 'direct' (or pass the delivered diff). As the main agent, coordinate dependencies, review and integrate worker branches/patches, and run final checks. Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
+                concat!(
+                    "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. ",
+                    "In a Git repository, workflow worker steps isolate in independent Git worktrees by default and deliver branches/diffs without modifying the parent checkout. ",
+                    "Keep that isolation for parallel or staged edits and use isolation: 'direct' for intentional in-place changes. ",
+                    "Assign worker agents bounded code changes with a clear deliverable, file scope, and checks. Leave assigned files to their workers. ",
+                    "When a reviewer stage inspects a worker's isolated output, pass the worker's delivered worktree path as cwd with isolation: 'direct' (or pass the delivered diff). ",
+                    "When review findings require changes, have the script repair and re-review the affected worktree before returning. Keep repair rounds bounded and report unresolved findings. ",
+                    "While the workflow runs, advance independent work. Collect the workflow result before dispatching dependent work from the parent. ",
+                    "As the main agent, coordinate dependencies, review and integrate worker branches/patches, and run final checks. ",
+                    "Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
+                ),
             ),
             (
                 has("team_session_list"),

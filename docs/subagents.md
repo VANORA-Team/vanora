@@ -530,6 +530,13 @@ Use sequential awaits or `pipeline()` when a step needs an earlier result.
 `parallel()` returns results in input order. A failed step returns an
 object with `status: "failed"` and an `error` message.
 
+When a review can require changes, give the reviewer a schema for actionable
+findings and branch on them in the script. Run the repair and re-review in
+the worker's delivered worktree by passing its path as `cwd` with
+`isolation: "direct"`. Bound the repair rounds and return any remaining
+findings with the result. The parent can advance independent work while the
+script runs and collect its result before dispatching dependent work.
+
 An awaited single `agent()` call with `schema` in a local workflow returns the
 validated JSON value to the script. For example, an object with a `findings`
 property can be read as `result.findings`. When a worktree step with `schema`
