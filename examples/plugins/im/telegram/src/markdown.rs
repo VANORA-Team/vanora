@@ -3,25 +3,76 @@
 //! Telegram accepts a small HTML subset. Everything that subset does not cover
 //! is rendered as escaped text so the message never fails to parse.
 
+struct OpenFence<'a> {
+    marker: char,
+    len: usize,
+    lines: Vec<&'a str>,
+}
+
+fn strip_fence_indent(line: &str) -> &str {
+    let mut trimmed = line;
+    for _ in 0..3 {
+        if let Some(rest) = trimmed.strip_prefix(' ') {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    trimmed
+}
+
+fn parse_opening_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = strip_fence_indent(line);
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&ch| ch == marker).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len..];
+    // CommonMark forbids backticks in the info string of a backtick code fence,
+    // which prevents inline triple-backtick spans from opening a fenced block.
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn is_closing_fence(line: &str, marker: char, open_len: usize) -> bool {
+    let trimmed = strip_fence_indent(line);
+    let len = trimmed.chars().take_while(|&ch| ch == marker).count();
+    len >= open_len && trimmed[len..].chars().all(|ch| matches!(ch, ' ' | '\t'))
+}
+
 /// Render canonical markdown as Telegram-safe HTML.
 pub fn markdown_to_html(markdown: &str) -> String {
     let mut rendered = Vec::new();
-    let mut fence: Option<Vec<&str>> = None;
+    let mut fence: Option<OpenFence<'_>> = None;
     for line in markdown.split('\n') {
-        if line.trim_start().starts_with("```") {
-            match fence.take() {
-                Some(code) => rendered.push(preformatted(&code)),
-                None => fence = Some(Vec::new()),
+        if let Some(active) = &mut fence {
+            if is_closing_fence(line, active.marker, active.len) {
+                let code = std::mem::take(&mut active.lines);
+                fence = None;
+                rendered.push(preformatted(&code));
+            } else {
+                active.lines.push(line);
             }
             continue;
         }
-        match &mut fence {
-            Some(code) => code.push(line),
-            None => rendered.push(render_inline(line)),
+        if let Some((marker, len)) = parse_opening_fence(line) {
+            fence = Some(OpenFence {
+                marker,
+                len,
+                lines: Vec::new(),
+            });
+            continue;
         }
+        rendered.push(render_inline(line));
     }
-    if let Some(code) = fence {
-        rendered.push(preformatted(&code));
+    if let Some(active) = fence {
+        rendered.push(preformatted(&active.lines));
     }
     rendered.join("\n")
 }
@@ -41,18 +92,30 @@ fn render_inline(text: &str) -> String {
                 push_escaped(&mut out, chars[index + 1]);
                 index += 2;
             }
-            '`' => match find_char(&chars, index + 1, '`') {
-                Some(end) => {
+            '`' => {
+                let ticks = chars[index..].iter().take_while(|&&ch| ch == '`').count();
+                if let Some(end) = find_backtick_run(&chars, index + ticks, ticks) {
+                    let raw = collect(&chars, index + ticks, end);
+                    let content = if raw.len() >= 2
+                        && raw.starts_with(' ')
+                        && raw.ends_with(' ')
+                        && raw.chars().any(|ch| ch != ' ')
+                    {
+                        &raw[1..raw.len() - 1]
+                    } else {
+                        raw.as_str()
+                    };
                     out.push_str("<code>");
-                    out.push_str(&escape_html(&collect(&chars, index + 1, end)));
+                    out.push_str(&escape_html(content));
                     out.push_str("</code>");
-                    index = end + 1;
+                    index = end + ticks;
+                } else {
+                    for _ in 0..ticks {
+                        push_escaped(&mut out, '`');
+                    }
+                    index += ticks;
                 }
-                None => {
-                    push_escaped(&mut out, character);
-                    index += 1;
-                }
-            },
+            }
             '*' | '_' => {
                 if character == '_' && is_intraword(&chars, index) {
                     push_escaped(&mut out, character);
@@ -109,6 +172,21 @@ fn collect(chars: &[char], start: usize, end: usize) -> String {
 
 fn find_char(chars: &[char], from: usize, needle: char) -> Option<usize> {
     (from..chars.len()).find(|index| chars[*index] == needle)
+}
+
+fn find_backtick_run(chars: &[char], mut from: usize, length: usize) -> Option<usize> {
+    while from < chars.len() {
+        if chars[from] != '`' {
+            from += 1;
+            continue;
+        }
+        let run = chars[from..].iter().take_while(|&&ch| ch == '`').count();
+        if run == length {
+            return Some(from);
+        }
+        from += run;
+    }
+    None
 }
 
 fn find_pair(chars: &[char], from: usize, needle: char) -> Option<usize> {
@@ -235,5 +313,30 @@ mod tests {
     #[test]
     fn escapes_backslash_escaped_punctuation() {
         assert_eq!(markdown_to_html(r"\*not italic\*"), "*not italic*");
+    }
+
+    #[test]
+    fn handles_longer_backtick_fences_tilde_fences_and_multi_backtick_inline_code() {
+        assert_eq!(
+            markdown_to_html("````markdown\n```\n**literal**\n```\n````"),
+            "<pre>```\n**literal**\n```</pre>"
+        );
+        assert_eq!(
+            markdown_to_html("~~~rust\nlet x = a < b;\n~~~"),
+            "<pre>let x = a &lt; b;</pre>"
+        );
+        assert_eq!(
+            markdown_to_html("```inline``` **bold**"),
+            "<code>inline</code> <b>bold</b>"
+        );
+        assert_eq!(
+            markdown_to_html("Run `` cmd `arg` `` now"),
+            "Run <code>cmd `arg`</code> now"
+        );
+        assert_eq!(
+            markdown_to_html("Run ``cmd `arg` `` now"),
+            "Run <code>cmd `arg` </code> now"
+        );
+        assert_eq!(markdown_to_html("unclosed `` ticks"), "unclosed `` ticks");
     }
 }
