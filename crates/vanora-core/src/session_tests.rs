@@ -3289,4 +3289,46 @@ module.exports = function (vanora) {
             Some("From another window")
         );
     }
+
+    #[test]
+    fn new_session_updates_initial_axes_and_branch_navigation_revokes_session_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let mut session = AgentSession::create(config, store).unwrap();
+
+        let read_only = crate::permissions::PermissionAxes {
+            sandbox_mode: crate::permissions::SandboxMode::ReadOnly,
+            approval: crate::permissions::ApprovalPolicy::OnRequest,
+            auto_review: false,
+        };
+        session.set_permission_axes(read_only).unwrap();
+        session.new_session(None).unwrap();
+        // Refreshing the new session (which has no permission_state entry) must
+        // keep the downgraded axes instead of escalating back to FullAccess.
+        session.refresh_from_active_branch().unwrap();
+        assert_eq!(
+            session.permission_axes().sandbox_mode,
+            read_only.sandbox_mode
+        );
+
+        // Changing permissions via branch runtime decoding revokes session grants.
+        session
+            .set_permission_preset(PermissionPreset::FullAccess)
+            .unwrap();
+        session
+            .session_allowed_tools
+            .insert("Bash(ls:*)".to_owned());
+        session.apply_session_navigation(None, Vec::new()).unwrap();
+        session.refresh_from_active_branch().unwrap();
+        assert_eq!(
+            session.permission_axes().sandbox_mode,
+            read_only.sandbox_mode
+        );
+        assert!(
+            session.session_allowed_tools.is_empty(),
+            "navigating to a branch with different permissions must revoke session grants"
+        );
+    }
 }

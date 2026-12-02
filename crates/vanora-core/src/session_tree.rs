@@ -585,7 +585,10 @@ impl AgentSession {
         self.todos = TodoState::default();
         self.permission.leave_plan_on_host();
         self.permission.plan = PlanState::default();
+        self.initial_permission_axes = self.permission.axes;
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        self.computer_use.stop();
+        self.revoke_browser();
         self.sync_command_executor();
         self.codemode_store.clear();
         self.workflows.clear();
@@ -800,6 +803,8 @@ impl AgentSession {
         persisted_axes: Option<crate::permissions::PermissionAxes>,
         settings: SessionDefaults,
     ) {
+        let previous_axes = self.permission.effective_axes();
+        let previous_plan = self.permission.plan.is_active();
         let base_axes = persisted_axes
             .map(crate::permissions::PermissionAxes::for_host)
             .unwrap_or(self.initial_permission_axes);
@@ -812,6 +817,14 @@ impl AgentSession {
             self.permission.enter_plan();
         }
         self.permission_mode = crate::tools::permission_mode_for(&self.permission);
+        if self.permission.effective_axes() != previous_axes
+            || self.permission.plan.is_active() != previous_plan
+        {
+            self.computer_use.stop();
+            self.revoke_browser();
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
+        }
         self.sync_command_executor();
         self.auto_compaction_enabled = settings.auto_compaction_enabled;
         self.auto_retry_enabled = settings.auto_retry_enabled;

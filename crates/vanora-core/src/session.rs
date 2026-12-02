@@ -642,7 +642,7 @@ impl AgentSession {
         }
     }
 
-    fn revoke_browser(&self) {
+    pub(crate) fn revoke_browser(&self) {
         if let Some(browser) = &self.browser {
             browser.0.revoke();
         }

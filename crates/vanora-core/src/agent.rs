@@ -3021,9 +3021,6 @@ async fn run_prompt_inner(
                     {
                         eprintln!("vanora: plugin tool_result failed: {error:#}");
                     } else {
-                        if let Some(content) = payload.get("content").and_then(Value::as_str) {
-                            result.content = content.to_owned();
-                        }
                         result.details = payload
                             .get("details")
                             .cloned()
@@ -3032,6 +3029,12 @@ async fn run_prompt_inner(
                             .get("isError")
                             .and_then(Value::as_bool)
                             .unwrap_or(result.is_error);
+                        if let Some(content) = payload.get("content").and_then(Value::as_str)
+                            && content != result.content
+                        {
+                            result.content = content.to_owned();
+                            result = tools::finalize_tool_result(result);
+                        }
                     }
                 }
 
@@ -4311,10 +4314,6 @@ where
                         {
                             eprintln!("vanora: plugin tool_result failed: {error:#}");
                         } else {
-                            if let Some(content) = payload.get("content").and_then(Value::as_str) {
-                                result.content = content.to_owned();
-                                result = tools::finalize_tool_result(result);
-                            }
                             result.details = payload
                                 .get("details")
                                 .cloned()
@@ -4323,6 +4322,12 @@ where
                                 .get("isError")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(result.is_error);
+                            if let Some(content) = payload.get("content").and_then(Value::as_str)
+                                && content != result.content
+                            {
+                                result.content = content.to_owned();
+                                result = tools::finalize_tool_result(result);
+                            }
                         }
                     }
                     sink(AgentEvent::ToolCallEnd {
