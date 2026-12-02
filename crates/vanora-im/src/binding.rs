@@ -158,6 +158,7 @@ enum PostPurpose {
     RunFinal,
     InteractionChunk {
         interaction_id: u64,
+        generation: u64,
         chunk: usize,
     },
     Notice,
@@ -566,6 +567,7 @@ struct RunState {
 
 /// One interaction prompt posted to chat.
 struct InteractionMessage {
+    generation: u64,
     kind: InteractionKind,
     last_chunk_markdown: String,
     messages: Vec<Option<String>>,
@@ -618,6 +620,7 @@ struct BindingActor {
     /// An acknowledged prompt whose first run event has not arrived yet.
     accepted_prompt: Option<String>,
     next_run_id: u64,
+    next_interaction_generation: u64,
     tokens: TokenRegistry,
     pending: PendingInteractions,
     interactions: HashMap<u64, InteractionMessage>,
@@ -653,6 +656,7 @@ impl BindingActor {
             run: None,
             accepted_prompt: None,
             next_run_id: 1,
+            next_interaction_generation: 0,
             tokens: TokenRegistry::new(),
             pending: PendingInteractions::new(),
             interactions: HashMap::new(),
@@ -1276,9 +1280,12 @@ impl BindingActor {
                 self.interactions.clear();
             }
         }
+        self.next_interaction_generation = self.next_interaction_generation.wrapping_add(1);
+        let generation = self.next_interaction_generation;
         self.interactions.insert(
             request.id,
             InteractionMessage {
+                generation,
                 kind: request.kind.clone(),
                 last_chunk_markdown,
                 messages: vec![None; documents.len()],
@@ -1291,6 +1298,7 @@ impl BindingActor {
                 document,
                 PostPurpose::InteractionChunk {
                     interaction_id: request.id,
+                    generation,
                     chunk,
                 },
             );
@@ -1431,35 +1439,48 @@ impl BindingActor {
             }
             PendingAction::Post(PostPurpose::InteractionChunk {
                 interaction_id,
+                generation,
                 chunk,
-            }) => match &outcome {
-                SendOutcome::Sent {
-                    message_id: Some(message_id),
-                } => {
-                    let deferred_note =
-                        if let Some(message) = self.interactions.get_mut(&interaction_id) {
-                            if let Some(slot) = message.messages.get_mut(chunk) {
-                                *slot = Some(message_id.clone());
+            }) => {
+                let current_generation = self
+                    .interactions
+                    .get(&interaction_id)
+                    .is_some_and(|message| message.generation == generation);
+                if !current_generation {
+                    if matches!(outcome, SendOutcome::Failed { .. }) {
+                        self.report_failure("post", &outcome);
+                    }
+                } else {
+                    match &outcome {
+                        SendOutcome::Sent {
+                            message_id: Some(message_id),
+                        } => {
+                            let deferred_note =
+                                if let Some(message) = self.interactions.get_mut(&interaction_id) {
+                                    if let Some(slot) = message.messages.get_mut(chunk) {
+                                        *slot = Some(message_id.clone());
+                                    }
+                                    if chunk + 1 == message.messages.len() {
+                                        message.resolved_note.clone()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                            if let Some(note) = deferred_note {
+                                self.rewrite_interaction(interaction_id, &note);
                             }
-                            if chunk + 1 == message.messages.len() {
-                                message.resolved_note.clone()
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                    if let Some(note) = deferred_note {
-                        self.rewrite_interaction(interaction_id, &note);
+                        }
+                        SendOutcome::Sent { message_id: None } | SendOutcome::Superseded => {}
+                        SendOutcome::Failed { .. } => {
+                            self.report_failure("post", &outcome);
+                            // Otherwise the agent waits on a prompt nobody can see.
+                            self.post_interaction_fallback(interaction_id);
+                        }
                     }
                 }
-                SendOutcome::Sent { message_id: None } | SendOutcome::Superseded => {}
-                SendOutcome::Failed { .. } => {
-                    self.report_failure("post", &outcome);
-                    // Otherwise the agent waits on a prompt nobody can see.
-                    self.post_interaction_fallback(interaction_id);
-                }
-            },
+            }
             PendingAction::Post(PostPurpose::RunFinal | PostPurpose::Notice) => {
                 self.report_failure("post", &outcome);
             }
@@ -1545,7 +1566,10 @@ impl BindingActor {
             &self.capabilities,
             &mut self.pending,
         );
+        self.next_interaction_generation = self.next_interaction_generation.wrapping_add(1);
+        let generation = self.next_interaction_generation;
         if let Some(message) = self.interactions.get_mut(&interaction_id) {
+            message.generation = generation;
             message.last_chunk_markdown = documents
                 .last()
                 .map(|document| document.markdown.clone())
@@ -1557,6 +1581,7 @@ impl BindingActor {
                 document,
                 PostPurpose::InteractionChunk {
                     interaction_id,
+                    generation,
                     chunk,
                 },
             );
@@ -3535,6 +3560,7 @@ mod tests {
         actor.interactions.insert(
             active_id,
             InteractionMessage {
+                generation: 1,
                 kind: InteractionKind::Question {
                     question: "still open".to_owned(),
                     choices: Vec::new(),
@@ -3550,6 +3576,7 @@ mod tests {
             actor.interactions.insert(
                 id,
                 InteractionMessage {
+                    generation: 1,
                     kind: InteractionKind::Question {
                         question: "done".to_owned(),
                         choices: Vec::new(),
@@ -3580,5 +3607,66 @@ mod tests {
         );
         assert!(actor.interactions.contains_key(&1000));
         assert!(!actor.interactions.contains_key(&400));
+
+        // After a fallback replaces an interaction's generation, late acknowledgements
+        // from the superseded generation must not pollute the fallback message IDs.
+        let (stale_action_id, fallback_action_id) = {
+            let mut old_action = None;
+            for (action_id, pending) in &actor.actions {
+                if matches!(
+                    pending,
+                    PendingAction::Post(PostPurpose::InteractionChunk {
+                        interaction_id: 1000,
+                        ..
+                    })
+                ) {
+                    old_action = Some(action_id.clone());
+                    break;
+                }
+            }
+            let old_action = old_action.expect("initial interaction post");
+            actor.post_interaction_fallback(1000);
+            let new_action = actor
+                .actions
+                .iter()
+                .find_map(|(action_id, pending)| {
+                    (action_id != &old_action
+                        && matches!(
+                            pending,
+                            PendingAction::Post(PostPurpose::InteractionChunk {
+                                interaction_id: 1000,
+                                ..
+                            })
+                        ))
+                    .then(|| action_id.clone())
+                })
+                .expect("fallback interaction post");
+            (old_action, new_action)
+        };
+        actor
+            .on_sent(
+                &stale_action_id,
+                SendOutcome::Sent {
+                    message_id: Some("stale-msg".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(
+            actor.interactions[&1000].messages,
+            vec![None],
+            "stale generation Sent must not populate fallback slots"
+        );
+        actor
+            .on_sent(
+                &fallback_action_id,
+                SendOutcome::Sent {
+                    message_id: Some("fallback-msg".to_owned()),
+                },
+            )
+            .await;
+        assert_eq!(
+            actor.interactions[&1000].messages,
+            vec![Some("fallback-msg".to_owned())]
+        );
     }
 }
