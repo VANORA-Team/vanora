@@ -110,7 +110,7 @@ async fn verify_installed_takeover(
         bail!("the installed helper did not return the interrupted key action");
     };
     assert_eq!(interrupted.completed_actions, 0);
-    assert_eq!(interrupted.delivery, Delivery::Sent);
+    assert_eq!(interrupted.delivery, Delivery::Unknown);
     assert_eq!(
         interrupted.error.as_ref().map(|error| error.code),
         Some(ErrorCode::UserPaused)

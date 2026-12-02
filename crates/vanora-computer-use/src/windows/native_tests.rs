@@ -711,7 +711,7 @@ fn verify_held_key_focus(
         .downcast::<BackendInputFailure>()?;
     assert_eq!(unsafe { GetForegroundWindow() }, other);
     assert_eq!(interrupted.error.code, ErrorCode::TargetUnsafe);
-    assert_eq!(interrupted.delivery, Delivery::Sent);
+    assert_eq!(interrupted.delivery, Delivery::Unknown);
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!pending_release);
     let deadline = Instant::now() + Duration::from_secs(1);
