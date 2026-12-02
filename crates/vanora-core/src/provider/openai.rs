@@ -2701,7 +2701,7 @@ fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error
 }
 
 fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
-    if matches!(provider, "openai" | "openai-codex" | "opencode") {
+    if matches!(provider, "openai" | "openai-codex" | "opencode" | "azure") {
         let mut parts = id.split('|');
         let call_id = parts.next().unwrap_or(id);
         (call_id, parts.next())
@@ -2927,5 +2927,13 @@ mod tests {
         }]);
         assert!(responses_input_transformation_diagnostics(Some(&transformations)).is_empty());
         assert!(responses_input_transformation_diagnostics(None).is_empty());
+    }
+
+    #[test]
+    fn split_responses_tool_call_id_splits_azure_composite_ids() {
+        assert_eq!(
+            split_responses_tool_call_id("azure", "call_1|fc_2"),
+            ("call_1", Some("fc_2"))
+        );
     }
 }

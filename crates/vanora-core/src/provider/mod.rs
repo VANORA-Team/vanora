@@ -1277,11 +1277,15 @@ impl ProviderClient {
                 (!sampling_params.is_empty()).then_some(sampling_params);
         }
         // Pi's `buildBaseOptions` defaults `maxTokens` to the model's ceiling and
-        // fits it into the context window. Pi Messages preserves the caller's value.
+        // fits it into the context window. Pi Messages and Bedrock ConverseStream
+        // handle caller-omitted max_tokens themselves (non-Claude Converse schemas
+        // reject a maxTokens value the caller never requested).
         let context_window = self.context_window();
         let max_output_tokens = self.max_output_tokens();
-        if self.api != ChatApi::PiMessages
-            && (effective_options.max_tokens.is_some() || max_output_tokens > 0)
+        if !matches!(
+            self.api,
+            ChatApi::PiMessages | ChatApi::BedrockConverseStream
+        ) && (effective_options.max_tokens.is_some() || max_output_tokens > 0)
         {
             let context_tokens = if context_window > 0 {
                 estimate::estimate_context_tokens(model, system, tools)
