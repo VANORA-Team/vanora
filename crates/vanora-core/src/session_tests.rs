@@ -794,6 +794,155 @@ module.exports = function (vanora) {
     }
 
     #[tokio::test]
+    async fn vanora_gpt_compacts_inline_and_replays_the_saved_checkpoint() -> Result<()> {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        fn text(value: &str) -> Value {
+            json!({"type": "message", "role": "assistant", "content": [
+                {"type": "output_text", "text": value, "annotations": []}
+            ]})
+        }
+
+        fn response(id: &str, output: Vec<Value>) -> MockResponse {
+            let mut wire = String::new();
+            for (index, item) in output.iter().enumerate() {
+                let event = json!({"type": "response.output_item.done", "output_index": index, "item": item});
+                wire.push_str(&format!("data: {event}\n\n"));
+            }
+            let mut done = json!({"type": "response.completed", "response": {
+                "id": id, "status": "completed", "output": output,
+            }});
+            if id == "resp_inline" {
+                // The server can report the original input size after compacting it.
+                done["response"]["usage"] = json!({"input_tokens": 4200, "output_tokens": 15});
+            }
+            wire.push_str(&format!("data: {done}\n\n"));
+            MockResponse::new(200, wire)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.provider = "vanora".parse()?;
+        config.model = "gpt-fixture".to_owned();
+        config.base_url = Some("http://127.0.0.1:9/v1".to_owned());
+        let inline = json!({"type": "compaction", "encrypted_content": "inline-fixture"});
+        let explicit = json!({"type": "compaction", "encrypted_content": "explicit-fixture"});
+        let transport = MockTransport::with_responses(vec![
+            response(
+                "resp_inline",
+                vec![
+                    text("Superseded text"),
+                    inline.clone(),
+                    text("Retained suffix"),
+                ],
+            ),
+            response("resp_next", vec![text("Continued")]),
+            response("resp_explicit", vec![explicit.clone()]),
+            response("resp_after", vec![text("Continued again")]),
+            MockResponse::new(
+                400,
+                r#"{"error":{"message":"Unsupported parameter: context_management"}}"#,
+            ),
+            response("resp_fallback", vec![text("Retried")]),
+            response("resp_compat", vec![text("Continued without it")]),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut models = crate::model_catalog::parse_provider_catalog(
+            "vanora",
+            json!({"models": [{
+                "id": "gpt-fixture", "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
+            }]}),
+        )?;
+        let model = models.pop().expect("fixture model");
+        let provider = || {
+            provider::ProviderClient::new_with_model_record(
+                config.provider.clone(),
+                config.api,
+                (&config.model, Some(model.clone())),
+                config.api_key.clone(),
+                config.base_url.clone(),
+                None,
+                None,
+            )
+        };
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        session.provider = provider()?;
+        session.set_compaction_trigger_percent(Some(50));
+        let mut compacted = false;
+        session
+            .prompt("Input covered by compaction".to_owned(), &mut |event| {
+                compacted |= matches!(
+                    event,
+                    AgentEvent::CompactionEnd {
+                        result: Some(_),
+                        ..
+                    }
+                );
+                Ok(())
+            })
+            .await?;
+        assert!(compacted);
+        assert_eq!(transport.request_count(), 1);
+        assert_eq!(
+            transport.request_body(0)["context_management"],
+            json!([
+                {"type": "compaction", "compact_threshold": 1999}
+            ])
+        );
+
+        let id = session.session_id().expect("saved session");
+        drop(session);
+        let mut session = AgentSession::resume(config.clone(), store, id)?;
+        session.provider = provider()?;
+        session.set_auto_compaction_enabled(false)?;
+        session
+            .prompt("Continue after resume".to_owned(), &mut |_| Ok(()))
+            .await?;
+        let second = transport.request_body(1);
+        assert!(second.get("context_management").is_none());
+        assert!(second["input"].as_array().unwrap().contains(&inline));
+        let replay = second["input"].to_string();
+        assert!(replay.contains("Retained suffix"));
+        assert!(!replay.contains("Superseded text"));
+        assert!(!replay.contains("Input covered by compaction"));
+
+        session.compact(None).await?;
+        let request = transport.request_body(2);
+        assert!(request.get("context_management").is_none());
+        assert_eq!(
+            request["input"].as_array().unwrap().last(),
+            Some(&json!({"type": "compaction_trigger"}))
+        );
+        session
+            .prompt("Continue after manual compaction".to_owned(), &mut |_| {
+                Ok(())
+            })
+            .await?;
+        let last = transport.request_body(3);
+        assert!(last["input"].as_array().unwrap().contains(&explicit));
+        assert!(!last["input"].as_array().unwrap().contains(&inline));
+        assert_eq!(transport.request_count(), 4);
+
+        session.set_auto_compaction_enabled(true)?;
+        session.set_compaction_trigger_percent(Some(50));
+        session
+            .prompt("Try the gateway".to_owned(), &mut |_| Ok(()))
+            .await?;
+        let rejected = transport.request_body(4);
+        let retried = transport.request_body(5);
+        assert!(rejected.get("context_management").is_some());
+        assert!(retried.get("context_management").is_none());
+        session
+            .prompt("Continue on this connection".to_owned(), &mut |_| Ok(()))
+            .await?;
+        let next = transport.request_body(6);
+        assert!(next.get("context_management").is_none());
+        assert_eq!(transport.request_count(), 7);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_run_reports_its_context_usage_before_the_response() {
         use crate::classifier::test_support::{MockResponse, MockTransport};
 

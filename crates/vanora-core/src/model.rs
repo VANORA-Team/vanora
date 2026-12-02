@@ -488,8 +488,8 @@ pub(crate) fn pending_pi_assistant_event_value(
     ))?)
 }
 
-pub(crate) const CODEX_SERVER_COMPACTION_STOP_REASON: &str =
-    "vanora_codex_server_compaction_checkpoint";
+// Keep the original persisted checkpoint kind for existing sessions.
+pub(crate) const SERVER_COMPACTION_STOP_REASON: &str = "vanora_codex_server_compaction_checkpoint";
 
 /// Local summary checkpoints are persisted as internal assistant envelopes,
 /// not provider responses. Keeping their reason distinct lets the transcript
@@ -497,13 +497,13 @@ pub(crate) const CODEX_SERVER_COMPACTION_STOP_REASON: &str =
 /// a model response.
 pub(crate) const COMPACTION_CHECKPOINT_STOP_REASON: &str = "vanora_compaction_checkpoint";
 
-/// Internal storage envelope for an opaque Codex replay item persisted inside
+/// Internal storage envelope for an opaque server replay item persisted inside
 /// the append-only transcript. This is not an assistant response and must
 /// never be projected as ordinary conversation. The provider and model identity
-/// prevent replaying this item in a different Codex context.
+/// prevent replaying this item in a different model context.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CodexServerCompactionCheckpoint {
+pub(crate) struct ServerCompactionCheckpoint {
     pub version: u8,
     pub provider: String,
     pub api: String,
@@ -517,6 +517,10 @@ pub(crate) struct CodexServerCompactionCheckpoint {
     pub tokens_before: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
+    /// Blocks emitted before inline compaction in this same response. They remain
+    /// in history, but the opaque checkpoint already covers their context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preceding_assistant_blocks: Option<usize>,
     /// The server's output-token count is the best available estimate for
     /// the opaque compacted state when projecting the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,22 +532,22 @@ pub(crate) struct CodexServerCompactionCheckpoint {
     pub usage: Option<ProviderUsage>,
 }
 
-pub(crate) fn codex_server_compaction_checkpoint_message(
-    checkpoint: &CodexServerCompactionCheckpoint,
+pub(crate) fn server_compaction_checkpoint_message(
+    checkpoint: &ServerCompactionCheckpoint,
 ) -> std::result::Result<Message, serde_json::Error> {
     Ok(Message::Assistant {
         text: String::new(),
         tool_calls: Vec::new(),
         usage: None,
-        stop_reason: Some(CODEX_SERVER_COMPACTION_STOP_REASON.to_owned()),
+        stop_reason: Some(SERVER_COMPACTION_STOP_REASON.to_owned()),
         response_id: Some(serde_json::to_string(checkpoint)?),
         replay: None,
     })
 }
 
-pub(crate) fn codex_server_compaction_checkpoint(
+pub(crate) fn server_compaction_checkpoint(
     message: &Message,
-) -> Option<CodexServerCompactionCheckpoint> {
+) -> Option<ServerCompactionCheckpoint> {
     let Message::Assistant {
         text,
         tool_calls,
@@ -555,7 +559,7 @@ pub(crate) fn codex_server_compaction_checkpoint(
     else {
         return None;
     };
-    if stop_reason != CODEX_SERVER_COMPACTION_STOP_REASON
+    if stop_reason != SERVER_COMPACTION_STOP_REASON
         || !text.is_empty()
         || !tool_calls.is_empty()
         || usage.is_some()
@@ -564,23 +568,22 @@ pub(crate) fn codex_server_compaction_checkpoint(
         return None;
     }
 
-    let checkpoint = serde_json::from_str::<CodexServerCompactionCheckpoint>(response_id).ok()?;
+    let checkpoint = serde_json::from_str::<ServerCompactionCheckpoint>(response_id).ok()?;
     (checkpoint.version == 1
         && !checkpoint.provider.is_empty()
         && !checkpoint.api.is_empty()
         && !checkpoint.model.is_empty()
         && (checkpoint.retained_messages == 0 || checkpoint.retained_source_start.is_some())
-        && checkpoint
-            .compaction_item
-            .get("type")
-            .and_then(Value::as_str)
-            == Some("compaction")
-        && checkpoint
-            .compaction_item
+        && is_server_compaction_item(&checkpoint.compaction_item))
+    .then_some(checkpoint)
+}
+
+pub(crate) fn is_server_compaction_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("compaction")
+        && item
             .get("encrypted_content")
             .and_then(Value::as_str)
-            .is_some_and(|content| !content.is_empty()))
-    .then_some(checkpoint)
+            .is_some_and(|content| !content.is_empty())
 }
 
 /// Structured conversation record shaped like pi-ai's persisted `Message` union.
@@ -1504,6 +1507,12 @@ pub(crate) struct ToolSpec {
     pub execution_mode: Option<ToolExecutionMode>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResponsesCompactionOutput {
+    pub item: Value,
+    pub preceding_assistant_blocks: usize,
+}
+
 /// Complete provider output in both Pi's ordered assistant-content form and
 /// the older text/tool-call projections consumed by the current agent loop.
 ///
@@ -1543,6 +1552,9 @@ pub(crate) struct Completion {
     /// Diagnostics attached to the provider response, such as gateway rewrites.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<PiAssistantMessageDiagnostic>,
+    /// The newest opaque checkpoint returned alongside this response.
+    #[serde(skip)]
+    pub responses_compaction: Option<ResponsesCompactionOutput>,
 }
 
 impl Completion {

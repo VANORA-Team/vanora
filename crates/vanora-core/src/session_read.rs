@@ -515,7 +515,7 @@ fn is_compaction_checkpoint_payload(payload: Option<&Value>) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|stop_reason| {
             stop_reason == crate::model::COMPACTION_CHECKPOINT_STOP_REASON
-                || stop_reason == crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+                || stop_reason == crate::model::SERVER_COMPACTION_STOP_REASON
         })
 }
 
@@ -523,7 +523,7 @@ fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
     let payload = payload?;
     let stop_reason = payload.get("stop_reason").and_then(Value::as_str)?;
     if stop_reason != crate::model::COMPACTION_CHECKPOINT_STOP_REASON
-        && stop_reason != crate::model::CODEX_SERVER_COMPACTION_STOP_REASON
+        && stop_reason != crate::model::SERVER_COMPACTION_STOP_REASON
     {
         return None;
     }

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,6 +13,7 @@ use reqwest::{
 };
 use serde_json::{Map, Value, json};
 
+use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
     PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
@@ -27,11 +29,13 @@ use crate::tool_sampling::{
 use crate::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
-    ProviderUsage, StandardUserAgent, StrictSampling, ThinkingLevel, ToolChoice, UserAgentMode,
-    make_strict_json_schema,
+    ProviderUsage, ResponsesCompactionMode, StandardUserAgent, StrictSampling, ThinkingLevel,
+    ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiInputContent,
-        PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
+        PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage,
+        ResponsesCompactionOutput, ToolCall, ToolSpec, is_server_compaction_item,
+        server_compaction_checkpoint,
     },
 };
 
@@ -70,9 +74,76 @@ pub(crate) struct OpenAiProvider {
     pub model_record: Option<crate::model_catalog::ModelRecord>,
     pub supports_reasoning: bool,
     pub supports_max_output_tokens: bool,
+    pub inline_compaction_rejected: AtomicBool,
 }
 
 impl OpenAiProvider {
+    pub(super) fn supports_server_compaction(&self) -> bool {
+        self.provider == super::VANORA_PROVIDER_ID
+            && self
+                .model
+                .rsplit('/')
+                .next()
+                .is_some_and(|id| id.starts_with("gpt-"))
+    }
+
+    pub(super) fn supports_inline_compaction(&self) -> bool {
+        self.supports_server_compaction()
+            && !self.inline_compaction_rejected.load(Ordering::Relaxed)
+            && !self
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.get("supportsMidConvoSystemMessages"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+
+    pub(super) async fn compact_context(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+    ) -> Result<ServerCompaction> {
+        let options = ProviderRequestOptions {
+            responses_compaction: Some(ResponsesCompactionMode::Explicit),
+            temperature: None,
+            max_tokens: None,
+            sampling_params: None,
+            tool_choice: None,
+            ..options.clone()
+        };
+        let completion = self
+            .complete_with_stream_events(
+                messages,
+                system,
+                tools,
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        if completion.stop_reason.as_deref() != Some("stop") {
+            bail!(
+                "Responses compaction failed: {}",
+                completion
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("response did not complete")
+            );
+        }
+        let checkpoint = completion
+            .responses_compaction
+            .context("Responses compaction returned no checkpoint")?;
+        Ok(ServerCompaction {
+            compaction_item: checkpoint.item,
+            response_id: completion
+                .response_id
+                .context("Responses compaction returned no response ID")?,
+            usage: completion.usage,
+        })
+    }
+
     /// Effort carried by configuration_update items, or `None` when the model
     /// does not accept them. Used for the request body and the start snapshot.
     pub(crate) fn configuration_update_effort(
@@ -179,6 +250,15 @@ impl OpenAiProvider {
         let mut message_index = 0;
         for message in &replay_messages {
             let message: &Message = message;
+            if let Some(checkpoint) = server_compaction_checkpoint(message) {
+                if checkpoint.provider == self.provider
+                    && checkpoint.api == "openai-responses"
+                    && checkpoint.model == self.model
+                {
+                    input.push(checkpoint.compaction_item);
+                }
+                continue;
+            }
             match message {
                 Message::Developer { text, .. } => {
                     input.push(json!({
@@ -339,6 +419,9 @@ impl OpenAiProvider {
                 },
             )?;
         }
+        if options.responses_compaction == Some(ResponsesCompactionMode::Explicit) {
+            input.push(json!({"type": "compaction_trigger"}));
+        }
         let mut request_body = json!({
             "model": self.model,
             "input": input,
@@ -346,6 +429,12 @@ impl OpenAiProvider {
             // Match pi-ai's stateless transcript replay behavior.
             "store": false
         });
+        if let Some(ResponsesCompactionMode::Inline { threshold }) = options.responses_compaction
+            && self.supports_inline_compaction()
+        {
+            request_body["context_management"] =
+                json!([{"type": "compaction", "compact_threshold": threshold}]);
+        }
         if !tool_definitions.is_empty() {
             request_body["tools"] = Value::Array(tool_definitions);
         }
@@ -399,7 +488,6 @@ impl OpenAiProvider {
             api_key,
             messages,
         })?;
-        let body = serde_json::to_vec(&request_body).context("encode OpenAI Responses request")?;
         if options
             .signal
             .as_ref()
@@ -407,16 +495,35 @@ impl OpenAiProvider {
         {
             bail!("OpenAI Responses request was aborted");
         }
-        let mut response =
-            send_responses_request(&self.client, &endpoint, &headers, &body, options).await?;
-        if !response.is_success() {
+        let response = loop {
+            let body =
+                serde_json::to_vec(&request_body).context("encode OpenAI Responses request")?;
+            let mut response =
+                send_responses_request(&self.client, &endpoint, &headers, &body, options).await?;
+            if response.is_success() {
+                break response;
+            }
             let status = response.status();
             let body = response.read_all_body(options.signal.as_ref()).await?;
+            if matches!(
+                options.responses_compaction,
+                Some(ResponsesCompactionMode::Inline { .. })
+            ) && matches!(status, 400 | 422)
+                && body.contains("context_management")
+                && let Some(payload) = request_body.as_object_mut()
+                && payload.remove("context_management").is_some()
+            {
+                // A gateway may support the chat request while rejecting its compaction option.
+                // Retry before handing any response events to the caller.
+                self.inline_compaction_rejected
+                    .store(true, Ordering::Relaxed);
+                continue;
+            }
             bail!(
                 "{}",
                 format_responses_http_error(&self.provider, status, &body)
             );
-        }
+        };
         if let Some(on_response) = &options.on_response {
             let response_metadata = response.metadata();
             on_response(&response_metadata, &call_context).await?;
@@ -431,6 +538,7 @@ impl OpenAiProvider {
         let mut finalized_text_indexes = BTreeSet::<usize>::new();
         let mut started_tool_indexes = BTreeSet::<usize>::new();
         let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
+        let mut compaction_item = None;
         let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
         let mut terminal = false;
@@ -721,6 +829,9 @@ impl OpenAiProvider {
                                         .insert(index, response_tool_content(&call, item));
                                     calls.insert(index, call);
                                 }
+                                Some("compaction") if is_server_compaction_item(item) => {
+                                    compaction_item = Some((index, item.clone()));
+                                }
                                 Some("message") => {
                                     active_text_indexes.remove(&index);
                                     let final_text = response_message_text(item);
@@ -765,6 +876,15 @@ impl OpenAiProvider {
                         let response = payload
                             .get("response")
                             .context("OpenAI terminal event is missing its response")?;
+                        if let Some(output) = response.get("output").and_then(Value::as_array)
+                            && let Some((index, item)) = output
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, item)| is_server_compaction_item(item))
+                        {
+                            compaction_item = Some((index, item.clone()));
+                        }
                         if let Some(id) = response.get("id").and_then(Value::as_str) {
                             response_id = Some(id.to_owned());
                         }
@@ -930,6 +1050,12 @@ impl OpenAiProvider {
             );
         }
 
+        let responses_compaction = compaction_item
+            .filter(|_| terminal && error_message.is_none())
+            .map(|(index, item)| ResponsesCompactionOutput {
+                item,
+                preceding_assistant_blocks: content_by_index.range(..index).count(),
+            });
         Ok(Completion {
             text: text_by_index.into_values().collect(),
             tool_calls: calls.into_values().collect(),
@@ -945,6 +1071,7 @@ impl OpenAiProvider {
             end_turn: None,
             provider_thinking_level: configuration_update_effort,
             diagnostics,
+            responses_compaction,
         })
     }
 }

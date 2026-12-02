@@ -1674,17 +1674,15 @@ async fn run_prompt_inner(
         // The request's context is complete here: the frontends show it before the response
         // starts, and the response streams onto it.
         let context_window = provider.context_window();
-        let live_usage = (context_window > 0).then(|| {
-            LiveContextUsage::new(
-                context_window,
-                crate::provider::estimate::estimate_context_tokens(
-                    &context_messages,
-                    system_prompt,
-                    &tool_specs,
-                ),
-                Instant::now(),
+        let request_tokens = (context_window > 0).then(|| {
+            crate::provider::estimate::estimate_context_tokens(
+                &context_messages,
+                system_prompt,
+                &tool_specs,
             )
         });
+        let live_usage = request_tokens
+            .map(|tokens| LiveContextUsage::new(context_window, tokens, Instant::now()));
         if let Some(usage) = &live_usage {
             sink(usage.event())?;
         }
@@ -1721,6 +1719,17 @@ async fn run_prompt_inner(
         let mut observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());
         observed_request_options.mid_convo = pending_mid_convo.clone();
+        let inline_compaction_threshold = auto_compaction_enabled
+            .then(|| {
+                compaction::inline_threshold(
+                    provider,
+                    compaction_settings,
+                    compaction_trigger_percent,
+                )
+            })
+            .flatten();
+        observed_request_options.responses_compaction = inline_compaction_threshold
+            .map(|threshold| crate::ResponsesCompactionMode::Inline { threshold });
         let completion = {
             // What the response streams adds to the request's context; a long response reports
             // the sum now and then instead of only once it ends.
@@ -1894,7 +1903,12 @@ async fn run_prompt_inner(
                     let live_request_options = (desktop_request_cancellation.is_some()
                         || browser_request_cancellation.is_some())
                     .then(|| {
-                        provider.request_options_without_continuation(&observed_request_options)
+                        let mut options = provider
+                            .request_options_without_continuation(&observed_request_options);
+                        // Live observations are scoped to this request and must not
+                        // become part of an opaque checkpoint saved in the session.
+                        options.responses_compaction = None;
+                        options
                     });
                     let completion_future = provider.complete_with_stream_events(
                         &context_messages,
@@ -1987,7 +2001,7 @@ async fn run_prompt_inner(
                 })
             })
             .flatten();
-        let completion = match completion {
+        let mut completion = match completion {
             Ok(completion) => completion,
             Err(error) => {
                 let aborted = cancellation.is_cancelled();
@@ -2060,6 +2074,48 @@ async fn run_prompt_inner(
             stop_reason.as_deref(),
             usage.as_ref(),
         );
+        let inline_compacted = if inline_compaction_threshold.is_some()
+            && desktop_request_cancellation.is_none()
+            && browser_request_cancellation.is_none()
+            && let Some(compacted) = completion.responses_compaction.take()
+            && let Some(response_id) = response_id.as_deref()
+        {
+            let reason = crate::CompactionReason::Threshold;
+            sink(AgentEvent::CompactionStart { reason })?;
+            let result = compaction::persist_inline_checkpoint(
+                provider,
+                messages,
+                compacted,
+                response_id,
+                request_tokens.unwrap_or_default(),
+                compaction::estimate_message_tokens(&assistant_message),
+                persist,
+            );
+            let settled = match &result {
+                Ok(details) => compaction::CompactionLifecycleEvent::End {
+                    reason,
+                    details: Some(Box::new(details.clone())),
+                    aborted: false,
+                    will_retry: false,
+                    error_message: None,
+                },
+                Err(error) => compaction::CompactionLifecycleEvent::End {
+                    reason,
+                    details: None,
+                    aborted: false,
+                    will_retry: false,
+                    error_message: Some(format!("{error:#}")),
+                },
+            };
+            sink(compaction_lifecycle_event_to_agent_event(
+                settled,
+                message_entry_ids,
+            ))?;
+            result?;
+            true
+        } else {
+            false
+        };
         let assistant_message_index = messages.len();
         let assistant_event_value = assistant_message.pi_event_value(unix_timestamp_ms())?;
         if !stream_started.swap(true, Ordering::Relaxed) {
@@ -2285,7 +2341,8 @@ async fn run_prompt_inner(
                     }
                 }
             }
-            let reported_context_overflow = stop_reason.as_deref() == Some("stop")
+            let reported_context_overflow = !inline_compacted
+                && stop_reason.as_deref() == Some("stop")
                 && usage
                     .as_ref()
                     .is_some_and(|usage| reported_context_usage_exceeds_window(provider, usage));

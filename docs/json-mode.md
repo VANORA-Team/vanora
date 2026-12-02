@@ -441,6 +441,15 @@ Use Left and Right to adjust it and Enter to save. Home selects the reserve-base
 default. The change applies on the next prompt. The TUI saves to the user
 settings file or to the trusted project file when it defines the threshold.
 
+For GPT models on the Vanora Responses provider, automatic compaction sends
+the threshold as `context_management` in the model request when inline
+compaction is available. Vanora can send `compaction_trigger` to the same
+endpoint for manual compaction, overflow recovery, or a client-side threshold
+check.
+Vanora saves the returned encrypted compaction item in the session and replays
+it with subsequent messages. Custom manual compaction instructions use a text
+summary.
+
 `compaction.modelOverrides` sets per-model reserve and keep-recent token limits
 keyed by `provider/modelId`. Each entry may set `reserveTokens`,
 `keepRecentTokens`, or both; an absent field falls back to the global

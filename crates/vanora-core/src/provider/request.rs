@@ -558,6 +558,15 @@ pub struct MidConvoUpdate {
     pub tools_removed: Vec<String>,
 }
 
+/// Native compaction modes for OpenAI Responses requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponsesCompactionMode {
+    /// Let the server compact during generation when context crosses the threshold.
+    Inline { threshold: u64 },
+    /// Request only a compaction checkpoint.
+    Explicit,
+}
+
 /// Shared request and stream options for native provider adapters.
 ///
 /// Field names follow pi-ai's StreamOptions intent. This options object is not
@@ -605,6 +614,8 @@ pub struct ProviderRequestOptions {
     /// Mid-conversation instruction or tool-loadout updates, in transcript order.
     /// Adapters that cannot express them inline fold them into the leading prompt.
     pub mid_convo: Option<Vec<MidConvoUpdate>>,
+    /// Responses-native context compaction for this request.
+    pub responses_compaction: Option<ResponsesCompactionMode>,
     /// Provider-neutral reasoning effort.
     pub reasoning: Option<ThinkingLevel>,
     /// Mistral-native prompt mode. Overrides the mode inferred from `reasoning`.
@@ -714,6 +725,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("transport", &self.transport)
             .field("tool_choice", &self.tool_choice)
             .field("mid_convo", &self.mid_convo)
+            .field("responses_compaction", &self.responses_compaction)
             .field("reasoning", &self.reasoning)
             .field("mistral_prompt_mode", &self.mistral_prompt_mode)
             .field("mistral_reasoning_effort", &self.mistral_reasoning_effort)

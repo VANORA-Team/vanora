@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent::CompactionSettings;
-use crate::model::{CODEX_SERVER_COMPACTION_STOP_REASON, ToolCall};
+use crate::model::{SERVER_COMPACTION_STOP_REASON, ToolCall};
 use serde_json::json;
 
 const LOCAL_IDENTITY: (&str, &str, &str) = ("openai", "openai-responses", "gpt-5.4");
@@ -50,7 +50,8 @@ fn anchored_local_checkpoint_keeps_its_boundary_after_an_omission() {
 #[test]
 fn codex_checkpoint_keeps_its_opaque_item_and_visible_tool_exchange() {
     let [tool_call, tool_result] = tool_exchange();
-    let checkpoint = CodexServerCompactionCheckpoint {
+    let checkpoint = ServerCompactionCheckpoint {
+        preceding_assistant_blocks: None,
         version: 1,
         provider: CODEX_IDENTITY.0.to_owned(),
         api: CODEX_IDENTITY.1.to_owned(),
@@ -68,7 +69,7 @@ fn codex_checkpoint_keeps_its_opaque_item_and_visible_tool_exchange() {
         tool_call,
         tool_result,
         assistant_response("Interrupted follow-up", "aborted", None),
-        codex_server_compaction_checkpoint_message(&checkpoint).unwrap(),
+        server_compaction_checkpoint_message(&checkpoint).unwrap(),
         Message::User("Continue".to_owned()),
     ];
 
@@ -124,7 +125,8 @@ fn excluded_bash_message_does_not_inflate_context_estimate_or_projection() {
 
 #[test]
 fn context_estimate_without_usage_counts_the_codex_compacted_state() {
-    let checkpoint = CodexServerCompactionCheckpoint {
+    let checkpoint = ServerCompactionCheckpoint {
+        preceding_assistant_blocks: None,
         version: 1,
         provider: CODEX_IDENTITY.0.to_owned(),
         api: CODEX_IDENTITY.1.to_owned(),
@@ -139,7 +141,7 @@ fn context_estimate_without_usage_counts_the_codex_compacted_state() {
     };
     let messages = [
         Message::User("Earlier conversation".to_owned()),
-        codex_server_compaction_checkpoint_message(&checkpoint).unwrap(),
+        server_compaction_checkpoint_message(&checkpoint).unwrap(),
         Message::User("Continue".to_owned()),
     ];
     let excluded = HashSet::new();
@@ -431,7 +433,8 @@ fn compaction_entry_omits_the_retained_id_when_the_boundary_is_unknown() {
 #[test]
 fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
     let entry_ids = [crate::EntryId::new(), crate::EntryId::new()];
-    let checkpoint = CodexServerCompactionCheckpoint {
+    let checkpoint = ServerCompactionCheckpoint {
+        preceding_assistant_blocks: None,
         version: 1,
         provider: CODEX_IDENTITY.0.to_owned(),
         api: CODEX_IDENTITY.1.to_owned(),
@@ -449,7 +452,7 @@ fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
             ..Default::default()
         }),
     };
-    let message = codex_server_compaction_checkpoint_message(&checkpoint).unwrap();
+    let message = server_compaction_checkpoint_message(&checkpoint).unwrap();
 
     let data = compaction_entry_data(&message, &entry_ids).expect("compaction payload");
 
@@ -458,7 +461,7 @@ fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
     assert_eq!(data["firstKeptEntryId"], json!(entry_ids[1].to_string()));
     assert_eq!(
         data["details"]["kind"],
-        json!(CODEX_SERVER_COMPACTION_STOP_REASON)
+        json!(SERVER_COMPACTION_STOP_REASON)
     );
     assert_eq!(
         data["details"]["checkpoint"]["compactionItem"]["encrypted_content"],

@@ -12,9 +12,9 @@ use std::sync::atomic::AtomicBool;
 use crate::{
     CancellationToken, CompactionActivityGuard, CompactionReason, ProviderRequestOptions,
     model::{
-        CODEX_SERVER_COMPACTION_STOP_REASON, COMPACTION_CHECKPOINT_STOP_REASON,
-        CodexServerCompactionCheckpoint, Message, PiAssistantContent,
-        codex_server_compaction_checkpoint, codex_server_compaction_checkpoint_message,
+        COMPACTION_CHECKPOINT_STOP_REASON, Message, PiAssistantContent, ResponsesCompactionOutput,
+        SERVER_COMPACTION_STOP_REASON, ServerCompactionCheckpoint, server_compaction_checkpoint,
+        server_compaction_checkpoint_message,
     },
     provider::ProviderClient,
 };
@@ -117,7 +117,7 @@ pub(super) async fn compact_if_needed<P>(
 where
     P: FnMut(&Message) -> Result<()> + ?Sized,
 {
-    if !enabled {
+    if !enabled || inline_threshold(provider, settings, trigger_percent).is_some() {
         return Ok(CompactionOutcome::Unchanged);
     }
     let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
@@ -260,6 +260,60 @@ fn compaction_threshold(
         .saturating_sub(1) as u64
 }
 
+pub(super) fn inline_threshold(
+    provider: &ProviderClient,
+    settings: super::CompactionSettings,
+    trigger_percent: Option<u8>,
+) -> Option<u64> {
+    // The Responses API accepts thresholds starting at 1,000 tokens. Keep the
+    // existing threshold check for a smaller configured value.
+    const MIN_INLINE_THRESHOLD: u64 = 1_000;
+    let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
+    (threshold >= MIN_INLINE_THRESHOLD && provider.supports_inline_compaction())
+        .then_some(threshold)
+}
+
+/// Persist the server's checkpoint before the assistant record from the same response.
+pub(super) fn persist_inline_checkpoint(
+    provider: &ProviderClient,
+    messages: &mut Vec<Message>,
+    output: ResponsesCompactionOutput,
+    response_id: &str,
+    tokens_before: u64,
+    estimated_tokens_after: u64,
+    persist: &mut (impl FnMut(&Message) -> Result<()> + ?Sized),
+) -> Result<CompactionDetails> {
+    let (provider, api, model) = provider.history_identity();
+    let checkpoint = ServerCompactionCheckpoint {
+        version: 1,
+        provider: provider.to_owned(),
+        api: api.to_owned(),
+        model: model.to_owned(),
+        compaction_item: output.item,
+        retained_messages: 0,
+        retained_source_start: None,
+        tokens_before,
+        response_id: Some(response_id.to_owned()),
+        preceding_assistant_blocks: Some(output.preceding_assistant_blocks),
+        compacted_tokens: None,
+        usage: None,
+    };
+    append_message(
+        messages,
+        server_compaction_checkpoint_message(&checkpoint)
+            .context("encode inline compaction checkpoint")?,
+        persist,
+    )?;
+    Ok(CompactionDetails {
+        first_kept_message_index: None,
+        summary: None,
+        tokens_before,
+        estimated_tokens_after,
+        retained_messages: 0,
+        usage: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compact_context<P>(
     provider: &ProviderClient,
@@ -321,13 +375,8 @@ where
             return Ok(CompactionOutcome::Cancelled);
         }
 
-    // Codex's Responses V2 compaction preserves its context as an opaque
-    // server-issued replay item. Keep the same local threshold and recent-tail
-    // projection used by the generic compactor; only the old-context
-    // summarization strategy differs.
-    // Pi's `customInstructions` apply to the summary generation prompt. The
-    // opaque Codex endpoint has no custom-focus field, so use the local summary
-    // path whenever the caller supplies one.
+    // The text summary prompt accepts custom instructions. Native compaction
+    // preserves the context as an opaque replay item without a custom focus.
     let remote_result = if custom_instructions.is_none() {
         tokio::select! {
             biased;
@@ -341,7 +390,13 @@ where
         if cancellation.is_cancelled() {
             return Ok(CompactionOutcome::Cancelled);
         }
-        let cut = compaction_cut(&context, settings.keep_recent_tokens, 0, false).first_kept;
+        let cut = if identity.1 == "openai-responses" {
+            // The Responses checkpoint replaces the full input. Replaying a
+            // locally selected prefix would put that old input back on the wire.
+            context.len()
+        } else {
+            compaction_cut(&context, settings.keep_recent_tokens, 0, false).first_kept
+        };
         let mut retained_messages = if cut == 0 || cut == context.len() {
             0
         } else {
@@ -360,7 +415,7 @@ where
         }
         let (provider_id, api, model_id) = identity;
         let usage = remote.usage;
-        let checkpoint = CodexServerCompactionCheckpoint {
+        let checkpoint = ServerCompactionCheckpoint {
             version: 1,
             provider: provider_id.to_owned(),
             api: api.to_owned(),
@@ -370,6 +425,7 @@ where
             retained_source_start,
             tokens_before,
             response_id: Some(remote.response_id),
+            preceding_assistant_blocks: None,
             compacted_tokens: usage
                 .as_ref()
                 .map(|usage| usage.output_tokens)
@@ -378,8 +434,8 @@ where
         };
         append_message(
             messages,
-            codex_server_compaction_checkpoint_message(&checkpoint)
-                .context("encode Codex server compaction checkpoint")?,
+            server_compaction_checkpoint_message(&checkpoint)
+                .context("encode server compaction checkpoint")?,
             persist,
         )?;
         let view_after = ContextView::new(messages, identity, excluded_messages);
@@ -395,7 +451,7 @@ where
         }));
     }
 
-    // If the Codex server call failed, fall back to a Pi-style local summary
+    // If the server compaction failed, fall back to a Pi-style local summary
     // over the original transcript (or the latest local checkpoint), omitting
     // opaque remote records that another provider cannot interpret.
     let (local_context, local_sources): (Vec<_>, Vec<_>) =
@@ -405,7 +461,7 @@ where
     let previous_summary =
         latest_checkpoint(messages, ("", "", "")).and_then(|(_, checkpoint)| match checkpoint {
             Checkpoint::Local(checkpoint) => Some(checkpoint.summary),
-            Checkpoint::Codex(_) => None,
+            Checkpoint::Server(_) => None,
         });
     let context_start = usize::from(
         local_context
@@ -625,8 +681,10 @@ fn project_context_with_source_indices(
 pub(super) struct ContextView {
     /// Index of the newest checkpoint that applies to the request identity.
     checkpoint_index: Option<usize>,
-    /// Server-reported size of the state an opaque Codex checkpoint replaces.
-    codex_compacted_tokens: Option<u64>,
+    /// Server-reported size of the state an opaque server checkpoint replaces.
+    server_compacted_tokens: Option<u64>,
+    /// The inline compaction response and how much of its output it replaced.
+    compacted_assistant: Option<(usize, usize)>,
     /// Summary a local checkpoint projects ahead of the retained records.
     summary: Option<Message>,
     /// Transcript indices of the remaining projected records, in ascending order.
@@ -644,7 +702,8 @@ impl ContextView {
             push_visible_sources(&mut sources, messages, 0, messages.len(), excluded_messages);
             return Self {
                 checkpoint_index: None,
-                codex_compacted_tokens: None,
+                server_compacted_tokens: None,
+                compacted_assistant: None,
                 summary: None,
                 sources,
             };
@@ -655,7 +714,7 @@ impl ContextView {
                 checkpoint.retained_messages,
                 checkpoint.retained_source_start,
             ),
-            Checkpoint::Codex(checkpoint) => (
+            Checkpoint::Server(checkpoint) => (
                 checkpoint.retained_messages,
                 checkpoint.retained_source_start,
             ),
@@ -676,7 +735,7 @@ impl ContextView {
         };
 
         let mut sources = Vec::with_capacity(retained_count.min(index) + messages.len() - index);
-        let (summary, codex_compacted_tokens) = match &checkpoint {
+        let (summary, server_compacted_tokens) = match &checkpoint {
             Checkpoint::Local(checkpoint) => (
                 Some(Message::User(format!(
                     "{COMPACTION_SUMMARY_PREFIX}Estimated context before compaction: {} tokens.\n\n{}{}",
@@ -684,12 +743,21 @@ impl ContextView {
                 ))),
                 None,
             ),
-            Checkpoint::Codex(checkpoint) => (None, checkpoint.compacted_tokens),
+            Checkpoint::Server(checkpoint) => (None, checkpoint.compacted_tokens),
+        };
+        let compacted_assistant = if let Checkpoint::Server(server) = &checkpoint
+            && let Some(prefix_blocks) = server.preceding_assistant_blocks
+            && let Some(response_id) = &server.response_id
+            && matches!(messages.get(index + 1), Some(Message::Assistant { response_id: Some(id), .. }) if id == response_id)
+        {
+            Some((index + 1, prefix_blocks))
+        } else {
+            None
         };
         if let Some(start) = retained_start {
             push_visible_sources(&mut sources, messages, start, index, excluded_messages);
         }
-        if matches!(checkpoint, Checkpoint::Codex(_)) && !excluded_messages.contains(&index) {
+        if matches!(checkpoint, Checkpoint::Server(_)) && !excluded_messages.contains(&index) {
             sources.push(index);
         }
         push_visible_sources(
@@ -701,7 +769,8 @@ impl ContextView {
         );
         Self {
             checkpoint_index: Some(index),
-            codex_compacted_tokens,
+            server_compacted_tokens,
+            compacted_assistant,
             summary,
             sources,
         }
@@ -726,27 +795,66 @@ impl ContextView {
         self.sources.get(position).copied()
     }
 
-    fn iter<'a>(&'a self, messages: &'a [Message]) -> impl Iterator<Item = &'a Message> + 'a {
-        self.summary
-            .iter()
-            .chain(self.sources.iter().map(move |&index| &messages[index]))
+    fn project_message<'a>(&self, messages: &'a [Message], index: usize) -> Cow<'a, Message> {
+        let message = &messages[index];
+        let Some((_, prefix_blocks)) = self
+            .compacted_assistant
+            .filter(|(source, _)| *source == index)
+        else {
+            return Cow::Borrowed(message);
+        };
+        let mut projected = message.clone();
+        if let Message::Assistant {
+            usage,
+            replay: Some(replay),
+            text,
+            ..
+        } = &mut projected
+        {
+            // The response usage can include pre-compaction input. Keep it for
+            // billing in the transcript and estimate only the replayed suffix.
+            *usage = None;
+            replay.usage = Default::default();
+            let mut index = 0;
+            replay.content.retain(|block| {
+                let keep =
+                    index >= prefix_blocks || matches!(block, PiAssistantContent::ToolCall(_));
+                index += 1;
+                keep
+            });
+            *text = replay
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    PiAssistantContent::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+        }
+        Cow::Owned(projected)
     }
 
     /// Clone the projected messages.
     pub(super) fn to_messages(&self, messages: &[Message]) -> Vec<Message> {
         let mut context = Vec::with_capacity(self.len());
-        context.extend(self.iter(messages).cloned());
+        context.extend(self.summary.iter().cloned());
+        context.extend(
+            self.sources
+                .iter()
+                .map(|&index| self.project_message(messages, index).into_owned()),
+        );
         context
     }
 
     fn with_source_indices(&self, messages: &[Message]) -> Vec<(Message, Option<usize>)> {
         let mut context = Vec::with_capacity(self.len());
         context.extend(self.summary.iter().map(|summary| (summary.clone(), None)));
-        context.extend(
-            self.sources
-                .iter()
-                .map(|&index| (messages[index].clone(), Some(index))),
-        );
+        context.extend(self.sources.iter().map(|&index| {
+            (
+                self.project_message(messages, index).into_owned(),
+                Some(index),
+            )
+        }));
         context
     }
 
@@ -754,7 +862,7 @@ impl ContextView {
     /// omission the projection is a contiguous run of transcript records, which
     /// the request borrows instead of copying.
     pub(super) fn request_messages<'m>(&self, messages: &'m [Message]) -> Cow<'m, [Message]> {
-        if self.summary.is_none() {
+        if self.summary.is_none() && self.compacted_assistant.is_none() {
             match (self.sources.first(), self.sources.last()) {
                 (Some(&first), Some(&last)) if last - first + 1 == self.sources.len() => {
                     return Cow::Borrowed(&messages[first..=last]);
@@ -787,6 +895,9 @@ impl ContextView {
                     stop_reason,
                     ..
                 } if !excluded_messages.contains(&index)
+                    && self
+                        .compacted_assistant
+                        .is_none_or(|(source, _)| source != index)
                     && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
                 {
                     let tokens = if usage.total_tokens > 0 {
@@ -812,10 +923,17 @@ impl ContextView {
                 .fold(0u64, u64::saturating_add);
             usage_tokens.saturating_add(trailing_tokens)
         } else {
-            self.codex_compacted_tokens.unwrap_or(0).saturating_add(
-                self.iter(messages)
-                    .filter(|message| codex_server_compaction_checkpoint(message).is_none())
-                    .map(estimate_message_tokens)
+            self.server_compacted_tokens.unwrap_or(0).saturating_add(
+                self.summary
+                    .iter()
+                    .map(Cow::Borrowed)
+                    .chain(
+                        self.sources
+                            .iter()
+                            .map(|&index| self.project_message(messages, index)),
+                    )
+                    .filter(|message| server_compaction_checkpoint(message).is_none())
+                    .map(|message| estimate_message_tokens(message.as_ref()))
                     .fold(0u64, u64::saturating_add),
             )
         }
@@ -884,7 +1002,7 @@ pub(super) fn context_checkpoint_index(
 
 enum Checkpoint {
     Local(CompactionCheckpoint),
-    Codex(CodexServerCompactionCheckpoint),
+    Server(ServerCompactionCheckpoint),
 }
 
 fn latest_checkpoint(
@@ -899,13 +1017,13 @@ fn latest_checkpoint(
             if let Some(checkpoint) = checkpoint_from_message(message) {
                 return Some((index, Checkpoint::Local(checkpoint)));
             }
-            codex_server_compaction_checkpoint(message)
+            server_compaction_checkpoint(message)
                 .filter(|checkpoint| {
                     checkpoint.provider == identity.0
                         && checkpoint.api == identity.1
                         && checkpoint.model == identity.2
                 })
-                .map(|checkpoint| (index, Checkpoint::Codex(checkpoint)))
+                .map(|checkpoint| (index, Checkpoint::Server(checkpoint)))
         })
 }
 
@@ -938,13 +1056,12 @@ fn retained_message_count_from(messages: &[Message], start: usize) -> usize {
 }
 
 fn is_any_checkpoint_message(message: &Message) -> bool {
-    checkpoint_from_message(message).is_some()
-        || codex_server_compaction_checkpoint(message).is_some()
+    checkpoint_from_message(message).is_some() || server_compaction_checkpoint(message).is_some()
 }
 
 fn is_checkpoint_for_identity(message: &Message, identity: (&str, &str, &str)) -> bool {
     checkpoint_from_message(message).is_some()
-        || codex_server_compaction_checkpoint(message).is_some_and(|checkpoint| {
+        || server_compaction_checkpoint(message).is_some_and(|checkpoint| {
             checkpoint.provider == identity.0
                 && checkpoint.api == identity.1
                 && checkpoint.model == identity.2
@@ -1172,7 +1289,7 @@ fn truncate_for_summary(text: &str, max_chars: usize) -> String {
 fn serialize_transcript(messages: &[Message]) -> String {
     let mut transcript = String::new();
     for message in messages {
-        if codex_server_compaction_checkpoint(message).is_some() {
+        if server_compaction_checkpoint(message).is_some() {
             continue;
         }
         if let Some(checkpoint) = checkpoint_from_message(message) {
@@ -1319,10 +1436,10 @@ pub(super) fn compaction_entry_data(
                 encoded,
             )
         } else {
-            let checkpoint = codex_server_compaction_checkpoint(message)?;
+            let checkpoint = server_compaction_checkpoint(message)?;
             let encoded = serde_json::to_value(&checkpoint).ok()?;
             (
-                CODEX_SERVER_COMPACTION_STOP_REASON,
+                SERVER_COMPACTION_STOP_REASON,
                 String::new(),
                 checkpoint.tokens_before,
                 checkpoint.retained_source_start,
@@ -1350,7 +1467,7 @@ pub(super) fn compaction_entry_data(
 /// Reconstruct the checkpoint message a persisted compaction entry encodes.
 ///
 /// The newest local checkpoint projects a summary user message; the newest
-/// Codex checkpoint projects its opaque replay item. Both must retain the
+/// server checkpoint projects its opaque replay item. Both must retain the
 /// exact retained boundary and usage that were present before the restart.
 pub(super) fn compaction_entry_message(data: &serde_json::Value) -> Result<Message> {
     let entry: crate::CompactionEntryData =
@@ -1379,12 +1496,11 @@ pub(super) fn compaction_entry_message(data: &serde_json::Value) -> Result<Messa
             )
             .context("encode local compaction checkpoint")
         }
-        CODEX_SERVER_COMPACTION_STOP_REASON => {
-            let checkpoint: CodexServerCompactionCheckpoint =
-                serde_json::from_value(checkpoint.clone())
-                    .context("decode Codex server compaction checkpoint")?;
-            codex_server_compaction_checkpoint_message(&checkpoint)
-                .context("encode Codex server compaction checkpoint")
+        SERVER_COMPACTION_STOP_REASON => {
+            let checkpoint: ServerCompactionCheckpoint = serde_json::from_value(checkpoint.clone())
+                .context("decode server compaction checkpoint")?;
+            server_compaction_checkpoint_message(&checkpoint)
+                .context("encode server compaction checkpoint")
         }
         other => anyhow::bail!("unsupported compaction checkpoint kind {other}"),
     }
@@ -1407,6 +1523,7 @@ fn summary_request_options(request_options: &ProviderRequestOptions) -> Provider
     let mut summary_options = request_options.clone();
     summary_options.tool_choice = None;
     summary_options.max_tokens = None;
+    summary_options.responses_compaction = None;
     summary_options.cache_retention = Some(crate::CacheRetention::None);
     summary_options.session_id = Some(
         request_options

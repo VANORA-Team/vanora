@@ -67,7 +67,7 @@ use crate::{
         google_vertex::{GoogleVertexProvider, GoogleVertexProviderParams},
         mistral::MistralProvider,
         openai::OpenAiProvider,
-        openai_codex::{CodexServerCompaction, OpenAiCodexResponsesProvider},
+        openai_codex::OpenAiCodexResponsesProvider,
         pi_messages::PiMessagesProvider,
     },
     settings::DEFAULT_HTTP_IDLE_TIMEOUT_MS,
@@ -103,8 +103,9 @@ pub use request::{
     PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
     ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
     ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
-    ProviderTransportError, SamplingParams, SecretString, SimpleStreamOptions, StandardUserAgent,
-    StreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, UserAgentMode,
+    ProviderTransportError, ResponsesCompactionMode, SamplingParams, SecretString,
+    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    ToolChoice, UserAgentMode,
 };
 pub(crate) use vanora_api::ID as VANORA_PROVIDER_ID;
 pub(crate) use vanora_api::oauth_session_id as vanora_oauth_session_id;
@@ -347,6 +348,12 @@ enum ProviderAdapter {
     PiMessages(PiMessagesProvider),
 }
 
+pub(crate) struct ServerCompaction {
+    pub(crate) compaction_item: Value,
+    pub(crate) response_id: String,
+    pub(crate) usage: Option<ProviderUsage>,
+}
+
 fn sampling_params_from_value(value: Option<&Value>) -> Option<SamplingParams> {
     value.and_then(Value::as_object).map(|params| {
         params
@@ -395,7 +402,7 @@ impl ProviderClient {
         )
     }
 
-    fn new_with_model_record(
+    pub(crate) fn new_with_model_record(
         kind: ProviderKind,
         requested_api: Option<ChatApi>,
         request_model: (&str, Option<ModelRecord>),
@@ -545,6 +552,7 @@ impl ProviderClient {
                         .as_ref()
                         .is_some_and(|record| record.capabilities.reasoning),
                     supports_max_output_tokens,
+                    inline_compaction_rejected: AtomicBool::new(false),
                 })
             }
             ChatApi::OpenAiCompletions => {
@@ -1201,6 +1209,11 @@ impl ProviderClient {
         }
     }
 
+    pub(crate) fn supports_inline_compaction(&self) -> bool {
+        matches!(self.adapter.as_ref(), ProviderAdapter::OpenAiResponses(provider)
+            if provider.supports_inline_compaction())
+    }
+
     /// Run the provider's native server-side context compaction, if it has one.
     pub(crate) async fn compact_context(
         &self,
@@ -1208,7 +1221,7 @@ impl ProviderClient {
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
-    ) -> Result<Option<CodexServerCompaction>> {
+    ) -> Result<Option<ServerCompaction>> {
         let mut effective_options = options.clone();
         if options.api_key.is_none()
             && let Some(token) = self.resolve_dynamic_oauth_token().await?
@@ -1216,6 +1229,12 @@ impl ProviderClient {
             effective_options.api_key = Some(SecretString::from(token));
         }
         match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(provider) if provider.supports_server_compaction() => {
+                provider
+                    .compact_context(messages, system, tools, &effective_options)
+                    .await
+                    .map(Some)
+            }
             ProviderAdapter::OpenAiCodexResponses(provider) => {
                 let mut on_text = |_text: &str| Ok(());
                 provider

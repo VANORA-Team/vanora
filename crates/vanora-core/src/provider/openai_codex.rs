@@ -34,6 +34,7 @@ use tokio_tungstenite::{
     tungstenite::{Message as WebSocketMessage, client::IntoClientRequest},
 };
 
+use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::prepare_responses_messages;
 use super::sse::{SseFramer, SseFraming, join_data_lines};
@@ -83,12 +84,6 @@ struct CodexSseResult {
     completion: Completion,
     compaction_items: Vec<Value>,
     output_item_count: usize,
-}
-
-pub(crate) struct CodexServerCompaction {
-    pub(crate) compaction_item: Value,
-    pub(crate) response_id: String,
-    pub(crate) usage: Option<crate::ProviderUsage>,
 }
 
 #[derive(Default)]
@@ -617,7 +612,7 @@ impl OpenAiCodexResponsesProvider {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
         on_event_text: &mut TextCallback<'_>,
-    ) -> Result<CodexServerCompaction> {
+    ) -> Result<ServerCompaction> {
         if codex_request_cancelled(options) {
             bail!("OpenAI Codex request was aborted");
         }
@@ -810,7 +805,7 @@ impl OpenAiCodexResponsesProvider {
                 stream.output_item_count
             );
         }
-        Ok(CodexServerCompaction {
+        Ok(ServerCompaction {
             compaction_item: stream.compaction_items.into_iter().next().unwrap(),
             response_id,
             usage: completion.usage,
@@ -3455,7 +3450,7 @@ fn codex_input(
     let mut message_index = 0;
     for message in &replay_messages {
         let message = message.as_ref();
-        if let Some(checkpoint) = crate::model::codex_server_compaction_checkpoint(message) {
+        if let Some(checkpoint) = crate::model::server_compaction_checkpoint(message) {
             if checkpoint.provider == "openai-codex"
                 && checkpoint.api == "openai-codex-responses"
                 && checkpoint.model == model
