@@ -30,9 +30,6 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.tree_label_edit.is_some() {
         return BracketedPasteTarget::TreeLabelEdit;
     }
-    if app.search.is_some() {
-        return BracketedPasteTarget::Search;
-    }
     if app.mcp_picker.is_some() {
         return BracketedPasteTarget::Mcp;
     }
@@ -77,15 +74,20 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.host_picker.is_some()
         || app.host_tasks.is_open()
         || tui_plugins::is_open(app)
-        || app.show_team
-        || app.show_todos
-        || app.show_info_page
-        || app.show_goal
     {
         return BracketedPasteTarget::Ignored;
     }
     if current_question_key(app).is_some() {
         return BracketedPasteTarget::Interaction;
+    }
+    if app.state == RunState::AwaitingInteraction {
+        return BracketedPasteTarget::Ignored;
+    }
+    if app.search.is_some() {
+        return BracketedPasteTarget::Search;
+    }
+    if app.show_team || app.show_todos || app.show_info_page || app.show_goal {
+        return BracketedPasteTarget::Ignored;
     }
     if prompt_paste_target_available(app) {
         return BracketedPasteTarget::Prompt;

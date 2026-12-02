@@ -35,6 +35,7 @@ pub(crate) fn press_band_target(target: BandTarget, context: CommandContext<'_>,
             return;
         }
     };
+    context.tabs[context.active_tab].app.search = None;
     PromptSubmission::new(command.to_owned()).dispatch(context);
 }
 
@@ -44,6 +45,7 @@ pub(crate) fn open_compact_confirm(app: &mut App) {
         app.status = reason.to_owned();
         return;
     }
+    app.search = None;
     app.compact_confirm = Some(0);
     app.cancel_prompt_autocomplete();
     app.status = "Compact the context? · Enter confirms · Esc keeps it".to_owned();
@@ -73,6 +75,7 @@ pub(crate) fn open_speed_picker(app: &mut App) -> bool {
     let Some(picker) = app.model_picker.as_mut() else {
         return false;
     };
+    app.search = None;
     picker.speed = Some(ModelSpeedPicker {
         value,
         selected,

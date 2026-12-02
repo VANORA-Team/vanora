@@ -1379,3 +1379,133 @@ fn alt_enter_follow_up_is_ignored_while_prompt_autocomplete_is_open() {
     assert_eq!(app.prompt, "/he");
     assert!(app.prompt_autocomplete_menu.is_some());
 }
+
+#[test]
+fn prompt_autocomplete_preserves_following_folded_paste_marker() {
+    let mut app = test_app();
+    let long_paste = (1..=12)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.set_prompt("/mo".to_owned());
+    app.cursor = 3;
+    app.insert_prompt_paste(&long_paste);
+    assert!(
+        app.prompt.starts_with("/mo[paste #1 +12 lines]"),
+        "{}",
+        app.prompt
+    );
+    app.cursor = 3;
+    let key = PromptAutocompleteKey {
+        context: PromptAutocompleteContext::SlashCommand,
+        replacement_start: 0,
+        cursor_byte: 3,
+        prefix: "/mo".to_owned(),
+    };
+    let item = PromptAutocompleteItem {
+        label: "/model".to_owned(),
+        description: "Select model".to_owned(),
+        value: "/model".to_owned(),
+        is_directory: false,
+    };
+    apply_prompt_autocomplete(&mut app, &key, &item);
+    assert_eq!(app.prompt, "/model [paste #1 +12 lines]");
+    assert_eq!(app.prompt_pastes.len(), 1);
+    assert_eq!(app.expanded_prompt(), format!("/model {long_paste}"));
+}
+
+#[test]
+fn higher_priority_modals_and_interactions_preempt_open_transcript_search() {
+    let mut app = test_app();
+    input::open_transcript_search(&mut app, "needle");
+    assert!(input::search_owns_input(&app));
+
+    // Async local workspace trust prompt receives Esc instead of transcript search.
+    let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
+    app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+        workspace: std::path::PathBuf::from("/tmp/example"),
+        answer: Some(answer_tx),
+        mode: trust_prompt::WorkspaceTrustMode::Open,
+        selected: false,
+    });
+    assert!(!input::search_owns_input(&app));
+    assert_eq!(
+        paste::bracketed_paste_target(&app),
+        paste::BracketedPasteTarget::Ignored
+    );
+    let action = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
+    assert!(matches!(action, Action::None));
+    assert_eq!(answer_rx.try_recv().ok(), Some(false));
+    assert!(app.local_workspace_trust.is_none());
+    assert!(
+        app.search.is_some(),
+        "search stayed underneath while trust prompt handled Esc"
+    );
+
+    // Compact confirmation receives Esc instead of transcript search.
+    app.compact_confirm = Some(0);
+    assert!(!input::search_owns_input(&app));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        80,
+    );
+    assert!(app.compact_confirm.is_none());
+    assert!(app.search.is_some());
+
+    // Pending interaction preempts transcript search for both keys and paste.
+    app.state = RunState::AwaitingInteraction;
+    app.pending_interactions.push_back(question_interaction());
+    assert!(!input::search_owns_input(&app));
+    assert_eq!(
+        paste::bracketed_paste_target(&app),
+        paste::BracketedPasteTarget::Interaction
+    );
+}
+
+#[test]
+fn queue_draft_restores_record_undo_and_exit_history_browsing() {
+    let mut app = test_app();
+    app.add_prompt_history("older command");
+    app.set_prompt("typed draft".to_owned());
+    app.navigate_prompt_history(-1);
+    assert!(app.prompt_history_index.is_some());
+    assert_eq!(app.prompt, "older command");
+
+    app.handle_worker_event(UiEvent::QueueDraftRestored(QueueDraftRestore {
+        messages: vec!["queued follow-up".to_owned()],
+        images: Vec::new(),
+        image_source_bytes: 0,
+        matched_requests: Vec::new(),
+        unmatched_messages: 0,
+        reason: QueueRestoreReason::Dequeue,
+    }));
+    assert!(app.prompt_history_index.is_none());
+    assert_eq!(app.prompt, "queued follow-up\n\nolder command");
+
+    app.undo_prompt();
+    assert_eq!(app.prompt, "older command");
+
+    // Failed queue input restoring onto an empty prompt also records undo and exits history.
+    app.set_prompt(String::new());
+    app.prompt_history_index = Some(0);
+    app.handle_worker_event(UiEvent::QueueInputFinished {
+        request: QueuedInputRequest {
+            mode: QueueInputMode::FollowUp,
+            command: "failed queued cmd".to_owned(),
+            message: "failed queued cmd".to_owned(),
+            images: Vec::new(),
+            image_source_bytes: 0,
+        },
+        error: Some("disconnected".to_owned()),
+        uncertain: false,
+    });
+    assert!(app.prompt_history_index.is_none());
+    assert_eq!(app.prompt, "failed queued cmd");
+    app.undo_prompt();
+    assert_eq!(app.prompt, "");
+}

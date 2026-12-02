@@ -1136,6 +1136,8 @@ impl App {
                     let prompt_restored = self.prompt.is_empty()
                         && (!uncertain || self.state != RunState::Cancelling);
                     if prompt_restored {
+                        self.record_prompt_atomic_edit();
+                        self.exit_prompt_history_browsing();
                         self.prompt = request.command.clone();
                         self.cursor = self.prompt.graphemes(true).count();
                         if self.pending_images.is_empty() {
@@ -1175,7 +1177,7 @@ impl App {
             }
             UiEvent::QueueDraftRestored(restore) => {
                 let queued_text = restore.messages.join("\n\n");
-                let mut current_text = std::mem::take(&mut self.prompt);
+                let mut current_text = self.prompt.clone();
                 for request in &restore.matched_requests {
                     let Some(index) = self.uncertain_queue_drafts.iter().position(|uncertain| {
                         uncertain.mode == request.mode
@@ -1200,12 +1202,17 @@ impl App {
                             .saturating_sub(uncertain.image_source_bytes);
                     }
                 }
-                self.prompt = [queued_text, current_text]
+                let next_prompt = [queued_text, current_text]
                     .into_iter()
                     .filter(|text| !text.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                self.cursor = self.prompt.graphemes(true).count();
+                if next_prompt != self.prompt {
+                    self.record_prompt_atomic_edit();
+                    self.exit_prompt_history_browsing();
+                    self.prompt = next_prompt;
+                    self.cursor = self.prompt.graphemes(true).count();
+                }
                 let mut images = restore.images;
                 images.append(&mut self.pending_images);
                 self.pending_images = images;
@@ -1234,7 +1241,6 @@ impl App {
                         "Interrupted · queued text restored; attachments for {unmatched} unmatched item(s) may be unavailable"
                     ),
                 };
-                self.reset_prompt_undo_after_submit();
             }
             UiEvent::RemoteQueueTexts {
                 steering,

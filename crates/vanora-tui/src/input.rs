@@ -1927,10 +1927,16 @@ pub(crate) fn apply_prompt_autocomplete(
 ) {
     let cursor_byte = key.cursor_byte.min(app.prompt.len());
     let after_cursor = &app.prompt[cursor_byte..];
+    let next_paste_byte = prompt_paste_marker_spans(&app.prompt, &app.prompt_pastes)
+        .into_iter()
+        .find(|marker| marker.byte_start >= cursor_byte)
+        .map(|marker| marker.byte_start - cursor_byte);
     let after_word = || {
-        &after_cursor[after_cursor
+        let word_end = after_cursor
             .find(char::is_whitespace)
-            .unwrap_or(after_cursor.len())..]
+            .unwrap_or(after_cursor.len());
+        let end = next_paste_byte.map_or(word_end, |paste_start| word_end.min(paste_start));
+        &after_cursor[end..]
     };
     let (replacement, cursor_offset) = match &key.context {
         PromptAutocompleteContext::Path | PromptAutocompleteContext::FilePath => {
@@ -1962,22 +1968,32 @@ pub(crate) fn apply_prompt_autocomplete(
         PromptAutocompleteContext::SlashCommand => {
             let rest = after_word();
             if let Some(separator) = rest.chars().next() {
-                (
-                    format!("{}{rest}", item.value),
-                    item.value.len() + separator.len_utf8(),
-                )
+                if separator.is_whitespace() {
+                    (
+                        format!("{}{rest}", item.value),
+                        item.value.len() + separator.len_utf8(),
+                    )
+                } else {
+                    (format!("{} {rest}", item.value), item.value.len() + 1)
+                }
             } else {
                 (format!("{} ", item.value), item.value.len() + 1)
             }
         }
         PromptAutocompleteContext::CommandArgument { .. } => {
-            (format!("{}{}", item.value, after_word()), item.value.len())
+            let rest = after_word();
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                (format!("{} {rest}", item.value), item.value.len())
+            } else {
+                (format!("{}{rest}", item.value), item.value.len())
+            }
         }
     };
     app.record_prompt_atomic_edit();
     app.exit_prompt_history_browsing();
     app.prompt
         .replace_range(key.replacement_start.., &replacement);
+    app.discard_unused_prompt_pastes();
     app.cursor = app.prompt_cursor_at_byte(key.replacement_start + cursor_offset);
 }
 
@@ -2397,6 +2413,43 @@ fn delete_grapheme(text: &mut String, cursor: &mut usize) {
     *cursor = clamped;
 }
 
+/// Whether an open transcript search currently owns keyboard input.
+///
+/// Higher-priority modals, pickers, workspace trust prompts, and pending user interactions take
+/// precedence over an underlying search bar so asynchronous prompts remain answerable.
+pub(crate) fn search_owns_input(app: &App) -> bool {
+    app.search.is_some()
+        && app.state != RunState::AwaitingInteraction
+        && app.access_panel.is_none()
+        && app.login.is_none()
+        && app.im_setup.is_none()
+        && app.mcp_picker.is_none()
+        && app.host_picker.is_none()
+        && !app.host_tasks.is_open()
+        && app.model_picker.is_none()
+        && app.role_model_picker.is_none()
+        && app.theme_picker.is_none()
+        && app.permission_preset_picker.is_none()
+        && app.thinking_picker.is_none()
+        && app.model_thinking_picker.is_none()
+        && app.session_picker.is_none()
+        && app.settings_picker.is_none()
+        && app.warnings_picker.is_none()
+        && app.trust_picker.is_none()
+        && app.local_workspace_trust.is_none()
+        && app.side_question_picker.is_none()
+        && app.compact_confirm.is_none()
+        && app.bug_report_prompt.is_none()
+        && app.undo_dialog.is_none()
+        && app.branch_picker.is_none()
+        && app.branch_summary_picker.is_none()
+        && app.branch_summary_editor.is_none()
+        && app.tree_label_edit.is_none()
+        && app.scoped_models_editor.is_none()
+        && app.durable_panel.is_none()
+        && !tui_plugins::is_open(app)
+}
+
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
     // Legacy terminals can send Ctrl+C for Ctrl+Shift+C. Let a selection in the base editor
@@ -2478,9 +2531,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         );
         return Action::None;
     }
-    // An open transcript search owns every key: it edits its query and walks its matches, so
-    // nothing reaches the prompt editor or a panel until it closes.
-    if app.search.is_some() {
+    // An open transcript search owns keys unless a higher-priority modal, picker, or pending
+    // interaction sits above it.
+    if search_owns_input(app) {
         return handle_transcript_search_key(app, &keymap, &key);
     }
     if mcp_picker::handle_key(app, &key) {

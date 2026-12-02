@@ -610,7 +610,7 @@ impl App {
         self.last_prompt_action = PromptAction::Kill;
     }
 
-    fn discard_unused_prompt_pastes(&mut self) {
+    pub(crate) fn discard_unused_prompt_pastes(&mut self) {
         if self.prompt_pastes.is_empty() {
             return;
         }
