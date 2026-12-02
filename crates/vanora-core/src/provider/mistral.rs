@@ -325,7 +325,12 @@ impl MistralProvider {
                 timeout_ms: Some(timeout_ms),
             });
             let response = await_mistral_headers(send, options, timeout_ms).await?;
-            MistralResponse::Injected(response)
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            MistralResponse::Injected {
+                response,
+                deadline,
+                timeout_ms,
+            }
         } else {
             let send = self
                 .client
@@ -342,9 +347,7 @@ impl MistralProvider {
         }
         let mut response = response;
         if !(200..300).contains(&metadata.status) {
-            let body = response
-                .read_all_body(options.signal.as_ref(), timeout_ms)
-                .await?;
+            let body = response.read_all_body(options.signal.as_ref()).await?;
             let body = truncate_chars(
                 body.trim_matches(is_ecmascript_whitespace),
                 MAX_MISTRAL_ERROR_BODY_CHARS,
@@ -596,13 +599,17 @@ impl MistralProvider {
 /// `data:` fields, and stops consuming the response once it sees `[DONE]`.
 enum MistralResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: tokio::time::Instant,
+        timeout_ms: u64,
+    },
 }
 
 impl MistralResponse {
     fn metadata(&self) -> ProviderResponse {
         match self {
-            Self::Injected(response) => response.metadata.clone(),
+            Self::Injected { response, .. } => response.metadata.clone(),
             Self::Reqwest(response) => ProviderResponse {
                 status: response.status().as_u16(),
                 status_text: response.status().canonical_reason().map(str::to_owned),
@@ -623,54 +630,31 @@ impl MistralResponse {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Reqwest(response) => Ok(response.chunk().await?.map(|chunk| chunk.to_vec())),
-            Self::Injected(response) => response
-                .body
-                .next_chunk()
-                .await
-                .transpose()
-                .map_err(anyhow::Error::new),
+            Self::Injected {
+                response,
+                deadline,
+                timeout_ms,
+            } => match tokio::time::timeout_at(*deadline, response.body.next_chunk()).await {
+                Ok(chunk) => chunk.transpose().map_err(anyhow::Error::new),
+                Err(_) => bail!("Mistral request timed out after {timeout_ms}ms"),
+            },
         }
     }
 
-    async fn read_all_body(
-        &mut self,
-        signal: Option<&crate::CancellationToken>,
-        timeout_ms: u64,
-    ) -> Result<String> {
+    async fn read_all_body(&mut self, signal: Option<&crate::CancellationToken>) -> Result<String> {
         let mut body = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             if signal.is_some_and(|signal| signal.is_cancelled()) {
                 bail!("Mistral request was aborted");
             }
-            let chunk = match self {
-                Self::Reqwest(_) => {
-                    if let Some(signal) = signal {
-                        tokio::select! {
-                            biased;
-                            _ = signal.cancelled() => bail!("Mistral request was aborted"),
-                            chunk = self.next_chunk() => chunk?,
-                        }
-                    } else {
-                        self.next_chunk().await?
-                    }
+            let chunk = if let Some(signal) = signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => bail!("Mistral request was aborted"),
+                    chunk = self.next_chunk() => chunk?,
                 }
-                Self::Injected(_) => {
-                    let wait = tokio::time::timeout_at(deadline, self.next_chunk());
-                    let result = if let Some(signal) = signal {
-                        tokio::select! {
-                            biased;
-                            _ = signal.cancelled() => bail!("Mistral request was aborted"),
-                            result = wait => result,
-                        }
-                    } else {
-                        wait.await
-                    };
-                    match result {
-                        Ok(chunk) => chunk?,
-                        Err(_) => bail!("Mistral request timed out after {timeout_ms}ms"),
-                    }
-                }
+            } else {
+                self.next_chunk().await?
             };
             let Some(chunk) = chunk else {
                 break;
@@ -1272,6 +1256,8 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
     let mut result = Vec::with_capacity(transformed.len());
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut existing_tool_result_ids = HashSet::<String>::new();
+    let mut dropped_tool_call_ids = HashSet::<String>::new();
+    let mut after_dropped_assistant = false;
 
     for message in &transformed {
         match message {
@@ -1288,8 +1274,20 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                     &mut existing_tool_result_ids,
                 );
                 if assistant_turn_is_incomplete(stop_reason.as_deref(), replay.as_ref()) {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.insert(call.id.clone());
+                    }
+                    if let Some(replay) = replay {
+                        for block in &replay.content {
+                            if let PiAssistantContent::ToolCall(call) = block {
+                                dropped_tool_call_ids.insert(call.id.clone());
+                            }
+                        }
+                    }
+                    after_dropped_assistant = true;
                     continue;
                 }
+                after_dropped_assistant = false;
                 let calls =
                     replay_mistral_assistant_content(text, tool_calls, replay.as_ref(), model)
                         .into_iter()
@@ -1298,6 +1296,9 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                             PiAssistantContent::Text(_) | PiAssistantContent::Thinking(_) => None,
                         })
                         .collect::<Vec<_>>();
+                for (id, _) in &calls {
+                    dropped_tool_call_ids.remove(id);
+                }
                 if !calls.is_empty() {
                     pending_tool_calls = calls
                         .iter()
@@ -1308,6 +1309,11 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                 result.push(message.clone());
             }
             Message::ToolResult { id, .. } => {
+                if (after_dropped_assistant && pending_tool_calls.is_empty())
+                    || dropped_tool_call_ids.contains(id.as_str())
+                {
+                    continue;
+                }
                 existing_tool_result_ids.insert(id.clone());
                 result.push(message.clone());
             }
@@ -1321,6 +1327,8 @@ fn transform_mistral_transcript(messages: &[Message], model: &str) -> Vec<Messag
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 result.push(message.clone());
             }
         }
@@ -2103,6 +2111,116 @@ mod tests {
             error.to_string().contains("aborted"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn injected_stalled_sse_stream_honors_timeout() {
+        struct HangingSseTransport;
+
+        impl ProviderTransport for HangingSseTransport {
+            fn send<'a>(
+                &'a self,
+                _request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    let (sender, body) = ProviderResponseBody::channel(1);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(sender);
+                    });
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 200,
+                            status_text: Some("OK".to_owned()),
+                            headers: BTreeMap::new(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let provider = provider();
+        let options = ProviderRequestOptions {
+            http_transport: Some(Arc::new(HangingSseTransport)),
+            timeout_ms: Some(40),
+            ..Default::default()
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.complete_with_stream_events(
+                &[Message::User("hi".to_owned())],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            ),
+        )
+        .await
+        .expect("timeout must interrupt stalled SSE stream")
+        .expect_err("timed out stream must fail");
+        assert!(
+            error.to_string().contains("timed out"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn mistral_transcript_drops_orphaned_results_but_keeps_reused_tool_call_ids() {
+        let messages = vec![
+            Message::User("first".to_owned()),
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_0".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                    arguments_error: None,
+                }],
+                usage: None,
+                stop_reason: Some("aborted".to_owned()),
+                response_id: None,
+                replay: None,
+            },
+            Message::ToolResult {
+                id: "call_0".to_owned(),
+                content: "stale result".to_owned(),
+                is_error: false,
+                replay: None,
+            },
+            Message::User("retry".to_owned()),
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_0".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({}),
+                    arguments_error: None,
+                }],
+                usage: None,
+                stop_reason: Some("toolUse".to_owned()),
+                response_id: None,
+                replay: None,
+            },
+            Message::ToolResult {
+                id: "call_0".to_owned(),
+                content: "fresh result".to_owned(),
+                is_error: false,
+                replay: None,
+            },
+        ];
+
+        let repaired = transform_mistral_transcript(&messages, "mistral-large-latest");
+        let tool_results = repaired
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tool_results, vec!["fresh result"]);
     }
 }
 

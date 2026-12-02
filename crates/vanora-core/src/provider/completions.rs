@@ -2828,6 +2828,9 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                     })
                     .collect::<Vec<_>>();
                 if !call_ids.is_empty() {
+                    for id in &call_ids {
+                        dropped_tool_call_ids.remove(id.as_str());
+                    }
                     pending_tool_calls = call_ids;
                     existing_tool_result_ids.clear();
                 }
@@ -2853,6 +2856,7 @@ fn transform_transcript(messages: &[Message], provider: &str, model: &str) -> Ve
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 result.push(message.clone());
             }
         }

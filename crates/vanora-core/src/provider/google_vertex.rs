@@ -1188,6 +1188,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": crate::model::developer_turn_text(text)}]
@@ -1206,6 +1207,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 contents.push(json!({"role": "user", "parts": [{"text": message.text_for_provider(content)}]}));
             }
             Message::UserWithImages { text, images, .. } => {
@@ -1219,6 +1221,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));
@@ -1290,6 +1293,9 @@ fn google_contents(
                     tool_names: &mut tool_names,
                     pending_tool_calls: &mut pending_tool_calls,
                 });
+                for (call_id, _) in &pending_tool_calls {
+                    dropped_tool_call_ids.remove(call_id.as_str());
+                }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }

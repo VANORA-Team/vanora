@@ -939,6 +939,7 @@ fn pi_context(
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 transcript.push(json!({
                     "role": "user",
                     "content": crate::model::developer_turn_text(text),
@@ -952,6 +953,7 @@ fn pi_context(
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 transcript.push(json!({
                     "role": "user",
                     "content": content,
@@ -965,6 +967,7 @@ fn pi_context(
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 transcript.push(json!({
                     "role": "user",
                     "content": message.text_for_provider(text),
@@ -982,6 +985,7 @@ fn pi_context(
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 let content = if images.is_empty() {
                     json!(text)
                 } else {
@@ -1067,6 +1071,7 @@ fn pi_context(
                 after_dropped_assistant = false;
 
                 for (id, name) in &calls {
+                    dropped_tool_call_ids.remove(id.as_str());
                     tool_names.insert(id.clone(), name.clone());
                 }
                 pending_tool_calls = calls;

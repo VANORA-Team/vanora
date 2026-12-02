@@ -81,6 +81,9 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
                 }
                 after_dropped_assistant = false;
                 if !tool_calls.is_empty() {
+                    for call in tool_calls {
+                        dropped_tool_call_ids.remove(call.id.as_str());
+                    }
                     pending_tool_calls.clear();
                     pending_tool_calls.extend(tool_calls.iter());
                     existing_tool_result_ids.clear();
@@ -96,6 +99,8 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
                     &mut pending_tool_calls,
                     &mut existing_tool_result_ids,
                 );
+                after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
             }
             Message::User(_)
             | Message::UserAt { .. }
@@ -108,6 +113,7 @@ pub(super) fn prepare_responses_messages(messages: &[Message]) -> Vec<Cow<'_, Me
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 result.push(Cow::Borrowed(message));
             }
             Message::ToolResult { id, .. } => {

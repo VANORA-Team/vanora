@@ -1326,6 +1326,18 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                     continue;
                 }
                 after_dropped_assistant = false;
+                for call in tool_calls {
+                    dropped_tool_call_ids.remove(call.id.as_str());
+                    dropped_tool_call_ids.remove(normalize_tool_call_id(&call.id).as_str());
+                }
+                if let Some(replay) = replay {
+                    for block in &replay.content {
+                        if let PiAssistantContent::ToolCall(call) = block {
+                            dropped_tool_call_ids.remove(call.id.as_str());
+                            dropped_tool_call_ids.remove(normalize_tool_call_id(&call.id).as_str());
+                        }
+                    }
+                }
                 if !tool_calls.is_empty() {
                     pending_tool_calls.clone_from(tool_calls);
                     existing_tool_result_ids.clear();
@@ -1358,6 +1370,7 @@ fn transform_bedrock_transcript(messages: &[Message]) -> Vec<Message> {
                     &mut existing_tool_result_ids,
                 );
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 transformed.push(message.clone());
             }
         }

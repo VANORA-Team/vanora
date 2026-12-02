@@ -1920,6 +1920,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": crate::model::developer_turn_text(text)}]
@@ -1938,6 +1939,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 contents.push(json!({
                     "role": "user",
                     "parts": [{"text": message.text_for_provider(content)}],
@@ -1954,6 +1956,7 @@ fn google_contents(
                 pending_tool_calls.clear();
                 tool_results.clear();
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 let image_parts = if supports_images {
                     images.len()
                 } else {
@@ -2028,6 +2031,9 @@ fn google_contents(
                     tool_names: &mut tool_names,
                     pending_tool_calls: &mut pending_tool_calls,
                 });
+                for (call_id, _) in &pending_tool_calls {
+                    dropped_tool_call_ids.remove(call_id.as_str());
+                }
                 if !parts.is_empty() {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }

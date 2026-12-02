@@ -2039,6 +2039,7 @@ fn anthropic_messages(
                 );
                 last_wire_message_is_tool_result = false;
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 result.push(json!({
                     "role": "user",
                     "content": crate::model::developer_turn_text(text)
@@ -2056,6 +2057,7 @@ fn anthropic_messages(
                 );
                 last_wire_message_is_tool_result = false;
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 if !anthropic_js_trim(content).is_empty() {
                     result.push(json!({"role": "user", "content": messages[index].text_for_provider(content)}));
                 }
@@ -2070,6 +2072,7 @@ fn anthropic_messages(
                 );
                 last_wire_message_is_tool_result = false;
                 after_dropped_assistant = false;
+                dropped_tool_call_ids.clear();
                 let mut content = Vec::new();
                 if !anthropic_js_trim(text).is_empty() {
                     content.push(json!({"type": "text", "text": text}));
@@ -2197,6 +2200,8 @@ fn anthropic_messages(
                                 } else {
                                     normalize_tool_call_id(&call.id)
                                 };
+                                dropped_tool_call_ids.remove(call.id.as_str());
+                                dropped_tool_call_ids.remove(id.as_str());
                                 tool_call_ids.insert(call.id.clone(), id.clone());
                                 content.push(json!({
                                     "type": "tool_use",
@@ -2219,6 +2224,8 @@ fn anthropic_messages(
                             call.name.clone()
                         };
                         let id = normalize_tool_call_id(&call.id);
+                        dropped_tool_call_ids.remove(call.id.as_str());
+                        dropped_tool_call_ids.remove(id.as_str());
                         tool_call_ids.insert(call.id.clone(), id.clone());
                         content.push(json!({
                             "type": "tool_use",

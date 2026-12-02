@@ -1603,7 +1603,10 @@ impl OpenAiCodexResponsesProvider {
 
 enum CodexHttpResponse {
     Reqwest(Response),
-    Injected(ProviderHttpResponse),
+    Injected {
+        response: ProviderHttpResponse,
+        deadline: Option<(tokio::time::Instant, u64)>,
+    },
 }
 
 impl CodexHttpResponse {
@@ -1623,7 +1626,7 @@ impl CodexHttpResponse {
                     })
                     .collect(),
             },
-            Self::Injected(response) => response.metadata.clone(),
+            Self::Injected { response, .. } => response.metadata.clone(),
         }
     }
 
@@ -1634,12 +1637,25 @@ impl CodexHttpResponse {
                 .await
                 .context("read OpenAI Codex SSE stream")
                 .map(|chunk| chunk.map(|chunk| chunk.to_vec())),
-            Self::Injected(response) => response
-                .body
-                .next_chunk()
-                .await
-                .transpose()
-                .context("read injected OpenAI Codex SSE stream"),
+            Self::Injected { response, deadline } => {
+                if let Some((deadline, timeout_ms)) = *deadline {
+                    match tokio::time::timeout_at(deadline, response.body.next_chunk()).await {
+                        Ok(chunk) => chunk
+                            .transpose()
+                            .context("read injected OpenAI Codex SSE stream"),
+                        Err(_) => {
+                            bail!("OpenAI Codex SSE stream timed out after {timeout_ms}ms")
+                        }
+                    }
+                } else {
+                    response
+                        .body
+                        .next_chunk()
+                        .await
+                        .transpose()
+                        .context("read injected OpenAI Codex SSE stream")
+                }
+            }
         }
     }
 
@@ -1755,7 +1771,16 @@ async fn send_codex_request(
             timeout_message.as_deref(),
         )
         .await?;
-        return Ok(CodexHttpResponse::Injected(response));
+        let deadline = options
+            .timeout_ms
+            .filter(|timeout_ms| *timeout_ms > 0)
+            .map(|timeout_ms| {
+                (
+                    tokio::time::Instant::now() + Duration::from_millis(timeout_ms),
+                    timeout_ms,
+                )
+            });
+        return Ok(CodexHttpResponse::Injected { response, deadline });
     }
 
     // Build a client without model defaults: explicit `None` request headers
@@ -4583,5 +4608,75 @@ mod tests {
             ("no_proxy".to_owned(), "example.com".to_owned()),
         ]);
         codex_client_with_env(&endpoint, &env).expect("proxy client builds");
+    }
+
+    #[tokio::test]
+    async fn injected_stalled_codex_sse_stream_honors_timeout() {
+        struct HangingCodexTransport;
+
+        impl ProviderTransport for HangingCodexTransport {
+            fn send<'a>(
+                &'a self,
+                _request: ProviderHttpRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    let (sender, body) = ProviderResponseBody::channel(1);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(sender);
+                    });
+                    Ok(ProviderHttpResponse {
+                        metadata: ProviderResponse {
+                            status: 200,
+                            status_text: Some("OK".to_owned()),
+                            headers: BTreeMap::new(),
+                        },
+                        body,
+                    })
+                })
+            }
+        }
+
+        let provider = OpenAiCodexResponsesProvider {
+            client: Client::new(),
+            model: "gpt-5-codex".to_owned(),
+            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: true,
+            thinking_level_map: None,
+            model_record: Some(model_record()),
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(Arc::new(HangingCodexTransport)),
+            transport: Some(super::super::PreferredTransport::Sse),
+            max_retries: Some(0),
+            timeout_ms: Some(40),
+            ..Default::default()
+        };
+        let completion = tokio::time::timeout(
+            Duration::from_secs(2),
+            provider.complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            ),
+        )
+        .await
+        .expect("timeout must interrupt stalled Codex SSE stream")
+        .expect("Codex stream error completion");
+        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
+        assert!(
+            completion
+                .error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("timed out")),
+            "{:?}",
+            completion.error_message
+        );
     }
 }
