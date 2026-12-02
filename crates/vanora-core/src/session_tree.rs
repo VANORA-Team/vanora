@@ -790,13 +790,11 @@ impl AgentSession {
         persisted_axes: Option<crate::permissions::PermissionAxes>,
         settings: SessionDefaults,
     ) {
-        if self.permission.plan.is_active() && !plan.is_active() && persisted_axes.is_none() {
-            self.permission.leave_plan_on_host();
-        }
+        let base_axes = persisted_axes
+            .map(crate::permissions::PermissionAxes::for_host)
+            .unwrap_or(self.initial_permission_axes);
         self.permission.plan = plan;
-        if let Some(axes) = persisted_axes {
-            self.permission.set_axes(axes.for_host());
-        }
+        self.permission.set_axes(base_axes);
         if self.permission.plan.is_active() {
             self.permission
                 .plan
@@ -1974,6 +1972,26 @@ pub(crate) mod branch_navigation_tests {
                 .unwrap()
                 .plan["active"],
             json!(false)
+        );
+
+        // Changing permission axes on a later branch must not leak when navigating back before it.
+        session
+            .set_permission_axes(crate::permissions::PermissionAxes {
+                sandbox_mode: crate::permissions::SandboxMode::ReadOnly,
+                ..session.permission_axes()
+            })
+            .unwrap();
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::ReadOnly
+        );
+        session
+            .navigate_tree(pre_plan_leaf, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            session.permission.effective_sandbox_mode(),
+            crate::permissions::SandboxMode::DangerFullAccess
         );
     }
 }
