@@ -4,3 +4,6 @@
 [submodule "crates/vanora-tui-sdk"]
 	path = crates/vanora-tui-sdk
 	url = ../vanora-tui-sdk.git
+[submodule "crates/tenon"]
+	path = crates/tenon
+	url = ../tenon.git

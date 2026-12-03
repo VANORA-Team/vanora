@@ -207,6 +207,17 @@ jobs:
       - name: Run TUI SDK tests
         run: cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
 
+      - name: Check Tenon formatting
+        run: cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
+
+      - name: Run Tenon Clippy
+        run: >-
+          cargo clippy --manifest-path crates/tenon/Cargo.toml
+          --all-targets --locked -- -D warnings
+
+      - name: Run Tenon tests
+        run: cargo test --manifest-path crates/tenon/Cargo.toml --locked
+
   linux-build:
     name: Linux build and release (${{ matrix.target }})
     needs: linux-checks
