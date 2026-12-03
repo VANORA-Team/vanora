@@ -474,15 +474,19 @@ mod tests {
         fs::write(
             directory.join("plugin.json"),
             serde_json::json!({
-                "apiVersion": 1,
+                "apiVersion": 2,
                 "name": name,
                 "version": "0.1.0",
-                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
             })
             .to_string(),
         )
         .unwrap();
-        fs::write(directory.join("index.js"), "module.exports = 1;").unwrap();
+        let wasm = vanora_wasm_host::build_json_scripted_component(
+            &vanora_wasm_host::ScriptedPluginSpec::new(),
+        )
+        .unwrap();
+        fs::write(directory.join("plugin.wasm"), wasm).unwrap();
     }
 
     fn project_hashes(workspace: &Path) -> Vec<(String, String)> {

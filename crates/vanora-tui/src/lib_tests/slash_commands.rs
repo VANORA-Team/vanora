@@ -1334,15 +1334,19 @@ fn write_test_project_plugin(workspace: &Path, name: &str) {
     std::fs::write(
         plugin.join("plugin.json"),
         json!({
-            "apiVersion": 1,
+            "apiVersion": 2,
             "name": name,
             "version": "0.1.0",
-            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
         })
         .to_string(),
     )
     .unwrap();
-    std::fs::write(plugin.join("index.js"), "module.exports = function () {};").unwrap();
+    let wasm = vanora_wasm_host::build_json_scripted_component(
+        &vanora_wasm_host::ScriptedPluginSpec::new(),
+    )
+    .unwrap();
+    std::fs::write(plugin.join("plugin.wasm"), wasm).unwrap();
 }
 
 #[test]

@@ -24,6 +24,7 @@ vanora-core = { path = "../vanora-core", default-features = false }
 vanora-client = { path = "../vanora-client" }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
+vanora-wasm-host = { path = "../vanora-wasm-host" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
 unicode-width = "=0.2.2"

@@ -1,56 +1,174 @@
-//! QuickJS frontend callbacks exchange typed data with the application.
+//! WebAssembly Component Model frontend callbacks exchange typed data with the TUI.
 
-use std::{
-    collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use rquickjs::{CatchResultExt, Context, Function, Object, Runtime};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vanora_core::plugins::{PluginId, PluginTuiEntry, SessionAccess};
+use vanora_core::plugins::{PluginId, PluginTuiWasmEntry, SessionAccess};
+use vanora_wasm_host::{
+    SessionCtx, WasmCallTimeouts, WasmError, WasmErrorCode, WasmPluginHost, WasmPluginHostConfig,
+};
 
 const CALLBACK_BUDGET: Duration = Duration::from_millis(40);
-const SETUP_BUDGET: Duration = Duration::from_millis(200);
+const SETUP_BUDGET: Duration = Duration::from_millis(500);
 const MAX_JSON_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 8 * 1024;
+const MAX_DRAFT_BYTES: usize = 64 * 1024;
 const MAX_LABEL_BYTES: usize = 512;
 const MAX_ITEMS: usize = 1024;
-const MAX_CONTROLS: usize = 32;
+const MAX_WIDGET_DEPTH: usize = 8;
+const MAX_WIDGET_NODES: usize = 256;
 const MAX_REQUESTS: usize = 8;
-const PRELUDE: &str = include_str!("script.js");
-const CALL: &str = "__vanoraTuiCallback";
+const MAX_COMMANDS: usize = 64;
+const MAX_COMMAND_NAME_BYTES: usize = 64;
+const DEFAULT_RECENT_MESSAGES_LIMIT: usize = 20;
+pub(super) const MAX_RECENT_MESSAGES_LIMIT: usize = 50;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Command {
     pub name: String,
+    #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub argument_hint: Option<String>,
+    #[serde(default)]
     pub has_completion: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct Completion {
     pub value: String,
+    #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompletionResponse {
+    Items(Vec<Completion>),
+    Envelope { completions: Vec<Completion> },
+}
+
+#[derive(Default)]
 pub(super) struct Effect {
     pub panel: Option<PanelView>,
-    #[serde(deserialize_with = "present_json")]
     pub state: Option<Value>,
     pub requests: Vec<Request>,
+    pub draft_insert: Option<String>,
     pub close: bool,
     pub status: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawEffect {
+    panel: Option<PanelView>,
+    view: Option<PanelView>,
+    #[serde(deserialize_with = "present_json")]
+    state: Option<Value>,
+    requests: Vec<RawRequest>,
+    effects: Vec<RawEffectItem>,
+    draft_insert: Option<String>,
+    close: bool,
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawEffectItem {
+    Tagged(TaggedEffectItem),
+    Request(RawRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum TaggedEffectItem {
+    #[serde(rename = "draft.insert", alias = "draftInsert")]
+    DraftInsert { text: String },
+    #[serde(rename = "query", alias = "request")]
+    Query(RawRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequest {
+    id: String,
+    #[serde(default)]
+    component: Option<String>,
+    operation: OperationKind,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum OperationKind {
+    ListSessions,
+    GetSession,
+    RecentMessages,
+}
+
+impl RawRequest {
+    fn into_request(self) -> Request {
+        let operation = match self.operation {
+            OperationKind::ListSessions => Operation::ListSessions,
+            OperationKind::GetSession => Operation::GetSession,
+            OperationKind::RecentMessages => Operation::RecentMessages {
+                limit: self
+                    .limit
+                    .unwrap_or(DEFAULT_RECENT_MESSAGES_LIMIT)
+                    .min(MAX_RECENT_MESSAGES_LIMIT),
+            },
+        };
+        Request {
+            id: self.id,
+            component: self.component,
+            operation,
+        }
+    }
+}
+
+impl RawEffect {
+    fn into_effect(self) -> Result<Effect> {
+        ensure!(
+            !(self.panel.is_some() && self.view.is_some()),
+            "TUI callback cannot set both panel and view"
+        );
+        let mut requests: Vec<Request> = self
+            .requests
+            .into_iter()
+            .map(RawRequest::into_request)
+            .collect();
+        let mut draft_parts: Vec<String> = self.draft_insert.into_iter().collect();
+        for item in self.effects {
+            match item {
+                RawEffectItem::Tagged(TaggedEffectItem::DraftInsert { text }) => {
+                    draft_parts.push(text);
+                }
+                RawEffectItem::Tagged(TaggedEffectItem::Query(req))
+                | RawEffectItem::Request(req) => {
+                    requests.push(req.into_request());
+                }
+            }
+        }
+        let draft_insert = if draft_parts.is_empty() {
+            None
+        } else {
+            Some(draft_parts.concat())
+        };
+        Ok(Effect {
+            panel: self.panel.or(self.view),
+            state: self.state,
+            requests,
+            draft_insert,
+            close: self.close,
+            status: self.status,
+        })
+    }
 }
 
 fn present_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -65,16 +183,18 @@ pub(super) enum PluginBlockedKind {
     Login,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct PanelView {
     pub title: String,
+    #[serde(default, alias = "children")]
     pub controls: Vec<Control>,
+    #[serde(default)]
     pub focus: Option<String>,
     #[serde(default, rename = "blockedKind")]
     pub blocked_kind: Option<PluginBlockedKind>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(super) enum Control {
     Text {
@@ -90,123 +210,104 @@ pub(super) enum Control {
     List {
         id: String,
         items: Vec<ListItem>,
+        #[serde(default)]
         selected: Option<usize>,
+    },
+    Row {
+        #[serde(default, alias = "controls")]
+        children: Vec<Control>,
+    },
+    Column {
+        #[serde(default, alias = "controls")]
+        children: Vec<Control>,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(super) struct ListItem {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug)]
 pub(super) struct Request {
     pub id: String,
     pub component: Option<String>,
     pub operation: Operation,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Operation {
     ListSessions,
     GetSession,
+    RecentMessages { limit: usize },
 }
 
 pub(super) struct Script {
     pub plugin: PluginId,
     commands: Vec<Command>,
     session_access: SessionAccess,
-    clock: CallClock,
-    // Drop the context before its runtime.
-    context: Context,
-    _runtime: Runtime,
-}
-
-struct CallClock {
-    origin: Instant,
-    deadline_ms: Arc<AtomicU64>,
-}
-
-impl CallClock {
-    fn start(budget: Duration) -> Self {
-        Self {
-            origin: Instant::now(),
-            deadline_ms: Arc::new(AtomicU64::new(budget.as_millis() as u64)),
-        }
-    }
-
-    fn reset(&self, budget: Duration) {
-        let deadline = self
-            .origin
-            .elapsed()
-            .as_millis()
-            .saturating_add(budget.as_millis());
-        self.deadline_ms.store(deadline as u64, Ordering::Relaxed);
-    }
-
-    fn expired(&self) -> bool {
-        self.origin.elapsed().as_millis() >= self.deadline_ms.load(Ordering::Relaxed).into()
-    }
+    tui_permissions: HashSet<String>,
+    host: Option<WasmPluginHost>,
 }
 
 impl Script {
-    pub(super) fn load(entry: PluginTuiEntry) -> Result<Self> {
-        let result = Self::initialize(&entry.source);
-        let (context, runtime, clock, commands) =
-            result.with_context(|| format!("load TUI plugin {}", entry.plugin))?;
+    pub(super) fn load(entry: PluginTuiWasmEntry) -> Result<Self> {
+        let config = WasmPluginHostConfig::for_tui(entry.plugin.to_string())
+            .with_config_json(entry.config_json.clone())
+            .with_timeouts(WasmCallTimeouts {
+                tui: CALLBACK_BUDGET,
+                lifecycle: SETUP_BUDGET,
+                ..WasmCallTimeouts::default()
+            });
+        let host = WasmPluginHost::load(&entry.wasm_bytes, entry.cache_dir.as_deref(), config)
+            .map_err(format_wasm_error)
+            .with_context(|| format!("load TUI plugin {}", entry.plugin))?;
+        let raw_activation = host
+            .activate_sync(&entry.config_json)
+            .map_err(format_wasm_error)
+            .with_context(|| format!("activate TUI plugin {}", entry.plugin))?;
+        let commands = parse_activation_commands(&raw_activation)
+            .with_context(|| format!("register TUI commands for {}", entry.plugin))?;
         Ok(Self {
             plugin: entry.plugin,
             commands,
             session_access: entry.session_access,
-            clock,
-            context,
-            _runtime: runtime,
+            tui_permissions: entry.tui_permissions.into_iter().collect(),
+            host: Some(host),
         })
-    }
-
-    fn initialize(source: &str) -> Result<(Context, Runtime, CallClock, Vec<Command>)> {
-        let runtime = Runtime::new().context("create TUI plugin runtime")?;
-        runtime.set_memory_limit(16 * 1024 * 1024);
-        runtime.set_max_stack_size(512 * 1024);
-        let clock = CallClock::start(SETUP_BUDGET);
-        let origin = clock.origin;
-        let deadline_ms = Arc::clone(&clock.deadline_ms);
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            origin.elapsed().as_millis() >= deadline_ms.load(Ordering::Relaxed).into()
-        })));
-        let context = Context::full(&runtime).context("create TUI plugin context")?;
-        let commands = context.with(|ctx| {
-            let result = (|| {
-                let prelude: Object = ctx.eval(PRELUDE)?;
-                let init: Function = prelude.get("init")?;
-                let call: Function = prelude.get("call")?;
-                let wrapped = format!(
-                    "(function() {{\n'use strict';\nconst module = {{ exports: {{}} }};\n\
-                    (function(module, exports) {{\n{source}\n}})(module, module.exports);\n\
-                    return module.exports;\n}})()"
-                );
-                let setup: rquickjs::Value = ctx.eval(wrapped)?;
-                let encoded: String = init.call((setup,))?;
-                ctx.globals().set(CALL, call)?;
-                Ok(encoded)
-            })();
-            let encoded = result
-                .catch(&ctx)
-                .map_err(|error| anyhow::anyhow!("{error}"));
-            ensure!(!clock.expired(), "TUI setup exceeded its time budget");
-            decode(&encoded?)
-        })?;
-        Ok((context, runtime, clock, commands))
     }
 
     pub(super) fn commands(&self) -> &[Command] {
         &self.commands
     }
 
-    pub(super) fn execute(&self, name: &str, args: &str, context: &Value) -> Result<Effect> {
-        self.effect("execute", name, &json!(args), context)
+    fn host(&self) -> Result<&WasmPluginHost> {
+        self.host
+            .as_ref()
+            .context("TUI plugin host has been shut down")
+    }
+
+    pub(super) fn execute(&self, name: &str, args: &str, ctx: &SessionCtx) -> Result<Effect> {
+        ensure!(
+            args.len() <= MAX_JSON_BYTES,
+            "TUI plugin callback input exceeds its size limit"
+        );
+        let encoded = self
+            .host()?
+            .tui_init_sync(name, args, ctx)
+            .map_err(format_wasm_error)
+            .with_context(|| format!("TUI plugin {} /{name} init", self.plugin))?;
+        let raw: RawEffect =
+            decode(&encoded).with_context(|| format!("TUI plugin {} /{name} init", self.plugin))?;
+        let effect = raw.into_effect()?;
+        effect.validate(ValidationContext {
+            session_access: self.session_access,
+            tui_permissions: &self.tui_permissions,
+            view_only: ctx.view_only,
+            user_initiated: true,
+        })?;
+        Ok(effect)
     }
 
     pub(super) fn complete(
@@ -214,14 +315,28 @@ impl Script {
         name: &str,
         preceding: &str,
         prefix: &str,
-        context: &Value,
+        ctx: &SessionCtx,
     ) -> Result<Vec<Completion>> {
-        let completion: Vec<Completion> = self.invoke(
-            "complete",
-            name,
-            &json!({ "preceding": preceding, "prefix": prefix }),
-            context,
-        )?;
+        let event_json = serde_json::to_string(&json!({
+            "kind": "complete",
+            "prefix": prefix,
+            "preceding": preceding,
+        }))?;
+        ensure!(
+            event_json.len() <= MAX_JSON_BYTES,
+            "TUI plugin callback input exceeds its size limit"
+        );
+        let encoded = self
+            .host()?
+            .tui_update_sync(name, &event_json, "null", ctx)
+            .map_err(format_wasm_error)
+            .with_context(|| format!("TUI plugin {} /{name} complete", self.plugin))?;
+        let parsed: CompletionResponse = decode(&encoded)
+            .with_context(|| format!("TUI plugin {} /{name} complete", self.plugin))?;
+        let completion = match parsed {
+            CompletionResponse::Items(items) => items,
+            CompletionResponse::Envelope { completions } => completions,
+        };
         ensure!(completion.len() <= 256, "too many TUI argument completions");
         for item in &completion {
             ensure!(
@@ -240,58 +355,102 @@ impl Script {
         &self,
         name: &str,
         event: &Value,
-        context: &Value,
         state: &Value,
+        ctx: &SessionCtx,
+        user_initiated: bool,
     ) -> Result<Effect> {
-        self.effect(
-            "event",
-            name,
-            &json!({ "event": event, "state": state }),
-            context,
-        )
-    }
-
-    fn effect(&self, kind: &str, name: &str, payload: &Value, context: &Value) -> Result<Effect> {
-        let effect: Effect = self.invoke(kind, name, payload, context)?;
-        effect.validate(self.session_access)?;
-        Ok(effect)
-    }
-
-    fn invoke<T: DeserializeOwned>(
-        &self,
-        kind: &str,
-        name: &str,
-        payload: &Value,
-        context: &Value,
-    ) -> Result<T> {
-        let payload = serde_json::to_string(payload)?;
-        let context = serde_json::to_string(context)?;
+        let event_json = serde_json::to_string(event)?;
+        let state_json = serde_json::to_string(state)?;
         ensure!(
-            payload.len() <= MAX_JSON_BYTES && context.len() <= MAX_JSON_BYTES,
+            event_json.len() <= MAX_JSON_BYTES && state_json.len() <= MAX_JSON_BYTES,
             "TUI plugin callback input exceeds its size limit"
         );
-        self.context
-            .with(|ctx| {
-                self.clock.reset(CALLBACK_BUDGET);
-                let result = (|| {
-                    let call: Function = ctx.globals().get(CALL)?;
-                    call.call::<_, String>((kind, name, payload, context))
-                })();
-                let encoded = result.catch(&ctx).map_err(|error| {
-                    let message = error.to_string();
-                    anyhow::anyhow!(
-                        "{}",
-                        message.chars().take(MAX_LABEL_BYTES).collect::<String>()
-                    )
-                });
-                ensure!(
-                    !self.clock.expired(),
-                    "TUI callback exceeded its time budget"
-                );
-                decode(&encoded?)
-            })
-            .with_context(|| format!("TUI plugin {} /{name} {kind}", self.plugin))
+        let encoded = self
+            .host()?
+            .tui_update_sync(name, &event_json, &state_json, ctx)
+            .map_err(format_wasm_error)
+            .with_context(|| format!("TUI plugin {} /{name} update", self.plugin))?;
+        let raw: RawEffect = decode(&encoded)
+            .with_context(|| format!("TUI plugin {} /{name} update", self.plugin))?;
+        let effect = raw.into_effect()?;
+        effect.validate(ValidationContext {
+            session_access: self.session_access,
+            tui_permissions: &self.tui_permissions,
+            view_only: ctx.view_only,
+            user_initiated,
+        })?;
+        Ok(effect)
     }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        if let Some(mut host) = self.host.take()
+            && host.is_healthy()
+        {
+            let _ = host.shutdown_sync();
+        }
+    }
+}
+
+fn format_wasm_error(error: WasmError) -> anyhow::Error {
+    let detail: String = error.message.chars().take(MAX_LABEL_BYTES).collect();
+    match error.code {
+        WasmErrorCode::Timeout => {
+            anyhow::anyhow!("TUI callback exceeded its time budget ({detail})")
+        }
+        code => anyhow::anyhow!("{code}: {detail}"),
+    }
+}
+
+fn parse_activation_commands(encoded: &str) -> Result<Vec<Command>> {
+    let value: Value = decode(encoded)?;
+    let raw_commands = match value {
+        Value::Array(_) => serde_json::from_value::<Vec<Command>>(value)
+            .context("invalid TUI command registration list")?,
+        Value::Object(mut map) => {
+            let list = map
+                .remove("tuiCommands")
+                .filter(|v| !v.is_null())
+                .or_else(|| map.remove("commands").filter(|v| !v.is_null()));
+            match list {
+                Some(items) => serde_json::from_value::<Vec<Command>>(items)
+                    .context("invalid TUI command registration list")?,
+                None => Vec::new(),
+            }
+        }
+        _ => bail!("TUI activation payload must be a JSON object or array"),
+    };
+    ensure!(
+        raw_commands.len() <= MAX_COMMANDS,
+        "TUI plugin registers more than {MAX_COMMANDS} commands"
+    );
+    let mut seen = HashSet::new();
+    for command in &raw_commands {
+        ensure!(
+            valid_command_name(&command.name),
+            "invalid TUI command name {:?}",
+            command.name
+        );
+        ensure!(
+            seen.insert(command.name.as_str()),
+            "duplicate TUI command /{}",
+            command.name
+        );
+        ensure!(
+            command.description.len() <= MAX_LABEL_BYTES
+                && fits(command.argument_hint.as_deref(), MAX_LABEL_BYTES),
+            "TUI command metadata exceeds its size limit"
+        );
+    }
+    Ok(raw_commands)
+}
+
+fn valid_command_name(name: &str) -> bool {
+    (1..=MAX_COMMAND_NAME_BYTES).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 fn decode<T: DeserializeOwned>(encoded: &str) -> Result<T> {
@@ -310,8 +469,15 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
+struct ValidationContext<'a> {
+    session_access: SessionAccess,
+    tui_permissions: &'a HashSet<String>,
+    view_only: bool,
+    user_initiated: bool,
+}
+
 impl Effect {
-    fn validate(&self, session_access: SessionAccess) -> Result<()> {
+    fn validate(&self, ctx: ValidationContext<'_>) -> Result<()> {
         ensure!(
             fits(self.status.as_deref(), MAX_LABEL_BYTES),
             "TUI status is too long"
@@ -328,8 +494,28 @@ impl Effect {
                     && request.component.as_deref().is_none_or(valid_id),
                 "TUI operation request IDs must be valid and unique per callback"
             );
-            if session_access != SessionAccess::Read {
+            if ctx.session_access != SessionAccess::Read {
                 bail!("TUI session operations require permissions.session = \"read\"");
+            }
+            if matches!(request.operation, Operation::RecentMessages { .. })
+                && !ctx.tui_permissions.contains("session.recentMessages")
+            {
+                bail!("TUI recentMessages requires tui permission \"session.recentMessages\"");
+            }
+        }
+        if let Some(draft) = &self.draft_insert {
+            ensure!(
+                draft.len() <= MAX_DRAFT_BYTES,
+                "TUI draftInsert exceeds its size limit"
+            );
+            if !ctx.tui_permissions.contains("draft.insert") {
+                bail!("TUI draftInsert requires tui permission \"draft.insert\"");
+            }
+            if ctx.view_only {
+                bail!("TUI draftInsert is unavailable in a view-only session");
+            }
+            if !ctx.user_initiated {
+                bail!("TUI draftInsert is only allowed during direct user interaction");
             }
         }
         if let Some(panel) = &self.panel {
@@ -342,46 +528,12 @@ impl Effect {
 impl PanelView {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.title.len() <= MAX_LABEL_BYTES && self.controls.len() <= MAX_CONTROLS,
-            "TUI panel title or control count exceeds its limit"
+            self.title.len() <= MAX_LABEL_BYTES,
+            "TUI panel title exceeds its limit"
         );
         let mut ids = HashSet::new();
-        for control in &self.controls {
-            match control {
-                Control::Text { text } => {
-                    ensure!(text.len() <= MAX_TEXT_BYTES, "TUI panel text is too long");
-                }
-                Control::Input { id, label, value } => {
-                    ensure!(
-                        valid_id(id)
-                            && ids.insert(id.as_str())
-                            && label.len() <= MAX_LABEL_BYTES
-                            && value.len() <= MAX_TEXT_BYTES,
-                        "invalid TUI input control"
-                    );
-                }
-                Control::List {
-                    id,
-                    items,
-                    selected,
-                } => {
-                    ensure!(
-                        valid_id(id)
-                            && ids.insert(id.as_str())
-                            && items.len() <= MAX_ITEMS
-                            && selected.is_none_or(|index| index < items.len()),
-                        "invalid TUI list control"
-                    );
-                    let mut item_ids = HashSet::new();
-                    ensure!(
-                        items.iter().all(|item| valid_id(&item.id)
-                            && item_ids.insert(item.id.as_str())
-                            && item.label.len() <= MAX_LABEL_BYTES),
-                        "TUI list item IDs must be valid and unique"
-                    );
-                }
-            }
-        }
+        let mut total_nodes = 0usize;
+        validate_controls(&self.controls, 1, &mut total_nodes, &mut ids)?;
         ensure!(
             self.focus.as_deref().is_none_or(|id| ids.contains(id)),
             "TUI focus must name a list or input control"
@@ -390,39 +542,483 @@ impl PanelView {
     }
 }
 
+fn validate_controls<'a>(
+    controls: &'a [Control],
+    depth: usize,
+    total_nodes: &mut usize,
+    ids: &mut HashSet<&'a str>,
+) -> Result<()> {
+    ensure!(
+        depth <= MAX_WIDGET_DEPTH,
+        "TUI widget tree depth exceeds maximum of {MAX_WIDGET_DEPTH}"
+    );
+    for control in controls {
+        *total_nodes += 1;
+        ensure!(
+            *total_nodes <= MAX_WIDGET_NODES,
+            "TUI widget tree node count exceeds maximum of {MAX_WIDGET_NODES}"
+        );
+        match control {
+            Control::Text { text } => {
+                ensure!(text.len() <= MAX_TEXT_BYTES, "TUI panel text is too long");
+            }
+            Control::Input { id, label, value } => {
+                ensure!(
+                    valid_id(id)
+                        && ids.insert(id.as_str())
+                        && label.len() <= MAX_LABEL_BYTES
+                        && value.len() <= MAX_TEXT_BYTES,
+                    "invalid TUI input control"
+                );
+            }
+            Control::List {
+                id,
+                items,
+                selected,
+            } => {
+                ensure!(
+                    valid_id(id)
+                        && ids.insert(id.as_str())
+                        && items.len() <= MAX_ITEMS
+                        && selected.is_none_or(|index| index < items.len()),
+                    "invalid TUI list control"
+                );
+                let mut item_ids = HashSet::new();
+                ensure!(
+                    items.iter().all(|item| valid_id(&item.id)
+                        && item_ids.insert(item.id.as_str())
+                        && item.label.len() <= MAX_LABEL_BYTES),
+                    "TUI list item IDs must be valid and unique"
+                );
+            }
+            Control::Row { children } | Control::Column { children } => {
+                validate_controls(children, depth + 1, total_nodes, ids)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod test_wasm {
+    use std::fmt::Write as _;
+
+    use serde_json::Value;
+    use vanora_wasm_host::component_builder::{
+        ScriptedPluginSpec, build_json_scripted_component, compile_wat_component,
+    };
+
+    /// Reply action for a routed Wasm TUI fixture export.
+    #[derive(Clone)]
+    pub(in crate::tui_plugins) enum TuiReply {
+        Json(Value),
+        Raw(String),
+        EchoEventAsState,
+        InfiniteLoop,
+    }
+
+    /// Builder that compiles a real `vanora:plugin@2.0.0` `.wasm` component with
+    /// substring-based routing on `tui-init` (`args`) and `tui-update` (`event_json`, `state_json`).
+    #[derive(Default)]
+    pub(in crate::tui_plugins) struct RoutedTuiComponent {
+        activate_json: String,
+        init_panel_routes: Vec<(String, TuiReply)>,
+        init_routes: Vec<(String, TuiReply)>,
+        default_init: Option<TuiReply>,
+        update_routes: Vec<(String, Option<String>, TuiReply)>,
+        default_update: Option<TuiReply>,
+    }
+
+    impl RoutedTuiComponent {
+        pub(in crate::tui_plugins) fn new(activate: Value) -> Self {
+            Self {
+                activate_json: activate.to_string(),
+                ..Self::default()
+            }
+        }
+
+        pub(in crate::tui_plugins) fn on_init_panel(
+            mut self,
+            panel_eq: impl Into<String>,
+            reply: TuiReply,
+        ) -> Self {
+            self.init_panel_routes.push((panel_eq.into(), reply));
+            self
+        }
+
+        pub(in crate::tui_plugins) fn on_init_args(
+            mut self,
+            args_eq: impl Into<String>,
+            reply: TuiReply,
+        ) -> Self {
+            self.init_routes.push((args_eq.into(), reply));
+            self
+        }
+
+        pub(in crate::tui_plugins) fn on_init_default(mut self, reply: TuiReply) -> Self {
+            self.default_init = Some(reply);
+            self
+        }
+
+        pub(in crate::tui_plugins) fn on_update_event_contains(
+            mut self,
+            needle: impl Into<String>,
+            reply: TuiReply,
+        ) -> Self {
+            self.update_routes.push((needle.into(), None, reply));
+            self
+        }
+
+        pub(in crate::tui_plugins) fn on_update_event_and_state_contain(
+            mut self,
+            event_needle: impl Into<String>,
+            state_needle: impl Into<String>,
+            reply: TuiReply,
+        ) -> Self {
+            self.update_routes
+                .push((event_needle.into(), Some(state_needle.into()), reply));
+            self
+        }
+
+        pub(in crate::tui_plugins) fn on_update_default(mut self, reply: TuiReply) -> Self {
+            self.default_update = Some(reply);
+            self
+        }
+
+        pub(in crate::tui_plugins) fn build(&self) -> Vec<u8> {
+            const RET_AREA: u32 = 64;
+            const DATA_START: u32 = 256;
+
+            let mut data = Vec::<u8>::new();
+            let mut intern = |s: &str| -> (u32, u32) {
+                if s.is_empty() {
+                    return (DATA_START, 0);
+                }
+                let off = DATA_START + u32::try_from(data.len()).unwrap();
+                let len = u32::try_from(s.len()).unwrap();
+                data.extend_from_slice(s.as_bytes());
+                (off, len)
+            };
+
+            let (act_p, act_l) = intern(&self.activate_json);
+            let (state_pre_p, state_pre_l) = intern("{\"state\":");
+            let (state_suf_p, state_suf_l) = intern("}");
+            let emit_reply =
+                |reply: &TuiReply, intern: &mut dyn FnMut(&str) -> (u32, u32)| -> String {
+                    match reply {
+                        TuiReply::Json(v) => {
+                            let s = v.to_string();
+                            let (p, l) = intern(&s);
+                            format!("(call $write_ok (i32.const {p}) (i32.const {l}))")
+                        }
+                        TuiReply::Raw(s) => {
+                            let (p, l) = intern(s);
+                            format!("(call $write_ok (i32.const {p}) (i32.const {l}))")
+                        }
+                        TuiReply::EchoEventAsState => {
+                            "(call $echo_event_state (local.get $ev_ptr) (local.get $ev_len))"
+                                .to_owned()
+                        }
+                        TuiReply::InfiniteLoop => "(loop $spin (br $spin))".to_owned(),
+                    }
+                };
+
+            let mut init_wat = String::new();
+            for (expected_panel, reply) in &self.init_panel_routes {
+                let (pp, pl) = intern(expected_panel);
+                let body = emit_reply(reply, &mut intern);
+                let _ = writeln!(
+                    init_wat,
+                    "      (if (call $streq (local.get $p_ptr) (local.get $p_len) (i32.const {pp}) (i32.const {pl}))\n\
+                     \x20       (then {body} (br $done)))"
+                );
+            }
+            for (expected_args, reply) in &self.init_routes {
+                let (ap, al) = intern(expected_args);
+                let body = emit_reply(reply, &mut intern);
+                let _ = writeln!(
+                    init_wat,
+                    "      (if (call $streq (local.get $args_ptr) (local.get $args_len) (i32.const {ap}) (i32.const {al}))\n\
+                     \x20       (then {body} (br $done)))"
+                );
+            }
+            let default_init_wat = emit_reply(
+                self.default_init
+                    .as_ref()
+                    .unwrap_or(&TuiReply::Raw("{}".to_owned())),
+                &mut intern,
+            );
+
+            let mut update_wat = String::new();
+            for (ev_needle, st_needle, reply) in &self.update_routes {
+                let (ep, el) = intern(ev_needle);
+                let cond = if let Some(st) = st_needle {
+                    let (sp, sl) = intern(st);
+                    format!(
+                        "(i32.and (call $contains (local.get $ev_ptr) (local.get $ev_len) (i32.const {ep}) (i32.const {el})) \
+                         (call $contains (local.get $st_ptr) (local.get $st_len) (i32.const {sp}) (i32.const {sl})))"
+                    )
+                } else {
+                    format!(
+                        "(call $contains (local.get $ev_ptr) (local.get $ev_len) (i32.const {ep}) (i32.const {el}))"
+                    )
+                };
+                let body = emit_reply(reply, &mut intern);
+                let _ = writeln!(
+                    update_wat,
+                    "      (if {cond}\n\
+                     \x20       (then {body} (br $done)))"
+                );
+            }
+            let default_update_wat = emit_reply(
+                self.default_update
+                    .as_ref()
+                    .unwrap_or(&TuiReply::Raw("{}".to_owned())),
+                &mut intern,
+            );
+
+            let (err_p, err_l) = intern("unsupported");
+            let end = DATA_START + u32::try_from(data.len()).unwrap();
+            let heap_base = (end + 65535).max(65536) & !65535;
+            let pages = heap_base / 65536 + 1;
+            let mut escaped = String::new();
+            for &b in &data {
+                let _ = write!(escaped, "\\{b:02x}");
+            }
+
+            let wat = format!(
+                "(module\n\
+                 \x20 (memory (export \"memory\") {pages})\n\
+                 \x20 (global $heap (mut i32) (i32.const {heap_base}))\n\
+                 \x20 (data (i32.const {DATA_START}) \"{escaped}\")\n\
+                 \x20 (func $cabi_realloc (export \"cabi_realloc\") (param $op i32) (param $os i32) (param $al i32) (param $ns i32) (result i32)\n\
+                 \x20   (local $p i32) (local $end i32) (local $cap i32)\n\
+                 \x20   (local.set $p (i32.and (i32.add (global.get $heap) (i32.sub (local.get $al) (i32.const 1))) (i32.xor (i32.sub (local.get $al) (i32.const 1)) (i32.const -1))))\n\
+                 \x20   (if (i32.eqz (local.get $ns)) (then (return (local.get $al))))\n\
+                 \x20   (local.set $end (i32.add (local.get $p) (local.get $ns)))\n\
+                 \x20   (local.set $cap (i32.shl (memory.size) (i32.const 16)))\n\
+                 \x20   (if (i32.gt_u (local.get $end) (local.get $cap))\n\
+                 \x20     (then (if (i32.eq (memory.grow (i32.shr_u (i32.add (i32.sub (local.get $end) (local.get $cap)) (i32.const 65535)) (i32.const 16))) (i32.const -1)) (then (unreachable)))))\n\
+                 \x20   (global.set $heap (local.get $end))\n\
+                 \x20   (local.get $p))\n\
+                 \x20 (func $streq (param $p1 i32) (param $l1 i32) (param $p2 i32) (param $l2 i32) (result i32)\n\
+                 \x20   (local $i i32)\n\
+                 \x20   (if (i32.ne (local.get $l1) (local.get $l2)) (then (return (i32.const 0))))\n\
+                 \x20   (block $d (loop $lp (br_if $d (i32.ge_u (local.get $i) (local.get $l1)))\n\
+                 \x20     (if (i32.ne (i32.load8_u (i32.add (local.get $p1) (local.get $i))) (i32.load8_u (i32.add (local.get $p2) (local.get $i)))) (then (return (i32.const 0))))\n\
+                 \x20     (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $lp)))\n\
+                 \x20   (i32.const 1))\n\
+                 \x20 (func $contains (param $hp i32) (param $hl i32) (param $np i32) (param $nl i32) (result i32)\n\
+                 \x20   (local $pos i32)\n\
+                 \x20   (if (i32.eqz (local.get $nl)) (then (return (i32.const 1))))\n\
+                 \x20   (if (i32.lt_u (local.get $hl) (local.get $nl)) (then (return (i32.const 0))))\n\
+                 \x20   (block $done (loop $scan\n\
+                 \x20     (br_if $done (i32.gt_u (i32.add (local.get $pos) (local.get $nl)) (local.get $hl)))\n\
+                 \x20     (if (call $streq (i32.add (local.get $hp) (local.get $pos)) (local.get $nl) (local.get $np) (local.get $nl))\n\
+                 \x20       (then (return (i32.const 1))))\n\
+                 \x20     (local.set $pos (i32.add (local.get $pos) (i32.const 1))) (br $scan)))\n\
+                 \x20   (i32.const 0))\n\
+                 \x20 (func $write_ok (param $p i32) (param $l i32)\n\
+                 \x20   (i32.store8 (i32.const {RET_AREA}) (i32.const 0))\n\
+                 \x20   (i32.store (i32.const {ok_ptr}) (local.get $p))\n\
+                 \x20   (i32.store (i32.const {ok_len}) (local.get $l)))\n\
+                 \x20 (func $echo_event_state (param $ep i32) (param $el i32)\n\
+                 \x20   (local $tot i32) (local $buf i32)\n\
+                 \x20   (local.set $tot (i32.add (local.get $el) (i32.const {state_wrap_len})))\n\
+                 \x20   (local.set $buf (call $cabi_realloc (i32.const 0) (i32.const 0) (i32.const 1) (local.get $tot)))\n\
+                 \x20   (memory.copy (local.get $buf) (i32.const {state_pre_p}) (i32.const {state_pre_l}))\n\
+                 \x20   (memory.copy (i32.add (local.get $buf) (i32.const {state_pre_l})) (local.get $ep) (local.get $el))\n\
+                 \x20   (memory.copy (i32.add (local.get $buf) (i32.add (i32.const {state_pre_l}) (local.get $el))) (i32.const {state_suf_p}) (i32.const {state_suf_l}))\n\
+                 \x20   (call $write_ok (local.get $buf) (local.get $tot)))\n\
+                 \x20 (func $write_unsupported\n\
+                 \x20   (i32.store8 (i32.const {RET_AREA}) (i32.const 1))\n\
+                 \x20   (i32.store8 (i32.const {err_code}) (i32.const 5))\n\
+                 \x20   (i32.store (i32.const {err_ptr}) (i32.const {err_p}))\n\
+                 \x20   (i32.store (i32.const {err_len}) (i32.const {err_l})))\n\
+                 \x20 (func (export \"activate\") (param i32 i32) (result i32)\n\
+                 \x20   (call $write_ok (i32.const {act_p}) (i32.const {act_l})) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"on-config-change\") (param i32 i32) (result i32)\n\
+                 \x20   (i32.store8 (i32.const {RET_AREA}) (i32.const 0)) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"shutdown\"))\n\
+                 \x20 (func (export \"execute-tool\") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (call $write_unsupported) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"execute-command\") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (call $write_unsupported) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"on-hook\") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (call $write_unsupported) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"on-context-build\") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (i32.store8 (i32.const {RET_AREA}) (i32.const 0))\n\
+                 \x20   (memory.fill (i32.const {ok_ptr}) (i32.const 0) (i32.const 36))\n\
+                 \x20   (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"handle-service\") (param i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (call $write_unsupported) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"invoke-seam\") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (call $write_unsupported) (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"tui-init\") (param $p_ptr i32) (param $p_len i32) (param $args_ptr i32) (param $args_len i32) (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (block $done\n\
+                 {init_wat}\x20     {default_init_wat})\n\
+                 \x20   (i32.const {RET_AREA}))\n\
+                 \x20 (func (export \"tui-update\") (param $p_ptr i32) (param $p_len i32) (param $ev_ptr i32) (param $ev_len i32) (param $st_ptr i32) (param $st_len i32) (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)\n\
+                 \x20   (block $done\n\
+                 {update_wat}\x20     {default_update_wat})\n\
+                 \x20   (i32.const {RET_AREA})))\n",
+                ok_ptr = RET_AREA + 4,
+                ok_len = RET_AREA + 8,
+                err_code = RET_AREA + 4,
+                err_ptr = RET_AREA + 8,
+                err_len = RET_AREA + 12,
+                state_wrap_len = state_pre_l + state_suf_l,
+            );
+            compile_wat_component(&wat).expect("compile routed TUI component")
+        }
+    }
+
+    pub(in crate::tui_plugins) fn build_scripted(spec: &ScriptedPluginSpec) -> Vec<u8> {
+        build_json_scripted_component(spec).expect("compile scripted TUI component")
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use tempfile::tempdir;
+    use vanora_wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
 
-    fn load(source: &str, session_access: SessionAccess) -> Script {
-        Script::load(PluginTuiEntry {
+    use super::{
+        test_wasm::{RoutedTuiComponent, TuiReply, build_scripted},
+        *,
+    };
+
+    fn load_wasm(
+        wasm_bytes: Vec<u8>,
+        session_access: SessionAccess,
+        tui_permissions: &[&str],
+    ) -> Script {
+        Script::load(PluginTuiWasmEntry {
             plugin: PluginId::from("test"),
-            source: source.to_owned(),
+            wasm_bytes,
+            config_json: "{}".to_owned(),
+            cache_dir: None,
             session_access,
+            tui_permissions: tui_permissions.iter().map(|s| (*s).to_owned()).collect(),
         })
         .unwrap()
     }
 
+    fn test_ctx(view_only: bool) -> SessionCtx {
+        SessionCtx {
+            session_id: "session-a".to_owned(),
+            cwd: "/workspace".to_owned(),
+            host_id: Some("office".to_owned()),
+            view_only,
+        }
+    }
+
     #[test]
     fn demo_registers_filters_and_handles_panel_events() {
-        let demo = load(
-            include_str!("../../../vanora-tui-sdk/plugins/examples/plugin-demo/tui.js"),
-            SessionAccess::Read,
-        );
-        let context = json!({ "host": "office", "sessionId": "session-a" });
+        let wasm = RoutedTuiComponent::new(json!({
+            "tuiCommands": [{
+                "name": "plugin-demo",
+                "description": "Interactive demo panel",
+                "argumentHint": "[filter]",
+                "hasCompletion": true
+            }]
+        }))
+        .on_init_default(TuiReply::Json(json!({
+            "panel": {
+                "title": "Plugin demo",
+                "focus": "filter",
+                "controls": [
+                    { "kind": "input", "id": "filter", "label": "Filter", "value": "" },
+                    {
+                        "kind": "list",
+                        "id": "items",
+                        "items": [
+                            { "id": "alpha", "label": "Alpha" },
+                            { "id": "bravo", "label": "Bravo" }
+                        ],
+                        "selected": 0
+                    }
+                ]
+            },
+            "state": { "screen": "list", "filter": "" },
+            "requests": [{ "id": "current-session", "operation": "getSession" }]
+        })))
+        .on_update_event_contains(
+            "\"kind\":\"complete\"",
+            TuiReply::Json(json!([
+                { "value": "bravo", "label": "Bravo", "description": "Second item" }
+            ])),
+        )
+        .on_update_event_contains(
+            "\"kind\":\"change\"",
+            TuiReply::Json(json!({
+                "panel": {
+                    "title": "Plugin demo",
+                    "focus": "filter",
+                    "controls": [
+                        { "kind": "input", "id": "filter", "label": "Filter", "value": "br" },
+                        {
+                            "kind": "list",
+                            "id": "items",
+                            "items": [{ "id": "bravo", "label": "Bravo" }],
+                            "selected": 0
+                        }
+                    ]
+                },
+                "state": { "screen": "list", "filter": "br" }
+            })),
+        )
+        .on_update_event_contains(
+            "\"kind\":\"submit\"",
+            TuiReply::Json(json!({
+                "panel": {
+                    "title": "Plugin demo · Details",
+                    "controls": [{ "kind": "text", "text": "Bravo details" }]
+                },
+                "state": { "screen": "detail" }
+            })),
+        )
+        .on_update_event_contains(
+            "\"kind\":\"result\"",
+            TuiReply::Json(json!({
+                "state": {
+                    "screen": "detail",
+                    "sessionStatus": "Session data loaded · session-a\nSession name: A session"
+                }
+            })),
+        )
+        .on_update_event_and_state_contain(
+            "\"kind\":\"cancel\"",
+            "\"screen\":\"detail\"",
+            TuiReply::Json(json!({
+                "panel": {
+                    "title": "Plugin demo",
+                    "controls": [{ "kind": "text", "text": "Back to list" }]
+                },
+                "state": { "screen": "list" }
+            })),
+        )
+        .on_update_event_contains(
+            "\"kind\":\"cancel\"",
+            TuiReply::Json(json!({ "close": true })),
+        )
+        .build();
+
+        let demo = load_wasm(wasm, SessionAccess::Read, &[]);
+        let ctx = test_ctx(false);
         let command = &demo.commands()[0];
         assert_eq!(command.name, "plugin-demo");
         assert!(command.has_completion);
         let name = &command.name;
-        let completions = demo.complete(name, "", "br", &context).unwrap();
+        let completions = demo.complete(name, "", "br", &ctx).unwrap();
         assert_eq!(completions[0].value, "bravo");
 
-        let opened = demo.execute(name, "", &context).unwrap();
+        let opened = demo.execute(name, "", &ctx).unwrap();
         assert_eq!(opened.panel.unwrap().title, "Plugin demo");
         assert_eq!(opened.requests[0].id, "current-session");
         let event = json!({ "kind": "change", "id": "filter", "value": "br" });
         let filtered = demo
-            .event(name, &event, &context, &opened.state.unwrap())
+            .event(name, &event, &opened.state.unwrap(), &ctx, true)
             .unwrap();
         let view = filtered.panel.unwrap();
         let Some(Control::List { items, .. }) = view.controls.last() else {
@@ -433,7 +1029,7 @@ mod tests {
 
         let event = json!({ "kind": "submit", "id": "filter", "value": "br" });
         let detail = demo
-            .event(name, &event, &context, &filtered.state.unwrap())
+            .event(name, &event, &filtered.state.unwrap(), &ctx, true)
             .unwrap();
         assert_eq!(detail.panel.unwrap().title, "Plugin demo · Details");
         let event = json!({
@@ -441,7 +1037,7 @@ mod tests {
             "value": { "id": "session-a", "name": "A session" }
         });
         let detail = demo
-            .event(name, &event, &context, &detail.state.unwrap())
+            .event(name, &event, &detail.state.unwrap(), &ctx, false)
             .unwrap();
         assert_eq!(
             detail.state.as_ref().unwrap()["sessionStatus"],
@@ -449,11 +1045,11 @@ mod tests {
         );
         let event = json!({ "kind": "cancel" });
         let back = demo
-            .event(name, &event, &context, &detail.state.unwrap())
+            .event(name, &event, &detail.state.unwrap(), &ctx, true)
             .unwrap();
         assert_eq!(back.panel.unwrap().title, "Plugin demo");
         assert!(
-            demo.event(name, &event, &context, &back.state.unwrap())
+            demo.event(name, &event, &back.state.unwrap(), &ctx, true)
                 .unwrap()
                 .close
         );
@@ -461,64 +1057,258 @@ mod tests {
 
     #[test]
     fn timed_out_callback_leaves_following_callbacks_usable() {
-        let script = load(
-            r#"
-            module.exports = (api) => api.registerCommand("sometimes", {
-              argumentHint: "[input]",
-              handler(args) {
-                if (args === "loop") while (true) {}
-                return { status: args };
-              }
-            });
-            "#,
-            SessionAccess::None,
-        );
-        let Err(error) = script.execute("sometimes", "loop", &Value::Null) else {
+        let wasm = RoutedTuiComponent::new(json!({
+            "commands": [{
+                "name": "sometimes",
+                "description": "May loop",
+                "argumentHint": "[input]"
+            }]
+        }))
+        .on_init_args("loop", TuiReply::InfiniteLoop)
+        .on_init_args("done", TuiReply::Json(json!({ "status": "done" })))
+        .build();
+
+        let script = load_wasm(wasm, SessionAccess::None, &[]);
+        let ctx = test_ctx(false);
+        let started = std::time::Instant::now();
+        let Err(error) = script.execute("sometimes", "loop", &ctx) else {
             panic!("expected a callback timeout");
         };
         assert!(format!("{error:#}").contains("time budget"));
-        let effect = script.execute("sometimes", "done", &Value::Null).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "40ms Wasm epoch timeout should recover promptly: {:?}",
+            started.elapsed()
+        );
+        let effect = script.execute("sometimes", "done", &ctx).unwrap();
         assert_eq!(effect.status.as_deref(), Some("done"));
     }
 
     #[test]
-    fn session_requests_require_manifest_permission() {
-        let script = load(
-            r#"
-            module.exports = (api) => api.registerCommand("private", {
-              handler() {
-                return { requests: [{ id: "test", operation: "listSessions" }] };
-              }
-            });
-            "#,
-            SessionAccess::None,
+    fn session_and_recent_messages_requests_require_manifest_permissions() {
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(
+            json!({
+                "tuiCommands": [
+                    { "name": "list-cmd", "description": "List sessions" },
+                    { "name": "recent-cmd", "description": "Read recent messages" }
+                ]
+            })
+            .to_string(),
         );
-        let Err(error) = script.execute("private", "", &Value::Null) else {
-            panic!("expected a permission error");
-        };
-        assert!(error.to_string().contains("permissions.session"));
+        spec.tui_init.insert(
+            "list-cmd".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "requests": [{ "id": "r1", "operation": "listSessions" }]
+                })
+                .to_string(),
+            ),
+        );
+        spec.tui_init.insert(
+            "recent-cmd".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "effects": [{ "kind": "query", "id": "r2", "operation": "recentMessages", "limit": 10 }]
+                })
+                .to_string(),
+            ),
+        );
+        let wasm = build_scripted(&spec);
+        let ctx = test_ctx(false);
+
+        let no_session = load_wasm(wasm.clone(), SessionAccess::None, &[]);
+        let err = no_session
+            .execute("list-cmd", "", &ctx)
+            .err()
+            .expect("expected permission error");
+        assert!(format!("{err:#}").contains("permissions.session"));
+
+        let session_without_recent = load_wasm(wasm.clone(), SessionAccess::Read, &[]);
+        assert!(session_without_recent.execute("list-cmd", "", &ctx).is_ok());
+        let err = session_without_recent
+            .execute("recent-cmd", "", &ctx)
+            .err()
+            .expect("expected recentMessages permission error");
+        assert!(format!("{err:#}").contains("session.recentMessages"));
+
+        let with_recent = load_wasm(wasm, SessionAccess::Read, &["session.recentMessages"]);
+        let effect = with_recent.execute("recent-cmd", "", &ctx).unwrap();
+        assert_eq!(
+            effect.requests[0].operation,
+            Operation::RecentMessages { limit: 10 }
+        );
     }
 
     #[test]
-    fn panel_view_parses_optional_blocked_kind() {
-        let script = load(
-            r#"
-            module.exports = (api) => api.registerCommand("approve", {
-              handler() {
-                return {
-                  panel: {
-                    title: "Approve deploy",
-                    blockedKind: "permission",
-                    controls: [{ kind: "text", text: "Continue?" }]
-                  }
-                };
-              }
-            });
-            "#,
-            SessionAccess::None,
+    fn draft_insert_enforces_permission_writable_session_and_user_interaction() {
+        let wasm = RoutedTuiComponent::new(json!({
+            "tuiCommands": [{ "name": "quote", "description": "Insert quote" }]
+        }))
+        .on_init_default(TuiReply::Json(json!({
+            "draftInsert": "quoted snippet"
+        })))
+        .on_update_default(TuiReply::Json(json!({
+            "effects": [{ "kind": "draft.insert", "text": "from update" }]
+        })))
+        .build();
+
+        let unprivileged = load_wasm(wasm.clone(), SessionAccess::None, &[]);
+        let err = unprivileged
+            .execute("quote", "", &test_ctx(false))
+            .err()
+            .expect("missing draft.insert must fail");
+        assert!(format!("{err:#}").contains("draft.insert"));
+
+        let privileged = load_wasm(wasm, SessionAccess::None, &["draft.insert"]);
+        let err = privileged
+            .execute("quote", "", &test_ctx(true))
+            .err()
+            .expect("view-only session must reject draftInsert");
+        assert!(format!("{err:#}").contains("view-only"));
+
+        let ok_init = privileged.execute("quote", "", &test_ctx(false)).unwrap();
+        assert_eq!(ok_init.draft_insert.as_deref(), Some("quoted snippet"));
+
+        let err = privileged
+            .event(
+                "quote",
+                &json!({"kind": "result"}),
+                &Value::Null,
+                &test_ctx(false),
+                false,
+            )
+            .err()
+            .expect("background deliver must reject draft.insert");
+        assert!(format!("{err:#}").contains("direct user interaction"));
+
+        let ok_user = privileged
+            .event(
+                "quote",
+                &json!({"kind": "submit"}),
+                &Value::Null,
+                &test_ctx(false),
+                true,
+            )
+            .unwrap();
+        assert_eq!(ok_user.draft_insert.as_deref(), Some("from update"));
+    }
+
+    #[test]
+    fn panel_view_validates_nested_rows_columns_depth_and_node_limits() {
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(
+            json!({
+                "tuiCommands": [
+                    { "name": "nested", "description": "Valid nested layout" },
+                    { "name": "too-deep", "description": "Exceeds depth 8" },
+                    { "name": "too-many", "description": "Exceeds 256 nodes" },
+                    { "name": "approve", "description": "Blocked status" }
+                ]
+            })
+            .to_string(),
         );
-        let effect = script.execute("approve", "", &Value::Null).unwrap();
-        let panel = effect.panel.expect("panel");
+        spec.tui_init.insert(
+            "nested".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "view": {
+                        "title": "Review Layout",
+                        "focus": "findings",
+                        "controls": [{
+                            "kind": "row",
+                            "children": [
+                                {
+                                    "kind": "column",
+                                    "children": [
+                                        { "kind": "text", "text": "Findings" },
+                                        {
+                                            "kind": "list",
+                                            "id": "findings",
+                                            "items": [{ "id": "f1", "label": "Issue 1" }],
+                                            "selected": 0
+                                        }
+                                    ]
+                                },
+                                {
+                                    "kind": "column",
+                                    "children": [
+                                        { "kind": "input", "id": "note", "label": "Note", "value": "ok" }
+                                    ]
+                                }
+                            ]
+                        }]
+                    }
+                })
+                .to_string(),
+            ),
+        );
+
+        let mut deep = json!({ "kind": "text", "text": "leaf" });
+        for _ in 0..MAX_WIDGET_DEPTH {
+            deep = json!({ "kind": "column", "children": [deep] });
+        }
+        spec.tui_init.insert(
+            "too-deep".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "panel": { "title": "Deep", "controls": [deep] }
+                })
+                .to_string(),
+            ),
+        );
+
+        let many: Vec<Value> = (0..=MAX_WIDGET_NODES)
+            .map(|i| json!({ "kind": "text", "text": format!("n{i}") }))
+            .collect();
+        spec.tui_init.insert(
+            "too-many".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "panel": { "title": "Many", "controls": many }
+                })
+                .to_string(),
+            ),
+        );
+
+        spec.tui_init.insert(
+            "approve".to_owned(),
+            ScriptedAction::ok(
+                json!({
+                    "panel": {
+                        "title": "Approve deploy",
+                        "blockedKind": "permission",
+                        "controls": [{ "kind": "text", "text": "Continue?" }]
+                    }
+                })
+                .to_string(),
+            ),
+        );
+
+        let wasm = build_scripted(&spec);
+        let cache = tempdir().unwrap();
+        let script = Script::load(PluginTuiWasmEntry {
+            plugin: PluginId::from("layout"),
+            wasm_bytes: wasm,
+            config_json: "{}".to_owned(),
+            cache_dir: Some(cache.path().to_path_buf()),
+            session_access: SessionAccess::None,
+            tui_permissions: Vec::new(),
+        })
+        .unwrap();
+        let ctx = test_ctx(false);
+
+        let ok = script.execute("nested", "", &ctx).unwrap();
+        assert_eq!(ok.panel.unwrap().title, "Review Layout");
+
+        let deep_err = script.execute("too-deep", "", &ctx).err().unwrap();
+        assert!(format!("{deep_err:#}").contains("depth"));
+
+        let many_err = script.execute("too-many", "", &ctx).err().unwrap();
+        assert!(format!("{many_err:#}").contains("node count"));
+
+        let blocked = script.execute("approve", "", &ctx).unwrap();
+        let panel = blocked.panel.expect("panel");
         assert_eq!(panel.title, "Approve deploy");
         assert_eq!(panel.blocked_kind, Some(PluginBlockedKind::Permission));
     }

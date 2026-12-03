@@ -1,14 +1,23 @@
-//! Bridges local frontend plugins to the active Vanora tab and the framework panel.
+//! Bridges local WebAssembly frontend plugins to the active Vanora tab and the framework panel.
 
 mod script;
+#[cfg(test)]
+mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicU64, Ordering},
+    task::{Context as TaskContext, Poll},
+};
 
-use vanora_core::plugins::discover_tui_plugins;
+use tokio::io::AsyncWrite;
+use vanora_core::{SessionImport, SessionSnapshot, plugins::discover_tui_wasm_plugins};
 use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
+use vanora_wasm_host::SessionCtx;
 
 use self::script::{
-    Command, Control, Effect, Operation, PanelView, PluginBlockedKind, Request, Script,
+    Command, Control, Effect, MAX_RECENT_MESSAGES_LIMIT, Operation, PanelView, PluginBlockedKind,
+    Request, Script,
 };
 use crate::{
     slash_commands::{CommandAccess, find_command, slash_input},
@@ -17,6 +26,8 @@ use crate::{
 
 const MAX_PENDING: usize = 8;
 const MAX_SESSIONS: usize = 200;
+const MAX_RECENT_MESSAGES_BYTES: usize = 64 * 1024;
+const MAX_REMOTE_SESSION_JSONL_BYTES: usize = 64 * 1024 * 1024;
 static NEXT_PANEL: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
@@ -38,7 +49,7 @@ impl Catalog {
         } else {
             VanoraSettings::read_for_user(user_config_dir)
         };
-        let (entries, errors) = discover_tui_plugins(&PluginLoadConfig {
+        let (entries, errors) = discover_tui_wasm_plugins(&PluginLoadConfig {
             workspace,
             user_config_dir,
             settings: &settings,
@@ -91,24 +102,26 @@ impl Catalog {
 #[derive(Default)]
 pub(crate) struct TabPlugins {
     catalog: Option<Arc<Catalog>>,
-    context: Value,
+    context: SessionCtx,
     panel: Option<OpenPanel>,
 }
 
 pub(crate) fn bind(tab: &mut Tab, catalog: &Arc<Catalog>) {
-    if catalog.is_empty()
-        || tab
-            .app
-            .tui_plugins
-            .catalog
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, catalog))
-    {
+    if catalog.is_empty() {
         return;
     }
     let context = Origin::new(tab).context;
-    tab.app.tui_plugins.catalog = Some(Arc::clone(catalog));
     tab.app.tui_plugins.context = context;
+    if tab
+        .app
+        .tui_plugins
+        .catalog
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, catalog))
+    {
+        return;
+    }
+    tab.app.tui_plugins.catalog = Some(Arc::clone(catalog));
 }
 
 pub(crate) fn unload(app: &mut App) {
@@ -155,13 +168,28 @@ pub(crate) fn complete(
     preceding: &str,
     prefix: &str,
 ) -> Vec<PromptAutocompleteItem> {
-    let Some((script, command, _)) = command(app, name) else {
+    let view_only = app.is_view_only();
+    let Some(catalog) = app.tui_plugins.catalog.clone() else {
         return Vec::new();
     };
-    if !command.has_completion {
+    if app
+        .prompt_resource_items
+        .iter()
+        .any(|item| item.value == name)
+    {
         return Vec::new();
     }
-    match script.complete(name, preceding, prefix, &app.tui_plugins.context) {
+    let Some((script, command_meta, _)) = catalog.command(name) else {
+        return Vec::new();
+    };
+    if !command_meta.has_completion {
+        return Vec::new();
+    }
+    let mut ctx = app.tui_plugins.context.clone();
+    if view_only {
+        ctx.view_only = true;
+    }
+    match script.complete(name, preceding, prefix, &ctx) {
         Ok(items) => rank_prompt_autocomplete_items(
             prefix,
             items.into_iter().map(|item| PromptAutocompleteItem {
@@ -198,26 +226,44 @@ pub(crate) fn execute(
     let Some((name, end)) = slash_input(prompt) else {
         return false;
     };
-    let Some((script, metadata, script_index)) = command(&tab.app, name) else {
+    let Some((has_arg_hint, script_index, catalog)) =
+        command(&tab.app, name).and_then(|(_, metadata, idx)| {
+            Some((
+                metadata.argument_hint.is_some(),
+                idx,
+                tab.app.tui_plugins.catalog.clone()?,
+            ))
+        })
+    else {
         return false;
     };
     let arguments = prompt[end..].trim();
+    clear_submitted_command(&mut tab.app, prompt);
+    tab.app.cancel_prompt_autocomplete();
+
     if !CommandAccess::from(&tab.app).allows_prompt_resources() {
         tab.app.status = format!("/{name} is available in an idle, writable session");
-    } else if metadata.argument_hint.is_none() && !arguments.is_empty() {
+        return true;
+    }
+    if !has_arg_hint && !arguments.is_empty() {
         tab.app.status = format!("Use /{name} without arguments");
-    } else {
-        let origin = Origin::new(tab);
-        let result = script.execute(name, arguments, &origin.context);
-        match result.and_then(|effect| {
+        return true;
+    }
+
+    let origin = Origin::new(tab);
+    let script = &catalog.scripts[script_index];
+    let result = script
+        .execute(name, arguments, &origin.context)
+        .and_then(|effect| {
             let status = effect.status.as_deref().map(sanitize_single_line);
             if effect.close {
-                return Ok((None, status));
+                return Ok((None, effect.draft_insert, status));
             }
             let Effect {
                 panel,
                 state,
                 requests,
+                draft_insert,
                 ..
             } = effect;
             let panel = match panel {
@@ -241,19 +287,21 @@ pub(crate) fn execute(
                 None if requests.is_empty() => None,
                 None => bail!("open a panel before requesting a client operation"),
             };
-            Ok((panel, status))
-        }) {
-            Ok((panel, status)) => {
-                tab.app.tui_plugins.panel = panel;
-                if let Some(status) = status {
-                    tab.app.status = status;
-                }
+            Ok((panel, draft_insert, status))
+        });
+
+    match result {
+        Ok((panel, draft_insert, status)) => {
+            tab.app.tui_plugins.panel = panel;
+            if let Some(draft) = draft_insert.as_deref() {
+                insert_draft_text(&mut tab.app, draft);
             }
-            Err(error) => tab.app.status = failure(name, &error),
+            if let Some(status) = status {
+                tab.app.status = status;
+            }
         }
+        Err(error) => tab.app.status = failure(name, &error),
     }
-    clear_submitted_command(&mut tab.app, prompt);
-    tab.app.cancel_prompt_autocomplete();
     true
 }
 
@@ -268,6 +316,7 @@ pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
     Some(ProgramStatus::blocked(kind, Some(&panel.title)))
 }
 
+/// Renders the cached `Panel` widget tree without invoking any Wasm plugin exports.
 pub(crate) fn draw(app: &App, frame: &mut Frame<'_>) {
     if let Some(panel) = app.tui_plugins.panel.as_ref() {
         let viewport = crate::draw::frame_viewport(frame.area());
@@ -320,53 +369,64 @@ pub(crate) fn dispatch_with_tab_row(app: &mut App, event: &Event, tab_strip_row:
             }
             PanelEvent::Cancel => (json!({"kind":"cancel"}), true),
         };
-        apply(app, panel, event, cancel);
+        apply(app, panel, event, cancel, true);
     } else {
         app.tui_plugins.panel = Some(panel);
     }
     true
 }
 
-fn apply(app: &mut App, mut panel: OpenPanel, event: Value, cancel: bool) {
-    let Some(catalog) = &app.tui_plugins.catalog else {
+fn apply(app: &mut App, mut panel: OpenPanel, event: Value, cancel: bool, user_initiated: bool) {
+    let Some(catalog) = app.tui_plugins.catalog.clone() else {
         return;
     };
     let script = &catalog.scripts[panel.script];
+    let mut ctx = panel.origin.context.clone();
+    if app.is_view_only() {
+        ctx.view_only = true;
+    }
+    let command_name = panel.command.clone();
     let result = script
-        .event(&panel.command, &event, &panel.origin.context, &panel.state)
+        .event(&command_name, &event, &panel.state, &ctx, user_initiated)
         .and_then(|effect| {
-            if let Some(status) = effect.status {
-                app.status = sanitize_single_line(&status);
-            }
-            if effect.close || (cancel && effect.panel.is_none()) {
-                return Ok(false);
-            }
-            if let Some(state) = effect.state {
-                panel.state = state;
-            }
-            if let Some(view) = effect.panel {
-                let focus = view.focus.clone();
-                panel.title = view.title.clone();
-                panel.blocked_kind = view.blocked_kind.map(Into::into);
-                panel.panel.get_mut().replace(panel_widget(view));
-                if let Some(focus) = focus {
-                    panel.panel.get_mut().focus(&focus);
+            let closing = effect.close || (cancel && effect.panel.is_none());
+            if !closing {
+                if let Some(state) = effect.state {
+                    panel.state = state;
                 }
-                panel.pending.retain(|_, pending| {
-                    let mounted = panel.panel.get_mut().accepts(&pending.address);
-                    if !mounted {
-                        pending.task.abort();
+                if let Some(view) = effect.panel {
+                    let focus = view.focus.clone();
+                    panel.title = view.title.clone();
+                    panel.blocked_kind = view.blocked_kind.map(Into::into);
+                    panel.panel.get_mut().replace(panel_widget(view));
+                    if let Some(focus) = focus {
+                        panel.panel.get_mut().focus(&focus);
                     }
-                    mounted
-                });
+                    panel.pending.retain(|_, pending| {
+                        let mounted = panel.panel.get_mut().accepts(&pending.address);
+                        if !mounted {
+                            pending.task.abort();
+                        }
+                        mounted
+                    });
+                }
+                panel.start_requests(effect.requests)?;
             }
-            panel.start_requests(effect.requests)?;
-            Ok(true)
+            Ok((!closing, effect.draft_insert, effect.status))
         });
     match result {
-        Ok(true) => app.tui_plugins.panel = Some(panel),
-        Ok(false) => {}
-        Err(error) => app.status = failure(&panel.command, &error),
+        Ok((keep_open, draft_insert, status)) => {
+            if let Some(draft) = draft_insert.as_deref() {
+                insert_draft_text(app, draft);
+            }
+            if let Some(status) = status.as_deref() {
+                app.status = sanitize_single_line(status);
+            }
+            if keep_open {
+                app.tui_plugins.panel = Some(panel);
+            }
+        }
+        Err(error) => app.status = failure(&command_name, &error),
     }
 }
 
@@ -400,13 +460,49 @@ pub(crate) fn deliver(app: &mut App, message: ClientResult) {
         Ok(value) => json!({"kind":"result","id":pending.id,"ok":true,"value":value}),
         Err(error) => json!({"kind":"result","id":pending.id,"ok":false,"error":error}),
     };
-    apply(app, panel, event, false);
+    apply(app, panel, event, false, false);
+}
+
+fn sanitize_draft_text(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    while cursor < raw.len() {
+        let rest = &raw[cursor..];
+        if let Some(escape_len) = terminal_escape_sequence_len(rest) {
+            cursor += escape_len;
+            continue;
+        }
+        if rest.starts_with("\r\n") {
+            clean.push('\n');
+            cursor += 2;
+            continue;
+        }
+        let ch = rest
+            .chars()
+            .next()
+            .expect("cursor stays on UTF-8 char boundary");
+        match ch {
+            '\r' | '\n' => clean.push('\n'),
+            '\t' => clean.push_str("    "),
+            c if !c.is_control() => clean.push(c),
+            _ => {}
+        }
+        cursor += ch.len_utf8();
+    }
+    clean
+}
+
+fn insert_draft_text(app: &mut App, raw: &str) {
+    let sanitized = sanitize_draft_text(raw);
+    if !sanitized.is_empty() {
+        app.insert_prompt_paste(&sanitized);
+    }
 }
 
 struct Origin {
     tab: usize,
     session: Option<String>,
-    context: Value,
+    context: SessionCtx,
 }
 
 impl Origin {
@@ -423,15 +519,77 @@ impl Origin {
         let cwd = tab
             .local_resources
             .as_ref()
-            .map(|resources| resources.directory.to_string_lossy());
+            .map(|resources| resources.directory.to_string_lossy().into_owned())
+            .or_else(|| {
+                tab.app
+                    .workspace_root
+                    .as_ref()
+                    .map(|root| root.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
         Self {
             tab: tab.id,
-            context: json!({
-                "host": host, "sessionId": session, "remote": remote,
-                "viewOnly": tab.app.is_view_only(), "cwd": cwd,
-            }),
+            context: SessionCtx {
+                session_id: session.clone().unwrap_or_default(),
+                cwd,
+                host_id: Some(host.to_owned()),
+                view_only: tab.app.is_view_only(),
+            },
             session,
         }
+    }
+}
+
+struct BoundedAsyncWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+}
+
+impl<W> BoundedAsyncWriter<W> {
+    fn new(inner: W, limit: usize) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for BoundedAsyncWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.written.saturating_add(buf.len()) > self.limit {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "session export exceeds size limit",
+            )));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                self.written += n;
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -443,33 +601,212 @@ enum SessionSource {
 
 impl SessionSource {
     async fn execute(self, operation: Operation, current: Option<String>) -> Result<Value> {
-        let only_current = matches!(operation, Operation::GetSession);
-        if only_current && current.is_none() {
-            bail!("the current session has no persisted ID");
-        }
-        let include = |id: &str| !only_current || current.as_deref() == Some(id);
-        let mut rows: Vec<Value> = match self {
-            Self::Local(store) => {
-                // This blocking iterator only reads summaries. A cancelled panel stops awaiting it.
-                let rows = tokio::task::spawn_blocking(move || {
-                    store.map(|store| store.list_sessions()).transpose()
-                }).await??.unwrap_or_default();
-                rows.into_iter().filter_map(|row| {
-                    let id = row.id.to_string();
-                    include(&id).then(|| json!({"id": id, "name": row.display_name, "entryCount": row.entry_count}))
-                }).take(MAX_SESSIONS).collect()
+        match operation {
+            Operation::GetSession | Operation::ListSessions => {
+                let only_current = matches!(operation, Operation::GetSession);
+                if only_current && current.is_none() {
+                    bail!("the current session has no persisted ID");
+                }
+                let include = |id: &str| !only_current || current.as_deref() == Some(id);
+                let mut rows: Vec<Value> = match self {
+                    Self::Local(store) => {
+                        // This blocking iterator only reads summaries. A cancelled panel stops awaiting it.
+                        let rows = tokio::task::spawn_blocking(move || {
+                            store.map(|store| store.list_sessions()).transpose()
+                        })
+                        .await??
+                        .unwrap_or_default();
+                        rows.into_iter()
+                            .filter_map(|row| {
+                                let id = row.id.to_string();
+                                include(&id).then(|| {
+                                    json!({
+                                        "id": id,
+                                        "name": row.display_name,
+                                        "entryCount": row.entry_count,
+                                    })
+                                })
+                            })
+                            .take(MAX_SESSIONS)
+                            .collect()
+                    }
+                    Self::Remote(client) => client
+                        .list_session_summaries()
+                        .await?
+                        .into_iter()
+                        .filter(|row| include(&row.session_id))
+                        .take(MAX_SESSIONS)
+                        .map(|row| {
+                            json!({
+                                "id": row.session_id,
+                                "name": row.session_name,
+                                "entryCount": row.entry_count,
+                            })
+                        })
+                        .collect(),
+                };
+                if only_current {
+                    Ok(rows.pop().unwrap_or_else(|| json!({"id": current})))
+                } else {
+                    Ok(Value::Array(rows))
+                }
             }
-            Self::Remote(client) => client.list_session_summaries().await?
-                .into_iter().filter(|row| include(&row.session_id)).take(MAX_SESSIONS)
-                .map(|row| json!({"id":row.session_id,"name":row.session_name,"entryCount":row.entry_count}))
-                .collect(),
-        };
-        if only_current {
-            Ok(rows.pop().unwrap_or_else(|| json!({"id": current})))
-        } else {
-            Ok(Value::Array(rows))
+            Operation::RecentMessages { limit } => {
+                let Some(session_id) = current else {
+                    bail!("the current session has no persisted ID");
+                };
+                let snapshot = self.load_snapshot(&session_id).await?;
+                recent_messages_from_snapshot(&snapshot, limit)
+            }
         }
     }
+
+    async fn load_snapshot(self, session_id: &str) -> Result<SessionSnapshot> {
+        match self {
+            Self::Local(store) => {
+                let store = store.context("local session store is unavailable")?;
+                let parsed: SessionId = session_id.parse().context("invalid local session ID")?;
+                Ok(tokio::task::spawn_blocking(move || store.load(parsed)).await??)
+            }
+            Self::Remote(client) => {
+                use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
+                let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+                let mut writer = BoundedAsyncWriter::new(
+                    tokio::fs::File::from_std(file),
+                    MAX_REMOTE_SESSION_JSONL_BYTES,
+                );
+                client
+                    .download_session_jsonl(session_id, &mut writer)
+                    .await?;
+                let mut file = writer.into_inner();
+                file.flush().await?;
+                file.rewind().await?;
+                let std_file = file.into_std().await;
+                tokio::task::spawn_blocking(move || {
+                    Ok(SessionImport::read_jsonl(std_file)?.into_snapshot())
+                })
+                .await?
+            }
+        }
+    }
+}
+
+fn floor_utf8_boundary(text: &str, max_bytes: usize) -> usize {
+    if max_bytes >= text.len() {
+        return text.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn extract_assistant_visible_text(payload: &Value) -> Option<String> {
+    let blocks = payload
+        .get("replay")
+        .and_then(|replay| replay.get("content"))
+        .or_else(|| payload.get("content"))
+        .and_then(Value::as_array);
+    if let Some(blocks) = blocks.filter(|items| !items.is_empty()) {
+        let mut parts = Vec::new();
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                let clean = sanitize_terminal_text(text);
+                if !clean.trim().is_empty() {
+                    parts.push(clean);
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n\n"));
+        }
+        return None;
+    }
+    payload
+        .get("text")
+        .and_then(Value::as_str)
+        .or_else(|| payload.as_str())
+        .map(sanitize_terminal_text)
+        .filter(|clean| !clean.trim().is_empty())
+}
+
+fn recent_messages_from_snapshot(snapshot: &SessionSnapshot, limit: usize) -> Result<Value> {
+    let max_items = limit.min(MAX_RECENT_MESSAGES_LIMIT);
+    if max_items == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let branch = snapshot.active_branch()?;
+    let mut visible: Vec<(&'static str, String)> = Vec::new();
+    for entry in branch {
+        if entry.kind != "message" {
+            continue;
+        }
+        let Some(kind) = entry.data.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let payload = entry.data.get("payload");
+        match kind {
+            "user" | "user_with_images" | "user_at" => {
+                if entry.data.get(vanora_core::RPC_BASH_DATA_FIELD).is_some()
+                    || entry
+                        .data
+                        .get("vanoraRpcBash")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let raw = payload.and_then(Value::as_str).or_else(|| {
+                    payload
+                        .and_then(|value| value.get("text"))
+                        .and_then(Value::as_str)
+                });
+                if let Some(raw) = raw {
+                    let clean = sanitize_terminal_text(raw);
+                    if !clean.trim().is_empty() && parse_skill_message(&clean).is_none() {
+                        visible.push(("user", clean));
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(payload) = payload
+                    && let Some(clean) = extract_assistant_visible_text(payload)
+                {
+                    visible.push(("assistant", clean));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut remaining_bytes = MAX_RECENT_MESSAGES_BYTES;
+    let mut selected = Vec::new();
+    for (role, text) in visible.into_iter().rev().take(max_items) {
+        if remaining_bytes == 0 {
+            break;
+        }
+        let bounded_text = if text.len() <= remaining_bytes {
+            remaining_bytes -= text.len();
+            text
+        } else {
+            let cut = floor_utf8_boundary(&text, remaining_bytes);
+            remaining_bytes = 0;
+            if cut == 0 {
+                break;
+            }
+            text[..cut].to_owned()
+        };
+        selected.push(json!({
+            "role": role,
+            "text": bounded_text,
+        }));
+    }
+    selected.reverse();
+    Ok(Value::Array(selected))
 }
 
 struct Pending {
@@ -603,22 +940,38 @@ impl Drop for OpenPanel {
 }
 
 fn panel_widget(view: PanelView) -> Widget {
+    Widget::popup(
+        sanitize_single_line(&view.title),
+        72,
+        18,
+        Widget::column(build_widgets(view.controls, false)),
+    )
+    .style(theme::fg("border"))
+}
+
+fn build_widgets(controls: Vec<Control>, in_row: bool) -> Vec<Widget> {
     let mut children = Vec::new();
-    for control in view.controls {
+    for control in controls {
         match control {
             Control::Text { text } => {
                 children.push(Widget::text(sanitize_terminal_text(&text)).style(theme::fg("text")))
             }
             Control::Input { id, label, value } => {
-                if !label.is_empty() {
-                    children
-                        .push(Widget::text(sanitize_single_line(&label)).style(theme::fg("muted")));
+                let input = Widget::input(id, sanitize_single_line(&value))
+                    .style(theme::fg("text"))
+                    .highlight_style(theme::fg("accent").add_modifier(Modifier::REVERSED));
+                if label.is_empty() {
+                    children.push(input);
+                } else {
+                    let label_widget =
+                        Widget::text(sanitize_single_line(&label)).style(theme::fg("muted"));
+                    if in_row {
+                        children.push(Widget::column(vec![label_widget, input]));
+                    } else {
+                        children.push(label_widget);
+                        children.push(input);
+                    }
                 }
-                children.push(
-                    Widget::input(id, sanitize_single_line(&value))
-                        .style(theme::fg("text"))
-                        .highlight_style(theme::fg("accent").add_modifier(Modifier::REVERSED)),
-                );
             }
             Control::List {
                 id,
@@ -635,13 +988,13 @@ fn panel_widget(view: PanelView) -> Widget {
                         .highlight_style(theme::fg("accent").add_modifier(Modifier::REVERSED)),
                 );
             }
+            Control::Row { children: nested } => {
+                children.push(Widget::row(build_widgets(nested, true)));
+            }
+            Control::Column { children: nested } => {
+                children.push(Widget::column(build_widgets(nested, false)));
+            }
         }
     }
-    Widget::popup(
-        sanitize_single_line(&view.title),
-        72,
-        18,
-        Widget::column(children),
-    )
-    .style(theme::fg("border"))
+    children
 }
