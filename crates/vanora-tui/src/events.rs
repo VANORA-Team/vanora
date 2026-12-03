@@ -118,8 +118,7 @@ pub(crate) enum UiEvent {
     /// The team the session joined, its other members and its board.
     TeamSnapshot(vanora_core::TeamSnapshot),
     AgentState {
-        goal: GoalState,
-        todos: TodoState,
+        goal_and_todos: Option<(GoalState, TodoState)>,
         plan_active: bool,
         permission_preset: Option<PermissionPreset>,
         /// The independent axes reported alongside the preset label.
@@ -127,7 +126,6 @@ pub(crate) enum UiEvent {
     },
     /// A `/goal` mutation applied by the session worker.
     GoalChanged {
-        goal: GoalState,
         message: String,
     },
     /// A `/goal` mutation the session worker rejected.

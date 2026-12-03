@@ -1713,16 +1713,28 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
 
 #[tokio::test]
 async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
-    // Hold the automatic turn open so the state and abort requests must be
-    // handled by the running session path, rather than waiting for a provider error.
+    // Hold each provider response until the test has sent the live controls.
     let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind model stub");
     let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
-    let model_routes = Router::new().route(
-        "/v1/chat/completions",
-        post(std::future::pending::<axum::http::StatusCode>),
-    );
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let model_routes = Router::new().route("/v1/chat/completions", post({
+        let started = started.clone();
+        let release = release.clone();
+        move || {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                let chunk = json!({"id":"goal","object":"chat.completion.chunk","model":"deepseek-chat",
+                    "choices":[{"index":0,"delta":{"content":"Checking."},"finish_reason":"stop"}]});
+                ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }
+        }
+    }));
     let model = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
     let server = TestServer::start_with_config(|directory| {
         let mut config = test_config(directory, "deepseek-chat", ThinkingSelection::Unspecified);
@@ -1747,38 +1759,40 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
             id: Some("goal-set".to_owned()),
-            input: json!({"action": "set", "objective": "Align /goal with Codex"}),
+            input: json!({"action": "set", "objective": "Verify the release artifacts"}),
         }))
         .await
         .expect("set the goal");
-    let response = loop {
-        if let RpcOutputRecord::Response(reply) = next_record(&mut reader).await
-            && reply.id.as_deref() == Some("goal-set")
-        {
-            break reply;
-        }
-    };
-    assert!(response.success, "{:?}", response.error);
+    let (response, broadcast) = goal_response_and_event(&mut reader, "goal-set", "active").await;
     assert_eq!(response.command, "set_goal");
     let data = response.data.expect("set_goal data");
-    assert_eq!(data["goal"]["goal"]["title"], "Align /goal with Codex");
+    assert_eq!(
+        data["goal"]["goal"]["title"],
+        "Verify the release artifacts"
+    );
     assert!(
         data["message"]
             .as_str()
             .unwrap()
-            .contains("Align /goal with Codex")
+            .contains("Verify the release artifacts")
     );
-    let broadcast = loop {
-        if let RpcOutputRecord::SessionEvent(event) = next_record(&mut reader).await
-            && event.event["type"] == "goal_todo_state_changed"
-        {
-            break event;
-        }
-    };
     assert_eq!(
         broadcast.event["goal"]["goal"]["title"],
-        "Align /goal with Codex"
+        "Verify the release artifacts"
     );
+
+    timeout(RESPONSE_TIMEOUT, started.notified())
+        .await
+        .expect("goal reached provider");
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("goal-pause".to_owned()),
+            input: json!({"action": "pause"}),
+        }))
+        .await
+        .expect("pause during the model request");
+    let (paused, event) = goal_response_and_event(&mut reader, "goal-pause", "paused").await;
+    assert_eq!(paused.data.unwrap()["goal"], event.event["goal"]);
 
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
@@ -1788,9 +1802,25 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
         .expect("read state");
     let state = next_success(&mut reader).await;
     let state = state.data.expect("state data");
-    assert_eq!(state["goal"]["goal"]["title"], "Align /goal with Codex");
-    assert_eq!(state["goal"]["goal"]["status"], "active");
+    assert_eq!(
+        state["goal"]["goal"]["title"],
+        "Verify the release artifacts"
+    );
+    assert_eq!(state["goal"]["goal"]["status"], "paused");
     assert_eq!(state["isBusy"], true);
+
+    release.notify_one();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("goal-resume".to_owned()),
+            input: json!({"action": "resume"}),
+        }))
+        .await
+        .expect("resume paused goal");
+    goal_response_and_event(&mut reader, "goal-resume", "active").await;
+    timeout(RESPONSE_TIMEOUT, started.notified())
+        .await
+        .expect("resumed goal reached provider");
 
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::Abort {
@@ -1825,6 +1855,31 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
     server.stop().await;
     model.abort();
     let _ = model.await;
+}
+
+async fn goal_response_and_event(
+    reader: &mut RemoteSessionReader,
+    id: &str,
+    status: &str,
+) -> (RpcResponse, SessionEventEnvelope) {
+    let mut response = None;
+    let mut event = None;
+    while response.is_none() || event.is_none() {
+        match next_record(reader).await {
+            RpcOutputRecord::Response(reply) if reply.id.as_deref() == Some(id) => {
+                assert!(reply.success, "{:?}", reply.error);
+                response = Some(reply);
+            }
+            RpcOutputRecord::SessionEvent(change)
+                if change.event["type"] == "goal_todo_state_changed"
+                    && change.event["goal"]["goal"]["status"] == status =>
+            {
+                event = Some(change);
+            }
+            _ => {}
+        }
+    }
+    (response.unwrap(), event.unwrap())
 }
 
 #[tokio::test]

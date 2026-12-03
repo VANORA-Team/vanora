@@ -2144,6 +2144,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     }
     let pending_switch = agent.pending_switch_handle();
     let permission_control = agent.begin_live_permissions();
+    let goal_control = agent.begin_live_goals();
 
     let mut abort_responses = AbortResponses::new();
     let mut pending_compaction = None;
@@ -2262,6 +2263,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         }
                         RpcInputRecord::Command(command) => {
                             handle_running_command(HandleRunningCommandParams {
+                                goal_control: &goal_control,
                                 response,
                                 command,
                                 queue,
@@ -2285,6 +2287,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             }
         }
     };
+    drop(goal_control);
     agent.finish_live_permissions();
     sync_agent_state(agent, events);
     let mut prompt_succeeded = result.is_ok();
@@ -2339,6 +2342,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
 }
 
 struct HandleRunningCommandParams<'a> {
+    goal_control: &'a vanora_core::SessionGoalControl,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     command: RpcCommand,
     queue: &'a AgentQueueHandle,
@@ -2357,6 +2361,7 @@ struct HandleRunningCommandParams<'a> {
 
 async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
     let HandleRunningCommandParams {
+        goal_control,
         response,
         command,
         queue,
@@ -2503,13 +2508,18 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             command.command_name(),
             "session tree changes require an idle session",
         ),
-        RpcCommand::SetGoal { id, .. } => send_failure(
-            response,
-            id,
-            "set_goal",
-            "goal changes are unavailable while a turn is running; wait for it to finish"
-                .to_owned(),
-        ),
+        RpcCommand::SetGoal { id, input } => {
+            goal_control.submit(input, move |result| {
+                match result {
+                    Ok(result) => send_response(
+                        response,
+                        RpcResponse::success(id, "set_goal", Some(json!(result))),
+                    ),
+                    Err(error) => send_failure(response, id, "set_goal", format!("{error:#}")),
+                }
+                Ok(())
+            });
+        }
         RpcCommand::SetPlan { id, .. } => send_failure(
             response,
             id,

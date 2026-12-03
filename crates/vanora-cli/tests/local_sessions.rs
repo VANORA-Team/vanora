@@ -1282,6 +1282,11 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     let project = TestProject::new();
     let store = project.store();
     let session = create_session(&store, None);
+    fs::write(
+        project.1.join(".vanora/settings.json"),
+        r#"{"toolExposure":"full"}"#,
+    )
+    .expect("expose the blocking ask tool for this fixture");
 
     let model_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -1309,7 +1314,7 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
         )
         .await
         .expect("send set_goal");
-    let held_request = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+    let mut held_request = tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
         .await
         .expect("the automatic goal continuation reaches the provider")
         .expect("accept the held provider request")
@@ -1381,8 +1386,160 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
         "the goal continuation should still be running"
     );
 
+    // The first response belongs to the old objective. The next provider
+    // request must use the edit even though the original run was still busy.
+    stdin.write_all(format!("{}\n",
+        json!({"type":"set_goal","id":"edit","input":{"action":"edit","objective":"Review the final patch"}}),
+    ).as_bytes()).await.unwrap();
+    let edited = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_scoped_rpc_response(&mut stdout, "edit"),
+    )
+    .await
+    .expect("the goal edit must settle while the provider still holds the request");
+    assert_eq!(edited["success"], true, "{edited}");
+    assert_eq!(
+        edited["data"]["goal"]["goal"]["title"],
+        "Review the final patch"
+    );
+    stdin
+        .write_all(b"{\"type\":\"get_state\",\"id\":\"edit-state\"}\n")
+        .await
+        .unwrap();
+    let busy = read_scoped_rpc_response(&mut stdout, "edit-state").await;
+    assert_eq!(
+        busy["data"]["goal"]["goal"]["title"],
+        "Review the final patch"
+    );
+    assert_eq!(busy["data"]["isBusy"], true);
+    read_fixture_request(&mut held_request).await;
+    let chunk = json!({"id":"fixture","object":"chat.completion.chunk","model":MODEL,
+        "choices":[{"index":0,"delta":{"content":"Checking."},"finish_reason":"stop"}]});
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    held_request.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).as_bytes()).await.unwrap();
+    let (mut next_request, _) =
+        tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    let request = read_fixture_request(&mut next_request).await;
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "system"
+                && message["content"]
+                    .to_string()
+                    .contains("Review the final patch")),
+        "{request}"
+    );
+
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"]
+                    .to_string()
+                    .contains("The user updated the current goal objective")
+            }),
+        "the revised objective is steered into the ongoing conversation: {request}"
+    );
+
+    // A user can replace the goal while a tool is waiting for an answer.
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "ask"),
+        "the held request must expose ask"
+    );
+    let ask = json!({"index":0,"id":"ask-one","type":"function","function":{"name":"ask",
+        "arguments":json!({"questions":[{"question":"Which file should I use?"}],"blocking":true}).to_string()}});
+    let chunk = json!({"id":"fixture-tool","object":"chat.completion.chunk","model":MODEL,
+        "choices":[{"index":0,"delta":{"tool_calls":[ask]},"finish_reason":"tool_calls"}]});
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    next_request.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+    ).as_bytes()).await.unwrap();
+    let ask_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = stdout.next_line().await.unwrap().expect("RPC output");
+            let record: Value = serde_json::from_str(&line).unwrap();
+            if record["type"] == "interaction_request" && record["kind"]["type"] == "question" {
+                break record["id"].as_u64().expect("question ID");
+            }
+        }
+    })
+    .await
+    .expect("the ask tool is waiting for an answer");
+    let replace = json!({"type":"set_goal","id":"replace-while-asking",
+        "input":{"action":"replace","expected_goal_id":edited["data"]["goal"]["goal"]["id"],"objective":"A fresh task"}});
+    stdin
+        .write_all(format!("{replace}\n").as_bytes())
+        .await
+        .unwrap();
+    let replaced = read_scoped_rpc_response(&mut stdout, "replace-while-asking").await;
+    assert_eq!(replaced["success"], true, "{replaced}");
+    let new_goal = &replaced["data"]["goal"]["goal"];
+    assert_eq!(new_goal["title"], "A fresh task");
+    assert_ne!(new_goal["id"], edited["data"]["goal"]["goal"]["id"]);
+    assert_eq!(new_goal["tokens_used"], 0);
+
+    let answer = json!({"type":"interaction_response","id":ask_id,"response":{"type":"answer","value":"test.rs"}});
+    stdin
+        .write_all(format!("{answer}\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut next_goal_request, _) =
+        tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    let next_goal_messages = read_fixture_request(&mut next_goal_request).await;
+    assert!(
+        next_goal_messages["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "system"
+                && message["content"].to_string().contains("A fresh task")),
+        "{next_goal_messages}"
+    );
+
     child.kill().await.expect("stop the held RPC child");
     drop(held_request);
+}
+
+async fn read_fixture_request(socket: &mut tokio::net::TcpStream) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut reader = BufReader::new(socket);
+        let mut header = String::new();
+        let mut content_length = None;
+        loop {
+            header.clear();
+            assert!(reader.read_line(&mut header).await.unwrap() > 0);
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; content_length.expect("fixture request content length")];
+        reader.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    })
+    .await
+    .expect("fixture provider received a complete request")
 }
 
 fn rpc_response_with_id<'a>(records: &'a [Value], id: &str) -> &'a Value {
@@ -1422,34 +1579,7 @@ async fn rpc_set_goal_applies_persists_and_reports_the_codex_command_input() {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
-            // Read the whole request first: replying before the body is drained
-            // looks like a truncated stream to the client, which then retries.
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = socket.read(&mut chunk).await.unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-            }
-            let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
-            let content_length = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let header_end = request
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map_or(request.len(), |index| index + 4);
-            while request.len() < header_end + content_length {
-                let read = socket.read(&mut chunk).await.unwrap_or(0);
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-            }
+            read_fixture_request(&mut socket).await;
             // Quota wording is permanent: the automatic turn stops instead of retrying.
             let body = r#"{"error":{"message":"insufficient_quota: the fixture quota is exhausted","type":"insufficient_quota"}}"#;
             let response = format!(

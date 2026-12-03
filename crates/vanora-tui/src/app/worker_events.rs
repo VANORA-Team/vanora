@@ -210,14 +210,15 @@ impl App {
             } => self.apply_agent_history(task_id, step, result),
             UiEvent::TeamHistory { session, result } => self.apply_team_history(session, result),
             UiEvent::AgentState {
-                goal,
-                todos,
+                goal_and_todos,
                 plan_active,
                 permission_preset,
                 permission,
             } => {
-                self.goal_state = goal;
-                self.todo_state = todos;
+                if let Some((goal, todos)) = goal_and_todos {
+                    self.goal_state = goal;
+                    self.todo_state = todos;
+                }
                 self.plan_active = plan_active;
                 if permission_preset.is_some() {
                     self.permission_preset = permission_preset;
@@ -226,17 +227,13 @@ impl App {
                     self.permission_settings = permission;
                 }
             }
-            UiEvent::GoalChanged { goal, message } => {
-                let resume_hint = goal.current().is_some_and(|goal| goal.status.resumable());
-                self.goal_state = goal;
-                let mut status = sanitize_single_line(&message);
-                if resume_hint {
-                    status.push_str(" · /goal resume");
-                }
-                self.status = status;
+            UiEvent::GoalChanged { message } => {
+                self.status = sanitize_single_line(&message);
+                self.append_transcript_notice("dim", message);
             }
             UiEvent::GoalChangeFailed { message } => {
                 self.status = sanitize_single_line(&message);
+                self.append_transcript_notice("error", message);
             }
             UiEvent::PlanChanged { active, message } => {
                 self.plan_active = active;

@@ -132,9 +132,11 @@ impl AgentSession {
         if self.permission.plan.is_active() {
             return Ok(false);
         }
-        let Some(text) = self.goal.active().map(crate::goal::continuation_prompt) else {
+        let Some(goal) = self.goal.active() else {
             return Ok(false);
         };
+        let goal_id = goal.id;
+        let text = crate::goal::continuation_prompt(goal);
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
@@ -154,8 +156,11 @@ impl AgentSession {
         if let Err(error) = result {
             // Setup can fail before the agent loop starts its turn lifecycle.
             if !emitted_event
-                && let Ok(Some(event)) =
-                    self.record_failed_goal(cancellation.is_cancelled(), &format!("{error:#}"))
+                && let Ok(Some(event)) = self.record_failed_goal(
+                    Some(goal_id),
+                    cancellation.is_cancelled(),
+                    &format!("{error:#}"),
+                )
             {
                 let _ = sink(event);
             }
@@ -164,7 +169,15 @@ impl AgentSession {
         Ok(true)
     }
 
-    fn record_failed_goal(&mut self, cancelled: bool, message: &str) -> Result<Option<AgentEvent>> {
+    fn record_failed_goal(
+        &mut self,
+        goal_id: Option<u64>,
+        cancelled: bool,
+        message: &str,
+    ) -> Result<Option<AgentEvent>> {
+        if goal_id.is_none() || self.goal.current().map(|goal| goal.id) != goal_id {
+            return Ok(None);
+        }
         let mut next = self.goal.clone();
         let usage_limited = !cancelled && crate::agent::is_permanent_provider_limit_error(message);
         if !next.note_failed_pass(cancelled, usage_limited) {
@@ -464,6 +477,14 @@ impl AgentSession {
         let mut workspace_undo = self.workspace_recorder().await?;
         self.commit_staged_undo()?;
         let sink_failed = AtomicBool::new(false);
+        let live_goals = self.live_goals.upgrade();
+        let mut audited_goal = self.goal.active().map(|goal| goal.id);
+        let current_goal_request = || {
+            live_goals
+                .as_ref()
+                .is_none_or(|control| control.current_request())
+        };
+        let mut pass_goal_id = audited_goal;
         let pass_turns = AtomicUsize::new(0);
         let pass_trailing_empty = AtomicUsize::new(0);
         let pass_ended_in_error = AtomicBool::new(false);
@@ -502,6 +523,16 @@ impl AgentSession {
                 });
             }
             match &event {
+                AgentEvent::GoalTodoStateChanged { goal, .. } => {
+                    let active_id = goal.active().map(|goal| goal.id);
+                    if active_id != audited_goal || !current_goal_request() {
+                        // A replacement or resumed goal starts a fresh pass audit.
+                        audited_goal = active_id;
+                        pass_turns.store(0, Ordering::Relaxed);
+                        pass_trailing_empty.store(0, Ordering::Relaxed);
+                        pass_ended_in_error.store(false, Ordering::Relaxed);
+                    }
+                }
                 AgentEvent::AgentStart => {
                     if !pass_open.load(Ordering::Relaxed) {
                         current_turn.store(1, Ordering::Relaxed);
@@ -523,9 +554,11 @@ impl AgentSession {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
                     turn_finished.store(true, Ordering::Relaxed);
                     let interrupted = matches!(stop_reason.as_deref(), Some("error" | "aborted"));
-                    pass_ended_in_error.store(interrupted, Ordering::Relaxed);
+                    let current_request = current_goal_request();
+                    pass_ended_in_error.store(interrupted && current_request, Ordering::Relaxed);
                     pass_ended_at_usage_limit.store(
-                        stop_reason.as_deref() == Some("error")
+                        current_request
+                            && stop_reason.as_deref() == Some("error")
                             && error_message
                                 .as_deref()
                                 .is_some_and(crate::agent::is_permanent_provider_limit_error),
@@ -533,7 +566,7 @@ impl AgentSession {
                     );
                     // The provider retry loop owns failed requests. Only completed
                     // turns can count toward the goal's progress or turn limits.
-                    if !interrupted {
+                    if !interrupted && current_request {
                         pass_turns.fetch_add(1, Ordering::Relaxed);
                         if goal_turn_has_activity(message.as_ref(), *tool_calls) {
                             pass_trailing_empty.store(0, Ordering::Relaxed);
@@ -766,6 +799,7 @@ impl AgentSession {
             let mut continue_same_pass = false;
             loop {
                 if !continue_same_pass {
+                    pass_goal_id = goal.active().map(|goal| goal.id);
                     pass_turns.store(0, Ordering::Relaxed);
                     pass_trailing_empty.store(0, Ordering::Relaxed);
                     pass_ended_in_error.store(false, Ordering::Relaxed);
@@ -809,7 +843,6 @@ impl AgentSession {
                         session_permissions: Some(agent::SessionRunPermissions {
                             control: live_permissions.as_ref(),
                             executor_mode: command_executor_sandbox_mode,
-                            goal_context: goal.active().map(crate::goal::goal_context),
                         }),
                         computer_use: Some(&self.computer_use),
                         browser: self.browser.as_ref().map(|owner| &owner.0),
@@ -824,6 +857,8 @@ impl AgentSession {
                         session_search,
                         plugin_actions: Some(&plugin_actions),
                         goal,
+                        live_goals: live_goals.as_deref(),
+                        automatic_goal: automatic_pass,
                         todos,
                         subagent_config,
                         background_subagents: Some(&*background_subagents),
@@ -890,7 +925,8 @@ impl AgentSession {
                 if cancelled {
                     // An interrupted goal stops where it is; the user resumes it
                     // explicitly instead of the runtime continuing silently.
-                    if goal.note_failed_pass(true, false) {
+                    if current_goal_request()
+                        && goal.note_failed_pass(true, false) {
                         persist_goal(goal)?;
                         goal.mark_persisted();
                         tracked_sink(AgentEvent::GoalTodoStateChanged {
@@ -940,7 +976,10 @@ impl AgentSession {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
                 }
                 let usage_limited = pass_ended_at_usage_limit.load(Ordering::Relaxed);
-                let stopped_at_budget = usage_limited && goal.current().is_some_and(|goal| goal.status == crate::goal::GoalStatus::BudgetLimited);
+                let request_goal_id = live_goals.as_ref().and_then(|control| control.request_goal_id()).unwrap_or(pass_goal_id);
+                let stopped_at_budget = usage_limited && goal.current().is_some_and(|goal| {
+                    Some(goal.id) == request_goal_id && goal.status == crate::goal::GoalStatus::BudgetLimited
+                });
                 if (goal.active().is_some() || stopped_at_budget)
                     && !sink_failed.load(Ordering::Relaxed)
                     && !permission.plan.is_active()
@@ -967,17 +1006,22 @@ impl AgentSession {
                         goal: goal.clone(),
                         todos: todos.clone(),
                     })?;
-                    // A queued user prompt always wins over automatic work.
-                    if !pass_ended_in_error.load(Ordering::Relaxed)
-                        && !queue.has_pending()
-                        && let Some(current) = goal.active()
-                    {
-                        let text = crate::goal::continuation_prompt(current);
-                        next_prompt = Some(model::UserInput::developer(text));
-                        automatic_pass = true;
-                        tracked_sink(AgentEvent::AgentStart)?;
-                        continue;
-                    }
+                }
+                if let Some(control) = &live_goals {
+                    control.apply_pending(goal, todos, &mut persist_goal, &mut tracked_sink)?;
+                }
+                // A queued user prompt always wins over automatic work.
+                if !sink_failed.load(Ordering::Relaxed)
+                    && !permission.plan.is_active()
+                    && !pass_ended_in_error.load(Ordering::Relaxed)
+                    && !queue.has_pending()
+                    && let Some(current) = goal.active()
+                {
+                    let text = crate::goal::continuation_prompt(current);
+                    next_prompt = Some(model::UserInput::developer(text));
+                    automatic_pass = true;
+                    tracked_sink(AgentEvent::AgentStart)?;
+                    continue;
                 }
                 if queue.settle_if_empty() {
                     return Ok(false);
@@ -1006,8 +1050,16 @@ impl AgentSession {
 
             Err(error) => {
                 let message = format!("{error:#}");
-                if let Ok(Some(event)) =
-                    self.record_failed_goal(cancellation.is_cancelled(), &message)
+                let request_goal_id = live_goals
+                    .as_ref()
+                    .and_then(|control| control.request_goal_id())
+                    .unwrap_or(pass_goal_id);
+                if current_goal_request()
+                    && let Ok(Some(event)) = self.record_failed_goal(
+                        request_goal_id,
+                        cancellation.is_cancelled(),
+                        &message,
+                    )
                     && !sink_failed.load(Ordering::Relaxed)
                 {
                     let _ = tracked_sink(event);

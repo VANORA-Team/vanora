@@ -731,14 +731,58 @@ enum OverflowRecoveryOutcome {
     NotCompacted,
 }
 
-fn record_compaction_usage(
-    goal: &mut GoalState,
-    outcome: &compaction::CompactionOutcome,
-    elapsed: Duration,
-) {
-    if let compaction::CompactionOutcome::Compacted(details) = outcome {
-        let tokens = details.usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
-        goal.record_usage_duration(tokens, elapsed);
+/// Allow user goal commands while the provider builds a compaction summary.
+struct CompactionGoalEvents<'a, F: ?Sized> {
+    sink: Mutex<&'a mut F>,
+    entry_ids: Option<&'a Mutex<Vec<crate::EntryId>>>,
+}
+
+impl<'a, F: FnMut(AgentEvent) -> Result<()> + ?Sized> CompactionGoalEvents<'a, F> {
+    fn new(sink: &'a mut F, entry_ids: Option<&'a Mutex<Vec<crate::EntryId>>>) -> Self {
+        Self {
+            sink: Mutex::new(sink),
+            entry_ids,
+        }
+    }
+
+    fn emit(&self, event: AgentEvent) -> Result<()> {
+        (self
+            .sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))(event)
+    }
+
+    fn compact_event(&self, event: compaction::CompactionLifecycleEvent) -> Result<()> {
+        self.emit(compaction_lifecycle_event_to_agent_event(
+            event,
+            self.entry_ids,
+        ))
+    }
+
+    async fn wait(
+        &self,
+        work: futures_util::future::BoxFuture<'_, Result<compaction::CompactionOutcome>>,
+        control: Option<&crate::SessionGoalControl>,
+        goal: &mut GoalState,
+        goal_id: Option<u64>,
+        todos: &TodoState,
+        persist_goal: &mut (dyn FnMut(&GoalState) -> Result<()> + Send),
+    ) -> Result<compaction::CompactionOutcome> {
+        let mut clock = GoalWorkClock::new(goal_id, Instant::now());
+        let outcome = crate::SessionGoalControl::while_running(control, work, |ctrl| {
+            clock.apply_commands(ctrl, goal, todos, persist_goal, &mut |event| {
+                self.emit(event)
+            })
+        })
+        .await??;
+        if let compaction::CompactionOutcome::Compacted(details) = &outcome {
+            clock.account(
+                goal,
+                Instant::now(),
+                details.usage.as_ref().map_or(0, ProviderUsage::goal_tokens),
+            );
+        }
+        Ok(outcome)
     }
 }
 
@@ -758,6 +802,10 @@ async fn compact_and_retry_overflow<P, R, F>(
     before_compact: Option<compaction::BeforeCompactContext<'_>>,
     failed_message_indices: &[usize],
     goal: &mut GoalState,
+    request_goal_id: Option<u64>,
+    live_goals: Option<&crate::SessionGoalControl>,
+    todos: &TodoState,
+    persist_goal: &mut (dyn FnMut(&GoalState) -> Result<()> + Send),
     persist: &mut P,
     persist_retry_exclusion: &mut R,
     recovery_attempted: &mut bool,
@@ -765,9 +813,9 @@ async fn compact_and_retry_overflow<P, R, F>(
     sink: &mut F,
 ) -> Result<OverflowRecoveryOutcome>
 where
-    P: FnMut(&Message) -> Result<()> + ?Sized,
-    R: FnMut(usize, &str) -> Result<()> + ?Sized,
-    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
+    P: FnMut(&Message) -> Result<()> + Send + ?Sized,
+    R: FnMut(usize, &str) -> Result<()> + Send + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + Send + ?Sized,
 {
     *recovery_attempted = true;
     for &message_index in failed_message_indices {
@@ -777,14 +825,9 @@ where
     sink(AgentEvent::Warning {
         message: "The provider response could not fit the context window; compacting the failed attempt out of context and retrying once.".to_owned(),
     })?;
-    let mut compaction_events = |event| {
-        sink(compaction_lifecycle_event_to_agent_event(
-            event,
-            message_entry_ids,
-        ))
-    };
-    let compaction_started = Instant::now();
-    let outcome = compaction::compact_after_overflow(
+    let events = CompactionGoalEvents::new(sink, message_entry_ids);
+    let mut compaction_events = |event| events.compact_event(event);
+    let work = compaction::compact_after_overflow(
         provider,
         messages,
         system_prompt,
@@ -800,10 +843,17 @@ where
         persist,
         true,
         &mut compaction_events,
-    )
-    .await?;
-    drop(compaction_events);
-    record_compaction_usage(goal, &outcome, compaction_started.elapsed());
+    );
+    let outcome = events
+        .wait(
+            Box::pin(work),
+            live_goals,
+            goal,
+            request_goal_id,
+            todos,
+            persist_goal,
+        )
+        .await?;
     match outcome {
         compaction::CompactionOutcome::Compacted(_) => {
             sink(AgentEvent::AgentStart)?;
@@ -1047,6 +1097,8 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) session_search: Option<(&'a crate::SessionStore, crate::SessionId)>,
     pub(crate) plugin_actions: Option<&'a Arc<PluginActions>>,
     pub(crate) goal: &'a mut GoalState,
+    pub(crate) live_goals: Option<&'a crate::SessionGoalControl>,
+    pub(crate) automatic_goal: bool,
     pub(crate) todos: &'a mut TodoState,
     pub(crate) subagent_config: &'a SubagentConfig,
     pub(crate) background_subagents: Option<&'a BackgroundSubagentManager>,
@@ -1080,7 +1132,6 @@ pub(crate) struct PromptRunContext<'a> {
 pub(crate) struct SessionRunPermissions<'a> {
     pub(crate) control: Option<&'a crate::SessionPermissionControl>,
     pub(crate) executor_mode: &'a mut crate::permissions::SandboxMode,
-    pub(crate) goal_context: Option<String>,
 }
 
 impl SessionRunPermissions<'_> {
@@ -1196,6 +1247,8 @@ pub(crate) async fn run_prompt(
         session_search: None,
         plugin_actions,
         goal,
+        live_goals: None,
+        automatic_goal: false,
         todos,
         subagent_config,
         background_subagents,
@@ -1281,7 +1334,51 @@ pub(crate) async fn run_prompt_with_queue(
     outcome
 }
 
-async fn run_prompt_inner(
+/// Bill only the portions of in-flight work owned by its original goal.
+struct GoalWorkClock {
+    goal_id: Option<u64>,
+    checkpoint: Instant,
+}
+
+impl GoalWorkClock {
+    fn new(goal_id: Option<u64>, start: Instant) -> Self {
+        Self {
+            goal_id,
+            checkpoint: start,
+        }
+    }
+
+    fn account(&mut self, goal: &mut GoalState, end: Instant, tokens: u64) {
+        if goal.active().map(|goal| goal.id) == self.goal_id {
+            goal.record_usage_duration(tokens, end.saturating_duration_since(self.checkpoint));
+        }
+        self.checkpoint = end;
+    }
+
+    fn apply_commands(
+        &mut self,
+        control: &crate::SessionGoalControl,
+        goal: &mut GoalState,
+        todos: &TodoState,
+        persist: &mut dyn FnMut(&GoalState) -> Result<()>,
+        sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.account(goal, Instant::now(), 0);
+        control.apply_pending(goal, todos, persist, sink)
+    }
+}
+
+// Subagent tools re-enter the prompt loop. Keep its future off both the caller's
+// stack and the recursive tool future's concrete type.
+fn run_prompt_inner<'run, 'ctx: 'run, 'cb: 'run>(
+    context: PromptRunContext<'ctx>,
+    callbacks: PromptRunCallbacks<'cb>,
+    workspace_undo: Option<&'run mut crate::session_undo::WorkspaceRecorder>,
+) -> futures_util::future::BoxFuture<'run, Result<RunPromptOutcome>> {
+    Box::pin(run_prompt_body(context, callbacks, workspace_undo))
+}
+
+async fn run_prompt_body(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
     mut workspace_undo: Option<&mut crate::session_undo::WorkspaceRecorder>,
@@ -1307,6 +1404,8 @@ async fn run_prompt_inner(
         session_search,
         plugin_actions,
         goal,
+        live_goals,
+        automatic_goal,
         todos,
         subagent_config,
         background_subagents,
@@ -1338,14 +1437,14 @@ async fn run_prompt_inner(
     // borrows these trait-object references through mutable bindings.
     let PromptRunCallbacks {
         persist,
-        mut persist_goal,
+        persist_goal,
         mut persist_todos,
         mut publish_preview,
         mut persist_plan,
         mut persist_codemode_store,
         persist_retry_exclusion,
         persist_review_usage,
-        mut sink,
+        sink,
     } = callbacks;
     let plugin_reviewer = plugins
         .filter(|p| p.has_seam("permission_reviewer"))
@@ -1490,9 +1589,24 @@ async fn run_prompt_inner(
     // losing it, and cleared when the turn advances.
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
+    let mut working_on_goal_alone = automatic_goal;
     loop {
         if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
             workspace_undo.finish().await?;
+        }
+        if let Some(control) = live_goals {
+            control.apply_pending(goal, todos, persist_goal, sink)?;
+            if let Some(update) = control.take_objective_update(goal) {
+                let message = UserInput::developer(update).into_message();
+                append_message(messages, message, persist)?;
+            }
+            if working_on_goal_alone
+                && control.stopped_automatic()
+                && goal.active().is_none()
+                && queued_for_turn.is_empty()
+            {
+                return Ok(RunPromptOutcome::Completed(false));
+            }
         }
         if let Some(settings) = session_permissions.as_mut() {
             settings.refresh(
@@ -1503,6 +1617,11 @@ async fn run_prompt_inner(
                 command_executor,
             );
         }
+        let request_goal_id = goal.active().map(|goal| goal.id);
+        let request_goal_revision = live_goals.map_or(0, crate::SessionGoalControl::revision);
+        if let Some(control) = live_goals {
+            control.begin_request(goal);
+        }
         let mut tool_specs = catalog.visible(
             messages,
             mcp,
@@ -1511,15 +1630,7 @@ async fn run_prompt_inner(
             goal.active().is_some(),
             |id| command_executor.session_available(id),
         );
-        let mut system_prompt_buf = model_system_prompt(base_system_prompt, &tool_specs);
-        if let Some(settings) = &session_permissions {
-            system_prompt_buf =
-                crate::session::active_system_prompt(&system_prompt_buf, permissions);
-            if let Some(context) = &settings.goal_context {
-                system_prompt_buf.push_str("\n\n");
-                system_prompt_buf.push_str(context);
-            }
-        }
+        let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
             && !session_id.is_empty()
@@ -1577,6 +1688,9 @@ async fn run_prompt_inner(
                 }
                 return Ok(RunPromptOutcome::Completed(false));
             }
+            if !queued_for_turn.is_empty() {
+                working_on_goal_alone = false;
+            }
             for message in queued_for_turn.drain(..) {
                 let message = message.into_message();
                 append_message(messages, message.clone(), persist)?;
@@ -1602,17 +1716,21 @@ async fn run_prompt_inner(
                 .await;
             if !mask.is_noop() {
                 mask.apply(&mut tool_specs);
-                system_prompt_buf = model_system_prompt(base_system_prompt, &tool_specs);
-                if let Some(settings) = &session_permissions {
-                    system_prompt_buf =
-                        crate::session::active_system_prompt(&system_prompt_buf, permissions);
-                    if let Some(context) = &settings.goal_context {
-                        system_prompt_buf.push_str("\n\n");
-                        system_prompt_buf.push_str(context);
-                    }
-                }
+                turn_tool_mask = Some(mask);
             }
         }
+        let make_system_prompt = |tools: &[ToolSpec], goal: &GoalState| {
+            let mut prompt = model_system_prompt(base_system_prompt, tools);
+            if session_permissions.is_some() {
+                prompt = crate::session::active_system_prompt(&prompt, permissions);
+                if let Some(current) = goal.active() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&crate::goal::goal_context(current));
+                }
+            }
+            prompt
+        };
+        let mut system_prompt_buf = make_system_prompt(&tool_specs, goal);
         let system_prompt = system_prompt_buf.as_str();
         if cancellation.is_cancelled() {
             return finish_cancelled(
@@ -1629,15 +1747,11 @@ async fn run_prompt_inner(
             .map(|()| RunPromptOutcome::Completed(true));
         }
 
-        let mut compaction_events = |event| {
-            sink(compaction_lifecycle_event_to_agent_event(
-                event,
-                message_entry_ids,
-            ))
-        };
+        let events = CompactionGoalEvents::new(sink, message_entry_ids);
+
+        let mut compaction_events = |event| events.compact_event(event);
         let mut request_view = None;
-        let compaction_started = Instant::now();
-        let compaction = compaction::compact_if_needed(
+        let work = compaction::compact_if_needed(
             auto_compaction_enabled,
             provider,
             messages,
@@ -1655,10 +1769,17 @@ async fn run_prompt_inner(
             persist,
             &mut compaction_events,
             &mut request_view,
-        )
-        .await?;
-        drop(compaction_events);
-        record_compaction_usage(goal, &compaction, compaction_started.elapsed());
+        );
+        let compaction = events
+            .wait(
+                Box::pin(work),
+                live_goals,
+                goal,
+                request_goal_id,
+                todos,
+                persist_goal,
+            )
+            .await?;
         if matches!(compaction, compaction::CompactionOutcome::Cancelled) {
             return finish_cancelled(
                 messages,
@@ -1673,6 +1794,37 @@ async fn run_prompt_inner(
             )
             .map(|()| RunPromptOutcome::Completed(true));
         }
+        if let Some(control) = live_goals
+            && control.revision() != request_goal_revision
+        {
+            if let Some(update) = control.take_objective_update(goal) {
+                append_message(
+                    messages,
+                    UserInput::developer(update).into_message(),
+                    persist,
+                )?;
+                request_view = None;
+            }
+            if working_on_goal_alone && control.stopped_automatic() && goal.active().is_none() {
+                return Ok(RunPromptOutcome::Completed(false));
+            }
+            tool_specs = catalog.visible(
+                messages,
+                mcp,
+                subagent_config.codemode_inline_budget,
+                permissions.plan.is_active(),
+                goal.active().is_some(),
+                |id| command_executor.session_available(id),
+            );
+            if let Some(mask) = &turn_tool_mask {
+                mask.apply(&mut tool_specs);
+            }
+            system_prompt_buf = make_system_prompt(&tool_specs, goal);
+            control.begin_request(goal);
+        }
+        let system_prompt = system_prompt_buf.as_str();
+        let request_goal_id = goal.active().map(|goal| goal.id);
+        let request_goal_changed = || live_goals.is_some_and(|control| !control.current_request());
         // The threshold check usually projected this same transcript already;
         // reuse that view instead of parsing checkpoints and projecting again.
         let request_view = request_view.unwrap_or_else(|| {
@@ -1802,6 +1954,7 @@ async fn run_prompt_inner(
         // writing (and its token speed) can be read back from the session.
         let first_token_at = Mutex::new(None::<Instant>);
         let request_started = Instant::now();
+        let mut request_clock = GoalWorkClock::new(request_goal_id, request_started);
         let retry_response = RetryResponseObserver::default();
         let mut private_tool_stream_blocks = HashSet::new();
         if pending_mid_convo.is_none() {
@@ -2025,12 +2178,19 @@ async fn run_prompt_inner(
                             std::future::pending::<()>().await;
                         }
                     };
-                    tokio::pin!(completion_future);
-                    tokio::select! {
-                        biased;
-                        () = observation_revoked => {},
-                        result = &mut completion_future => break Some((result, request_started.elapsed())),
-                        _ = cancellation.cancelled() => break None,
+                    let response = crate::SessionGoalControl::while_running(live_goals, Box::pin(async {
+                        tokio::select! {
+                            biased;
+                            () = observation_revoked => None,
+                            result = completion_future => Some(Some((result, request_started.elapsed()))),
+                            _ = cancellation.cancelled() => Some(None),
+                        }
+                    }), |control| {
+                        let mut emit = sink_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        request_clock.apply_commands(control, goal, todos, persist_goal, &mut **emit)
+                    }).await?;
+                    if let Some(response) = response {
+                        break response;
                     }
                 }
                 // The adapter can retry its serialized payload before the stream starts.
@@ -2254,7 +2414,7 @@ async fn run_prompt_inner(
             sink(AgentEvent::PlanQuota { quota })?;
         }
         let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
-        goal.record_usage_duration(response_tokens, duration);
+        request_clock.account(goal, request_started + duration, response_tokens);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             let context_overflow = stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()
@@ -2291,6 +2451,10 @@ async fn run_prompt_inner(
                     Some(before_compact_ctx.clone()),
                     &[assistant_message_index],
                     goal,
+                    request_goal_id,
+                    live_goals,
+                    todos,
+                    persist_goal,
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
@@ -2342,12 +2506,20 @@ async fn run_prompt_inner(
                     retry_control.clear_retry_delay();
                     return Err(error);
                 }
-                let delay_result = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => 0,
-                    _ = retry_cancellation.cancelled() => 1,
-                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
+                let delay = async {
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => 0,
+                        _ = retry_cancellation.cancelled() => 1,
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
+                    }
                 };
+                let delay_result = crate::SessionGoalControl::while_running(
+                    live_goals,
+                    Box::pin(delay),
+                    |control| control.apply_pending(goal, todos, persist_goal, sink),
+                )
+                .await?;
                 retry_control.clear_retry_delay();
                 match delay_result {
                     0 => {
@@ -2424,6 +2596,10 @@ async fn run_prompt_inner(
                     Some(before_compact_ctx.clone()),
                     &[assistant_message_index],
                     goal,
+                    request_goal_id,
+                    live_goals,
+                    todos,
+                    persist_goal,
                     persist,
                     persist_retry_exclusion,
                     &mut overflow_recovery_attempted,
@@ -2459,14 +2635,9 @@ async fn run_prompt_inner(
                 sink(AgentEvent::Warning {
                     message: "The response reported usage above the model context window; compacting the conversation before it continues.".to_owned(),
                 })?;
-                let mut compaction_events = |event| {
-                    sink(compaction_lifecycle_event_to_agent_event(
-                        event,
-                        message_entry_ids,
-                    ))
-                };
-                let compaction_started = Instant::now();
-                let outcome = compaction::compact_after_overflow(
+                let events = CompactionGoalEvents::new(sink, message_entry_ids);
+                let mut compaction_events = |event| events.compact_event(event);
+                let work = compaction::compact_after_overflow(
                     provider,
                     messages,
                     system_prompt,
@@ -2482,10 +2653,17 @@ async fn run_prompt_inner(
                     persist,
                     false,
                     &mut compaction_events,
-                )
-                .await?;
-                drop(compaction_events);
-                record_compaction_usage(goal, &outcome, compaction_started.elapsed());
+                );
+                let outcome = events
+                    .wait(
+                        Box::pin(work),
+                        live_goals,
+                        goal,
+                        request_goal_id,
+                        todos,
+                        persist_goal,
+                    )
+                    .await?;
                 match outcome {
                     compaction::CompactionOutcome::Compacted(_) => {
                         compacted_after_reported_overflow = true;
@@ -2504,14 +2682,10 @@ async fn run_prompt_inner(
             // persists a checkpoint immediately when the final response
             // crosses the threshold and no queued prompt starts another run.
             if !compacted_after_reported_overflow {
-                let mut compaction_events = |event| {
-                    sink(compaction_lifecycle_event_to_agent_event(
-                        event,
-                        message_entry_ids,
-                    ))
-                };
-                let compaction_started = Instant::now();
-                let compaction = compaction::compact_if_needed(
+                let events = CompactionGoalEvents::new(sink, message_entry_ids);
+                let mut compaction_events = |event| events.compact_event(event);
+                let mut unused_view = None;
+                let work = compaction::compact_if_needed(
                     auto_compaction_enabled,
                     provider,
                     messages,
@@ -2528,11 +2702,18 @@ async fn run_prompt_inner(
                     Some(before_compact_ctx.clone()),
                     persist,
                     &mut compaction_events,
-                    &mut None,
-                )
-                .await?;
-                drop(compaction_events);
-                record_compaction_usage(goal, &compaction, compaction_started.elapsed());
+                    &mut unused_view,
+                );
+                let compaction = events
+                    .wait(
+                        Box::pin(work),
+                        live_goals,
+                        goal,
+                        request_goal_id,
+                        todos,
+                        persist_goal,
+                    )
+                    .await?;
                 match compaction {
                     compaction::CompactionOutcome::Unchanged
                     | compaction::CompactionOutcome::Compacted(_) => {}
@@ -2635,7 +2816,7 @@ async fn run_prompt_inner(
             });
         // The budget is checked before each tool execution, but the wrap-up
         // developer message waits until the turn's tool results exist.
-        let mut budget_wrap_up_pending = false;
+        let mut limited_goal = None;
         if stop_reason.as_deref() == Some("length") {
             // Reject the entire truncated call batch before dispatch selection.
             // Streaming parsers can salvage a complete-looking call from a
@@ -2704,10 +2885,17 @@ async fn run_prompt_inner(
                 );
             }
             if limit_goal_at_budget(goal, todos, persist_goal, sink)? {
-                budget_wrap_up_pending = true;
+                limited_goal = goal.current().map(|goal| goal.id);
             }
-            let batch_started_at = Instant::now();
-            let batch_outcome = execute_parallel_tool_batch(
+            let mut tool_clock = GoalWorkClock::new(request_goal_id, Instant::now());
+            let sink_ref = Mutex::new(&mut *sink);
+            let emit = |event| {
+                (sink_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))(event)
+            };
+            let mut batch_emit = emit;
+            let batch = execute_parallel_tool_batch(
                 &tool_calls,
                 &request_tool_names,
                 tool_dir,
@@ -2727,12 +2915,22 @@ async fn run_prompt_inner(
                 messages,
                 &mut tool_result_values,
                 persist,
-                sink,
-            )
-            .await;
-            record_review_usage(reviewer, provider, goal, persist_review_usage)?;
+                &mut batch_emit,
+            );
+            let batch_outcome =
+                crate::SessionGoalControl::while_running(live_goals, Box::pin(batch), |control| {
+                    tool_clock.apply_commands(control, goal, todos, persist_goal, &mut { emit })
+                })
+                .await?;
+            record_review_usage(
+                reviewer,
+                provider,
+                goal,
+                request_goal_id,
+                persist_review_usage,
+            )?;
             let (cancelled, batch_tool_tokens) = batch_outcome?;
-            goal.record_usage_duration(batch_tool_tokens, batch_started_at.elapsed());
+            tool_clock.account(goal, Instant::now(), batch_tool_tokens);
             if cancelled {
                 finish_cancelled_after_tool_turn(
                     messages,
@@ -2791,6 +2989,25 @@ async fn run_prompt_inner(
                     arguments_error,
                 })?;
 
+                if call.name == "goal" && call.input["action"] != "get" && request_goal_changed() {
+                    let content = "The user changed the goal during this request. Read the current goal before updating it.".to_owned();
+                    sink(AgentEvent::ToolCallEnd {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: content.clone(),
+                        is_error: true,
+                        details: None,
+                        duration_ms: None,
+                    })?;
+                    let value = append_tool_result_message(
+                        messages,
+                        tool_result_message(call, content, true, None),
+                        persist,
+                        sink,
+                    )?;
+                    tool_result_values.push(value);
+                    continue;
+                }
                 if !request_tool_names.contains(&call.name) {
                     let content = format!("Tool \"{}\" not found", call.name);
                     sink(AgentEvent::ToolCallEnd {
@@ -2841,50 +3058,69 @@ async fn run_prompt_inner(
                     use vanora_protocol::browser::{ErrorCode, Failure, Request};
 
                     let started_at = Instant::now();
+                    let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
                     let cancelled =
                         || Failure::new(ErrorCode::Cancelled, "The browser action was cancelled.");
-                    let authorization = tokio::select! {
-                        biased;
-                        () = lifetime.cancelled() => Err(cancelled()),
-                        () = cancellation.cancelled() => Err(cancelled()),
-                        authorized = tools::authorize(
-                            call,
-                            tool_dir,
-                            permissions,
-                            interaction,
-                            session_allowed_tools,
-                            cancellation,
-                            reviewer,
-                        ) => authorized.map_err(|_| Failure::new(
-                            ErrorCode::PermissionDenied,
-                            "The current session policy denied the browser action.",
-                        )),
-                    };
-                    record_review_usage(reviewer, provider, goal, persist_review_usage)?;
-                    let result = match authorization {
-                        Ok(authorized) => {
-                            match serde_json::from_value::<Request>(authorized.call().input.clone())
-                            {
-                                Ok(request) => {
-                                    if request.is_mutating() {
-                                        let target = crate::browser::request_tab(&request);
-                                        browser_observations.retain(|(_, observation, _)| {
-                                            observation
-                                                .tab_id
-                                                .as_deref()
-                                                .is_some_and(|id| Some(id) != target)
-                                        });
+                    let work = async {
+                        let authorization = tokio::select! {
+                            biased;
+                            () = lifetime.cancelled() => Err(cancelled()),
+                            () = cancellation.cancelled() => Err(cancelled()),
+                            authorized = tools::authorize(
+                                call,
+                                tool_dir,
+                                permissions,
+                                interaction,
+                                session_allowed_tools,
+                                cancellation,
+                                reviewer,
+                            ) => authorized.map_err(|_| Failure::new(
+                                ErrorCode::PermissionDenied,
+                                "The current session policy denied the browser action.",
+                            )),
+                        };
+                        match authorization {
+                            Ok(authorized) => {
+                                match serde_json::from_value::<Request>(
+                                    authorized.call().input.clone(),
+                                ) {
+                                    Ok(request) => {
+                                        if request.is_mutating() {
+                                            let target = crate::browser::request_tab(&request);
+                                            browser_observations.retain(|(_, observation, _)| {
+                                                observation
+                                                    .tab_id
+                                                    .as_deref()
+                                                    .is_some_and(|id| Some(id) != target)
+                                            });
+                                        }
+                                        Box::pin(browser.execute(request, lifetime, cancellation))
+                                            .await
                                     }
-                                    Box::pin(browser.execute(request, lifetime, cancellation)).await
+                                    Err(_) => Err(Failure::new(
+                                        ErrorCode::InvalidRequest,
+                                        "Invalid browser action parameters.",
+                                    )),
                                 }
-                                Err(_) => Err(Failure::new(
-                                    ErrorCode::InvalidRequest,
-                                    "Invalid browser action parameters.",
-                                )),
                             }
+                            Err(error) => Err(error),
                         }
-                        Err(error) => Err(error),
                     };
+                    let result = crate::SessionGoalControl::while_running(
+                        live_goals,
+                        Box::pin(work),
+                        |control| {
+                            tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
+                        },
+                    )
+                    .await?;
+                    record_review_usage(
+                        reviewer,
+                        provider,
+                        goal,
+                        request_goal_id,
+                        persist_review_usage,
+                    )?;
                     let (details, is_error) = match result {
                         Ok((reply, lifetime)) => {
                             let (details, observation) = crate::browser::split_reply(reply);
@@ -2901,7 +3137,7 @@ async fn run_prompt_inner(
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                    goal.record_usage_duration(0, started_at.elapsed());
+                    tool_clock.account(goal, Instant::now(), 0);
                     let content = details.to_string();
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -2929,6 +3165,7 @@ async fn run_prompt_inner(
                     use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
 
                     let started_at = Instant::now();
+                    let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
                     let interaction = interaction.map(|client| client.for_tool_call(&call.id));
                     let interaction = interaction.as_ref();
                     let generation = if call.input["action"] == "open" {
@@ -2937,64 +3174,85 @@ async fn run_prompt_inner(
                     } else {
                         desktop.observation_generation()
                     };
-                    let (details, observation, is_error) = match tools::authorize(
-                        call,
-                        tool_dir,
-                        permissions,
-                        interaction,
-                        session_allowed_tools,
-                        cancellation,
-                        reviewer,
-                    )
-                    .await
-                    {
-                        Ok(authorized) if desktop_export && call.input["action"] == "export" => {
-                            match desktop
-                                .export_frame(
-                                    &authorized.call().input,
-                                    crate::computer_use::ExportContext {
-                                        workspace: tool_workspace,
-                                        workspace_path: tool_dir,
-                                        permissions,
-                                        session_allowed_tools,
-                                        interaction,
-                                        cancellation,
-                                    },
-                                )
-                                .await
+                    let work = async {
+                        let output = match tools::authorize(
+                            call,
+                            tool_dir,
+                            permissions,
+                            interaction,
+                            session_allowed_tools,
+                            cancellation,
+                            reviewer,
+                        )
+                        .await
+                        {
+                            Ok(authorized)
+                                if desktop_export && call.input["action"] == "export" =>
                             {
-                                Ok(details) => (details, None, false),
-                                Err(error) => {
-                                    crate::computer_use::split_reply(Reply::Error { error }, false)?
+                                match desktop
+                                    .export_frame(
+                                        &authorized.call().input,
+                                        crate::computer_use::ExportContext {
+                                            workspace: tool_workspace,
+                                            workspace_path: tool_dir,
+                                            permissions,
+                                            session_allowed_tools,
+                                            interaction,
+                                            cancellation,
+                                        },
+                                    )
+                                    .await
+                                {
+                                    Ok(details) => (details, None, false),
+                                    Err(error) => crate::computer_use::split_reply(
+                                        Reply::Error { error },
+                                        false,
+                                    )?,
                                 }
                             }
-                        }
-                        Ok(authorized) => {
-                            let input = &authorized.call().input;
-                            let reply = desktop
-                                .execute(
-                                    input,
-                                    cancellation,
-                                    interaction,
-                                    provider.model_image_resize(),
-                                )
-                                .await;
-                            if input["action"] == "observe"
-                                && input["crop"].is_null()
-                                && matches!(&reply, Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable)
-                            {
-                                // A full capture failure also invalidates the preceding UI tree.
-                                desktop_accessibility = None;
+                            Ok(authorized) => {
+                                let input = &authorized.call().input;
+                                let reply = desktop
+                                    .execute(
+                                        input,
+                                        cancellation,
+                                        interaction,
+                                        provider.model_image_resize(),
+                                    )
+                                    .await;
+                                if input["action"] == "observe"
+                                    && input["crop"].is_null()
+                                    && matches!(&reply, Reply::Error { error } if error.code == ErrorCode::CaptureUnavailable)
+                                {
+                                    // A full capture failure also invalidates the preceding UI tree.
+                                    desktop_accessibility = None;
+                                }
+                                crate::computer_use::split_reply(
+                                    reply,
+                                    input["action"] == "status",
+                                )?
                             }
-                            crate::computer_use::split_reply(reply, input["action"] == "status")?
-                        }
-                        Err(error) => crate::computer_use::split_reply(
-                            Reply::Error {
-                                error: Failure::new(ErrorCode::PermissionDenied, error.to_string()),
-                            },
-                            false,
-                        )?,
+                            Err(error) => crate::computer_use::split_reply(
+                                Reply::Error {
+                                    error: Failure::new(
+                                        ErrorCode::PermissionDenied,
+                                        error.to_string(),
+                                    ),
+                                },
+                                false,
+                            )?,
+                        };
+                        Ok::<_, anyhow::Error>(output)
                     };
+                    let (details, observation, is_error) =
+                        crate::SessionGoalControl::while_running(
+                            live_goals,
+                            Box::pin(work),
+                            |control| {
+                                tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
+                            },
+                        )
+                        .await??;
                     match call.input["action"].as_str() {
                         Some("open" | "close" | "select" | "act" | "invoke") => {
                             desktop_frame = None;
@@ -3023,7 +3281,7 @@ async fn run_prompt_inner(
                     }
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                    goal.record_usage_duration(0, started_at.elapsed());
+                    tool_clock.account(goal, Instant::now(), 0);
                     let content = details.to_string();
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -3047,7 +3305,8 @@ async fn run_prompt_inner(
 
                 if call.name == "tool_search" {
                     let started_at = Instant::now();
-                    let search = match tools::authorize(
+                    let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
+                    let authorization = tools::authorize(
                         call,
                         tool_dir,
                         permissions,
@@ -3055,8 +3314,15 @@ async fn run_prompt_inner(
                         session_allowed_tools,
                         cancellation,
                         reviewer,
+                    );
+                    let search = match crate::SessionGoalControl::while_running(
+                        live_goals,
+                        Box::pin(authorization),
+                        |control| {
+                            tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
+                        },
                     )
-                    .await
+                    .await?
                     {
                         Ok(authorized) => search_and_load_tools(
                             &authorized.call().input,
@@ -3072,7 +3338,7 @@ async fn run_prompt_inner(
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-                    goal.record_usage_duration(0, started_at.elapsed());
+                    tool_clock.account(goal, Instant::now(), 0);
                     let details = serde_json::json!({"loaded": loaded});
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -3095,14 +3361,50 @@ async fn run_prompt_inner(
                 }
 
                 if limit_goal_at_budget(goal, todos, persist_goal, sink)? {
-                    budget_wrap_up_pending = true;
+                    limited_goal = goal.current().map(|goal| goal.id);
                 }
                 let previous_goal = goal.clone();
                 let previous_todos = todos.clone();
                 let tool_started_at = Instant::now();
+                let mut tool_clock = GoalWorkClock::new(request_goal_id, tool_started_at);
                 let mut tool_execution_started_at = None;
                 let settles_before_cancel = settles_before_cancel(call);
+                // A running script owns a draft of the goal. User changes commit to the
+                // session immediately and invalidate any write based on the old draft.
+                let mut tool_goal = goal.clone();
+                let mut committed_goal = false;
                 let result = {
+                    let access = Mutex::new((
+                        &mut *goal,
+                        &mut *persist_goal,
+                        &mut *sink,
+                        previous_todos.clone(),
+                    ));
+                    let mut save_tool_goal = |updated: &GoalState| {
+                        if request_goal_changed() {
+                            anyhow::bail!("the user changed the goal during this request");
+                        }
+                        let mut access = access
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let updated = access
+                            .0
+                            .reconcile_script_update(&previous_goal, updated.clone())?;
+                        (access.1)(&updated)?;
+                        *access.0 = updated;
+                        committed_goal = true;
+                        Ok(())
+                    };
+                    let mut emit_tool = |mut event: AgentEvent| {
+                        let mut access = access
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let AgentEvent::GoalTodoStateChanged { goal, todos } = &mut event {
+                            *goal = access.0.clone();
+                            access.3.clone_from(todos);
+                        }
+                        (access.2)(event)
+                    };
                     // Keep the combined tool future off the worker's already deep prompt stack.
                     let mut tool_execution = Box::pin(tools::execute(tools::ToolExecuteContext {
                         call,
@@ -3116,13 +3418,13 @@ async fn run_prompt_inner(
                         queue,
                         session_allowed_tools,
                         mcp,
-                        goal,
+                        goal: &mut tool_goal,
                         todos,
-                        persist_goal: &mut persist_goal,
+                        persist_goal: &mut save_tool_goal,
                         persist_todos: &mut persist_todos,
                         publish_preview: publish_preview.as_deref_mut(),
                         persist_plan: &mut persist_plan,
-                        emit_event: &mut sink,
+                        emit_event: &mut emit_tool,
                         codemode_store,
                         workflows,
                         persist_codemode_store: &mut persist_codemode_store,
@@ -3137,23 +3439,46 @@ async fn run_prompt_inner(
                         session_search,
                         plugin_actions: plugin_actions.cloned(),
                     }));
-                    if settles_before_cancel {
-                        // Bash returns output collected before Abort. File mutations
-                        // wait for an in-flight write to settle so their per-path lock
-                        // remains held, then report the cancellation at the safe boundary.
-                        Some(tool_execution.await)
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = cancellation.cancelled() => None,
-                            result = &mut tool_execution => Some(result),
+                    let work = async {
+                        if settles_before_cancel {
+                            // Bash returns output collected before Abort. File mutations
+                            // wait for an in-flight write to settle so their per-path lock
+                            // remains held, then report the cancellation at the safe boundary.
+                            Some(tool_execution.await)
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => None,
+                                result = &mut tool_execution => Some(result),
+                            }
                         }
-                    }
+                    };
+                    crate::SessionGoalControl::while_running(
+                        live_goals,
+                        Box::pin(work),
+                        |control| {
+                            let mut access = access
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let (goal, save, emit, last_todos) = &mut *access;
+                            tool_clock.apply_commands(control, goal, last_todos, *save, *emit)
+                        },
+                    )
+                    .await?
                 };
-                record_review_usage(reviewer, provider, goal, persist_review_usage)?;
+                if !committed_goal && !request_goal_changed() && tool_goal != previous_goal {
+                    *goal = goal.reconcile_script_update(&previous_goal, tool_goal)?;
+                }
+                record_review_usage(
+                    reviewer,
+                    provider,
+                    goal,
+                    request_goal_id,
+                    persist_review_usage,
+                )?;
                 let tool_elapsed = tool_started_at.elapsed();
                 let Some(mut result) = result else {
-                    goal.record_usage_duration(0, tool_elapsed);
+                    tool_clock.account(goal, tool_started_at + tool_elapsed, 0);
                     let duration_ms = tool_execution_started_at.map(|started_at| {
                         started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
                     });
@@ -3179,7 +3504,7 @@ async fn run_prompt_inner(
                 };
                 let tool_tokens = result.usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
                 if call.name != "goal" {
-                    goal.record_usage_duration(tool_tokens, tool_elapsed);
+                    tool_clock.account(goal, tool_started_at + tool_elapsed, tool_tokens);
                 }
 
                 if let Some(plugins) = plugins {
@@ -3223,7 +3548,10 @@ async fn run_prompt_inner(
                 // text. Roll back an in-memory update if the durable append fails,
                 // then report the failure to the model as the tool result.
                 let mut state_persisted = false;
-                if call.name == "goal" && *goal != previous_goal {
+                if call.name == "goal" && request_goal_changed() && call.input["action"] != "get" {
+                    result.content = "The user changed the goal during this request. Read the current goal before updating it.".to_owned();
+                    result.is_error = true;
+                } else if call.name == "goal" && *goal != previous_goal {
                     match persist_goal(goal) {
                         Ok(()) => {
                             state_persisted = true;
@@ -3237,8 +3565,10 @@ async fn run_prompt_inner(
                         }
                     }
                 }
-                if call.name == "goal" {
-                    goal.record_usage_duration(tool_tokens, tool_elapsed);
+                if call.name == "goal" && !request_goal_changed() {
+                    // A model-created goal starts accounting with the creating tool.
+                    tool_clock.goal_id = goal.active().map(|goal| goal.id);
+                    tool_clock.account(goal, tool_started_at + tool_elapsed, tool_tokens);
                 }
                 if call.name == "todo" && *todos != previous_todos {
                     match persist_todos(todos) {
@@ -3285,7 +3615,10 @@ async fn run_prompt_inner(
             }
         }
 
-        if budget_wrap_up_pending {
+        if goal.current().is_some_and(|current| {
+            Some(current.id) == limited_goal
+                && current.status == crate::goal::GoalStatus::BudgetLimited
+        }) {
             append_goal_budget_wrap_up(goal, messages, persist)?;
         } else {
             enforce_goal_budget(goal, todos, messages, persist, persist_goal, sink)?;
@@ -3309,7 +3642,7 @@ async fn run_prompt_inner(
             return Ok(RunPromptOutcome::Completed(true));
         }
 
-        let goal_blocked = goal.note_tool_turn(&tool_result_values);
+        let goal_blocked = !request_goal_changed() && goal.note_tool_turn(&tool_result_values);
         if goal_blocked {
             persist_goal(goal)?;
             goal.mark_persisted();
@@ -3351,6 +3684,10 @@ async fn run_prompt_inner(
                 Some(before_compact_ctx.clone()),
                 &overflow_recovery_indices,
                 goal,
+                request_goal_id,
+                live_goals,
+                todos,
+                persist_goal,
                 persist,
                 persist_retry_exclusion,
                 &mut overflow_recovery_attempted,
@@ -5118,6 +5455,7 @@ fn record_review_usage(
     reviewer: Option<&dyn AutoReviewer>,
     provider: &ProviderClient,
     goal: &mut GoalState,
+    request_goal_id: Option<u64>,
     persist: &mut PersistReviewUsage<'_>,
 ) -> Result<()> {
     let Some(reviewer) = reviewer else {
@@ -5126,7 +5464,9 @@ fn record_review_usage(
     let (provider, _, model) = provider.history_identity();
     for usage in reviewer.take_usage() {
         persist(provider, model, &usage)?;
-        goal.record_usage(usage.goal_tokens(), 0);
+        if goal.active().map(|goal| goal.id) == request_goal_id {
+            goal.record_usage(usage.goal_tokens(), 0);
+        }
     }
     Ok(())
 }
@@ -5186,6 +5526,31 @@ where
 #[cfg(test)]
 mod compaction_event_tests {
     use super::*;
+
+    #[test]
+    fn in_flight_goal_usage_excludes_pauses_and_replacements() {
+        use serde_json::json;
+
+        let mut goal = GoalState::default();
+        goal.execute(&json!({"action":"set", "title":"Original work"}))
+            .unwrap();
+        let start = Instant::now();
+        let mut clock = GoalWorkClock::new(goal.active().map(|goal| goal.id), start);
+        clock.account(&mut goal, start + Duration::from_secs(2), 0);
+        goal.pause().unwrap();
+        clock.account(&mut goal, start + Duration::from_secs(7), 0);
+        goal.resume().unwrap();
+        clock.account(&mut goal, start + Duration::from_secs(8), 12);
+        assert_eq!(goal.active().unwrap().time_used_seconds, 3);
+        assert_eq!(goal.active().unwrap().tokens_used, 12);
+
+        goal.clear().unwrap();
+        goal.execute(&json!({"action":"set", "title":"Replacement"}))
+            .unwrap();
+        clock.account(&mut goal, start + Duration::from_secs(9), 20);
+        assert_eq!(goal.active().unwrap().time_used_seconds, 0);
+        assert_eq!(goal.active().unwrap().tokens_used, 0);
+    }
 
     #[test]
     fn compaction_result_resolves_first_kept_message_to_session_entry() {

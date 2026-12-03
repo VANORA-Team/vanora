@@ -1511,7 +1511,8 @@ The owner validates the replacement and its expected ID in one operation.
 and keeps its ID and usage. The other user actions are `pause`, `resume`, and
 `clear`. See [goal commands](agent-state.md#goal-command) for status transitions.
 
-The owner handles goal actions while the session is idle. A mutation response contains `message` and the resulting `goal`
+The owner can apply goal actions while a model response or tool execution is in
+progress. A mutation response contains `message` and the resulting `goal`
 snapshot. Subscribers use `goal_todo_state_changed` for ordered live updates
 and `get_state` for an initial snapshot.
 

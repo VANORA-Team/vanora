@@ -1913,11 +1913,8 @@ fn goal_command_reports_missing_goals_and_guards_editing() {
         "/goal pause"
     ));
     assert!(
-        app.status.contains("after the current turn"),
-        "{}",
-        app.status
+        matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input["action"] == "pause")
     );
-    assert!(setting_rx.try_recv().is_err());
 }
 
 #[test]

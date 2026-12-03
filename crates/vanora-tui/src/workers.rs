@@ -947,6 +947,7 @@ pub(crate) async fn run_remote_session_connection(
     }
     let initial_state_id = format!("t{tab_id}-{}", *next_command_id);
     *next_command_id += 1;
+    let mut goal_snapshot_request = Some(initial_state_id.clone());
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
             id: Some(initial_state_id),
@@ -1551,6 +1552,10 @@ pub(crate) async fn run_remote_session_connection(
                     RpcOutputRecord::Event(event) => event.get("type").and_then(Value::as_str),
                     _ => None,
                 };
+                if control_type == Some("goal_todo_state_changed") {
+                    // This event carries both full states. A snapshot requested earlier can now be stale.
+                    goal_snapshot_request = None;
+                }
                 if control_type == Some(vanora_protocol::EVENT_SCOPED_MODELS_CHANGED) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(models) = event.remove("models")
@@ -1669,6 +1674,7 @@ pub(crate) async fn run_remote_session_connection(
                         )
                         .await?;
                         resync_history_id = Some(history_id);
+                        goal_snapshot_request = Some(state_id.clone());
                         resync_state_id = Some(state_id);
                         resync_in_progress = true;
                         reconciling_after_reconnect = true;
@@ -1976,18 +1982,18 @@ pub(crate) async fn run_remote_session_connection(
                                 pending_agent_settings_refreshes.remove(&sync_id);
                                 refresh_state_ids.remove(id);
                             }
-                            let goal = serde_json::from_value(
-                                data.get("goal")
-                                    .cloned()
-                                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
-                            )
-                            .context("decode remote session goal state")?;
-                            let todos = serde_json::from_value(
-                                data.get("todos")
-                                    .cloned()
-                                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
-                            )
-                            .context("decode remote session TODO state")?;
+                            let goal_and_todos = if goal_snapshot_request.is_some() && response.id == goal_snapshot_request {
+                                goal_snapshot_request = None;
+                                let goal = serde_json::from_value(
+                                    data.get("goal").cloned().unwrap_or_else(|| json!({})),
+                                ).context("decode remote session goal state")?;
+                                let todos = serde_json::from_value(
+                                    data.get("todos").cloned().unwrap_or_else(|| json!({})),
+                                ).context("decode remote session TODO state")?;
+                                Some((goal, todos))
+                            } else {
+                                None
+                            };
                             let plan_active = data
                                 .get("plan")
                                 .and_then(|plan| plan.get("active"))
@@ -2005,8 +2011,7 @@ pub(crate) async fn run_remote_session_connection(
                                 .context("decode remote session permission settings")?;
                             event_tx
                                 .send((tab_id, UiEvent::AgentState {
-                                    goal,
-                                    todos,
+                                    goal_and_todos,
                                     plan_active,
                                     permission_preset,
                                     permission,
@@ -2145,22 +2150,13 @@ pub(crate) async fn run_remote_session_connection(
                                 let data = response
                                     .data
                                     .unwrap_or_else(|| json!({}));
-                                match serde_json::from_value::<GoalState>(
-                                    data.get("goal").cloned().unwrap_or_else(|| json!({})),
-                                ) {
-                                    Ok(goal) => UiEvent::GoalChanged {
-                                        goal,
-                                        message: data
-                                            .get("message")
-                                            .and_then(serde_json::Value::as_str)
-                                            .unwrap_or("Goal updated")
-                                            .to_owned(),
-                                    },
-                                    Err(error) => UiEvent::GoalChangeFailed {
-                                        message: format!(
-                                            "could not decode the updated goal state: {error}"
-                                        ),
-                                    },
+                                // The ordered event stream may already have delivered a later goal.
+                                UiEvent::GoalChanged {
+                                    message: data
+                                        .get("message")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("Goal updated")
+                                        .to_owned(),
                                 }
                             } else {
                                 UiEvent::GoalChangeFailed {
@@ -4079,9 +4075,16 @@ async fn run_session_worker_loop(
                         SessionSettingRequest::Goal(input) => {
                             let event = match session.apply_goal_action(&input) {
                                 Ok(result) => {
-                                    start_goal = session.goal_state().active().is_some();
+                                    start_goal = vanora_core::goal_action_starts_run(&input)
+                                        && result.goal.active().is_some()
+                                        && !session.plan_state().is_active();
+                                    event_tx
+                                        .send((tab_id, UiEvent::Agent(AgentEvent::GoalTodoStateChanged {
+                                            goal: result.goal,
+                                            todos: session.todo_state().clone(),
+                                        })))
+                                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                                     UiEvent::GoalChanged {
-                                        goal: result.goal,
                                         message: result.message,
                                     }
                                 }
@@ -4546,6 +4549,7 @@ async fn run_session_worker_loop(
         let cancellation = CancellationToken::new();
         let prompt_queue = session.queue_handle();
         let permission_control = session.begin_live_permissions();
+        let goal_control = session.begin_live_goals();
         let is_automatic_run = matches!(run, SessionRun::Goal | SessionRun::Background(_));
         let mut prompt_future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
@@ -4586,6 +4590,16 @@ async fn run_session_worker_loop(
                 }
                 request = setting_rx.recv(), if setting_channel_open => {
                     match request {
+                        Some(SessionSettingRequest::Goal(input)) => {
+                            let event_tx = event_tx.clone();
+                            goal_control.submit(input, move |result| {
+                                let event = match result {
+                                    Ok(result) => UiEvent::GoalChanged { message: result.message },
+                                    Err(error) => UiEvent::GoalChangeFailed { message: format!("{error:#}") },
+                                };
+                                event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
+                            });
+                        }
                         Some(request @ SessionSettingRequest::NavigateTree { .. }) => {
                             deferred_settings.push_back(request);
                             user_cancelled = true;
@@ -4694,6 +4708,7 @@ async fn run_session_worker_loop(
             }
         };
         drop(prompt_future);
+        drop(goal_control);
         session.finish_live_permissions();
         drop(sink);
 
@@ -5029,8 +5044,7 @@ pub(crate) fn send_agent_state(
         .send((
             tab_id,
             UiEvent::AgentState {
-                goal: session.goal_state().clone(),
-                todos: session.todo_state().clone(),
+                goal_and_todos: Some((session.goal_state().clone(), session.todo_state().clone())),
                 plan_active: session.plan_state().is_active(),
                 permission_preset: Some(session.permission_preset()),
                 permission: Some(crate::permission_settings(session.permission_axes())),

@@ -131,6 +131,7 @@ Most commands work while the agent works:
   `/rename <name>` changes it directly.
 - **Permissions:** `/permissions` updates the preset for subsequent tool calls
   and expires pending approvals made under the previous settings.
+- **Goal controls:** The owner can edit, pause, resume, or clear the goal while a prompt is running.
 - **The next run:** a model or thinking level chosen with `/model`,
   `/thinking` or their pickers does not change the running task. The run
   finishes on the model and level it started with, the band shows the choice
@@ -159,8 +160,8 @@ progress:
 - `/clone` copies the whole session, which ends in an unfinished turn while
   the agent works.
 - `/plan` changes the plan mode the running task uses.
-- `/goal`, `/auto-compact` and `/auto-retry` with an argument change how the
-  running task continues, compacts or retries.
+- `/auto-compact` and `/auto-retry` with an argument change how the running
+  task compacts or retries.
 - `/logout` removes credentials the running request may still need.
 - `/sandbox` installs, upgrades or removes what the running task's shell
   commands run in.
@@ -200,12 +201,10 @@ lifecycle state (`/goal edit, /goal pause, /goal clear` while active,
 once completed). Without a goal it reports `No goal is currently set.` and
 `/goal edit` reports `Create a goal before editing it.`
 
-Mutations go through the owning session (local worker or the `set_goal` RPC), so
-they persist as `goal_state` exactly like a model-driven goal change, and a
-paused goal appends `· /goal resume` to the status line. Goal changes require an
-idle session and full access: a running turn reports that changes are available
-after the turn settles, and view-only guests get `View-only guest · goal changes
-are disabled`.
+The owner can change the goal from the local TUI or a connected TUI while the
+model or a tool is running. The session saves and publishes the change while
+the current request continues with its original input. The next model request
+receives the revised objective. View-only guests can inspect the goal panel.
 
 TODO items remain metadata: they do not schedule or execute work by themselves.
 The server now has a separate Durable task service with a built-in

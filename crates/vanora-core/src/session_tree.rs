@@ -1763,6 +1763,54 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
+    async fn live_replacement_continues_after_the_previous_goal_fails() {
+        use crate::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(503, r#"{"error":{"message":"server unavailable"}}"#),
+            MockResponse::new(429, r#"{"error":{"message":"Quota Exceeded"}}"#),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(config, store).unwrap();
+        session.set_auto_retry_enabled(false).unwrap();
+        session
+            .apply_goal_action(&json!({"action": "set", "objective": "Review the change"}))
+            .unwrap();
+        let old_id = session.goal_state().current().unwrap().id;
+        let control = session.begin_live_goals();
+        let mut replace = Some(
+            json!({"action":"replace", "expected_goal_id":old_id, "objective":"Verify the build"}),
+        );
+        let mut states = Vec::new();
+        session
+            .prompt("start".to_owned(), &mut |event| {
+                match event {
+                    AgentEvent::TurnEnd { .. } if let Some(input) = replace.take() => {
+                        control.submit(input, |result| result.map(|_| ()));
+                    }
+                    AgentEvent::GoalTodoStateChanged { goal, .. } => {
+                        let goal = goal.current().unwrap();
+                        states.push((goal.id, goal.status));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let new_goal = session.goal_state().current().unwrap();
+        assert_ne!(new_goal.id, old_id);
+        assert!(states.contains(&(old_id, GoalStatus::Blocked)));
+        assert!(states.contains(&(new_goal.id, GoalStatus::Active)));
+        assert_eq!(new_goal.status, GoalStatus::UsageLimited);
+        assert_eq!(transport.request_count(), 2);
+    }
+
+    #[tokio::test]
     async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));

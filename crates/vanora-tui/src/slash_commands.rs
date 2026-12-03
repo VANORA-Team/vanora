@@ -593,8 +593,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         }),
     )
     .suggest_during(Both),
-    // While the agent works the goal can be read; a change waits for the run, which the goal
-    // drives.
     Command::new(
         "goal",
         "Set, inspect, or change the session goal",

@@ -585,23 +585,35 @@ fn apply_goal_options(input: &mut serde_json::Value, options: GoalOptions) {
     }
 }
 
+fn goal_change_sender<'a>(
+    app: &mut App,
+    setting_tx: Option<&'a mpsc::UnboundedSender<SessionSettingRequest>>,
+) -> Option<&'a mpsc::UnboundedSender<SessionSettingRequest>> {
+    if app.is_view_only() {
+        app.status = "View-only guest · goal changes are disabled".to_owned();
+        return None;
+    }
+    if app.current_interaction().is_some() || app.state == RunState::AwaitingInteraction {
+        app.status = "Answer the pending interaction before changing the goal".to_owned();
+        return None;
+    }
+    if !matches!(app.state, RunState::Editing | RunState::Running) {
+        app.status = "Goal changes are available when the session is ready or running".to_owned();
+        return None;
+    }
+    if setting_tx.is_none() {
+        app.status = "Goal changes are unavailable in this tab".to_owned();
+    }
+    setting_tx
+}
+
 fn request_goal_change(
     app: &mut App,
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     input: serde_json::Value,
     pending_status: &str,
 ) {
-    if app.is_view_only() {
-        app.status = "View-only guest · goal changes are disabled".to_owned();
-        return;
-    }
-    if app.state != RunState::Editing || app.current_interaction().is_some() {
-        app.status =
-            "Goal changes are available after the current turn and interaction settle".to_owned();
-        return;
-    }
-    let Some(setting_tx) = setting_tx else {
-        app.status = "Goal changes are unavailable in this tab".to_owned();
+    let Some(setting_tx) = goal_change_sender(app, setting_tx) else {
         return;
     };
     match setting_tx.send(SessionSettingRequest::Goal(input)) {

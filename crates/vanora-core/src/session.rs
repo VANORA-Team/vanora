@@ -50,6 +50,7 @@ pub struct AgentSession {
     pub(crate) tool_execution_mode: ToolExecutionMode,
     pub(crate) interaction: Option<InteractionClient>,
     pub(crate) goal: GoalState,
+    pub(crate) live_goals: std::sync::Weak<SessionGoalControl>,
     pub(crate) todos: TodoState,
     pub(crate) codemode_store: codemode::CodeModeStore,
     pub(crate) workflows: workflow::WorkflowRegistry,
@@ -135,6 +136,167 @@ pub fn goal_action_starts_run(input: &Value) -> bool {
         input.get("action").and_then(Value::as_str),
         Some("set" | "replace" | "edit" | "resume")
     )
+}
+
+type GoalReply = Box<dyn FnOnce(Result<GoalActionResult>) -> Result<()> + Send>;
+
+/// Goal commands serviced by the foreground run while it waits for model or tool work.
+#[derive(Default)]
+pub struct SessionGoalControl {
+    pending: Mutex<std::collections::VecDeque<(Value, GoalReply)>>,
+    ready: tokio::sync::Notify,
+    revision: std::sync::atomic::AtomicU64,
+    stopped_automatic: AtomicBool,
+    request: Mutex<Option<(u64, Option<u64>)>>,
+    objective_update: Mutex<Option<(u64, String)>>,
+}
+
+impl SessionGoalControl {
+    /// Reply after the session has applied the action, or when the run ends early.
+    pub fn submit(
+        &self,
+        input: Value,
+        reply: impl FnOnce(Result<GoalActionResult>) -> Result<()> + Send + 'static,
+    ) {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((input, Box::new(reply)));
+        self.ready.notify_one();
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn begin_request(&self, goal: &GoalState) {
+        *self
+            .request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((self.revision(), goal.active().map(|goal| goal.id)));
+    }
+
+    pub(crate) fn current_request(&self) -> bool {
+        self.request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none_or(|(revision, _)| revision == self.revision())
+    }
+
+    pub(crate) fn request_goal_id(&self) -> Option<Option<u64>> {
+        self.request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(_, id)| id)
+    }
+
+    pub(crate) fn stopped_automatic(&self) -> bool {
+        self.stopped_automatic.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_objective_update(&self, goal: &GoalState) -> Option<String> {
+        let (id, title) = self
+            .objective_update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        let current = goal
+            .active()
+            .filter(|current| current.id == id && current.title == title)?;
+        Some(format!(
+            "The user updated the current goal objective. Use the revised objective for the remaining work.\n{}",
+            crate::goal::goal_context(current)
+        ))
+    }
+
+    pub(crate) async fn while_running<T>(
+        control: Option<&Self>,
+        mut work: futures_util::future::BoxFuture<'_, T>,
+        mut handle: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<T> {
+        let Some(control) = control else {
+            return Ok(work.await);
+        };
+        loop {
+            tokio::select! {
+                biased;
+                () = control.ready.notified() => handle(control)?,
+                output = &mut work => return Ok(output),
+            }
+        }
+    }
+
+    pub(crate) fn apply_pending(
+        &self,
+        goal: &mut GoalState,
+        todos: &TodoState,
+        persist: &mut dyn FnMut(&GoalState) -> Result<()>,
+        sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let next = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front();
+            let Some((input, reply)) = next else {
+                return Ok(());
+            };
+            let previous = goal.current().cloned();
+            let result = goal.apply_user_action(&input, persist);
+            let current = goal.current();
+            if result.is_ok() && previous.as_ref() != current {
+                self.revision.fetch_add(1, Ordering::Relaxed);
+                self.stopped_automatic
+                    .store(goal.active().is_none(), Ordering::Relaxed);
+                if let (Some(previous), Some(current)) = (previous, goal.active())
+                    && previous.id == current.id
+                    && previous.title != current.title
+                {
+                    *self
+                        .objective_update
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((current.id, current.title.clone()));
+                }
+            }
+            let published = match &result {
+                Ok(updated) => sink(AgentEvent::GoalTodoStateChanged {
+                    goal: updated.goal.clone(),
+                    todos: todos.clone(),
+                }),
+                Err(_) => Ok(()),
+            };
+            reply(result)?;
+            published?;
+        }
+    }
+}
+
+impl Drop for SessionGoalControl {
+    fn drop(&mut self) {
+        // A cancelled or failed run may exit before its next model boundary.
+        for (_, reply) in self
+            .pending
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+        {
+            let _ = reply(Err(anyhow::anyhow!(
+                "turn ended before the goal command was applied"
+            )));
+        }
+    }
+}
+
+impl AgentSession {
+    /// Accept goal commands for the lifetime of this foreground run.
+    pub fn begin_live_goals(&mut self) -> Arc<SessionGoalControl> {
+        let control = Arc::new(SessionGoalControl::default());
+        self.live_goals = Arc::downgrade(&control);
+        control
+    }
 }
 
 /// Apply permission settings while an operation owns the session.
@@ -577,6 +739,7 @@ impl AgentSession {
             tool_execution_mode: config.tool_execution_mode,
             interaction: None,
             goal: GoalState::default(),
+            live_goals: std::sync::Weak::new(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
             workflows: workflow::WorkflowRegistry::default(),

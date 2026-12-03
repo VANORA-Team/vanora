@@ -1720,10 +1720,21 @@ pub async fn run(
                 } else if let RpcCommand::SetGoal { id, input } = command {
                     let starts_goal = vanora_core::goal_action_starts_run(&input);
                     match agent.apply_goal_action(&input) {
-                        Ok(result) => write_response(
-                            &output,
-                            RpcResponse::success(id, "set_goal", Some(json!(result))),
-                        )?,
+                        Ok(result) => {
+                            write_session_run_event(
+                                &output,
+                                &mut PiJsonEventMapper::with_vanora_extensions(),
+                                &model_snapshot,
+                                AgentEvent::GoalTodoStateChanged {
+                                    goal: result.goal.clone(),
+                                    todos: agent.todo_state().clone(),
+                                },
+                            )?;
+                            write_response(
+                                &output,
+                                RpcResponse::success(id, "set_goal", Some(json!(result))),
+                            )?;
+                        }
                         Err(error) => {
                             write_failure(&output, id, "set_goal", format!("{error:#}"))?;
                             continue;
@@ -2749,6 +2760,7 @@ async fn run_turn(
     let cancellation = CancellationToken::new();
     let mut pending_undo = Vec::new();
     let mut abort_ids = Vec::new();
+    let goal_control = agent.begin_live_goals();
     let pending_switch = agent.pending_switch_handle();
     let subagent_control = agent.subagent_control();
     let prompt = match &turn {
@@ -2874,6 +2886,7 @@ async fn run_turn(
                                 let is_session_switch = matches!(&command, RpcCommand::SwitchSession { .. });
                                 handle_running_command(CliHandleRunningCommandParams {
                                     command,
+                                    goal_control: &goal_control,
                                     queue: &queue,
                                     queue_updates,
                                     output: &output,
@@ -2947,6 +2960,7 @@ async fn run_turn(
         )
     };
 
+    drop(goal_control);
     queue.wait_for_idle().await;
     if let Some((id, _)) = prompt {
         if !accepted {
@@ -2987,6 +3001,7 @@ async fn run_turn(
 
 struct CliHandleRunningCommandParams<'a> {
     command: RpcCommand,
+    goal_control: &'a vanora_core::SessionGoalControl,
     queue: &'a AgentQueueHandle,
     queue_updates: &'a QueueUpdateEmitter,
     output: &'a Output,
@@ -3067,6 +3082,7 @@ fn write_image_auto_resize_response(
 async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Result<()> {
     let CliHandleRunningCommandParams {
         command,
+        goal_control,
         queue,
         queue_updates,
         output,
@@ -3252,13 +3268,17 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             command.command_name(),
             "session tree changes require an idle session",
         ),
-        RpcCommand::SetGoal { id, .. } => write_failure(
-            output,
-            id,
-            "set_goal",
-            "goal changes are unavailable while a turn is running; wait for it to finish"
-                .to_owned(),
-        ),
+        RpcCommand::SetGoal { id, input } => {
+            let output = Arc::clone(output);
+            goal_control.submit(input, move |result| match result {
+                Ok(result) => write_response(
+                    &output,
+                    RpcResponse::success(id, "set_goal", Some(json!(result))),
+                ),
+                Err(error) => write_failure(&output, id, "set_goal", format!("{error:#}")),
+            });
+            Ok(())
+        }
         RpcCommand::SetPlan { id, .. } => write_failure(
             output,
             id,

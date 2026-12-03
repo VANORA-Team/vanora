@@ -315,7 +315,8 @@ The exit status reports whether the runtime returned an error.
 
 Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
 and `todos` state snapshots. JSON mode and RPC deliver updates from tools and
-runtime transitions such as token budget exhaustion.
+runtime transitions such as token budget exhaustion. The RPC session owner also
+emits this event when it applies a `set_goal` request.
 
 While a run works, `context_usage` reports how full the context is: `tokens`
 and the model's `context_window`. Each turn reports it when its request is
