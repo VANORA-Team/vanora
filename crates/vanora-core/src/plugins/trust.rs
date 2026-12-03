@@ -8,16 +8,186 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use vanora_protocol::ProjectPluginTrust;
+use vanora_protocol::{PluginSignatureStatus, ProjectPluginTrust};
 
-use super::discovery::project_plugin_hashes_uncached;
+use super::discovery::project_plugin_hashes_with;
 use super::{PluginError, PluginErrorCode, PluginResult};
 use crate::settings::{edit_settings_value_at, read_settings_value_at};
 
 const TRUSTED_PLUGINS: &str = "trustedPlugins";
+const TRUSTED_SIGNERS: &str = "trustedPluginSigners";
+const SIGNATURE_FILE: &str = "plugin.sig";
+const SIGNATURE_DOMAIN: &str = "vanora-plugin-signature-v1\n";
+const MAX_SIGNATURE_BYTES: u64 = 4096;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PackageSignature {
+    signer: String,
+    signature: String,
+}
+
+fn trusted_signers(settings_path: &Path) -> Result<BTreeMap<String, String>> {
+    match read_settings_value_at(settings_path)?.get(TRUSTED_SIGNERS) {
+        Some(signers) => serde_json::from_value(signers.clone())
+            .context("trustedPluginSigners must map signer names to base64 Ed25519 public keys"),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn signature_payload(mut files: Vec<(String, sha2::digest::Output<Sha256>)>) -> String {
+    files.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    hasher.update((files.len() as u64).to_le_bytes());
+    for (path, digest) in files {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(digest);
+    }
+    format!("{SIGNATURE_DOMAIN}{}", format_digest(hasher))
+}
+
+fn verify_signature(
+    signature: &[u8],
+    payload: &str,
+    signers: &BTreeMap<String, String>,
+) -> PluginSignatureStatus {
+    let Ok(PackageSignature { signer, signature }) = serde_json::from_slice(signature) else {
+        return PluginSignatureStatus::Invalid;
+    };
+    let Some(key) = signers.get(&signer) else {
+        return PluginSignatureStatus::UnknownSigner { signer };
+    };
+    match (STANDARD.decode(key), STANDARD.decode(signature)) {
+        (Ok(key), Ok(signature))
+            if UnparsedPublicKey::new(&ED25519, &key)
+                .verify(payload.as_bytes(), &signature)
+                .is_ok() =>
+        {
+            PluginSignatureStatus::Verified { signer }
+        }
+        _ => PluginSignatureStatus::Invalid,
+    }
+}
+
+/// Sign the package files and return the signer's base64 Ed25519 public key.
+pub fn sign_plugin_package(
+    root: &Path,
+    files: &[(String, Vec<u8>)],
+    signer: &str,
+    pkcs8: &[u8],
+) -> Result<String> {
+    ensure!(!signer.trim().is_empty(), "plugin signer name is required");
+    let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
+        .map_err(|error| anyhow::anyhow!("invalid PKCS#8 Ed25519 private key: {error}"))?;
+    let payload = signature_payload(
+        files
+            .iter()
+            .filter(|(path, _)| path != SIGNATURE_FILE)
+            .map(|(path, bytes)| (path.clone(), Sha256::digest(bytes)))
+            .collect(),
+    );
+    let signature = PackageSignature {
+        signer: signer.to_owned(),
+        signature: STANDARD.encode(key.sign(payload.as_bytes())),
+    };
+    let bytes = serde_json::to_vec_pretty(&signature)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SIGNATURE_BYTES,
+        "plugin signer name is too long"
+    );
+    let mut output = tempfile::NamedTempFile::new_in(root)?;
+    std::io::Write::write_all(&mut output, &bytes)?;
+    output.persist(root.join(SIGNATURE_FILE))?;
+    Ok(STANDARD.encode(key.public_key()))
+}
+
+pub(super) fn verified_package_digest(
+    root: &Path,
+    settings: &Path,
+) -> PluginResult<Option<String>> {
+    match fs::symlink_metadata(root.join(SIGNATURE_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(PluginError::new(
+                PluginErrorCode::Io,
+                format!("read plugin signature: {error}"),
+            ));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(PluginError::new(
+                PluginErrorCode::TrustRequired,
+                "plugin.sig must be a regular file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let signers = trusted_signers(settings).map_err(|error| {
+        PluginError::new(
+            PluginErrorCode::TrustRequired,
+            format!("read plugin signers: {error}"),
+        )
+    })?;
+    let (digest, signature) = review_package(root, &signers)?;
+    if matches!(signature, PluginSignatureStatus::Verified { .. }) {
+        Ok(Some(digest))
+    } else {
+        Err(PluginError::new(
+            PluginErrorCode::TrustRequired,
+            format!(
+                "plugin at {} has no verified signature from a trusted signer",
+                root.display()
+            ),
+        ))
+    }
+}
+
+fn review_package(
+    root: &Path,
+    signers: &BTreeMap<String, String>,
+) -> PluginResult<(String, PluginSignatureStatus)> {
+    let files = sorted_plugin_files(root)?;
+    let Some(signature) = files.iter().find(|file| file.relative == SIGNATURE_FILE) else {
+        return Ok((
+            hash_plugin_files(&files, read_plugin_file)?,
+            PluginSignatureStatus::Unsigned,
+        ));
+    };
+    if signature.len > MAX_SIGNATURE_BYTES {
+        return Ok((
+            hash_plugin_files(&files, read_plugin_file)?,
+            PluginSignatureStatus::Invalid,
+        ));
+    }
+    let mut signed_files = Vec::with_capacity(files.len() - 1);
+    let mut signature_bytes = None;
+    let digest = hash_plugin_files(&files, |file| {
+        let bytes = read_plugin_file(file)?;
+        if file.relative == SIGNATURE_FILE {
+            signature_bytes = Some(Arc::clone(&bytes));
+        } else {
+            let path = if cfg!(windows) {
+                file.relative.replace('\\', "/")
+            } else {
+                file.relative.clone()
+            };
+            signed_files.push((path, Sha256::digest(&bytes)));
+        }
+        Ok(bytes)
+    })?;
+    let status = signature_bytes
+        .filter(|bytes| bytes.len() as u64 <= MAX_SIGNATURE_BYTES)
+        .map_or(PluginSignatureStatus::Invalid, |bytes| {
+            verify_signature(&bytes, &signature_payload(signed_files), signers)
+        });
+    Ok((digest, status))
+}
 
 pub fn trusted_plugin_hashes(path: &Path) -> Result<BTreeMap<String, String>> {
     let settings = read_settings_value_at(path)?;
@@ -67,8 +237,27 @@ impl fmt::Display for ProjectPluginTrustChanged {
 
 impl std::error::Error for ProjectPluginTrustChanged {}
 
+#[derive(Debug)]
+pub struct NoVerifiedPluginSignatures;
+
+impl fmt::Display for NoVerifiedPluginSignatures {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("No project plugin has a verified signature from a trusted signer")
+    }
+}
+
+impl std::error::Error for NoVerifiedPluginSignatures {}
+
 pub fn project_plugin_trust(workspace: &Path, settings_path: &Path) -> Result<ProjectPluginTrust> {
-    let plugins = project_plugin_hashes_uncached(workspace).context("hash project plugins")?;
+    let signers = trusted_signers(settings_path)?;
+    let mut plugins = Vec::new();
+    let mut signatures = BTreeMap::new();
+    for (name, (hash, signature)) in
+        project_plugin_hashes_with(workspace, |root| review_package(root, &signers))?
+    {
+        signatures.insert(name.clone(), signature);
+        plugins.push((name, hash));
+    }
     let saved = if plugins.is_empty() {
         BTreeMap::new()
     } else {
@@ -76,13 +265,20 @@ pub fn project_plugin_trust(workspace: &Path, settings_path: &Path) -> Result<Pr
     };
     let trusted = plugins
         .iter()
-        .filter(|(name, hash)| saved.get(name) == Some(hash))
+        .filter(|(name, hash)| {
+            saved.get(name) == Some(hash)
+                && matches!(
+                    signatures.get(name),
+                    Some(PluginSignatureStatus::Unsigned | PluginSignatureStatus::Verified { .. })
+                )
+        })
         .cloned()
         .collect();
     Ok(ProjectPluginTrust {
         workspace: workspace.to_string_lossy().into_owned(),
         plugins,
         trusted,
+        signatures,
     })
 }
 
@@ -93,22 +289,36 @@ pub fn update_project_plugin_trust(
     reviewed: &[(String, String)],
     trusted: bool,
 ) -> Result<usize> {
-    let authoritative = project_plugin_hashes_uncached(workspace)?;
-    if authoritative != reviewed {
+    let authoritative = project_plugin_trust(workspace, settings_path)?;
+    if authoritative.plugins != reviewed {
         return Err(ProjectPluginTrustChanged.into());
     }
-    if !authoritative.is_empty() {
-        if trusted {
-            merge_trusted_plugins(settings_path, &authoritative)?;
-        } else {
-            let names = authoritative
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            remove_trusted_plugins(settings_path, &names)?;
+    if trusted {
+        let verified = authoritative
+            .plugins
+            .into_iter()
+            .filter(|(name, _)| {
+                matches!(
+                    authoritative.signatures.get(name),
+                    Some(PluginSignatureStatus::Verified { .. })
+                )
+            })
+            .collect::<Vec<_>>();
+        if verified.is_empty() {
+            return Err(NoVerifiedPluginSignatures.into());
         }
+        merge_trusted_plugins(settings_path, &verified)?;
+        return Ok(verified.len());
     }
-    Ok(authoritative.len())
+    let names = authoritative
+        .plugins
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    if !names.is_empty() {
+        remove_trusted_plugins(settings_path, &names)?;
+    }
+    Ok(names.len())
 }
 
 /// One regular file's identity inside a plugin tree.
@@ -279,18 +489,25 @@ fn hash_plugin_files(
     let mut hasher = Sha256::new();
     hasher.update((files.len() as u64).to_le_bytes());
     for file in files {
-        let contents = contents(file)?;
-        hasher.update((file.relative.len() as u64).to_le_bytes());
-        hasher.update(file.relative.as_bytes());
-        hasher.update((contents.len() as u64).to_le_bytes());
-        hasher.update(&contents);
+        hash_package_file(&mut hasher, file, &contents(file)?);
     }
+    Ok(format_digest(hasher))
+}
+
+fn hash_package_file(hasher: &mut Sha256, file: &PluginFile, contents: &[u8]) {
+    hasher.update((file.relative.len() as u64).to_le_bytes());
+    hasher.update(file.relative.as_bytes());
+    hasher.update((contents.len() as u64).to_le_bytes());
+    hasher.update(contents);
+}
+
+fn format_digest(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    Ok(format!("sha256:{hex}"))
+    format!("sha256:{hex}")
 }
 
 fn read_plugin_file(file: &PluginFile) -> PluginResult<Arc<[u8]>> {
@@ -425,6 +642,63 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn project_review_authenticates_plugin_files_against_a_configured_signer() {
+        let workspace = tempdir().unwrap();
+        let plugin = workspace.path().join(".vanora/plugins/demo");
+        fs::create_dir_all(&plugin).unwrap();
+        let manifest = br#"{"apiVersion":2,"id":"demo","version":"0.1.0","runtime":{"kind":"wasm","entry":"plugin.wasm"}}"#;
+        fs::write(plugin.join("plugin.json"), manifest).unwrap();
+        fs::write(plugin.join("plugin.wasm"), b"component").unwrap();
+        let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let public_key = sign_plugin_package(
+            &plugin,
+            &[
+                ("plugin.json".to_owned(), manifest.to_vec()),
+                ("plugin.wasm".to_owned(), b"component".to_vec()),
+            ],
+            "publisher",
+            key.as_ref(),
+        )
+        .unwrap();
+        let settings = workspace.path().join("settings.json");
+        let first = project_plugin_trust(workspace.path(), &settings).unwrap();
+        assert_eq!(
+            first.signatures["demo"],
+            PluginSignatureStatus::UnknownSigner {
+                signer: "publisher".to_owned()
+            }
+        );
+        assert!(
+            update_project_plugin_trust(workspace.path(), &settings, &first.plugins, true).is_err()
+        );
+        fs::write(
+            &settings,
+            json!({"trustedPluginSigners":{"publisher":public_key}}).to_string(),
+        )
+        .unwrap();
+        let verified = project_plugin_trust(workspace.path(), &settings).unwrap();
+        assert_eq!(
+            verified.signatures["demo"],
+            PluginSignatureStatus::Verified {
+                signer: "publisher".to_owned()
+            }
+        );
+        assert_eq!(
+            update_project_plugin_trust(workspace.path(), &settings, &verified.plugins, true)
+                .unwrap(),
+            1
+        );
+        fs::write(plugin.join("plugin.wasm"), b"unexpected component").unwrap();
+        let tampered = project_plugin_trust(workspace.path(), &settings).unwrap();
+        assert_eq!(tampered.signatures["demo"], PluginSignatureStatus::Invalid);
+        assert!(tampered.trusted.is_empty());
+        assert!(
+            update_project_plugin_trust(workspace.path(), &settings, &tampered.plugins, true)
+                .is_err()
+        );
+    }
 
     #[test]
     fn hash_is_deterministic_and_changes_with_content() {

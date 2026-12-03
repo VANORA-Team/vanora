@@ -21,6 +21,7 @@ fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
+ring.workspace = true
 time.workspace = true
 rquickjs.workspace = true
 rusqlite.workspace = true

@@ -15,7 +15,10 @@ use serde_json::json;
 use super::{
     LockedPluginEntry, PluginError, PluginErrorCode, PluginLoadConfig, PluginManager,
     PluginManifest, PluginResult, PluginRuntime, PluginTuiWasmEntry, UnitMeta, read_plugins_lock,
-    trust::{compute_plugin_hash, compute_plugin_hash_uncached, hash_with_tui_sources},
+    trust::{
+        compute_plugin_hash, compute_plugin_hash_uncached, hash_with_tui_sources,
+        verified_package_digest,
+    },
     wasm_driver::{VanoraHostSpec, build_driver_for_manifest},
 };
 use crate::settings::VanoraSettings;
@@ -240,12 +243,17 @@ pub(crate) fn is_trusted(
     plugin: &DiscoveredPlugin,
     config: &DiscoveryConfig<'_>,
 ) -> PluginResult<bool> {
+    let signed_digest =
+        verified_package_digest(&plugin.root, &config.user_config_dir.join("settings.json"))?;
     if !needs_saved_trust(plugin, config) {
         return Ok(true);
     }
     // The display cache only proves the tree looked unchanged by size and
     // mtime; loading a plugin must hash the bytes it is about to execute.
-    let hash = compute_plugin_hash_uncached(&plugin.root)?;
+    let hash = match signed_digest {
+        Some(hash) => hash,
+        None => compute_plugin_hash_uncached(&plugin.root)?,
+    };
     Ok(has_saved_trust(plugin, config, &hash))
 }
 
@@ -341,18 +349,27 @@ fn load_tui_entry(
             })?;
     let config_json = serde_json::to_string(&effective_config).unwrap_or_else(|_| "{}".to_owned());
 
-    let wasm_bytes = if needs_saved_trust(plugin, config) {
-        if !config
+    let signed_digest =
+        verified_package_digest(&plugin.root, &config.user_config_dir.join("settings.json"))
+            .map_err(|failure| error(PluginErrorCode::TrustRequired, failure.to_string()))?;
+    let check_saved_trust = needs_saved_trust(plugin, config);
+    if check_saved_trust
+        && !config
             .settings
             .trusted_plugins
             .contains_key(&plugin.manifest.id)
-        {
-            return Err(trust_required(plugin));
-        }
+    {
+        return Err(trust_required(plugin));
+    }
+    let wasm_bytes = if check_saved_trust || signed_digest.is_some() {
         // Use the same bytes for the trust digest and Wasm compilation, even if
         // a file is replaced between discovery and loading.
         let snapshot = hash_with_tui_sources(&plugin.root, &entry)?;
-        if !has_saved_trust(plugin, config, &snapshot.digest) {
+        if (check_saved_trust && !has_saved_trust(plugin, config, &snapshot.digest))
+            || signed_digest
+                .as_ref()
+                .is_some_and(|digest| digest != &snapshot.digest)
+        {
             return Err(trust_required(plugin));
         }
         if snapshot.manifest.as_deref() != Some(plugin.manifest_json.as_bytes()) {
@@ -438,16 +455,10 @@ pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, Stri
     project_plugin_hashes_with(workspace, compute_plugin_hash)
 }
 
-pub(super) fn project_plugin_hashes_uncached(
+pub(super) fn project_plugin_hashes_with<T>(
     workspace: &Path,
-) -> PluginResult<Vec<(String, String)>> {
-    project_plugin_hashes_with(workspace, compute_plugin_hash_uncached)
-}
-
-fn project_plugin_hashes_with(
-    workspace: &Path,
-    hash: impl Fn(&Path) -> PluginResult<String>,
-) -> PluginResult<Vec<(String, String)>> {
+    inspect: impl Fn(&Path) -> PluginResult<T>,
+) -> PluginResult<Vec<(String, T)>> {
     let mut plugins = Vec::new();
     let mut names = HashSet::new();
     add_project_plugins(
@@ -461,7 +472,7 @@ fn project_plugin_hashes_with(
     let mut hashes = plugins
         .into_iter()
         .map(|plugin| {
-            let hash = hash(&plugin.root)?;
+            let hash = inspect(&plugin.root)?;
             Ok((plugin.manifest.id, hash))
         })
         .collect::<PluginResult<Vec<_>>>()?;

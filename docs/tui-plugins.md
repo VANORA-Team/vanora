@@ -3,7 +3,7 @@
 A plugin package can declare a local WebAssembly Component (`vanora:plugin@2.0.0`) frontend
 alongside its backend runtime and resources. The TUI discovers packages through the same `--plugin`
 paths, settings, project plugin directory (`.vanora/plugins/`), and user plugin directory as
-backend plugins. A project package requires explicit project trust (`--trust` or `/trust`) or a
+backend plugins. A project package requires explicit project trust (`--trust-project` or `/trust`) or a
 matching saved package hash in user `trustedPlugins` settings. `--no-plugins` disables frontend
 discovery too. When connected to a remote Vanora host, the local TUI loads and executes frontend
 plugins locally while routing authorized session queries through the active tab's host connection.
@@ -166,5 +166,28 @@ in-flight async requests, and shuts down old Wasm worker instances before discov
 activating the updated catalog.
 
 Modifying any file in a project plugin package (`.vanora/plugins/<name>/`) changes its SHA-256
-package digest and invalidates saved trust on the next load or `/reload`. Run `/trust` to review
-and approve the updated package hash, then run `/reload` to activate it.
+package digest and invalidates saved trust on the next load or `/reload`. For signed packages,
+review the new signature with `/trust` after the publisher signs the updated package, then run
+`/reload` to activate it.
+
+## Publisher signatures
+
+`/trust` verifies an Ed25519 signature over the package contents and shows whether
+the signer is trusted. It saves approvals only for packages signed by a trusted
+publisher. Trusted public keys belong in user `settings.json` under
+`trustedPluginSigners`, a map from signer names to base64 Ed25519 public keys.
+Obtain the key from the publisher through a trusted channel. On a remote Core,
+set the keys in the Core user's settings.
+
+Authors can add the detached `plugin.sig` file before packing. The signing
+command prints the signer and public key for distribution.
+
+```sh
+vanora plugin sign ./my-plugin --signer my-publisher --key /path/to/publisher.pk8
+vanora plugin pack ./my-plugin
+```
+
+The key is an Ed25519 private key in PKCS#8 DER format and stays outside the
+plugin directory. Sign the final package contents. Editing them invalidates the
+signature. Unsigned local development packages can still be installed through
+the package manager or loaded via the existing explicit local trust options.

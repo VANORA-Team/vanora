@@ -3673,11 +3673,9 @@ pub(crate) fn open_project_plugin_trust_picker(
         app.status = "No project plugins to trust".to_owned();
         return;
     }
-    app.trust_picker = Some(TrustPicker::new(
-        workspace,
-        snapshot.plugins,
-        &snapshot.trusted,
-    ));
+    let mut picker = TrustPicker::new(workspace, snapshot.plugins, &snapshot.trusted);
+    picker.signatures = snapshot.signatures;
+    app.trust_picker = Some(picker);
     app.scroll_from_bottom = 0;
 }
 

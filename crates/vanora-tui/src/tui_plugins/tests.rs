@@ -956,12 +956,40 @@ async fn infinite_loop_timeout_40ms_recovers_without_freezing_tui_and_reload_inv
     .build();
 
     let project_plugins_dir = workspace.path().join(".vanora/plugins");
-    write_wasm_plugin_package(
+    let package = write_wasm_plugin_package(
         &project_plugins_dir,
         "proj-plugin",
         json!({ "permissions": { "session": "read" } }),
         &wasm_v1,
     );
+    let mut key = vec![
+        0x30, 0x2e, 0x02, 0x01, 0, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    key.extend([42; 32]);
+    let sign = || {
+        vanora_core::plugins::sign_plugin_package(
+            &package,
+            &[
+                (
+                    "plugin.json".to_owned(),
+                    fs::read(package.join("plugin.json")).unwrap(),
+                ),
+                (
+                    "plugin.wasm".to_owned(),
+                    fs::read(package.join("plugin.wasm")).unwrap(),
+                ),
+            ],
+            "test-publisher",
+            &key,
+        )
+        .unwrap()
+    };
+    let public_key = sign();
+    fs::write(
+        &settings_path,
+        json!({"trustedPluginSigners":{"test-publisher":public_key}}).to_string(),
+    )
+    .unwrap();
 
     // 1) Untrusted project plugin is blocked at `Catalog::load`.
     let (catalog, diagnostics) = Catalog::load(workspace.path(), user_dir.path(), &[], true, false);
@@ -1045,7 +1073,16 @@ async fn infinite_loop_timeout_40ms_recovers_without_freezing_tui_and_reload_inv
         "modified project Wasm binary must require re-trust"
     );
     assert!(
-        reload_diagnostics.iter().any(|d| d.contains("not trusted")),
+        reload_diagnostics
+            .iter()
+            .any(|d| d.contains("no verified signature")),
         "{reload_diagnostics:?}"
+    );
+    sign();
+    let (catalog, diagnostics) = Catalog::load(workspace.path(), user_dir.path(), &[], true, false);
+    assert!(catalog.is_empty());
+    assert!(
+        diagnostics.iter().any(|d| d.contains("not trusted")),
+        "{diagnostics:?}"
     );
 }

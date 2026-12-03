@@ -1031,6 +1031,18 @@ pub struct ProjectPluginTrust {
     pub workspace: String,
     pub plugins: Vec<(String, String)>,
     pub trusted: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub signatures: std::collections::BTreeMap<String, PluginSignatureStatus>,
+}
+
+/// Result of authenticating a package against the user's configured publishers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PluginSignatureStatus {
+    Unsigned,
+    Verified { signer: String },
+    UnknownSigner { signer: String },
+    Invalid,
 }
 
 /// An explicit decision about the exact package hashes displayed to the user.

@@ -908,6 +908,7 @@ pub(crate) enum SessionHttpError {
     InvalidSessionId,
     EntryNotFound,
     ProjectPluginTrustChanged,
+    NoVerifiedPluginSignatures,
     Status(StatusCode),
     Access(SessionAccessError),
 }
@@ -937,6 +938,12 @@ impl IntoResponse for SessionHttpError {
                 StatusCode::CONFLICT,
                 "project_plugin_trust_changed",
                 &vanora_core::plugins::ProjectPluginTrustChanged.to_string(),
+                false,
+            ),
+            Self::NoVerifiedPluginSignatures => session_http_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_verified_plugin_signatures",
+                &vanora_core::plugins::NoVerifiedPluginSignatures.to_string(),
                 false,
             ),
             Self::Status(status) => status.into_response(),
@@ -1020,6 +1027,8 @@ async fn project_plugin_trust_operation<T: Send + 'static>(
     result.map_err(|error| {
         if error.is::<vanora_core::plugins::ProjectPluginTrustChanged>() {
             SessionHttpError::ProjectPluginTrustChanged
+        } else if error.is::<vanora_core::plugins::NoVerifiedPluginSignatures>() {
+            SessionHttpError::NoVerifiedPluginSignatures
         } else {
             eprintln!("vanora: project plugin trust: {error:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into()

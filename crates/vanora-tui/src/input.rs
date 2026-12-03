@@ -3238,6 +3238,19 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Home => picker.selected = 0,
             KeyCode::End => picker.selected = TRUST_PICKER_OPTIONS.len() - 1,
             KeyCode::Enter => {
+                if picker.selected == 0
+                    && !picker.signatures.values().any(|status| {
+                        matches!(
+                            status,
+                            vanora_protocol::PluginSignatureStatus::Verified { .. }
+                        )
+                    })
+                {
+                    app.status = "No project plugin has a verified signature from a trusted signer"
+                        .to_owned();
+                    app.trust_picker = Some(picker);
+                    return Action::None;
+                }
                 if app.remote_access.is_some() {
                     app.scroll_from_bottom = 0;
                     return Action::SaveRemoteProjectPluginTrust(picker.update());

@@ -2388,6 +2388,19 @@ fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
             Some(if plugin.trusted { "text" } else { "muted" }),
             sanitize_single_line(&plugin.name),
         ));
+        use vanora_protocol::PluginSignatureStatus;
+        let signature = match picker.signatures.get(&plugin.name) {
+            Some(PluginSignatureStatus::Verified { signer }) => {
+                format!("Verified · {}", sanitize_single_line(signer))
+            }
+            Some(PluginSignatureStatus::UnknownSigner { signer }) => {
+                format!("Unknown signer · {}", sanitize_single_line(signer))
+            }
+            Some(PluginSignatureStatus::Invalid) => "Invalid signature".to_owned(),
+            Some(PluginSignatureStatus::Unsigned) => "Unsigned".to_owned(),
+            None => "Signature unavailable".to_owned(),
+        };
+        runs.push(row_run(Some("muted"), format!("  ·  {signature}")));
         rows.push(runs_row(clip_runs(runs, columns)));
     }
     rows.push(blank_row());
@@ -6439,13 +6452,13 @@ mod tests {
         assert_eq!(row_text(&rows[4]), "Saved decision: partial (/work/vanora)");
         assert_eq!(row_text(&rows[5]), "Current session: untrusted");
         assert_eq!(row_text(&rows[6]), "Changes apply to future sessions.");
-        assert_eq!(row_text(&rows[8]), "  ✓ alpha");
+        assert_eq!(row_text(&rows[8]), "  ✓ alpha  ·  Signature unavailable");
         assert_eq!(rows[8].spans[1].style.fg, theme::fg("accent").fg);
-        assert_eq!(row_text(&rows[9]), "  beta");
+        assert_eq!(row_text(&rows[9]), "  beta  ·  Signature unavailable");
         assert_eq!(rows[9].spans[1].style.fg, theme::fg("muted").fg);
-        assert_eq!(row_text(&rows[11]), "→ Trust project plugins");
+        assert_eq!(row_text(&rows[11]), "→ Trust verified plugins");
         assert_eq!(rows[11].spans[0].style.fg, theme::fg("accent").fg);
-        assert_eq!(row_text(&rows[12]), "  Don't trust project plugins");
+        assert_eq!(row_text(&rows[12]), "  Revoke project plugin trust");
         assert_eq!(row_text(&rows[14]), "  ↑↓ select · enter save · esc cancel");
     }
 
@@ -6462,9 +6475,9 @@ mod tests {
 
         assert_eq!(row_text(&rows[4]), "Saved decision: trusted (/work/vanora)");
         assert_eq!(row_text(&rows[5]), "Current session: trusted");
-        assert_eq!(row_text(&rows[8]), "  ✓ alpha");
-        assert_eq!(row_text(&rows[10]), "→ ✓ Trust project plugins");
-        assert_eq!(row_text(&rows[11]), "  Don't trust project plugins");
+        assert_eq!(row_text(&rows[8]), "  ✓ alpha  ·  Signature unavailable");
+        assert_eq!(row_text(&rows[10]), "→ ✓ Trust verified plugins");
+        assert_eq!(row_text(&rows[11]), "  Revoke project plugin trust");
     }
 
     #[test]

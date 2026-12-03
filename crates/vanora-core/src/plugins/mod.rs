@@ -31,8 +31,9 @@ pub use seams::{
     PluginAutoReviewer, PluginCommandExecutor, PluginProviderAdapter, PluginToolFileSystem,
 };
 pub use trust::{
-    ProjectPluginTrustChanged, merge_trusted_plugins, project_plugin_trust, remove_trusted_plugins,
-    trusted_plugin_hashes, update_project_plugin_trust,
+    NoVerifiedPluginSignatures, ProjectPluginTrustChanged, merge_trusted_plugins,
+    project_plugin_trust, remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes,
+    update_project_plugin_trust,
 };
 pub use wasm_driver::{
     ClaimedNames, DeclarativePluginDriver, PluginContributions, PluginServiceHandle,

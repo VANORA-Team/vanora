@@ -1397,6 +1397,12 @@ fn remote_project_plugin_trust_reuses_the_picker_and_submits_the_review() {
         workspace: "/core/workspace".to_owned(),
         plugins: vec![("demo".to_owned(), "sha256:host".to_owned())],
         trusted: BTreeMap::new(),
+        signatures: BTreeMap::from([(
+            "demo".to_owned(),
+            vanora_protocol::PluginSignatureStatus::Verified {
+                signer: "publisher".to_owned(),
+            },
+        )]),
     };
     app.handle_worker_event(UiEvent::RemoteProjectPluginTrustLoaded(
         Ok(snapshot.clone()),
@@ -1416,7 +1422,7 @@ fn remote_project_plugin_trust_reuses_the_picker_and_submits_the_review() {
 }
 
 #[test]
-fn trust_command_trust_option_saves_every_project_hash() {
+fn trust_command_rejects_approving_an_unsigned_plugin() {
     let workspace = tempfile::tempdir().unwrap();
     write_test_project_plugin(workspace.path(), "demo");
     let settings_path = workspace.path().join("settings.json");
@@ -1431,19 +1437,17 @@ fn trust_command_trust_option_saves_every_project_hash() {
     let mut picker = app.trust_picker.take().expect("the picker opens");
     picker.selected = 0;
 
-    let status = picker.save(&settings_path).unwrap();
-
-    assert_eq!(status, "Trusted 1 project plugin(s) for future sessions");
+    assert!(
+        picker
+            .save(&settings_path)
+            .unwrap_err()
+            .is::<vanora_core::plugins::NoVerifiedPluginSignatures>()
+    );
     let value: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(value["theme"], "light");
     assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
-    assert!(
-        value["trustedPlugins"]["demo"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
-    );
+    assert!(value["trustedPlugins"].get("demo").is_none());
 }
 
 #[test]

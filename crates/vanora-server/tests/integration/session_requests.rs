@@ -52,6 +52,26 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     };
     let wasm_v1 = vanora_wasm_host::build_json_scripted_component(&spec_v1).unwrap();
     fs::write(&code, &wasm_v1).unwrap();
+    let mut key = vec![
+        0x30, 0x2e, 0x02, 0x01, 0, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    key.extend([42; 32]);
+    let sign = || {
+        vanora_core::plugins::sign_plugin_package(
+            &plugin,
+            &[
+                (
+                    "plugin.json".to_owned(),
+                    fs::read(plugin.join("plugin.json")).unwrap(),
+                ),
+                ("plugin.wasm".to_owned(), fs::read(&code).unwrap()),
+            ],
+            "test-publisher",
+            &key,
+        )
+        .unwrap()
+    };
+    let public_key = sign();
     fs::write(
         workspace.join(".vanora/settings.json"),
         r#"{"trustedPlugins":{"demo":"project-supplied"}}"#,
@@ -60,8 +80,13 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     let user_dir = startup.join("user");
     fs::create_dir(&user_dir).unwrap();
     let settings = user_dir.join("settings.json");
-    let original = r#"{"theme":"light","trustedPlugins":{"other":"previously-approved"}}"#;
-    fs::write(&settings, original).unwrap();
+    let original = json!({
+        "theme": "light",
+        "trustedPlugins": {"other": "previously-approved"},
+        "trustedPluginSigners": {"test-publisher": public_key}
+    })
+    .to_string();
+    fs::write(&settings, &original).unwrap();
     let mut config = test_config(startup, MODEL, ThinkingSelection::Unspecified);
     config.agent_user_dir = user_dir.join("agents");
     let store = SessionStore::project(startup);
@@ -113,6 +138,18 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
 
     let fresh = owner.project_plugin_trust(&id).await.unwrap();
     update.reviewed = fresh.plugins;
+    assert_eq!(
+        fresh.signatures["demo"],
+        vanora_protocol::PluginSignatureStatus::Invalid
+    );
+    expect_http(
+        owner.update_project_plugin_trust(&id, &update).await,
+        422,
+        None,
+    );
+    sign();
+    let fresh = owner.project_plugin_trust(&id).await.unwrap();
+    update.reviewed = fresh.plugins;
     update.workspace = startup.to_string_lossy().into_owned();
     expect_http(
         owner.update_project_plugin_trust(&id, &update).await,
@@ -152,7 +189,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     let saved = vanora_core::read_settings_value_at(&settings).unwrap();
     assert_eq!(
         saved,
-        json!({"theme":"light","trustedPlugins":{"other":"previously-approved"}})
+        serde_json::from_str::<serde_json::Value>(&original).unwrap()
     );
     server.stop().await;
 }

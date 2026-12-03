@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vanora_core::plugins::{
     LockedPluginEntry, merge_trusted_plugins, project_plugin_hashes, read_plugins_lock,
-    remove_trusted_plugins, trusted_plugin_hashes, write_plugins_lock,
+    remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes, write_plugins_lock,
 };
 
 use crate::{live_daemon_endpoint, load_workspace_settings, user_config_dir};
@@ -71,6 +71,17 @@ enum PluginSubcommand {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+    },
+    /// Write a detached Ed25519 signature for a plugin directory.
+    Sign {
+        /// Plugin root directory containing plugin.json.
+        path: PathBuf,
+        /// Trust-store name for the signer.
+        #[arg(long)]
+        signer: String,
+        /// Path to the signer's PKCS#8 DER private key, stored outside the plugin.
+        #[arg(long)]
+        key: PathBuf,
     },
     /// Install a plugin from a local `.vpkg`, directory, HTTPS URL, or `github:owner/repo@tag`.
     Add {
@@ -344,6 +355,23 @@ pub async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     match args.command {
         PluginSubcommand::New { name, dir, json } => cmd_new(&name, &dir, json),
         PluginSubcommand::Pack { path, output, json } => cmd_pack(&path, output.as_deref(), json),
+        PluginSubcommand::Sign { path, signer, key } => {
+            let path = path.canonicalize().context("resolve plugin directory")?;
+            let key = key.canonicalize().context("resolve signing key path")?;
+            ensure!(
+                !key.starts_with(&path),
+                "the signing key must be outside the plugin directory"
+            );
+            let manifest = path.join("plugin.json");
+            parse_and_validate_manifest_bytes(
+                &fs::read(&manifest)?,
+                &manifest.display().to_string(),
+            )?;
+            let files = collect_package_entries(&path, true)?;
+            let public_key = sign_plugin_package(&path, &files, &signer, &fs::read(key)?)?;
+            println!("{}", json!({"signer": signer, "publicKey": public_key}));
+            Ok(ExitCode::SUCCESS)
+        }
         PluginSubcommand::Add {
             source,
             project,

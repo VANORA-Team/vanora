@@ -336,6 +336,7 @@ pub(crate) enum TrustSavedDecision {
 pub(crate) struct TrustPicker {
     pub(crate) workspace: PathBuf,
     pub(crate) plugins: Vec<TrustPlugin>,
+    pub(crate) signatures: BTreeMap<String, vanora_protocol::PluginSignatureStatus>,
     /// Whether every project hash was trusted when the picker opened.
     pub(crate) session_trusted: bool,
     /// The selected option: `0` trusts every hash, `1` removes them from the
@@ -345,7 +346,7 @@ pub(crate) struct TrustPicker {
 
 /// The two rows the trust picker saves.
 pub(crate) const TRUST_PICKER_OPTIONS: [&str; 2] =
-    ["Trust project plugins", "Don't trust project plugins"];
+    ["Trust verified plugins", "Revoke project plugin trust"];
 
 impl TrustPicker {
     pub(crate) fn new(
@@ -370,6 +371,7 @@ impl TrustPicker {
         Self {
             workspace,
             plugins,
+            signatures: BTreeMap::new(),
             session_trusted,
             selected,
         }
