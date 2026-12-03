@@ -11,6 +11,7 @@ members = [
     "crates/vanora-server",
     "crates/vanora-session",
     "crates/vanora-tui",
+    "crates/vanora-wasm-host",
     "examples/plugins/im/discord",
     "examples/plugins/im/feishu",
     "examples/plugins/im/telegram",
@@ -81,6 +82,11 @@ thiserror = "=2.0.21"
 # Each user adds the TLS root features it needs.
 tokio-tungstenite = "=0.29.0"
 toml = "=0.8.23"
+wasm-encoder = "=0.263.0"
+wasmtime = { version = "=51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
+wat = "=1.263.0"
+wit-component = "=0.263.0"
+wit-parser = "=0.263.0"
 
 [profile.release]
 # Whole-program optimisation for the shipped binaries; costs release build time, not dev builds.

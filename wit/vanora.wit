@@ -1,0 +1,159 @@
+package vanora:plugin@2.0.0;
+
+interface types {
+    record session-ctx {
+        session-id: string,
+        cwd: string,
+        host-id: option<string>,
+        view-only: bool,
+    }
+
+    enum error-code {
+        invalid-params,
+        permission-denied,
+        timeout,
+        cancelled,
+        resource-limit,
+        unsupported,
+        io-error,
+        runtime-error,
+    }
+
+    record plugin-error {
+        code: error-code,
+        message: string,
+    }
+
+    enum queue-mode {
+        steer,
+        follow-up,
+    }
+
+    record context-item-meta {
+        transcript-index: u32,
+        role: string,
+        approx-tokens: u32,
+        tool-names: list<string>,
+        has-images: bool,
+        preview-text: string,
+    }
+
+    record context-projection-patch {
+        omit-indices: list<u32>,
+        replace-summaries: list<tuple<u32, string>>,
+        prepend-system: option<string>,
+        ephemeral-tail-messages: list<string>,
+    }
+
+    record http-request {
+        method: string,
+        url: string,
+        headers: list<tuple<string, string>>,
+        body: option<list<u8>>,
+        secret-header-envs: list<tuple<string, string>>,
+        timeout-ms: option<u32>,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+}
+
+interface host {
+    use types.{plugin-error, queue-mode, http-request, http-response};
+
+    log: func(level: string, message: string);
+    get-config-json: func() -> string;
+    is-aborted: func() -> bool;
+
+    fs-read: func(path: string) -> result<list<u8>, plugin-error>;
+    fs-write: func(path: string, content: list<u8>) -> result<string, plugin-error>;
+    fs-list: func(path: string) -> result<list<string>, plugin-error>;
+
+    http-send: func(req: http-request) -> result<http-response, plugin-error>;
+
+    exec-command: func(
+        program: string,
+        args: list<string>,
+        cwd: option<string>,
+        timeout-ms: option<u32>,
+    ) -> result<string, plugin-error>;
+    call-tool: func(name: string, input-json: string) -> result<string, plugin-error>;
+    list-tools: func() -> result<string, plugin-error>;
+    session-read: func(op: string, params-json: string) -> result<string, plugin-error>;
+    model-info: func() -> result<string, plugin-error>;
+    settings-get: func(key: string) -> result<string, plugin-error>;
+
+    kv-get: func(scope: string, key: string) -> result<option<list<u8>>, plugin-error>;
+    kv-set: func(scope: string, key: string, value: list<u8>) -> result<_, plugin-error>;
+    kv-delete: func(scope: string, key: string) -> result<_, plugin-error>;
+
+    ask-user: func(questions-json: string) -> result<string, plugin-error>;
+    notify-user: func(level: string, message: string);
+
+    loop-enqueue: func(mode: queue-mode, prompt: string) -> result<_, plugin-error>;
+    loop-abort: func(reason: string) -> result<_, plugin-error>;
+    llm-sample: func(request-json: string) -> result<string, plugin-error>;
+    spawn-subagent: func(request-json: string) -> result<string, plugin-error>;
+
+    call-service: func(
+        service: string,
+        method: string,
+        payload-json: string,
+    ) -> result<string, plugin-error>;
+}
+
+world vanora-plugin {
+    import host;
+    use types.{session-ctx, plugin-error, context-item-meta, context-projection-patch};
+
+    export activate: func(config-json: string) -> result<string, plugin-error>;
+    export on-config-change: func(config-json: string) -> result<_, plugin-error>;
+    export shutdown: func();
+
+    export execute-tool: func(
+        name: string,
+        input-json: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+    export execute-command: func(
+        name: string,
+        args: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+    export on-hook: func(
+        event: string,
+        payload-json: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+    export on-context-build: func(
+        items: list<context-item-meta>,
+        ctx: session-ctx,
+    ) -> result<context-projection-patch, plugin-error>;
+
+    export handle-service: func(
+        service: string,
+        method: string,
+        payload-json: string,
+    ) -> result<string, plugin-error>;
+    export invoke-seam: func(
+        seam: string,
+        op: string,
+        payload-json: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+
+    export tui-init: func(
+        panel-id: string,
+        args: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+    export tui-update: func(
+        panel-id: string,
+        event-json: string,
+        state-json: string,
+        ctx: session-ctx,
+    ) -> result<string, plugin-error>;
+}
