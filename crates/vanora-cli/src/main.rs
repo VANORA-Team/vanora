@@ -31,6 +31,7 @@ mod acp;
 mod computer_use;
 mod json_events;
 mod mcp;
+mod plugin_cmd;
 mod relay;
 mod remote_control;
 mod rpc;
@@ -685,6 +686,9 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
         .skip(1)
         .filter_map(|argument| argument.to_str())
         .collect::<Vec<_>>();
+    if tokens.first().copied() == Some("plugin") {
+        return false;
+    }
     const HEADLESS: [&str; 6] = [
         "--print",
         "-p",
@@ -800,6 +804,10 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let args =
             SandboxArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
         return Box::pin(run_sandbox_command(args)).await;
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "plugin") {
+        return plugin_cmd::run(argv.into_iter().skip(1)).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "search") {
@@ -1626,7 +1634,9 @@ fn daemon_status(path: &Path) -> Result<ExitCode> {
 ///
 /// A corrupt file is reported and then treated as absent, so `start` can
 /// replace it and the read-only commands degrade to "not running".
-fn live_daemon_endpoint(path: &Path) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
+pub(crate) fn live_daemon_endpoint(
+    path: &Path,
+) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
     match vanora_core::daemon::read_daemon_endpoint(path) {
         Ok(Some(endpoint)) if vanora_core::daemon::endpoint_is_live(endpoint.pid) => {
             Ok(Some(endpoint))
@@ -1840,6 +1850,7 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
         templates,
         skills,
     )
+    .with_plugins(Arc::clone(&plugin_manager))
     .with_workspace_resource_options(resource_options)
     .with_session_defaults(session_defaults)
     .with_live_provider_auth();
@@ -3241,6 +3252,14 @@ mod tests {
             &["vanora", "--no-session"],
             &["vanora", "--session", "id"],
             &["vanora", "--session=id"],
+            &["vanora", "plugin", "list"],
+            &[
+                "vanora",
+                "plugin",
+                "reload",
+                "--server",
+                "http://127.0.0.1:7717",
+            ],
             &["vanora", "hello"],
         ] {
             assert!(!tui_requested(&argv(args), true, true), "{args:?}");

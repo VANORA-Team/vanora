@@ -23,6 +23,7 @@ clap.workspace = true
 crossterm.workspace = true
 fs2.workspace = true
 gethostname.workspace = true
+reqwest.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
 if-addrs.workspace = true
@@ -32,6 +33,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
+toml.workspace = true
 url.workspace = true
 vanora-core = { path = "../vanora-core", default-features = false }
 vanora-computer-use = { path = "../vanora-computer-use" }
@@ -39,7 +41,9 @@ vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
 vanora-server = { path = "../vanora-server" }
 vanora-tui = { path = "../vanora-tui" }
+vanora-wasm-host = { path = "../vanora-wasm-host" }
 tokio.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["windows-programs"] }

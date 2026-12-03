@@ -1,0 +1,398 @@
+mod common;
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    process::Output,
+    thread,
+};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn run_plugin(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    let mut cmd = common::isolated_vanora(home);
+    cmd.current_dir(cwd).arg("plugin").args(args);
+    cmd.output().expect("execute `vanora plugin`")
+}
+
+fn assert_success(output: &Output, context: &str) -> String {
+    if !output.status.success() {
+        panic!(
+            "{context} failed ({}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    String::from_utf8(output.stdout.clone()).expect("stdout UTF-8")
+}
+
+#[test]
+fn plugin_lifecycle_new_pack_add_list_info_enable_disable_escalation_and_remove() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    let work = temp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+
+    // 1. `vanora plugin new demo-plug`
+    let out = run_plugin(&home, &work, &["new", "demo-plug", "--json"]);
+    let new_json: Value = serde_json::from_str(&assert_success(&out, "plugin new")).unwrap();
+    assert_eq!(new_json["id"], "demo-plug");
+    let scaffold_dir = work.join("demo-plug");
+    assert!(scaffold_dir.join("plugin.json").is_file());
+    assert!(scaffold_dir.join("Cargo.toml").is_file());
+    assert!(scaffold_dir.join("src/lib.rs").is_file());
+    assert!(scaffold_dir.join("README.md").is_file());
+    assert!(scaffold_dir.join("plugin.wasm").is_file());
+
+    // 2. `vanora plugin pack` produces deterministic `.vpkg` bytes across runs.
+    let vpkg_a = work.join("demo-a.vpkg");
+    let vpkg_b = work.join("demo-b.vpkg");
+    let pack_a: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &scaffold_dir,
+            &["pack", "-o", vpkg_a.to_str().unwrap(), "--json"],
+        ),
+        "plugin pack A",
+    ))
+    .unwrap();
+    let pack_b: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &scaffold_dir,
+            &["pack", "-o", vpkg_b.to_str().unwrap(), "--json"],
+        ),
+        "plugin pack B",
+    ))
+    .unwrap();
+    assert_eq!(pack_a["sha256"], pack_b["sha256"]);
+    assert_eq!(pack_a["treeSha256"], pack_b["treeSha256"]);
+    assert_eq!(fs::read(&vpkg_a).unwrap(), fs::read(&vpkg_b).unwrap());
+    assert_eq!(&fs::read(&vpkg_a).unwrap()[..5], b"VPKG\x01");
+
+    // 3. `vanora plugin add <demo.vpkg> --yes` installs globally and writes `plugins.lock`.
+    let add_json: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &work,
+            &["add", vpkg_a.to_str().unwrap(), "--yes", "--json"],
+        ),
+        "plugin add",
+    ))
+    .unwrap();
+    assert_eq!(add_json["id"], "demo-plug");
+    assert_eq!(add_json["version"], "0.1.0");
+    assert_eq!(add_json["enabled"], true);
+
+    let global_vanora = home.join(".vanora");
+    assert!(
+        global_vanora
+            .join("plugins/demo-plug/plugin.json")
+            .is_file()
+    );
+    let lock_json: Value =
+        serde_json::from_slice(&fs::read(global_vanora.join("plugins.lock")).unwrap()).unwrap();
+    assert_eq!(lock_json["lockVersion"], 1);
+    assert_eq!(lock_json["plugins"]["demo-plug"]["version"], "0.1.0");
+    assert_eq!(lock_json["plugins"]["demo-plug"]["enabled"], true);
+
+    // 4. `vanora plugin list --json` & `vanora plugin info demo-plug --json`.
+    let list_json: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["list", "--json"]),
+        "plugin list",
+    ))
+    .unwrap();
+    let listed = list_json["plugins"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], "demo-plug");
+    assert_eq!(listed[0]["runtimeKind"], "wasm");
+    assert_eq!(listed[0]["source"], "global");
+    assert_eq!(listed[0]["enabled"], true);
+
+    let info_json: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["info", "demo-plug", "--json"]),
+        "plugin info",
+    ))
+    .unwrap();
+    assert_eq!(info_json["id"], "demo-plug");
+    assert_eq!(info_json["version"], "0.1.0");
+    assert_eq!(info_json["trusted"], true);
+
+    // 5. `vanora plugin disable demo-plug` / `enable demo-plug`.
+    assert_success(
+        &run_plugin(&home, &work, &["disable", "demo-plug"]),
+        "plugin disable",
+    );
+    let disabled_info: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["info", "demo-plug", "--json"]),
+        "plugin info after disable",
+    ))
+    .unwrap();
+    assert_eq!(disabled_info["enabled"], false);
+
+    assert_success(
+        &run_plugin(&home, &work, &["enable", "demo-plug"]),
+        "plugin enable",
+    );
+    let enabled_info: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["info", "demo-plug", "--json"]),
+        "plugin info after enable",
+    ))
+    .unwrap();
+    assert_eq!(enabled_info["enabled"], true);
+
+    // 6. Permission escalation guard on `add` and `update` when permissions change without `--yes`.
+    let escalated_manifest = json!({
+        "apiVersion": 2,
+        "id": "demo-plug",
+        "name": "demo-plug",
+        "version": "0.2.0",
+        "description": "Escalated permissions version.",
+        "runtime": {
+            "kind": "wasm",
+            "entry": "plugin.wasm"
+        },
+        "permissions": {
+            "tools": ["bash"],
+            "session": "read",
+            "fs": true,
+            "exec": true
+        }
+    });
+    fs::write(
+        scaffold_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&escalated_manifest).unwrap(),
+    )
+    .unwrap();
+    assert_success(
+        &run_plugin(
+            &home,
+            &scaffold_dir,
+            &["pack", "-o", vpkg_a.to_str().unwrap()],
+        ),
+        "re-pack escalated v0.2.0",
+    );
+
+    // Without `--yes` in non-TTY mode, both `add` and `update` must reject silent escalation!
+    let rejected_add = run_plugin(&home, &work, &["add", vpkg_a.to_str().unwrap()]);
+    assert!(
+        !rejected_add.status.success(),
+        "expected `plugin add` without --yes to fail on permission escalation"
+    );
+    let rejected_stderr = String::from_utf8_lossy(&rejected_add.stderr);
+    assert!(
+        rejected_stderr.contains("--yes") || rejected_stderr.contains("permissions"),
+        "unexpected stderr: {rejected_stderr}"
+    );
+
+    let rejected_update = run_plugin(&home, &work, &["update", "demo-plug"]);
+    assert!(
+        !rejected_update.status.success(),
+        "expected `plugin update` without --yes to fail on permission escalation"
+    );
+
+    // Installed version must still be 0.1.0 after rejected escalation!
+    let unchanged_info: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["info", "demo-plug", "--json"]),
+        "info unchanged",
+    ))
+    .unwrap();
+    assert_eq!(unchanged_info["version"], "0.1.0");
+
+    // Passing `--yes` approves the permission change and updates `plugins.lock` to 0.2.0.
+    let updated_json: Value = serde_json::from_str(&assert_success(
+        &run_plugin(&home, &work, &["update", "demo-plug", "--yes", "--json"]),
+        "plugin update --yes",
+    ))
+    .unwrap();
+    assert_eq!(updated_json["updated"][0]["version"], "0.2.0");
+
+    // 7. `vanora plugin remove demo-plug` deletes the directory and clears `plugins.lock`.
+    assert_success(
+        &run_plugin(&home, &work, &["remove", "demo-plug"]),
+        "plugin remove",
+    );
+    assert!(!global_vanora.join("plugins/demo-plug").exists());
+    let lock_after_remove: Value =
+        serde_json::from_slice(&fs::read(global_vanora.join("plugins.lock")).unwrap()).unwrap();
+    assert!(
+        lock_after_remove["plugins"]
+            .as_object()
+            .unwrap()
+            .get("demo-plug")
+            .is_none()
+    );
+}
+
+#[test]
+fn project_scope_trust_url_install_and_dev_once() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    let src_root = temp.path().join("src-root");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&src_root).unwrap();
+
+    assert_success(
+        &run_plugin(&home, &src_root, &["new", "proj-plug"]),
+        "scaffold proj-plug",
+    );
+    let plug_dir = src_root.join("proj-plug");
+
+    // Exercise `vanora plugin dev --once` using a custom build command.
+    let mut dev_cmd = common::isolated_vanora(&home);
+    let dev_out = dev_cmd
+        .current_dir(&plug_dir)
+        .env("VANORA_PLUGIN_BUILD_CMD", "test -f plugin.wasm")
+        .args(["plugin", "dev", "--once"])
+        .output()
+        .expect("run plugin dev --once");
+    assert_success(&dev_out, "plugin dev --once");
+
+    // Pack and serve over a local loopback HTTP listener to test URL installation.
+    let vpkg_path = src_root.join("proj-plug.vpkg");
+    assert_success(
+        &run_plugin(
+            &home,
+            &plug_dir,
+            &["pack", "-o", vpkg_path.to_str().unwrap()],
+        ),
+        "pack proj-plug",
+    );
+    let vpkg_bytes = fs::read(&vpkg_path).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            vpkg_bytes.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(&vpkg_bytes).unwrap();
+    });
+
+    let url = format!("http://{addr}/proj-plug.vpkg");
+    assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "add",
+                &url,
+                "--project",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--yes",
+            ],
+        ),
+        "plugin add from URL into project",
+    );
+    server_thread.join().unwrap();
+
+    assert!(
+        workspace
+            .join(".vanora/plugins/proj-plug/plugin.json")
+            .is_file()
+    );
+    assert!(workspace.join(".vanora/plugins.lock").is_file());
+
+    let info_json: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "info",
+                "proj-plug",
+                "--project",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        "project plugin info",
+    ))
+    .unwrap();
+    assert_eq!(info_json["source"], "project");
+    assert_eq!(info_json["trusted"], true);
+
+    // Mutate README in project plugin -> becomes untrusted until `vanora plugin trust proj-plug`.
+    fs::write(
+        workspace.join(".vanora/plugins/proj-plug/README.md"),
+        "# Edited locally\n",
+    )
+    .unwrap();
+    let untrusted_info: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "info",
+                "proj-plug",
+                "--project",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        "project plugin untrusted after edit",
+    ))
+    .unwrap();
+    assert_eq!(untrusted_info["trusted"], false);
+
+    assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "trust",
+                "proj-plug",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        ),
+        "plugin trust proj-plug",
+    );
+    let retrusted_info: Value = serde_json::from_str(&assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "info",
+                "proj-plug",
+                "--project",
+                "--workspace",
+                workspace.to_str().unwrap(),
+                "--json",
+            ],
+        ),
+        "project plugin trusted after trust command",
+    ))
+    .unwrap();
+    assert_eq!(retrusted_info["trusted"], true);
+
+    assert_success(
+        &run_plugin(
+            &home,
+            &workspace,
+            &[
+                "remove",
+                "proj-plug",
+                "--project",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ],
+        ),
+        "remove project plugin",
+    );
+    assert!(!workspace.join(".vanora/plugins/proj-plug").exists());
+}

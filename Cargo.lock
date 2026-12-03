@@ -5122,6 +5122,7 @@ dependencies = [
  "image",
  "portable-pty",
  "rcgen",
+ "reqwest 0.12.28",
  "rustls",
  "serde",
  "serde_json",
@@ -5129,6 +5130,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "toml",
  "url",
  "vanora-client",
  "vanora-computer-use",
@@ -5137,6 +5139,8 @@ dependencies = [
  "vanora-protocol",
  "vanora-server",
  "vanora-tui",
+ "vanora-wasm-host",
+ "zstd",
 ]
 
 [[package]]
