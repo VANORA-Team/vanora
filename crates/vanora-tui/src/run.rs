@@ -3887,7 +3887,17 @@ async fn run_with_args(
                             );
                         } else {
                             tabs[active_tab].app.prompt_selection = None;
-                            request_clipboard_paste(&mut tabs[active_tab].app, tab_id, &event_tx);
+                            if std::env::var("TERM_PROGRAM")
+                                .is_ok_and(|value| value.eq_ignore_ascii_case("vscode"))
+                            {
+                                tabs[active_tab].app.status = TERMINAL_PASTE_HINT.to_owned();
+                            } else {
+                                request_clipboard_paste(
+                                    &mut tabs[active_tab].app,
+                                    tab_id,
+                                    &event_tx,
+                                );
+                            }
                         }
                     }
                     MouseEventKind::Moved => {

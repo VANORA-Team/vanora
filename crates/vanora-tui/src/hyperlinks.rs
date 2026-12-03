@@ -1,7 +1,12 @@
 //! Clickable OSC 8 transcript links: the painted labels a press hits, the schemes a click opens,
 //! and the platform command that hands the URL to the system browser.
 
-use std::process::{Command, Stdio};
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
@@ -109,7 +114,7 @@ pub(crate) fn hit_at(hits: &[HyperlinkHit], row: u16, column: u16) -> Option<&Hy
 ///
 /// Only `http`, `https` and `mailto` targets open; the check is case-insensitive and shares the
 /// renderer's rule, so every painted link is openable.
-fn openable_url(url: &str) -> Option<&str> {
+pub(crate) fn openable_url(url: &str) -> Option<&str> {
     terminal_hyperlink_target(url)
 }
 
@@ -179,7 +184,99 @@ pub(crate) fn open_export_url(url: &str) -> Result<(), String> {
     launch_url(url)
 }
 
+/// Returns `$BROWSER` when it names a single executable path or binary without
+/// whitespace or control characters so it can be launched directly without a
+/// shell.
+fn browser_command_from_env(value: Option<&OsStr>) -> Option<OsString> {
+    let trimmed = value?.to_str()?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    Some(OsString::from(trimmed))
+}
+
+/// Whether this process can reach a browser on the user's side: either via a
+/// configured `$BROWSER` / VS Code remote bridge, or on a local desktop session.
+/// Plain SSH, WezTerm remote mux, and headless Linux sessions without a bridge
+/// return `false` so clicks and `/login` avoid spawning a dead remote opener.
+pub(crate) fn can_open_browser_locally() -> bool {
+    can_open_browser_with_env(|name| env::var_os(name), cfg!(target_os = "linux"))
+}
+
+fn can_open_browser_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+    let has_non_empty = |name: &str| read_env(name).is_some_and(|value| !value.is_empty());
+    if browser_command_from_env(read_env("BROWSER").as_deref()).is_some()
+        || has_non_empty("VSCODE_IPC_HOOK_CLI")
+    {
+        return true;
+    }
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
+        .into_iter()
+        .any(has_non_empty)
+    {
+        return false;
+    }
+    if read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| {
+        !value.is_empty()
+            && !Path::new(&value)
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("gui-sock"))
+    }) {
+        return false;
+    }
+    if is_linux {
+        let has_local_display = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "TERMUX_VERSION",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+        ]
+        .into_iter()
+        .any(has_non_empty);
+        if !has_local_display {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether opening an OSC 8 link directly from the terminal requires holding
+/// `Shift` to bypass TUI mouse capture: WezTerm intercepts bare `Ctrl+click` /
+/// `Cmd+click` while mouse reporting is active (`BypassMouseReportingModifiers`
+/// defaults to `SHIFT`), and over remote SSH without a browser bridge only the
+/// outer terminal can open links locally.
+pub(crate) fn uses_shift_click_to_open() -> bool {
+    uses_shift_click_with_env(|name| env::var_os(name), cfg!(target_os = "linux"))
+}
+
+fn uses_shift_click_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+    let is_wezterm = read_env("TERM_PROGRAM")
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("WezTerm"))
+        || read_env("WEZTERM_EXECUTABLE").is_some_and(|value| !value.is_empty())
+        || read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| !value.is_empty());
+    is_wezterm || !can_open_browser_with_env(&read_env, is_linux)
+}
+
 fn launch_url(url: &str) -> Result<(), String> {
+    if let Some(program) = browser_command_from_env(env::var_os("BROWSER").as_deref())
+        && Command::new(program)
+            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    {
+        return Ok(());
+    }
     let command = open_command(current_platform(), url);
     Command::new(command.program)
         .env_remove(vanora_core::OSC7577_TOKEN_ENV)
@@ -399,5 +496,88 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn browser_env_accepts_single_executable_and_rejects_shell_arguments() {
+        assert_eq!(
+            browser_command_from_env(Some(OsStr::new(
+                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+            )))
+            .as_deref(),
+            Some(OsStr::new(
+                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+            ))
+        );
+        for rejected in ["", "  ", "firefox --new-window", "open\nurl"] {
+            assert_eq!(browser_command_from_env(Some(OsStr::new(rejected))), None);
+        }
+    }
+
+    #[test]
+    fn local_browser_and_shift_click_detection_follow_the_terminal_environment() {
+        fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+            move |name: &str| {
+                vars.iter()
+                    .find_map(|(key, value)| (*key == name).then(|| OsString::from(value)))
+            }
+        }
+
+        assert!(!can_open_browser_with_env(
+            lookup(&[("SSH_CONNECTION", "1 2 3 4"), ("DISPLAY", ":0")]),
+            true
+        ));
+        assert!(can_open_browser_with_env(
+            lookup(&[
+                ("SSH_CONNECTION", "1 2 3 4"),
+                (
+                    "BROWSER",
+                    "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+                ),
+            ]),
+            true
+        ));
+        assert!(can_open_browser_with_env(
+            lookup(&[
+                ("SSH_CONNECTION", "1 2 3 4"),
+                ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
+            ]),
+            true
+        ));
+        assert!(!can_open_browser_with_env(
+            lookup(&[
+                ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/sock"),
+                ("DISPLAY", ":0"),
+            ]),
+            true
+        ));
+        assert!(can_open_browser_with_env(
+            lookup(&[
+                ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/gui-sock-123"),
+                ("DISPLAY", ":0"),
+            ]),
+            true
+        ));
+        assert!(!can_open_browser_with_env(lookup(&[]), true));
+        assert!(can_open_browser_with_env(
+            lookup(&[("WSL_DISTRO_NAME", "Ubuntu")]),
+            true
+        ));
+
+        assert!(uses_shift_click_with_env(
+            lookup(&[("TERM_PROGRAM", "WezTerm"), ("DISPLAY", ":0")]),
+            true
+        ));
+        assert!(uses_shift_click_with_env(
+            lookup(&[("SSH_TTY", "/dev/pts/0")]),
+            true
+        ));
+        assert!(!uses_shift_click_with_env(
+            lookup(&[
+                ("TERM_PROGRAM", "vscode"),
+                ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
+            ]),
+            true
+        ));
     }
 }

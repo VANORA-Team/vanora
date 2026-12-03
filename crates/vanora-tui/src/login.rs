@@ -60,6 +60,7 @@ pub(super) struct LoginUi {
 struct SignIn {
     url: String,
     code: Option<String>,
+    copied_notice: Option<String>,
 }
 
 /// Host credential operations and the model catalog shared by that host's tabs.
@@ -676,7 +677,7 @@ async fn run_login_worker(
     );
     let options = LoginOptions {
         device_id,
-        open_browser: true,
+        open_browser: crate::hyperlinks::can_open_browser_locally(),
         ..LoginOptions::default()
     };
     let result = perform_login(&provider_id, auth_type, &interaction, &options).await;
@@ -915,7 +916,11 @@ fn push_notice(notices: &mut Vec<NoticeLine>, sign_in: &mut Option<SignIn>, noti
             }
         }
         LoginNotice::AuthUrl { url, instructions } => {
-            *sign_in = Some(SignIn { url, code: None });
+            *sign_in = Some(SignIn {
+                url,
+                code: None,
+                copied_notice: None,
+            });
             if let Some(instructions) = instructions {
                 notices.extend(
                     instructions
@@ -932,6 +937,7 @@ fn push_notice(notices: &mut Vec<NoticeLine>, sign_in: &mut Option<SignIn>, noti
             *sign_in = Some(SignIn {
                 url: verification_uri,
                 code: Some(sanitize_single_line(&user_code)),
+                copied_notice: None,
             });
             let mut text = "Waiting for authentication…".to_owned();
             if let Some(seconds) = expires_in_seconds {
@@ -950,14 +956,38 @@ fn push_notice(notices: &mut Vec<NoticeLine>, sign_in: &mut Option<SignIn>, noti
     }
 }
 
-/// The sign-in URL hint follows the current keymap.
+fn click_gesture() -> &'static str {
+    match (
+        cfg!(target_os = "macos"),
+        crate::hyperlinks::uses_shift_click_to_open(),
+    ) {
+        (true, true) => "Shift+Cmd+click",
+        (true, false) => "Cmd+click",
+        (false, true) => "Shift+Ctrl+click",
+        (false, false) => "Ctrl+click",
+    }
+}
+
+/// The sign-in URL hint follows the current keymap and terminal environment.
 fn url_hint(copy_keys: &str) -> String {
-    let click = if cfg!(target_os = "macos") {
-        "Cmd+click"
-    } else {
-        "Ctrl+click"
-    };
-    format!("{click} to open · {copy_keys} to copy")
+    format!("{} to open · {copy_keys} to copy", click_gesture())
+}
+
+fn device_url_hint(copy_keys: &str) -> String {
+    format!(
+        "Enter to copy code · {} to open · {copy_keys} to copy URL",
+        click_gesture()
+    )
+}
+
+/// Records inline confirmation inside the open `/login` card when clicking a
+/// link in a remote SSH session copies it instead of spawning a dead remote
+/// browser.
+pub(crate) fn record_copied_url_from_click(app: &mut App) {
+    if let Some(sign_in) = app.login.as_mut().and_then(|login| login.sign_in.as_mut()) {
+        sign_in.copied_notice =
+            Some("Copied URL to clipboard · Hold Shift+click to open".to_owned());
+    }
 }
 
 fn format_duration(seconds: u64) -> String {
@@ -1121,19 +1151,59 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent, hits: &PickerMouseHits) -> bool {
-    handle_key_with_copier(app, key, hits, |url| {
-        crate::commands::copy_text_to_clipboard("sign-in URL", url)
-    })
+    handle_key_with_actions(
+        app,
+        key,
+        hits,
+        |app, subject, value| {
+            let (status, delivery) =
+                crate::commands::copy_text_to_clipboard_with_delivery(subject, value);
+            let copied = delivery != crate::commands::ClipboardCopyDelivery::Failed;
+            app.report_clipboard_copy(status, delivery);
+            copied
+        },
+        |url| {
+            if crate::hyperlinks::can_open_browser_locally() {
+                let _ = crate::hyperlinks::open_url(url);
+            }
+        },
+    )
 }
 
+#[cfg(test)]
 fn handle_key_with_copier(
     app: &mut App,
     key: KeyEvent,
     hits: &PickerMouseHits,
     copy_url: impl FnOnce(&str) -> String,
 ) -> bool {
+    handle_key_with_actions(
+        app,
+        key,
+        hits,
+        |app, _subject, value| {
+            let status = copy_url(value);
+            let copied = !status.starts_with("Could not copy");
+            app.status = status;
+            copied
+        },
+        |_| {},
+    )
+}
+
+fn handle_key_with_actions(
+    app: &mut App,
+    key: KeyEvent,
+    hits: &PickerMouseHits,
+    copy_text: impl FnOnce(&mut App, &str, &str) -> bool,
+    open_url: impl FnOnce(&str),
+) -> bool {
     // Ctrl+C belongs to the app: the login panel must not make the exit gesture unreachable.
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    // Ctrl+Shift+C is the explicit copy shortcut (`INPUT_COPY`), so keep it inside `/login`.
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::SHIFT)
+    {
         return false;
     }
     if app.login.is_some()
@@ -1148,7 +1218,9 @@ fn handle_key_with_copier(
         return false;
     };
     let worker_inputs = login.worker.as_ref().map(|worker| worker.inputs.clone());
-    let matches_copy_key = app.keymap.current().matches(&key, keymap::MESSAGE_COPY);
+    let current_keymap = app.keymap.current();
+    let matches_copy_key = current_keymap.matches(&key, keymap::MESSAGE_COPY)
+        || current_keymap.matches(&key, keymap::INPUT_COPY);
     let mut keep = true;
     match &mut login.phase {
         Phase::AuthType {
@@ -1263,13 +1335,28 @@ fn handle_key_with_copier(
                 return true;
             }
             if matches_copy_key
-                && let Some(sign_in) = &login.sign_in
+                && let Some(sign_in) = login.sign_in.as_mut()
                 && (prompt.is_none()
                     || key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
             {
-                app.status = copy_url(&sign_in.url);
+                if copy_text(app, "sign-in URL", &sign_in.url) {
+                    sign_in.copied_notice = Some("Copied URL to clipboard".to_owned());
+                }
+                app.login = Some(login);
+                return true;
+            }
+            if prompt.is_none()
+                && key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+                && let Some(sign_in) = login.sign_in.as_mut()
+                && let Some(code) = sign_in.code.clone()
+            {
+                if copy_text(app, "device code", &code) {
+                    sign_in.copied_notice = Some("Copied device code to clipboard".to_owned());
+                }
+                open_url(&sign_in.url);
                 app.login = Some(login);
                 return true;
             }
@@ -1638,10 +1725,18 @@ fn append_sign_in_rows(
         lines.extend(text::wrap_lines(&[row], width));
     }
     let code_rows = code_start..lines.len();
-    lines.extend(text::wrap_lines(
-        &[styled_row("dim", url_hint(copy_keys))],
-        width,
-    ));
+    let hint = if sign_in.code.is_some() {
+        device_url_hint(copy_keys)
+    } else {
+        url_hint(copy_keys)
+    };
+    lines.extend(text::wrap_lines(&[styled_row("dim", hint)], width));
+    if let Some(copied) = &sign_in.copied_notice {
+        lines.extend(text::wrap_lines(
+            &[styled_row("success", copied.as_str())],
+            width,
+        ));
+    }
     (url_start, code_rows)
 }
 
@@ -3691,5 +3786,94 @@ mod tests {
             }
         ));
         assert!(!invoked);
+    }
+
+    #[test]
+    fn ctrl_shift_c_copies_the_oauth_url_and_renders_inline_feedback() {
+        init_theme();
+        let url = "https://example.com/oauth/authorize?state=shift-c";
+        let mut app = login_app_with_notice(
+            None,
+            LoginNotice::AuthUrl {
+                url: url.to_owned(),
+                instructions: None,
+            },
+        );
+        let ctrl_shift_c = KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let mut copied = None;
+        assert!(handle_key_with_copier(
+            &mut app,
+            ctrl_shift_c,
+            &PickerMouseHits::default(),
+            |text| {
+                copied = Some(text.to_owned());
+                "Sent sign-in URL to the terminal clipboard (OSC 52)".to_owned()
+            }
+        ));
+        assert_eq!(copied.as_deref(), Some(url));
+        assert!(app.login.is_some(), "Ctrl+Shift+C must not cancel login");
+
+        let panel = render_panel(&app, 80, usize::MAX).expect("login panel");
+        let feedback = panel
+            .lines
+            .iter()
+            .find(|line| row_text(line) == "Copied URL to clipboard")
+            .expect("inline copy feedback row");
+        assert_eq!(feedback.spans[0].style, crate::theme::fg("success"));
+    }
+
+    #[test]
+    fn enter_on_device_code_copies_the_code_and_opens_the_verification_url() {
+        init_theme();
+        let url = "https://example.com/device";
+        let code = "WXYZ-1234";
+        let mut app = login_app_with_notice(
+            None,
+            LoginNotice::DeviceCode {
+                user_code: code.to_owned(),
+                verification_uri: url.to_owned(),
+                expires_in_seconds: Some(300),
+            },
+        );
+        let mut copied = None;
+        let mut opened = None;
+        assert!(handle_key_with_actions(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &PickerMouseHits::default(),
+            |app, subject, value| {
+                copied = Some((subject.to_owned(), value.to_owned()));
+                app.status = format!("Copied {subject}");
+                true
+            },
+            |target| opened = Some(target.to_owned()),
+        ));
+        assert_eq!(copied, Some(("device code".to_owned(), code.to_owned())));
+        assert_eq!(opened.as_deref(), Some(url));
+        assert_eq!(app.status, "Copied device code");
+
+        let panel = render_panel(&app, 80, usize::MAX).expect("login panel");
+        let feedback = panel
+            .lines
+            .iter()
+            .find(|line| row_text(line) == "Copied device code to clipboard")
+            .expect("inline device code copy feedback");
+        assert_eq!(feedback.spans[0].style, crate::theme::fg("success"));
+
+        // Ctrl+X still copies the verification URL.
+        let mut copied_url = None;
+        assert!(handle_key_with_copier(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &PickerMouseHits::default(),
+            |value| {
+                copied_url = Some(value.to_owned());
+                "Copied sign-in URL".to_owned()
+            }
+        ));
+        assert_eq!(copied_url.as_deref(), Some(url));
     }
 }

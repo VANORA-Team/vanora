@@ -2403,17 +2403,21 @@ struct ClipboardTool {
 /// clipboard.
 #[cfg(target_os = "linux")]
 fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
-    let wayland = env::var_os("WAYLAND_DISPLAY").is_some()
+    let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
         || env::var_os("XDG_SESSION_TYPE")
             .and_then(|value| value.to_str().map(str::to_owned))
             .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
-    linux_clipboard_tools(wayland)
+    let x11 = env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
+    let termux = env::var_os("TERMUX_VERSION").is_some_and(|value| !value.is_empty());
+    linux_clipboard_tools(wayland, x11, termux)
 }
 
 /// The Linux chain. `wl-copy` only reaches a Wayland compositor, and the X11
 /// helpers still work under XWayland, so they follow it instead of replacing it.
+/// Headless sessions without any display or Termux marker return an empty chain
+/// instead of spawning helpers that cannot reach a clipboard.
 #[cfg(target_os = "linux")]
-fn linux_clipboard_tools(wayland: bool) -> Vec<ClipboardTool> {
+fn linux_clipboard_tools(wayland: bool, x11: bool, termux: bool) -> Vec<ClipboardTool> {
     let mut tools = Vec::new();
     if wayland {
         tools.push(ClipboardTool {
@@ -2421,18 +2425,22 @@ fn linux_clipboard_tools(wayland: bool) -> Vec<ClipboardTool> {
             args: &[],
         });
     }
-    tools.push(ClipboardTool {
-        program: "xclip",
-        args: &["-selection", "clipboard"],
-    });
-    tools.push(ClipboardTool {
-        program: "xsel",
-        args: &["--clipboard", "--input"],
-    });
-    tools.push(ClipboardTool {
-        program: "termux-clipboard-set",
-        args: &[],
-    });
+    if x11 || wayland {
+        tools.push(ClipboardTool {
+            program: "xclip",
+            args: &["-selection", "clipboard"],
+        });
+        tools.push(ClipboardTool {
+            program: "xsel",
+            args: &["--clipboard", "--input"],
+        });
+    }
+    if termux {
+        tools.push(ClipboardTool {
+            program: "termux-clipboard-set",
+            args: &[],
+        });
+    }
     tools
 }
 
@@ -2546,6 +2554,13 @@ fn open_and_write_clipboard(text: &str) -> std::result::Result<arboard::Clipboar
 }
 
 fn clipboard_mode(read_env: impl Fn(&str) -> Option<OsString>) -> ClipboardMode {
+    clipboard_mode_for_platform(read_env, cfg!(target_os = "linux"))
+}
+
+fn clipboard_mode_for_platform(
+    read_env: impl Fn(&str) -> Option<OsString>,
+    is_linux: bool,
+) -> ClipboardMode {
     match read_env("VANORA_CLIPBOARD")
         .as_deref()
         .and_then(std::ffi::OsStr::to_str)
@@ -2553,16 +2568,71 @@ fn clipboard_mode(read_env: impl Fn(&str) -> Option<OsString>) -> ClipboardMode 
         Some("system") => ClipboardMode::System,
         Some("terminal") => ClipboardMode::Terminal,
         _ => {
-            let remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
-                .into_iter()
-                .any(|name| read_env(name).is_some_and(|value| !value.is_empty()));
-            if remote {
+            let osc52_override = read_env("PI_CLIPBOARD_OSC52")
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+            if osc52_override || uses_terminal_clipboard(&read_env, is_linux) {
                 ClipboardMode::Terminal
             } else {
                 ClipboardMode::SystemWithTerminalFallback
             }
         }
     }
+}
+
+/// Detects remote shells, web/remote IDE terminals (`code-server`, VS Code
+/// Remote, Codespaces, Devcontainers), WezTerm remote mux domains, and headless
+/// Linux sessions where the host OS clipboard does not belong to the user's
+/// client terminal.
+fn uses_terminal_clipboard(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+    let has_non_empty = |name: &str| read_env(name).is_some_and(|value| !value.is_empty());
+    let remote_marker = [
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "MOSH_CONNECTION",
+        "VSCODE_IPC_HOOK_CLI",
+        "CODESPACES",
+        "REMOTE_CONTAINERS",
+    ]
+    .into_iter()
+    .any(has_non_empty);
+    if remote_marker {
+        return true;
+    }
+    if read_env("BROWSER").is_some_and(|value| {
+        let value = value.to_string_lossy();
+        value.contains("code-server") || value.contains("helpers/browser")
+    }) {
+        return true;
+    }
+    // Local GUI WezTerm binds `gui-sock-<pid>`, while `wezterm ssh` /
+    // `wezterm-mux-server` exposes a non-GUI mux socket (`sock`).
+    if read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| {
+        !value.is_empty()
+            && !std::path::Path::new(&value)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with("gui-sock"))
+    }) {
+        return true;
+    }
+    if is_linux {
+        let has_local_display = [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "TERMUX_VERSION",
+            "WSL_DISTRO_NAME",
+            "WSL_INTEROP",
+        ]
+        .into_iter()
+        .any(has_non_empty);
+        if !has_local_display {
+            return true;
+        }
+    }
+    false
 }
 
 impl ClipboardMode {
@@ -2633,8 +2703,10 @@ impl SystemClipboard {
     }
 }
 
-/// How OSC 52 has to be wrapped so it reaches the outer terminal: tmux and GNU
-/// screen swallow a bare OSC 52 and only forward it as a passthrough payload.
+/// How OSC 52 is framed so it reaches the outer terminal: GNU screen swallows a
+/// bare OSC 52 and expects a DCS passthrough payload, while tmux parses bare
+/// OSC 52 natively via its default `set-clipboard` (`external`) and drops DCS
+/// passthrough under tmux >= 3.3's default `allow-passthrough off`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Osc52Transport {
     Terminal,
@@ -2642,7 +2714,9 @@ enum Osc52Transport {
     Screen,
 }
 
-/// Picks the OSC 52 wrapper from the `$TMUX` and `$STY` multiplexer markers.
+/// Picks the OSC 52 transport from the `$TMUX` and `$STY` multiplexer markers.
+/// Keeping `Tmux` distinct ensures an inherited `$STY` inside tmux never wraps
+/// the payload in GNU screen's DCS passthrough.
 fn osc52_transport(in_tmux: bool, in_screen: bool) -> Osc52Transport {
     if in_tmux {
         Osc52Transport::Tmux
@@ -2657,14 +2731,14 @@ fn terminal_osc52_transport() -> Osc52Transport {
     osc52_transport(env::var_os("TMUX").is_some(), env::var_os("STY").is_some())
 }
 
-/// Encodes `text` as an OSC 52 clipboard write in the wrapper `transport` needs.
-/// tmux only forwards a DCS passthrough when every escape inside the payload is
-/// doubled; screen forwards the payload verbatim.
+/// Encodes `text` as an OSC 52 clipboard write in the framing `transport`
+/// needs. Both direct terminals and tmux take a bare OSC 52 sequence (handled
+/// by tmux's default `set-clipboard` without requiring `allow-passthrough on`),
+/// while GNU screen forwards a DCS passthrough payload verbatim.
 fn osc52_sequence(transport: Osc52Transport, text: &str) -> String {
     let encoded = STANDARD.encode(text.as_bytes());
     match transport {
-        Osc52Transport::Terminal => format!("\x1b]52;c;{encoded}\x07"),
-        Osc52Transport::Tmux => format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\"),
+        Osc52Transport::Terminal | Osc52Transport::Tmux => format!("\x1b]52;c;{encoded}\x07"),
         Osc52Transport::Screen => format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\"),
     }
 }
@@ -2969,7 +3043,8 @@ fn spawn_clipboard_paste(
     });
 }
 
-pub(crate) const TERMINAL_PASTE_HINT: &str = "Use your terminal's Paste command to paste text";
+pub(crate) const TERMINAL_PASTE_HINT: &str =
+    "Use your terminal's Paste shortcut (Ctrl+Shift+V / Shift+Insert) to paste text";
 
 /// Resolves the paste target and reports the next step before any clipboard I/O.
 fn clipboard_paste_request(app: &mut App, mode: ClipboardMode) -> Option<ClipboardPasteTarget> {
@@ -3069,11 +3144,14 @@ fn finish_clipboard_copy(
     )
 }
 
-pub(crate) fn copy_text_to_clipboard(subject: &str, text: &str) -> String {
+pub(crate) fn copy_text_to_clipboard_with_delivery(
+    subject: &str,
+    text: &str,
+) -> (String, ClipboardCopyDelivery) {
     let (text, truncated) = clipboard_copy_request(text.to_owned(), false);
     let mode = clipboard_mode(|name| env::var_os(name));
     let attempt = try_system_clipboard_copy(mode, || SystemClipboard::acquire().write_text(&text));
-    clipboard_copy_outcome(subject, &text, truncated, attempt).0
+    clipboard_copy_outcome(subject, &text, truncated, attempt)
 }
 
 pub(crate) fn spawn_clipboard_copy(
@@ -6579,29 +6657,110 @@ mod tests {
 
     #[test]
     fn clipboard_mode_uses_the_tui_environment_and_accepts_explicit_overrides() {
-        let mode = |vars: &[(&str, &str)]| {
-            clipboard_mode(|name| {
-                vars.iter()
-                    .find_map(|(key, value)| (*key == name).then(|| OsString::from(value)))
-            })
+        let mode_for = |vars: &[(&str, &str)], is_linux: bool| {
+            clipboard_mode_for_platform(
+                |name| {
+                    vars.iter()
+                        .find_map(|(key, value)| (*key == name).then(|| OsString::from(value)))
+                },
+                is_linux,
+            )
         };
-        assert_eq!(mode(&[]), ClipboardMode::SystemWithTerminalFallback);
         assert_eq!(
-            mode(&[("SSH_CONNECTION", "")]),
+            mode_for(&[], false),
             ClipboardMode::SystemWithTerminalFallback
         );
-        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+        assert_eq!(
+            mode_for(&[("SSH_CONNECTION", "")], false),
+            ClipboardMode::SystemWithTerminalFallback
+        );
+        assert_eq!(mode_for(&[], true), ClipboardMode::Terminal);
+        for display_marker in [
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("TERMUX_VERSION", "0.118"),
+            ("WSL_DISTRO_NAME", "Ubuntu"),
+        ] {
             assert_eq!(
-                mode(&[(marker, "present"), ("VANORA_CLIPBOARD", "auto")]),
+                mode_for(&[display_marker], true),
+                ClipboardMode::SystemWithTerminalFallback
+            );
+        }
+        for marker in [
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+            "SSH_TTY",
+            "MOSH_CONNECTION",
+            "VSCODE_IPC_HOOK_CLI",
+            "CODESPACES",
+            "REMOTE_CONTAINERS",
+        ] {
+            assert_eq!(
+                mode_for(
+                    &[
+                        (marker, "present"),
+                        ("DISPLAY", ":0"),
+                        ("VANORA_CLIPBOARD", "auto")
+                    ],
+                    true
+                ),
                 ClipboardMode::Terminal
             );
         }
         assert_eq!(
-            mode(&[("TMUX", "present"), ("VANORA_CLIPBOARD", "terminal")]),
+            mode_for(
+                &[
+                    (
+                        "BROWSER",
+                        "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+                    ),
+                    ("DISPLAY", ":0"),
+                ],
+                true
+            ),
             ClipboardMode::Terminal
         );
         assert_eq!(
-            mode(&[("SSH_TTY", "present"), ("VANORA_CLIPBOARD", "system")]),
+            mode_for(&[("PI_CLIPBOARD_OSC52", "1"), ("DISPLAY", ":0")], true),
+            ClipboardMode::Terminal
+        );
+        assert_eq!(
+            mode_for(
+                &[
+                    ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/sock"),
+                    ("DISPLAY", ":0"),
+                ],
+                true
+            ),
+            ClipboardMode::Terminal
+        );
+        assert_eq!(
+            mode_for(
+                &[
+                    ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/gui-sock-42"),
+                    ("DISPLAY", ":0"),
+                ],
+                true
+            ),
+            ClipboardMode::SystemWithTerminalFallback
+        );
+        assert_eq!(
+            mode_for(
+                &[("TMUX", "present"), ("VANORA_CLIPBOARD", "terminal")],
+                false
+            ),
+            ClipboardMode::Terminal
+        );
+        assert_eq!(
+            mode_for(
+                &[
+                    ("SSH_TTY", "present"),
+                    ("PI_CLIPBOARD_OSC52", "1"),
+                    ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
+                    ("VANORA_CLIPBOARD", "system"),
+                ],
+                true
+            ),
             ClipboardMode::System
         );
     }
@@ -6616,10 +6775,7 @@ mod tests {
             finish_clipboard_copy("selection", "你好", false, attempt, |text| {
                 write_osc52_to(&mut writer, Osc52Transport::Tmux, text)
             });
-        assert_eq!(
-            writer.written,
-            b"\x1bPtmux;\x1b\x1b]52;c;5L2g5aW9\x07\x1b\\"
-        );
+        assert_eq!(writer.written, b"\x1b]52;c;5L2g5aW9\x07");
         assert_eq!(writer.flushes, 1);
         assert_eq!(delivery, ClipboardCopyDelivery::Terminal);
         assert_eq!(status, "Sent selection to the terminal clipboard (OSC 52)");
@@ -6673,14 +6829,10 @@ mod tests {
     }
 
     #[test]
-    fn osc52_wraps_the_payload_for_tmux_with_doubled_escapes() {
+    fn osc52_sends_bare_sequence_for_tmux_set_clipboard() {
         assert_eq!(
             osc52_sequence(Osc52Transport::Tmux, "hi"),
-            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
-        );
-        assert!(
-            osc52_sequence(Osc52Transport::Tmux, "hi").contains("\x1b\x1b]52;c;"),
-            "tmux only forwards passthrough payloads with doubled escapes"
+            "\x1b]52;c;aGk=\x07"
         );
     }
 
@@ -6698,10 +6850,7 @@ mod tests {
             osc52_sequence(Osc52Transport::Terminal, ""),
             "\x1b]52;c;\x07"
         );
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Tmux, ""),
-            "\x1bPtmux;\x1b\x1b]52;c;\x07\x1b\\"
-        );
+        assert_eq!(osc52_sequence(Osc52Transport::Tmux, ""), "\x1b]52;c;\x07");
         assert_eq!(
             osc52_sequence(Osc52Transport::Screen, ""),
             "\x1bP\x1b]52;c;\x07\x1b\\"
@@ -6725,7 +6874,7 @@ mod tests {
         assert!(!encoded.contains('\x1b') && !encoded.contains('\x07'));
         assert_eq!(
             osc52_sequence(Osc52Transport::Tmux, &text),
-            format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+            format!("\x1b]52;c;{encoded}\x07")
         );
         assert_eq!(
             osc52_sequence(Osc52Transport::Screen, &text),
@@ -6822,8 +6971,8 @@ mod tests {
             osc52_sequence(Osc52Transport::Tmux, clipped)
         );
         assert!(
-            osc52_sequence(Osc52Transport::Tmux, clipped).starts_with("\x1bPtmux;\x1b\x1b]52;c;"),
-            "tmux still needs the doubled-escape passthrough for a clipped payload"
+            osc52_sequence(Osc52Transport::Tmux, clipped).starts_with("\x1b]52;c;"),
+            "tmux receives bare OSC 52 so default set-clipboard forwards it without allow-passthrough"
         );
 
         let mut writer = RecordingWriter::default();
@@ -6875,20 +7024,28 @@ mod tests {
     #[test]
     fn clipboard_fallback_chain_puts_wl_copy_first_only_on_wayland() {
         assert_eq!(
-            clipboard_tool_programs(&linux_clipboard_tools(true)),
-            ["wl-copy", "xclip", "xsel", "termux-clipboard-set"]
+            clipboard_tool_programs(&linux_clipboard_tools(true, false, false)),
+            ["wl-copy", "xclip", "xsel"]
         );
         assert_eq!(
-            clipboard_tool_programs(&linux_clipboard_tools(false)),
-            ["xclip", "xsel", "termux-clipboard-set"],
-            "xclip, xsel, and termux still cover X11, XWayland, and Android"
+            clipboard_tool_programs(&linux_clipboard_tools(false, true, false)),
+            ["xclip", "xsel"],
+            "xclip and xsel cover X11 sessions"
+        );
+        assert_eq!(
+            clipboard_tool_programs(&linux_clipboard_tools(false, false, true)),
+            ["termux-clipboard-set"]
+        );
+        assert!(
+            linux_clipboard_tools(false, false, false).is_empty(),
+            "headless Linux without a display or Termux has no local clipboard helper"
         );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn clipboard_fallback_chain_passes_the_clipboard_flags_to_the_x11_helpers() {
-        let tools = linux_clipboard_tools(false);
+        let tools = linux_clipboard_tools(false, true, false);
         let args = |program: &str| {
             tools
                 .iter()

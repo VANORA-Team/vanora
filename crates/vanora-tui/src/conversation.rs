@@ -215,12 +215,27 @@ pub(crate) fn press(
         if let Some(id) = hit.url.strip_prefix(crate::html_preview::LINK_PREFIX) {
             return PressOutcome::OpenPreview(id.to_owned());
         }
-        let result = if app.transcript.export_links.contains(&hit.url) {
-            crate::hyperlinks::open_export_url(&hit.url)
-        } else {
-            open_url(&hit.url)
-        };
-        if let Err(error) = result {
+        if app.transcript.export_links.contains(&hit.url) {
+            if let Err(error) = crate::hyperlinks::open_export_url(&hit.url) {
+                app.status = error;
+            }
+            return PressOutcome::Redraw;
+        }
+        if !crate::hyperlinks::can_open_browser_locally()
+            && crate::hyperlinks::openable_url(&hit.url).is_some()
+        {
+            let (status, delivery) =
+                crate::commands::copy_text_to_clipboard_with_delivery("link", &hit.url);
+            app.report_clipboard_copy(
+                format!("{status} · Hold Shift while clicking to open in terminal"),
+                delivery,
+            );
+            if delivery != crate::commands::ClipboardCopyDelivery::Failed {
+                crate::login::record_copied_url_from_click(app);
+            }
+            return PressOutcome::Redraw;
+        }
+        if let Err(error) = open_url(&hit.url) {
             app.status = error;
         }
         return PressOutcome::Redraw;
