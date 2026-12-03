@@ -381,7 +381,7 @@ pub(crate) fn is_permanent_provider_limit_error(error_text: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
         Regex::new(concat!(
-            r"gousagelimiterror|freeusagelimiterror",
+            r"(?i)gousagelimiterror|freeusagelimiterror",
             r"|monthly usage limit reached|available balance",
             r"|insufficient_quota|out of budget|quota exceeded|billing",
             r"|subscription_sharing_usage_limit_exceeded",
@@ -737,7 +737,7 @@ fn record_compaction_usage(
     elapsed: Duration,
 ) {
     if let compaction::CompactionOutcome::Compacted(details) = outcome {
-        let tokens = details.usage.as_ref().map_or(0, |usage| usage.total_tokens);
+        let tokens = details.usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
         goal.record_usage_duration(tokens, elapsed);
     }
 }
@@ -2253,7 +2253,7 @@ async fn run_prompt_inner(
         {
             sink(AgentEvent::PlanQuota { quota })?;
         }
-        let response_tokens = usage.as_ref().map_or(0, |usage| usage.total_tokens);
+        let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
         goal.record_usage_duration(response_tokens, duration);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             let context_overflow = stop_reason.as_deref() == Some("error")
@@ -2542,7 +2542,7 @@ async fn run_prompt_inner(
                     }
                 }
             }
-            enforce_goal_budget(goal, messages, persist, persist_goal)?;
+            enforce_goal_budget(goal, todos, messages, persist, persist_goal, sink)?;
             if let Some((plugins, turn_end_msg)) = plugins.zip(sync_turn_end_message) {
                 plugins
                     .bus_with_actions(plugin_actions.cloned())
@@ -2703,7 +2703,7 @@ async fn run_prompt_inner(
                     command_executor,
                 );
             }
-            if limit_goal_at_budget(goal, persist_goal)? {
+            if limit_goal_at_budget(goal, todos, persist_goal, sink)? {
                 budget_wrap_up_pending = true;
             }
             let batch_started_at = Instant::now();
@@ -3094,11 +3094,11 @@ async fn run_prompt_inner(
                     continue;
                 }
 
-                let previous_goal = goal.clone();
-                let previous_todos = todos.clone();
-                if limit_goal_at_budget(goal, persist_goal)? {
+                if limit_goal_at_budget(goal, todos, persist_goal, sink)? {
                     budget_wrap_up_pending = true;
                 }
+                let previous_goal = goal.clone();
+                let previous_todos = todos.clone();
                 let tool_started_at = Instant::now();
                 let mut tool_execution_started_at = None;
                 let settles_before_cancel = settles_before_cancel(call);
@@ -3177,7 +3177,7 @@ async fn run_prompt_inner(
                     )?;
                     return Ok(RunPromptOutcome::Completed(true));
                 };
-                let tool_tokens = result.usage.as_ref().map_or(0, |usage| usage.total_tokens);
+                let tool_tokens = result.usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
                 if call.name != "goal" {
                     goal.record_usage_duration(tool_tokens, tool_elapsed);
                 }
@@ -3288,7 +3288,7 @@ async fn run_prompt_inner(
         if budget_wrap_up_pending {
             append_goal_budget_wrap_up(goal, messages, persist)?;
         } else {
-            enforce_goal_budget(goal, messages, persist, persist_goal)?;
+            enforce_goal_budget(goal, todos, messages, persist, persist_goal, sink)?;
         }
 
         if cancellation.is_cancelled() {
@@ -3309,6 +3309,15 @@ async fn run_prompt_inner(
             return Ok(RunPromptOutcome::Completed(true));
         }
 
+        let goal_blocked = goal.note_tool_turn(&tool_result_values);
+        if goal_blocked {
+            persist_goal(goal)?;
+            goal.mark_persisted();
+            sink(AgentEvent::GoalTodoStateChanged {
+                goal: goal.clone(),
+                todos: todos.clone(),
+            })?;
+        }
         sink(AgentEvent::TurnEnd {
             turn,
             tool_calls: call_count,
@@ -3319,6 +3328,9 @@ async fn run_prompt_inner(
             message: Some(assistant_event_value),
             tool_results: tool_result_values,
         })?;
+        if goal_blocked {
+            return Ok(RunPromptOutcome::Completed(false));
+        }
         if recoverable_length
             && auto_compaction_enabled
             && !overflow_recovery_attempted
@@ -4530,7 +4542,7 @@ where
     for (call, outcome) in calls.iter().zip(outcomes) {
         let (result, duration_ms) = outcome.context("parallel tool call has no outcome")?;
         if let Some(usage) = result.usage.as_ref() {
-            total_tool_tokens = total_tool_tokens.saturating_add(usage.total_tokens);
+            total_tool_tokens = total_tool_tokens.saturating_add(usage.goal_tokens());
         }
         let value = append_tool_result_message(
             messages,
@@ -5084,17 +5096,19 @@ where
 /// Stop goal work once it has spent its token budget and tell the model to wrap
 /// up. The wrap-up is a developer message appended after the turn's tool
 /// results, so the next request stays a valid tool-call exchange.
-fn enforce_goal_budget<P, G>(
+pub(crate) fn enforce_goal_budget<P, G>(
     goal: &mut GoalState,
+    todos: &TodoState,
     messages: &mut Vec<Message>,
     persist: &mut P,
     persist_goal: &mut G,
+    sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
 ) -> Result<()>
 where
     P: FnMut(&Message) -> Result<()> + ?Sized,
     G: FnMut(&GoalState) -> Result<()> + ?Sized,
 {
-    if !limit_goal_at_budget(goal, persist_goal)? {
+    if !limit_goal_at_budget(goal, todos, persist_goal, sink)? {
         return Ok(());
     }
     append_goal_budget_wrap_up(goal, messages, persist)
@@ -5112,7 +5126,7 @@ fn record_review_usage(
     let (provider, _, model) = provider.history_identity();
     for usage in reviewer.take_usage() {
         persist(provider, model, &usage)?;
-        goal.record_usage(usage.total_tokens, 0);
+        goal.record_usage(usage.goal_tokens(), 0);
     }
     Ok(())
 }
@@ -5122,15 +5136,29 @@ fn record_review_usage(
 /// The caller defers the single wrap-up developer message until after the
 /// turn's tool results; a developer message between assistant tool calls and
 /// their results is invalid wire format.
-fn limit_goal_at_budget<G>(goal: &mut GoalState, persist_goal: &mut G) -> Result<bool>
+fn limit_goal_at_budget<G>(
+    goal: &mut GoalState,
+    todos: &TodoState,
+    persist_goal: &mut G,
+    sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
+) -> Result<bool>
 where
     G: FnMut(&GoalState) -> Result<()> + ?Sized,
 {
-    if !goal.budget_exhausted() || !goal.limit_for_budget() {
+    if !goal.budget_exhausted() {
         return Ok(false);
     }
-    persist_goal(goal)?;
+    let previous = goal.clone();
+    goal.limit_for_budget();
+    if let Err(error) = persist_goal(goal) {
+        *goal = previous;
+        return Err(error);
+    }
     goal.mark_persisted();
+    sink(AgentEvent::GoalTodoStateChanged {
+        goal: goal.clone(),
+        todos: todos.clone(),
+    })?;
     Ok(true)
 }
 

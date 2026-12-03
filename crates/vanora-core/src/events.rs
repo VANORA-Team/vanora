@@ -24,6 +24,19 @@ pub struct ProviderUsage {
     pub total_tokens: u64,
 }
 
+impl ProviderUsage {
+    /// Goal budgets charge input processed or written to cache and generated output.
+    pub(crate) fn goal_tokens(&self) -> u64 {
+        if self.total_tokens > 0 {
+            self.total_tokens.saturating_sub(self.cache_read_tokens)
+        } else {
+            self.input_tokens
+                .saturating_add(self.cache_write_tokens)
+                .saturating_add(self.output_tokens)
+        }
+    }
+}
+
 /// Provider-neutral incremental events for one assistant response stream.
 /// These delimit a provider response, not an agent turn; `AgentEvent::TurnEnd`
 /// remains the lifecycle event after any tool execution and follow-up calls.

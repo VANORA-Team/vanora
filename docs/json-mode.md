@@ -314,8 +314,8 @@ The exit status reports whether the runtime returned an error.
 `session_info_changed` reports changes to the session's display name.
 
 Goal and TODO mutations emit `goal_todo_state_changed` with complete `goal`
-and `todos` state snapshots. JSON mode and RPC both deliver this event as soon
-as a tool mutation is persisted, before the current turn ends.
+and `todos` state snapshots. JSON mode and RPC deliver updates from tools and
+runtime transitions such as token budget exhaustion.
 
 While a run works, `context_usage` reports how full the context is: `tokens`
 and the model's `context_window`. Each turn reports it when its request is

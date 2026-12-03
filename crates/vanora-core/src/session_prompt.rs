@@ -2,15 +2,24 @@
 
 use super::*;
 
-/// Whether a completed turn produced at least one successful tool result.
-///
-/// Activity comes from Pi's camelCase `isError` field on each tool result, not
-/// from the tool-call count: a turn whose calls were all rejected or failed
-/// made no observable progress.
-pub(crate) fn turn_had_tool_activity(tool_results: &[Value]) -> bool {
-    tool_results
-        .iter()
-        .any(|result| result.get("isError").and_then(Value::as_bool) == Some(false))
+/// Text, visible reasoning and tool calls all count as activity on a continuation.
+pub(crate) fn goal_turn_has_activity(message: Option<&Value>, tool_calls: usize) -> bool {
+    tool_calls > 0
+        || message
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| match block["type"].as_str() {
+                    Some("text") => block["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    Some("thinking") => block["thinking"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    Some("toolCall" | "image") => true,
+                    _ => false,
+                })
+            })
 }
 
 pub(crate) fn terminal_failure_assistant_message(
@@ -129,15 +138,51 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
-        self.run_prepared_prompt(
-            text,
-            Vec::new(),
-            model::UserInputKind::Developer,
-            cancellation,
-            sink,
-        )
-        .await?;
+        let mut emitted_event = false;
+        let result = self
+            .run_prepared_prompt(
+                text,
+                Vec::new(),
+                model::UserInputKind::Developer,
+                cancellation,
+                &mut |event| {
+                    emitted_event = true;
+                    sink(event)
+                },
+            )
+            .await;
+        if let Err(error) = result {
+            // Setup can fail before the agent loop starts its turn lifecycle.
+            if !emitted_event
+                && let Ok(Some(event)) =
+                    self.record_failed_goal(cancellation.is_cancelled(), &format!("{error:#}"))
+            {
+                let _ = sink(event);
+            }
+            return Err(error);
+        }
         Ok(true)
+    }
+
+    fn record_failed_goal(&mut self, cancelled: bool, message: &str) -> Result<Option<AgentEvent>> {
+        let mut next = self.goal.clone();
+        let usage_limited = !cancelled && crate::agent::is_permanent_provider_limit_error(message);
+        if !next.note_failed_pass(cancelled, usage_limited) {
+            return Ok(None);
+        }
+        append_session_entry_with_trigger(
+            self.persistence.as_ref(),
+            &self.read_snapshot,
+            "goal_state",
+            serde_json::to_value(&next)?,
+            true,
+        )?;
+        next.mark_persisted();
+        self.goal = next;
+        Ok(Some(AgentEvent::GoalTodoStateChanged {
+            goal: self.goal.clone(),
+            todos: self.todos.clone(),
+        }))
     }
 
     /// Submit one prompt that can be cancelled through a shared token.
@@ -471,7 +516,8 @@ impl AgentSession {
                     turn,
                     stop_reason,
                     error_message,
-                    tool_results,
+                    message,
+                    tool_calls,
                     ..
                 } => {
                     current_turn.store((*turn).saturating_add(1), Ordering::Relaxed);
@@ -489,7 +535,7 @@ impl AgentSession {
                     // turns can count toward the goal's progress or turn limits.
                     if !interrupted {
                         pass_turns.fetch_add(1, Ordering::Relaxed);
-                        if turn_had_tool_activity(tool_results) {
+                        if goal_turn_has_activity(message.as_ref(), *tool_calls) {
                             pass_trailing_empty.store(0, Ordering::Relaxed);
                         } else {
                             pass_trailing_empty.fetch_add(1, Ordering::Relaxed);
@@ -636,11 +682,12 @@ impl AgentSession {
                 Ok(())
             };
             let mut persist_goal = |goal: &GoalState| -> Result<()> {
-                append_session_entry(
+                append_session_entry_with_trigger(
                     persistence,
                     read_snapshot,
                     "goal_state",
                     serde_json::to_value(goal)?,
+                    true,
                 )?;
                 Ok(())
             };
@@ -713,7 +760,7 @@ impl AgentSession {
             let mut start_turn = 1;
             let mut start_with_follow_up = false;
             // Only runtime-started turns count toward the automatic turn cap.
-            let mut automatic_pass = false;
+            let mut automatic_pass = kind == model::UserInputKind::Developer;
             // Preserve pass-level counters when continuing the same pass after a
             // mid-run model or thinking switch.
             let mut continue_same_pass = false;
@@ -843,7 +890,7 @@ impl AgentSession {
                 if cancelled {
                     // An interrupted goal stops where it is; the user resumes it
                     // explicitly instead of the runtime continuing silently.
-                    if goal.active().is_some() && goal.pause().is_ok() {
+                    if goal.note_failed_pass(true, false) {
                         persist_goal(goal)?;
                         goal.mark_persisted();
                         tracked_sink(AgentEvent::GoalTodoStateChanged {
@@ -892,7 +939,9 @@ impl AgentSession {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
                 }
-                if goal.active().is_some()
+                let usage_limited = pass_ended_at_usage_limit.load(Ordering::Relaxed);
+                let stopped_at_budget = usage_limited && goal.current().is_some_and(|goal| goal.status == crate::goal::GoalStatus::BudgetLimited);
+                if (goal.active().is_some() || stopped_at_budget)
                     && !sink_failed.load(Ordering::Relaxed)
                     && !permission.plan.is_active()
                 {
@@ -901,8 +950,8 @@ impl AgentSession {
                         pass_trailing_empty.swap(0, Ordering::Relaxed) as u32;
                     // Usage is already current from per-response tokens and
                     // per-tool seconds; this pass only advances the audits.
-                    if pass_ended_at_usage_limit.load(Ordering::Relaxed) {
-                        goal.note_failed_pass(false, true);
+                    if stopped_at_budget || pass_ended_in_error.load(Ordering::Relaxed) {
+                        goal.note_failed_pass(false, usage_limited);
                     } else if turns > 0 {
                         goal.note_goal_pass(
                             if automatic_pass { turns } else { 0 },
@@ -957,32 +1006,11 @@ impl AgentSession {
 
             Err(error) => {
                 let message = format!("{error:#}");
-                // A cancelled pass pauses the goal even when the failure text
-                // also resembles a provider usage limit.
-                let usage_limited = !cancellation.is_cancelled()
-                    && crate::agent::is_permanent_provider_limit_error(&message);
-                if self
-                    .goal
-                    .note_failed_pass(cancellation.is_cancelled(), usage_limited)
+                if let Ok(Some(event)) =
+                    self.record_failed_goal(cancellation.is_cancelled(), &message)
+                    && !sink_failed.load(Ordering::Relaxed)
                 {
-                    let persisted = serde_json::to_value(&self.goal).is_ok_and(|data| {
-                        append_session_entry(
-                            self.persistence.as_ref(),
-                            &self.read_snapshot,
-                            "goal_state",
-                            data,
-                        )
-                        .is_ok()
-                    });
-                    if persisted {
-                        self.goal.mark_persisted();
-                    }
-                    if persisted && !sink_failed.load(Ordering::Relaxed) {
-                        let _ = tracked_sink(AgentEvent::GoalTodoStateChanged {
-                            goal: self.goal.clone(),
-                            todos: self.todos.clone(),
-                        });
-                    }
+                    let _ = tracked_sink(event);
                 }
                 let partial_text = if assistant_message_open.load(Ordering::Relaxed) {
                     assistant_text
@@ -1178,7 +1206,7 @@ impl AgentSession {
                 )?;
                 Ok(())
             };
-            agent::compact_manually(
+            let compacted = agent::compact_manually(
                 &self.provider,
                 &mut self.messages,
                 &tool_specs,
@@ -1198,18 +1226,38 @@ impl AgentSession {
                 &message_entry_ids,
                 &mut persist,
             )
-            .await
+            .await?;
+            let compaction_tokens = compacted
+                .usage
+                .as_ref()
+                .map_or(0, ProviderUsage::goal_tokens);
+            if self
+                .goal
+                .record_usage_duration(compaction_tokens, compaction_started.elapsed())
+            {
+                agent::enforce_goal_budget(
+                    &mut self.goal,
+                    &self.todos,
+                    &mut self.messages,
+                    &mut persist,
+                    &mut |goal| {
+                        append_session_entry(
+                            persistence,
+                            read_snapshot,
+                            "goal_state",
+                            serde_json::to_value(goal)?,
+                        )
+                        .map(|_| ())
+                    },
+                    sink,
+                )?;
+            }
+            Ok(compacted)
         }
         .await;
 
         match &result {
             Ok(compaction) => {
-                let compaction_tokens = compaction
-                    .usage
-                    .as_ref()
-                    .map_or(0, |usage| usage.total_tokens);
-                self.goal
-                    .record_usage_duration(compaction_tokens, compaction_started.elapsed());
                 sink(AgentEvent::CompactionEnd {
                     reason: CompactionReason::Manual,
                     result: Some(compaction.clone()),

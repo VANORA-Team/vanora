@@ -163,12 +163,15 @@ pub struct GoalState {
     /// Next session-local ID, retained even after the current goal is cleared.
     #[serde(default, rename = "nextId")]
     next_id: u64,
-    /// Automatic continuation turns in a row that produced no tool activity.
+    /// Automatic continuation turns in a row without text, reasoning or tool calls.
     ///
     /// Runtime bookkeeping, not part of the durable contract: a resumed session
     /// starts a fresh empty-turn audit.
     #[serde(skip)]
     pub empty_turns: u8,
+    /// CodeMode execution failures since the last successful tool turn.
+    #[serde(skip)]
+    execution_failure_turns: u8,
     /// Runtime policy supplied by the owning session.
     #[serde(skip)]
     pub policy: GoalPolicy,
@@ -208,6 +211,7 @@ impl GoalState {
     ) -> Result<Self> {
         let mut comparable = self.clone();
         comparable.empty_turns = original.empty_turns;
+        comparable.execution_failure_turns = original.execution_failure_turns;
         comparable.persisted.clone_from(&original.persisted);
         comparable.subsecond_millis = original.subsecond_millis;
         if let (Some(current), Some(original)) = (&mut comparable.goal, &original.goal) {
@@ -226,6 +230,11 @@ impl GoalState {
             && updated.current().map(|g| g.id) == original.current().map(|g| g.id)
         {
             updated.empty_turns = self.empty_turns;
+        }
+        if updated.execution_failure_turns == original.execution_failure_turns
+            && updated.current().map(|g| g.id) == original.current().map(|g| g.id)
+        {
+            updated.execution_failure_turns = self.execution_failure_turns;
         }
         updated.persisted.clone_from(&self.persisted);
         Ok(updated)
@@ -305,9 +314,8 @@ impl GoalState {
     ///
     /// `automatic_turns` is the number of turns the runtime started by itself in
     /// this pass, so a user-triggered pass contributes none. `trailing_empty`
-    /// counts the consecutive turns at the end of the pass without a successful
-    /// tool result; it accumulates across every goal pass because the blocked
-    /// audit covers user and automatic turns alike.
+    /// counts consecutive turns at the end of the pass without assistant activity.
+    /// User input starts a fresh empty-turn audit.
     ///
     /// Returns `true` when this call blocked the goal.
     pub fn note_goal_pass(
@@ -321,6 +329,7 @@ impl GoalState {
         }
         let turns = turns.min(u32::from(u8::MAX)) as u8;
         let trailing_empty = trailing_empty
+            .min(automatic_turns)
             .min(u32::from(turns))
             .min(u32::from(EMPTY_AUTOMATIC_TURN_LIMIT)) as u8;
         // A pass whose every turn was empty continues the previous empty run;
@@ -351,8 +360,30 @@ impl GoalState {
         }
         if empty_reached {
             return self.mark_blocked(Some(
-                "goal turns produced no tool activity three turns in a row".to_owned(),
+                "three consecutive automatic goal turns returned empty responses".to_owned(),
             ));
+        }
+        false
+    }
+
+    /// Count a turn once when CodeMode ran and failed without a successful tool.
+    pub(crate) fn note_tool_turn(&mut self, results: &[Value]) -> bool {
+        if self.active().is_none() {
+            return false;
+        }
+        if results.iter().any(|result| result["isError"] == false) {
+            self.execution_failure_turns = 0;
+        } else if results.iter().any(|result| {
+            result["toolName"] == "codemode"
+                && result["isError"] == true
+                && result["durationMs"].is_number()
+        }) {
+            self.execution_failure_turns = self.execution_failure_turns.saturating_add(1);
+            if self.execution_failure_turns >= 3 {
+                return self.mark_blocked(Some(
+                    "CodeMode execution failed on three turns without a successful tool".to_owned(),
+                ));
+            }
         }
         false
     }
@@ -448,6 +479,7 @@ impl GoalState {
                 goal.blocker = None;
                 goal.status = GoalStatus::Completed;
                 self.empty_turns = 0;
+                self.execution_failure_turns = 0;
                 let usage = usage_line(goal);
                 let summary = goal.summary.as_deref().unwrap_or(&goal.title);
                 Ok(format!(
@@ -557,6 +589,7 @@ impl GoalState {
             automatic_turns: 0,
         });
         self.empty_turns = 0;
+        self.execution_failure_turns = 0;
         self.subsecond_millis = 0;
         Ok(format!("Goal #{id} set: {title}"))
     }
@@ -647,6 +680,7 @@ impl GoalState {
         if let Some(title) = title {
             if goal.title != title {
                 self.empty_turns = 0;
+                self.execution_failure_turns = 0;
             }
             changes.push(format!("objective updated: {title}"));
             goal.title = title;
@@ -719,19 +753,22 @@ impl GoalState {
 
     /// Apply the terminal status for a pass that failed or was cancelled.
     ///
-    /// User cancellation wins over the provider classifier: an interrupted
-    /// active goal is paused so the user explicitly resumes it, even when the
-    /// failure text also looks like a usage limit. Only quota or billing
-    /// wording reaches the usage branch; a bare 429 is retryable and never
-    /// marks the goal usage-limited.
+    /// A terminal quota error controls how the user can resume after the turn,
+    /// even when its last response also exhausted the goal's token budget.
     pub fn note_failed_pass(&mut self, cancelled: bool, usage_limited: bool) -> bool {
+        if usage_limited && !cancelled {
+            return self.limit_for_usage(Some("provider usage limit reached".to_owned()));
+        }
+        if self.active().is_none() {
+            return false;
+        }
+        if self.budget_exhausted() {
+            return self.limit_for_budget();
+        }
         if cancelled {
             return self.pause().is_ok();
         }
-        if usage_limited {
-            return self.limit_for_usage(Some("provider usage limit reached".to_owned()));
-        }
-        false
+        self.mark_blocked(Some("goal turn failed".to_owned()))
     }
 
     /// Activate the current goal when its existing budget allows further work.
@@ -763,6 +800,7 @@ impl GoalState {
         goal.blocker = None;
         goal.automatic_turns = 0;
         self.empty_turns = 0;
+        self.execution_failure_turns = 0;
         Ok(format!("Goal #{} resumed: {}", goal.id, goal.title))
     }
 
@@ -776,6 +814,7 @@ impl GoalState {
         self.next_id = self.next_id.max(goal.id.saturating_add(1));
         let goal = self.goal.take().expect("current goal was checked above");
         self.empty_turns = 0;
+        self.execution_failure_turns = 0;
         Ok(format!("Goal #{} cleared: {}", goal.id, goal.title))
     }
 
@@ -853,14 +892,14 @@ pub fn continuation_prompt(goal: &Goal) -> String {
          Work from evidence. The current worktree, command output, test results, and external state \
          are authoritative; previous conversation only helps locate the work.\n\
          No-progress check: classify the previous turn as progress, a verified wait, or no progress. \
-         Restating status or an unexecuted plan is no progress. Three automatic turns in a row \
-         without tool activity block the goal.\n\n\
+         Restating status or an unexecuted plan is no progress. Three consecutive empty automatic \
+         responses block the goal.\n\n\
          Completion audit: before marking the goal complete, treat completion as unproven. Derive \
          concrete requirements from the objective and every referenced file, plan, or instruction, \
          then inspect authoritative evidence for each one. Match verification scope to requirement \
          scope; tests and green checks count only when they cover the requirement. Weak, indirect, \
          missing, or merely consistent evidence means the goal is not done. Mark it complete only \
-         when evidence proves every requirement.\n\
+         when evidence proves every requirement. Report final token usage for a budgeted goal.\n\
          Blocked audit: use the block action only when the same blocking condition has repeated for \
          at least three consecutive goal turns and no safe action remains. A resumed blocked goal \
          starts a fresh audit. Never block because the work is hard, slow, or uncertain.\n\n\
@@ -1159,22 +1198,32 @@ mod tests {
     }
 
     #[test]
-    fn user_pass_counts_toward_the_empty_turn_audit() {
+    fn user_pass_starts_a_fresh_empty_turn_audit() {
         let mut state = GoalState::default();
         set_goal(&mut state);
-
-        // The user-triggered pass starts the audit but is not an automatic turn.
+        state.note_goal_pass(1, 1, 1);
         assert!(!state.note_goal_pass(0, 1, 1));
-        assert_eq!(state.current().unwrap().automatic_turns, 0);
-        assert_eq!(state.empty_turns, 1);
-
-        // Two automatic passes finish the three-turn audit.
+        assert_eq!(state.empty_turns, 0);
         assert!(!state.note_goal_pass(1, 1, 1));
-        assert_eq!(state.current().unwrap().automatic_turns, 1);
+        assert!(!state.note_goal_pass(1, 1, 1));
         assert!(state.note_goal_pass(1, 1, 1));
-        let goal = state.current().unwrap();
-        assert_eq!(goal.status, GoalStatus::Blocked);
-        assert_eq!(goal.automatic_turns, 2);
+    }
+
+    #[test]
+    fn execution_audit_counts_failed_codemode_turns_and_resets_on_success() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        let failed = json!({"toolName":"codemode","isError":true,"durationMs":0});
+        let denied = json!({"toolName":"codemode","isError":true});
+        let success = json!({"toolName":"read","isError":false});
+        assert!(!state.note_tool_turn(&[failed.clone(), failed.clone()]));
+        assert!(!state.note_tool_turn(std::slice::from_ref(&failed)));
+        assert!(!state.note_tool_turn(&[failed.clone(), success]));
+        assert!(!state.note_tool_turn(std::slice::from_ref(&failed)));
+        assert!(!state.note_tool_turn(&[denied]));
+        assert!(!state.note_tool_turn(std::slice::from_ref(&failed)));
+        assert!(state.note_tool_turn(&[failed]));
+        assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
     }
 
     #[test]
@@ -1248,6 +1297,7 @@ mod tests {
             set_goal(&mut state);
             state.record_usage(15, 2);
             state.note_goal_pass(2, 2, 2);
+            state.execution_failure_turns = 2;
             let goal = state.goal.as_mut().unwrap();
             let id = goal.id;
             goal.status = status;
@@ -1267,6 +1317,7 @@ mod tests {
             assert_eq!(goal.id, id);
             assert_eq!(goal.title, "Update the tests");
             assert_eq!(state.empty_turns, 0);
+            assert_eq!(state.execution_failure_turns, 0);
             assert_eq!((goal.tokens_used, goal.time_used_seconds), (15, 2));
             if status == GoalStatus::Completed {
                 assert_eq!(goal.status, GoalStatus::Active);
@@ -1337,6 +1388,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_quota_can_stop_the_turn_that_reaches_the_goal_budget() {
+        for budget_already_published in [false, true] {
+            let mut state = GoalState::default();
+            state
+                .execute(&json!({"action":"set","title":"Metered work","token_budget":2}))
+                .unwrap();
+            state.record_usage(2, 0);
+            if budget_already_published {
+                assert!(state.limit_for_budget());
+            }
+            assert!(state.note_failed_pass(false, true));
+            assert_eq!(state.current().unwrap().status, GoalStatus::UsageLimited);
+            assert!(!state.note_failed_pass(false, true));
+            state.resume().unwrap();
+            assert_eq!(state.current().unwrap().status, GoalStatus::BudgetLimited);
+            assert_eq!(state.current().unwrap().tokens_used, 2);
+        }
+    }
+
+    #[test]
     fn repeatable_block_and_pause_respect_a_published_budget_limit() {
         let mut state = GoalState::default();
         set_goal(&mut state);
@@ -1369,6 +1440,27 @@ mod tests {
         set_goal(&mut limited);
         assert!(limited.note_failed_pass(false, true));
         assert_eq!(limited.current().unwrap().status, GoalStatus::UsageLimited);
+
+        let mut failed = GoalState::default();
+        set_goal(&mut failed);
+        assert!(failed.note_failed_pass(false, false));
+        assert_eq!(failed.current().unwrap().status, GoalStatus::Blocked);
+        assert!(!failed.note_failed_pass(true, true));
+
+        let mut spent = GoalState::default();
+        spent
+            .execute(&json!({"action":"set","title":"Budgeted","token_budget":1}))
+            .unwrap();
+        spent.record_usage(1, 0);
+        assert!(spent.note_failed_pass(true, true));
+        assert_eq!(spent.current().unwrap().status, GoalStatus::BudgetLimited);
+        assert!(
+            spent
+                .execute_model_action(&json!({"action":"pause"}))
+                .unwrap()
+                .contains("budget limited")
+        );
+        assert!(!spent.note_failed_pass(true, true));
     }
 
     #[test]

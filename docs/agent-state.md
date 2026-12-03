@@ -29,8 +29,8 @@ audit, the blocked audit, and the current token budget.
 
 While a goal is active, every request's system prompt carries the objective,
 success criteria, verification surface, constraints, and current progress.
-Token and elapsed-time usage are accounted to the goal by the runtime, not by
-the model.
+The runtime accounts for elapsed time and token usage. Cached input reads are
+excluded from the goal budget.
 
 The model can set, update, read, complete, block, and pause a goal:
 
@@ -43,24 +43,25 @@ The model can set, update, read, complete, block, and pause a goal:
 
 If configured, `maxGoalTokenBudget` supplies the default token budget and caps
 explicit budgets. Without it, a new goal can have an unlimited budget. When
-usage reaches the budget the runtime sets
+usage reaches the budget the runtime publishes
 `budget_limited`, appends a wrap-up instruction, and stops automatic
 continuation. Resuming preserves both the budget and the recorded usage. To
 continue a budget-limited goal, the session owner can raise its budget above
 recorded usage through RPC, for example
 `{"type":"set_goal","input":{"action":"edit","token_budget":200000}}`.
 
-`automatic_turn_limit` is optional as well. The goal is marked `blocked` when
-the cap is reached, and three automatic turns in a row without tool activity
-block it regardless of the cap. Both the empty-turn audit and the automatic turn
-count reset when the user resumes the goal. Turns are counted one by one, not
-per run, so a run that loops through several tool turns cannot hide an empty
-turn. The audit counts completed turns. Provider request failures follow the
-retry policy, and a terminal failure ends automatic continuation for that pass.
-A recognized provider usage or
-billing limit marks it `usage_limited`; blocked and usage-limited goals stop
-automatic continuation until the user resumes them.
+`automatic_turn_limit` caps runtime-started turns, including the first turn
+started by setting a goal. Three consecutive empty automatic turns also block
+the goal. Text, reasoning, and tool calls count as activity. Three turns with
+failed CodeMode executions and no intervening successful tool also block it.
+Resuming a stopped goal starts a fresh audit. An ordinary user turn does not
+consume the automatic turn cap.
 
+Provider failures follow the session's retry policy. A terminal usage or billing
+error sets `usage_limited`, including when the same turn exhausts the goal's
+token budget. Other terminal provider errors stop an active goal as `blocked`.
+An automatic goal that cannot start also becomes `blocked`, for example when
+the session needs a model selection.
 Interrupting an active goal pauses it. In each case the user controls when work
 resumes. An explicit `/goal resume` on an already active goal is safe.
 
@@ -94,7 +95,7 @@ response, with the tool calls it makes. The runtime numbers turns per pass, so
 its own count starts again at 1 with each automatic goal continuation; the
 working row keeps counting through those passes, and starts again when you send
 a message (a prompt or a steer) or when the run ends. It is not the goal's
-automatic-turn count, which `/goal` shows against the `--turns` cap.
+automatic-turn count, which tracks the turns started by the runtime.
 
 The status band's context gauge follows the run as well. Each turn updates it
 with the context its model request carries, and a response that is still

@@ -1077,7 +1077,7 @@ pub(crate) mod branch_navigation_tests {
         }
     }
 
-    fn summary_sse(text: &str) -> String {
+    fn summary_sse(text: &str, cached_tokens: u64) -> String {
         let events = [
             json!({
                 "type": "response.created",
@@ -1102,6 +1102,7 @@ pub(crate) mod branch_navigation_tests {
                     "model": "gpt-4o-mini",
                     "usage": {
                         "input_tokens": 100,
+                        "input_tokens_details": {"cached_tokens": cached_tokens},
                         "output_tokens": 20,
                         "total_tokens": 120,
                     },
@@ -1126,7 +1127,7 @@ pub(crate) mod branch_navigation_tests {
         pub(crate) fn new(summary: &str) -> Self {
             Self {
                 requests: Mutex::new(Vec::new()),
-                body: summary_sse(summary).into_bytes(),
+                body: summary_sse(summary, 0).into_bytes(),
             }
         }
     }
@@ -1613,9 +1614,9 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
-    async fn goal_continuation_uses_developer_turns_and_counts_the_user_pass() {
+    async fn goal_continuation_blocks_after_three_empty_developer_turns() {
         let directory = tempfile::tempdir().unwrap();
-        let transport = Arc::new(SummaryTransport::new("idle"));
+        let transport = Arc::new(SummaryTransport::new(""));
         let mut session = goal_session(directory.path(), &transport);
         session
             .apply_goal_action(&json!({"action": "set", "objective": "Finish the migration"}))
@@ -1625,18 +1626,16 @@ pub(crate) mod branch_navigation_tests {
 
         let goal = session.goal_state().current().expect("goal").clone();
         assert_eq!(goal.status, GoalStatus::Blocked);
-        assert_eq!(goal.tokens_used, 360);
-        assert_eq!(goal.automatic_turns, 2);
+        assert_eq!(goal.tokens_used, 480);
+        assert_eq!(goal.automatic_turns, 3);
         assert!(
             events
                 .iter()
                 .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
         );
 
-        // The empty user pass counts toward the three-turn audit, so two
-        // automatic continuation turns finish it.
         let bodies = request_bodies(&transport);
-        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert_eq!(bodies.len(), 4, "{bodies:?}");
         for body in bodies.iter().skip(1) {
             let request: Value = serde_json::from_str(body).expect("request json");
             let input = request["input"].as_array().expect("input items");
@@ -1660,8 +1659,7 @@ pub(crate) mod branch_navigation_tests {
             );
         }
 
-        // Continuations stay out of the transcript: one user turn, two
-        // developer turns.
+        // The transcript contains a single user turn.
         let user_turns = session
             .messages
             .iter()
@@ -1678,21 +1676,20 @@ pub(crate) mod branch_navigation_tests {
             .filter(|message| matches!(message, model::Message::Developer { .. }))
             .count();
         assert_eq!(user_turns, 1);
-        assert_eq!(developer_turns, 2);
+        assert_eq!(developer_turns, 3);
     }
 
     #[test]
-    fn goal_activity_requires_a_successful_tool_result() {
-        assert!(!turn_had_tool_activity(&[]));
-        assert!(!turn_had_tool_activity(&[json!({"isError": true})]));
-        assert!(!turn_had_tool_activity(&[
-            json!({"isError": true}),
-            json!({"content": "no result flag"})
-        ]));
-        assert!(turn_had_tool_activity(&[
-            json!({"isError": true}),
-            json!({"isError": false})
-        ]));
+    fn goal_activity_includes_text_reasoning_and_tool_calls() {
+        let empty = json!({"content":[{"type":"text","text":"  "}]});
+        assert!(!goal_turn_has_activity(Some(&empty), 0));
+        for block in [
+            json!({"type":"text","text":"verified"}),
+            json!({"type":"thinking","thinking":"checking"}),
+        ] {
+            assert!(goal_turn_has_activity(Some(&json!({"content":[block]})), 0));
+        }
+        assert!(goal_turn_has_activity(None, 1));
     }
 
     #[tokio::test]
@@ -1700,8 +1697,8 @@ pub(crate) mod branch_navigation_tests {
         use crate::classifier::test_support::{MockResponse, MockTransport};
 
         for (status, error, goal_status) in [
-            (503, "server unavailable", GoalStatus::Active),
-            (429, "quota exceeded", GoalStatus::UsageLimited),
+            (503, "server unavailable", GoalStatus::Blocked),
+            (429, "Quota Exceeded", GoalStatus::UsageLimited),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let mut config = run_config(directory.path());
@@ -1731,12 +1728,47 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
+    async fn automatic_goal_without_a_selected_model_persists_and_reports_blocked() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        (config.provider, config.model) = crate::signed_out_placeholder_model().unwrap();
+        config.api = None;
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(config, store.clone()).unwrap();
+        session
+            .apply_goal_action(&json!({"action":"set","objective":"Verify the release"}))
+            .unwrap();
+        let mut events = Vec::new();
+        let error = session
+            .continue_goal(&CancellationToken::new(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No model is selected"));
+        let [AgentEvent::GoalTodoStateChanged { goal, .. }] = events.as_slice() else {
+            panic!("unexpected goal setup events: {events:?}");
+        };
+        assert_eq!(goal.current().unwrap().status, GoalStatus::Blocked);
+        assert_eq!(session.goal_state(), goal);
+        let snapshot = store.load(session.session_id().unwrap()).unwrap();
+        let saved = snapshot
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == "goal_state")
+            .unwrap();
+        assert_eq!(saved.data["goal"]["status"], "blocked");
+    }
+
+    #[tokio::test]
     async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));
         let mut session = goal_session(directory.path(), &transport);
         session
-            .apply_goal_action(&json!({"action": "set", "objective": "Throttled writes"}))
+            .apply_goal_action(&json!({"action": "set", "objective": "Throttled writes", "automatic_turn_limit": 4}))
             .unwrap();
         let set_entries = session
             .read_snapshot
@@ -1767,7 +1799,10 @@ pub(crate) mod branch_navigation_tests {
     #[tokio::test]
     async fn goal_budget_stops_continuation_and_tells_the_model_to_wrap_up() {
         let directory = tempfile::tempdir().unwrap();
-        let transport = Arc::new(SummaryTransport::new("idle"));
+        let transport = Arc::new(SummaryTransport {
+            requests: Mutex::new(Vec::new()),
+            body: summary_sse("idle", 20).into_bytes(),
+        });
         let mut session = goal_session(directory.path(), &transport);
         session
             .apply_goal_action(
@@ -1775,17 +1810,53 @@ pub(crate) mod branch_navigation_tests {
             )
             .unwrap();
 
-        prompt_session(&mut session).await;
+        let events = prompt_session(&mut session).await;
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::GoalTodoStateChanged { goal, .. } if goal.current().is_some_and(|g| g.status == GoalStatus::BudgetLimited)
+        )));
 
         let goal = session.goal_state().current().expect("goal").clone();
         assert_eq!(goal.status, GoalStatus::BudgetLimited);
-        assert_eq!(goal.tokens_used, 120);
+        assert_eq!(goal.tokens_used, 100);
         assert_eq!(request_bodies(&transport).len(), 1);
         assert!(matches!(
             session.messages.last(),
             Some(model::Message::Developer { text, .. })
                 if text.contains("reached its token budget")
         ));
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_publishes_and_persists_exhausted_goal_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("Summary"));
+        let mut session = goal_session(directory.path(), &transport);
+        append_message(&mut session, user("first prompt", 1));
+        append_message(&mut session, assistant("answer", 2));
+        session.compaction_settings.keep_recent_tokens = 1;
+        session
+            .apply_goal_action(&json!({
+                "action":"set", "objective":"Verify compaction", "token_budget":120,
+            }))
+            .unwrap();
+
+        let mut limited = false;
+        session
+            .compact_with_events(None, &mut |event| {
+                if let AgentEvent::GoalTodoStateChanged { goal, .. } = event {
+                    limited = goal
+                        .current()
+                        .is_some_and(|g| g.status == GoalStatus::BudgetLimited);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(limited);
+        let state = session.session_read_handle().unwrap().load_flat().unwrap();
+        assert_eq!(state.goal["goal"]["status"], "budget_limited");
+        assert_eq!(state.goal["goal"]["tokens_used"], 120);
     }
 
     #[tokio::test]
@@ -1858,7 +1929,7 @@ pub(crate) mod branch_navigation_tests {
     #[tokio::test]
     async fn continue_goal_runs_until_a_stop_condition() {
         let directory = tempfile::tempdir().unwrap();
-        let transport = Arc::new(SummaryTransport::new("idle"));
+        let transport = Arc::new(SummaryTransport::new(""));
         let mut session = goal_session(directory.path(), &transport);
         session
             .apply_goal_action(&json!({"action": "set", "objective": "Start on set"}))
@@ -1875,8 +1946,7 @@ pub(crate) mod branch_navigation_tests {
             .expect("continue goal");
 
         assert!(ran);
-        // The set-triggered turn plus two automatic turns; the third empty turn
-        // blocks the goal.
+        assert_eq!(session.goal_state().current().unwrap().automatic_turns, 3);
         assert_eq!(request_bodies(&transport).len(), 3);
         assert_eq!(
             session
