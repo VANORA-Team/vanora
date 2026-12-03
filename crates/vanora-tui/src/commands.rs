@@ -270,8 +270,6 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
         Ok(()) => {
             app.show_todos = true;
             app.todos_scroll_from_bottom = 0;
-            app.show_goal = false;
-            app.goal_scroll_from_bottom = 0;
             app.show_info_page = false;
             app.status = "TODO list · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
         }
@@ -325,7 +323,6 @@ pub(crate) fn handle_tui_sidebar_command(tab: &mut Tab, prompt: &str, argument: 
         app.show_team = false;
         app.show_todos = false;
         app.show_info_page = false;
-        app.show_goal = false;
         if let Some(Action::Subagent(request)) = app.focus_agents() {
             crate::run::send_subagent_request(tab, request);
         }
@@ -432,7 +429,6 @@ pub(crate) fn handle_tui_team_command(
         app.show_team = true;
         app.show_todos = false;
         app.show_info_page = false;
-        app.show_goal = false;
         app.team_scroll_from_bottom = 0;
         app.status = "Team · ↑/↓ scroll · Esc close".to_owned();
         if let Some(tx) = setting_tx {
@@ -643,12 +639,9 @@ pub(crate) fn handle_tui_goal_command(
     };
     match command {
         TuiGoalCommand::Show => {
-            app.show_goal = true;
-            app.goal_scroll_from_bottom = 0;
-            app.show_todos = false;
-            app.show_info_page = false;
-            app.todos_scroll_from_bottom = 0;
-            app.status = "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close".to_owned();
+            let summary = widgets::progress::goal_summary(app);
+            app.append_transcript_notice("text", summary);
+            app.status = "Goal summary".to_owned();
         }
         TuiGoalCommand::Edit {
             objective: None,
@@ -2880,7 +2873,6 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
         || app.show_team
         || app.show_todos
         || app.show_info_page
-        || app.show_goal
     {
         return None;
     }

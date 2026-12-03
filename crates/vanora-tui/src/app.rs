@@ -234,7 +234,7 @@ pub(crate) struct App {
     pub(crate) pending_image_previews: RefCell<PromptImagePreviews>,
     pub(crate) pending_image_source_bytes: usize,
     pub(crate) transcript: Transcript,
-    pending_transcript_notices: Vec<(&'static str, String)>,
+    pub(crate) pending_transcript_notices: Vec<(&'static str, String)>,
     pub(crate) status: String,
     pub(crate) last_cache_hit_rate: Option<f64>,
     /// How fast the model wrote its last timed response.
@@ -299,8 +299,6 @@ pub(crate) struct App {
     pub(crate) info_page_scroll_from_bottom: usize,
     /// What the `/session` page shows, from the last time it was read.
     pub(crate) session_page: Option<SessionPage>,
-    pub(crate) show_goal: bool,
-    pub(crate) goal_scroll_from_bottom: usize,
     pub(crate) expanded_tool_details: HashSet<u64>,
     pub(crate) all_tool_details_expanded: bool,
     pub(crate) tool_detail_focus: Option<usize>,
@@ -737,8 +735,6 @@ impl App {
             show_info_page: false,
             info_page_scroll_from_bottom: 0,
             session_page: None,
-            show_goal: false,
-            goal_scroll_from_bottom: 0,
             expanded_tool_details: HashSet::new(),
             all_tool_details_expanded: false,
             tool_detail_focus: None,

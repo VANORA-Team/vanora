@@ -1,4 +1,4 @@
-//! The progress summary row under the welcome block, the goal panel, and the `/todos` step rows.
+//! The progress summary row under the welcome block, the goal summary, and the `/todos` step rows.
 
 use ratatui::{
     style::Modifier,
@@ -99,102 +99,45 @@ pub(crate) fn progress_summary(app: &App) -> Option<Line<'static>> {
     Some(text::line(spans))
 }
 
-pub(crate) fn goal_lines(app: &App) -> Vec<Line<'static>> {
+pub(crate) fn goal_summary(app: &App) -> String {
     let Some(goal) = app.goal_state.current() else {
-        return vec![
-            text::line(vec![
-                text::span(theme::fg("dim"), "•"),
-                text::plain(" "),
-                text::span(theme::fg("text"), "Goal"),
-            ]),
-            text::line(vec![
-                text::plain("  "),
-                text::span(theme::fg("dim"), "└"),
-                text::plain(" "),
-                text::span(theme::fg("text"), "No goal is currently set."),
-            ]),
-            text::line(vec![
-                text::plain("    "),
-                text::span(theme::fg("dim"), "Set one with"),
-                text::plain(" "),
-                text::plain("/goal <objective>"),
-            ]),
-        ];
+        return "No goal is currently set. Start one with /goal <objective>.".to_owned();
     };
-
-    let status = text::span(
-        theme::fg(goal_status_token(goal.status)),
-        goal.status.label(),
-    );
     let mut lines = vec![
-        text::line(vec![
-            text::span(theme::fg("dim"), "•"),
-            text::plain(" "),
-            text::span(theme::fg("text"), "Goal"),
-            text::plain("  "),
-            status,
-        ]),
-        text::line(vec![
-            text::plain("  "),
-            text::span(theme::fg("dim"), "└"),
-            text::plain(" "),
-            text::span(theme::fg("dim"), "Objective"),
-            text::plain(": "),
-            text::span(theme::fg("text"), sanitize_single_line(&goal.title)),
-        ]),
+        "Goal".to_owned(),
+        format!("Status: {}", goal.status.label()),
+        format!("Objective: {}", goal.title),
+        format!("Time used: {}s", goal.time_used_seconds),
+        format!("Tokens used: {}", goal.tokens_used),
     ];
-    let mut parts = vec![format!("{}s elapsed", goal.time_used_seconds)];
-    parts.push(match goal.token_budget {
-        Some(budget) => format!("{}/{} tokens", goal.tokens_used, budget),
-        None => format!("{} tokens", goal.tokens_used),
-    });
-    if let Some(limit) = goal.automatic_turn_limit {
-        parts.push(format!(
-            "{}/{} automatic turns",
-            goal.automatic_turns, limit
-        ));
+    if let Some(budget) = goal.token_budget {
+        lines.push(format!("Token budget: {budget}"));
     }
-    let usage = parts.join(", ");
-    lines.push(text::line(vec![
-        text::plain("    "),
-        text::span(theme::fg("dim"), "Usage"),
-        text::plain(": "),
-        text::span(theme::fg("text"), usage),
-    ]));
+    if let Some(limit) = goal.automatic_turn_limit {
+        lines.push(format!("Automatic turns: {}/{limit}", goal.automatic_turns));
+    }
     for (label, value) in [
-        ("Description", goal.description.as_deref()),
-        ("Progress", goal.progress.as_deref()),
-        ("Success", goal.success_criteria.as_deref()),
-        ("Verification", goal.verification.as_deref()),
-        ("Constraints", goal.constraints.as_deref()),
-        ("Evidence", goal.completion_evidence.as_deref()),
-        ("Summary", goal.summary.as_deref()),
+        ("Description", &goal.description),
+        ("Progress", &goal.progress),
+        ("Success", &goal.success_criteria),
+        ("Verification", &goal.verification),
+        ("Constraints", &goal.constraints),
+        ("Evidence", &goal.completion_evidence),
+        ("Summary", &goal.summary),
     ] {
-        if let Some(value) = value.filter(|value| !value.is_empty()) {
-            lines.push(text::line(vec![
-                text::plain("    "),
-                text::span(theme::fg("dim"), label),
-                text::plain(": "),
-                text::span(theme::fg("text"), sanitize_single_line(value)),
-            ]));
+        if let Some(value) = value.as_deref().filter(|value| !value.is_empty()) {
+            lines.push(format!("{label}: {value}"));
         }
     }
-    // Codex lists the commands that apply to the current lifecycle state.
     let commands = match goal.status {
         GoalStatus::Active => "/goal edit, /goal pause, /goal clear",
         GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::UsageLimited => {
             "/goal edit, /goal resume, /goal clear"
         }
-        GoalStatus::BudgetLimited => "/goal edit, /goal resume (drops the budget), /goal clear",
-        GoalStatus::Completed => "/goal edit, /goal clear",
+        GoalStatus::BudgetLimited | GoalStatus::Completed => "/goal edit, /goal clear",
     };
-    lines.push(text::line(vec![
-        text::plain("    "),
-        text::span(theme::fg("dim"), "Commands:"),
-        text::plain(" "),
-        text::plain(commands),
-    ]));
-    lines
+    lines.push(format!("Commands: {commands}"));
+    lines.join("\n")
 }
 
 /// One step of the `/todos` list, marked the way the pinned plan and the TODO cards mark it.

@@ -86,7 +86,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.search.is_some() {
         return BracketedPasteTarget::Search;
     }
-    if app.show_team || app.show_todos || app.show_info_page || app.show_goal {
+    if app.show_team || app.show_todos || app.show_info_page {
         return BracketedPasteTarget::Ignored;
     }
     if prompt_paste_target_available(app) {

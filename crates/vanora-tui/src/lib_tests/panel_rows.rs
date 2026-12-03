@@ -327,10 +327,6 @@ fn legacy_render_durable_panel(panel: &DurablePanel) -> String {
     text
 }
 
-fn legacy_render_goal_panel(app: &App) -> String {
-    goal_panel_lines(app).join("\n")
-}
-
 fn legacy_render_todos_panel(app: &App) -> String {
     let items = app.todo_state.items();
     let completed = items
@@ -639,29 +635,6 @@ fn access_panel_fixtures() -> Vec<(&'static str, AccessPanel)> {
     ]
 }
 
-fn goal_panel_fixtures() -> Vec<(&'static str, App)> {
-    let mut paused = test_app_with_active_goal();
-    paused
-        .goal_state
-        .execute(&json!({"action": "pause"}))
-        .expect("pause the goal");
-    let mut completed = test_app_with_active_goal();
-    completed
-        .goal_state
-        .execute(&json!({
-            "action": "complete",
-            "summary": "Panels converted",
-            "evidence": "cargo test -p vanora-tui passes",
-        }))
-        .expect("complete the goal");
-    vec![
-        ("without a goal", test_app()),
-        ("active goal", test_app_with_active_goal()),
-        ("paused goal", paused),
-        ("completed goal", completed),
-    ]
-}
-
 fn app_with_todos(count: usize) -> App {
     let mut app = test_app();
     if count == 0 {
@@ -816,25 +789,6 @@ fn access_panel_paints_the_same_cells_as_the_ansi_rows() {
         }
     }
     assert_eq!(cases, 6 * PANEL_WIDTHS.len());
-}
-
-#[test]
-fn goal_panel_paints_the_same_cells_as_the_ansi_rows() {
-    init_test_theme();
-    let mut cases = 0;
-    for (label, app) in goal_panel_fixtures() {
-        let legacy = legacy_render_goal_panel(&app);
-        for width in PANEL_WIDTHS {
-            widgets::equivalence::assert_same_rows(
-                &format!("goal {label} width {width}"),
-                &panel_rows(&render_goal_panel(&app), width),
-                &wrap_text(&legacy, width),
-                width as u16,
-            );
-            cases += 1;
-        }
-    }
-    assert_eq!(cases, 4 * PANEL_WIDTHS.len());
 }
 
 #[test]

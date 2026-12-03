@@ -131,7 +131,8 @@ Most commands work while the agent works:
   `/rename <name>` changes it directly.
 - **Permissions:** `/permissions` updates the preset for subsequent tool calls
   and expires pending approvals made under the previous settings.
-- **Goal controls:** The owner can edit, pause, resume, or clear the goal while a prompt is running.
+- **Goal controls:** `/goal` shows a summary in the conversation. The owner can edit,
+  pause, resume, or clear the goal while a prompt is running.
 - **The next run:** a model or thinking level chosen with `/model`,
   `/thinking` or their pickers does not change the running task. The run
   finishes on the model and level it started with, the band shows the choice
@@ -175,7 +176,7 @@ progress:
 ## `/goal` command
 
 ```text
-/goal                                   open the goal panel
+/goal                                   show a summary of the current goal in the conversation
 /goal <objective>                       create a goal (replacing a completed one)
 /goal --tokens <n> --turns <n> <obj>    create a goal with limits
 /goal edit                              prefill the prompt with the objective
@@ -194,17 +195,10 @@ completed goal reopens it and clears its previous completion evidence. Editing
 a paused, blocked, or usage-limited goal preserves that state until you
 resume it. An exhausted token budget still applies after either edit or resume.
 
-The panel lists the `Objective` plus description, progress, success criteria,
-verification, constraints, evidence, and the commands that apply to the current
-lifecycle state (`/goal edit, /goal pause, /goal clear` while active,
-`/goal edit, /goal resume, /goal clear` while paused, `/goal edit, /goal clear`
-once completed). Without a goal it reports `No goal is currently set.` and
-`/goal edit` reports `Create a goal before editing it.`
-
 The owner can change the goal from the local TUI or a connected TUI while the
 model or a tool is running. The session saves and publishes the change while
 the current request continues with its original input. The next model request
-receives the revised objective. View-only guests can inspect the goal panel.
+receives the revised objective. View-only guests can inspect the goal summary.
 
 TODO items remain metadata: they do not schedule or execute work by themselves.
 The server now has a separate Durable task service with a built-in

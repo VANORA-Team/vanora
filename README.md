@@ -59,7 +59,7 @@ _[Side questions](docs/side-questions.md)_
 
 ### 02 · Persistent goals, TODOs & non-blocking `ask` forms
 
-Set a persistent `/goal` with optional `--tokens` and `--turns` budgets, and Vanora keeps driving toward it across turns, detects stalls, and restores progress after restarts. When the agent needs a decision, it opens a multi-tab `ask` form above the editor — non-blocking by default, so you can answer at your own pace while work continues in the background.
+Set a persistent objective with `/goal <objective>`. Vanora tracks it across turns, detects stalls, and restores progress after restarts. Use `/goal` to see progress in the conversation or `/goal edit` to revise the objective. When the agent needs a decision, it opens a multi-tab `ask` form above the editor — non-blocking by default, so you can answer at your own pace while work continues in the background.
 
 ![Tracked /goal with inline TODO progress and a non-blocking multi-tab ask form while background work continues.](assets/screenshots/tui-goal-ask.gif)
 

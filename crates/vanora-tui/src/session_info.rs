@@ -20,7 +20,7 @@ impl App {
     pub(crate) fn open_session_page(&mut self) {
         self.show_info_page = true;
         self.info_page_scroll_from_bottom = 0;
-        (self.show_todos, self.show_goal) = (false, false);
+        self.show_todos = false;
         let page = self.session_page.get_or_insert_with(SessionPage::default);
         page.error = None;
         self.status = "Session · ↑/↓ scroll · Esc close".to_owned();

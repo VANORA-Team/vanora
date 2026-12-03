@@ -1715,40 +1715,33 @@ fn goal_command_parses_the_codex_command_surface() {
 }
 
 #[test]
-fn goal_command_opens_scrolls_and_closes_the_goal_panel() {
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
+    init_test_theme();
     let mut app = test_app_with_active_goal();
-    app.prompt = "/goal".to_owned();
-    app.cursor = app.prompt.len();
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal"
-    ));
-    assert!(app.show_goal);
-    assert!(app.prompt.is_empty());
-    assert_eq!(app.status, "Goal · ↑/↓ scroll · PgUp/PgDn page · Esc close");
-
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
-        80,
+    handle_tui_goal_command(&mut app, None, "/goal");
+    let visible = strip_ansi(&app.transcript.text);
+    for expected in [
+        "Status: active",
+        "Objective: Ship /goal",
+        "Tokens used:",
+        "Commands: /goal edit, /goal pause, /goal clear",
+    ] {
+        assert!(visible.contains(expected), "{visible}");
+    }
+    let mut app = test_app();
+    app.state = RunState::Running;
+    handle_tui_goal_command(&mut app, None, "/goal");
+    let pending = text::to_ansi(&widgets::overlays::transcript_document(&app, 80));
+    assert!(pending.contains("No goal is currently set."));
+    app.state = RunState::Editing;
+    assert!(app.flush_transcript_notices());
+    assert_eq!(
+        app.transcript
+            .text
+            .matches("No goal is currently set.")
+            .count(),
+        1
     );
-    assert_eq!(app.goal_scroll_from_bottom, 5);
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
-        80,
-    );
-    assert_eq!(app.goal_scroll_from_bottom, 0);
-
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        80,
-    );
-    assert!(!app.show_goal);
-    assert_eq!(app.status, "Closed goal");
 }
 
 #[test]
@@ -1915,56 +1908,6 @@ fn goal_command_reports_missing_goals_and_guards_editing() {
     assert!(
         matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input["action"] == "pause")
     );
-}
-
-#[test]
-fn goal_and_todos_panels_are_mutually_exclusive() {
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
-    let mut app = test_app_with_active_goal();
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal"
-    ));
-    assert!(handle_tui_todos_command(&mut app, "/todos"));
-    assert!(app.show_todos);
-    assert!(!app.show_goal);
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal"
-    ));
-    assert!(app.show_goal);
-    assert!(!app.show_todos);
-
-    app.open_session_page();
-    assert!(app.show_info_page && !app.show_goal && !app.show_todos);
-    assert!(handle_tui_todos_command(&mut app, "/todos"));
-    assert!(app.show_todos && !app.show_info_page, "one page at a time");
-}
-
-#[test]
-fn goal_panel_shows_the_goal_details_and_a_placeholder() {
-    init_test_theme();
-    let app = test_app_with_active_goal();
-    let text = strip_ansi(&text::to_ansi(&render_goal_panel(&app)));
-    assert!(text.contains("Goal"), "{text}");
-    assert!(text.contains("active"), "{text}");
-    assert!(text.contains("Objective: Ship /goal"), "{text}");
-    assert!(text.contains("Progress: Panel wired"), "{text}");
-    assert!(
-        text.contains("Success: cargo test --package vanora-tui passes"),
-        "{text}"
-    );
-    assert!(
-        text.contains("Commands: /goal edit, /goal pause, /goal clear"),
-        "{text}"
-    );
-    assert!(!text.contains("Plan"), "{text}");
-
-    let empty = strip_ansi(&text::to_ansi(&render_goal_panel(&test_app())));
-    assert!(empty.contains("No goal is currently set."), "{empty}");
-    assert!(empty.contains("Set one with"), "{empty}");
 }
 
 #[test]

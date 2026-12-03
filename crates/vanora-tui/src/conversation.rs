@@ -9,7 +9,7 @@ use super::*;
 
 /// The offsets of the scrollable conversation views, including the agent and team pages.
 #[derive(Default, PartialEq, Eq)]
-pub(crate) struct PaintedScroll([usize; 6]);
+pub(crate) struct PaintedScroll([usize; 5]);
 
 impl PaintedScroll {
     pub(crate) fn capture(app: &App) -> Self {
@@ -17,7 +17,6 @@ impl PaintedScroll {
             [
                 TranscriptScroll::Transcript,
                 TranscriptScroll::Todos,
-                TranscriptScroll::Goal,
                 TranscriptScroll::InfoPage,
                 TranscriptScroll::Preview,
                 TranscriptScroll::Team,

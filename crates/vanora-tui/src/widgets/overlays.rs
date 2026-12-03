@@ -173,6 +173,15 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     if app.access_panel.is_none() && app.durable_panel.is_none() {
         push_block(lines, live_bash(app, width));
         push_block(lines, streaming_tool_calls(app, width));
+        for (foreground, message) in &app.pending_transcript_notices {
+            let message = sanitize_terminal_text(message);
+            push_block(
+                lines,
+                block(message.lines().map(|line| {
+                    text::line(vec![text::span(theme::fg(foreground), line.to_owned())])
+                })),
+            );
+        }
         // The interaction itself is painted by the dock: its prompt and key hints sit above the
         // editor, so asking a question or a permission never replaces the row the reader types on,
         // and the transcript keeps the history it scrolled to.

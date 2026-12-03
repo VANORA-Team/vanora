@@ -133,7 +133,6 @@ pub(crate) fn composer_overlay_open(app: &App) -> bool {
         || crate::tui_plugins::is_open(app)
         || app.show_todos
         || app.show_info_page
-        || app.show_goal
 }
 
 /// Whether an overlay, full-screen panel, focused card, view-only session, or the agents sidebar

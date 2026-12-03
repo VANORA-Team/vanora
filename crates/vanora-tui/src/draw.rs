@@ -472,8 +472,6 @@ pub(crate) fn draw_transcript_lines(
         TranscriptScroll::Todos
     } else if app.show_info_page {
         TranscriptScroll::InfoPage
-    } else if app.show_goal {
-        TranscriptScroll::Goal
     } else {
         TranscriptScroll::Transcript
     };
@@ -1265,7 +1263,6 @@ fn draw_inner(
     // both combinations unreachable today.
     let todos_body = app.show_todos && app.durable_panel.is_none();
     let info_body = app.show_info_page && app.durable_panel.is_none() && !todos_body;
-    let goal_body = app.show_goal && app.durable_panel.is_none() && !todos_body && !info_body;
     let team_body = app.show_team && app.durable_panel.is_none();
     // The tab strip is the only pinned row. Everything between it and the dock is one document
     // that scrolls, so the header rows and the progress summary scroll away with the history.
@@ -1274,7 +1271,7 @@ fn draw_inner(
     // being appended to the document, so scrolling the history cannot carry it off the screen.
     // The rows come out of the transcript window, which keeps at least one row of history.
     let (dock_overlay, dock_picker_rows, fork_details) =
-        if base_lines.is_none() && !todos_body && !info_body && !goal_body {
+        if base_lines.is_none() && !todos_body && !info_body {
             let dock_room = pending_start_row.saturating_sub(transcript_start + 1);
             let details = widgets::overlays::fork_message_details(app, overlay_width);
             let dock_room = if details.is_empty() {
@@ -1296,8 +1293,7 @@ fn draw_inner(
     // stay in view instead of scrolling away with the history. A docked picker takes its rows
     // while it is open, and the plan keeps the transcript a few rows, folding to its one-row rule
     // when it has no room for steps.
-    let transcript_body =
-        base_lines.is_none() && !todos_body && !info_body && !goal_body && !team_body;
+    let transcript_body = base_lines.is_none() && !todos_body && !info_body && !team_body;
     // A `/btw` card sits closest to the editor it was asked from, under the plan, and leaves the
     // transcript the same few rows; an answer taller than two fifths of the screen scrolls.
     let side_question_lines = if transcript_body && dock_overlay.is_empty() {
@@ -1435,24 +1431,6 @@ fn draw_inner(
             vec![widgets::text::line(Vec::new())],
             wrap_dock_document(render_session_panel(app, output_width)),
         );
-        draw_transcript_lines(
-            frame,
-            app,
-            &lines,
-            None,
-            TranscriptWindow {
-                start_row: transcript_start,
-                rows: output_rows,
-                left_pad: output_padding,
-                image_protocol,
-                selectable: false,
-                outer_width: Some(outer_width),
-                viewport_offset: pointer_offset,
-            },
-        )
-    } else if goal_body {
-        let lines =
-            TranscriptLines::from_text(document_prefix, wrap_dock_document(render_goal_panel(app)));
         draw_transcript_lines(
             frame,
             app,

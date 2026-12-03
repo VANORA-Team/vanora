@@ -48,8 +48,8 @@ fn the_search_opens_from_the_editor_and_its_panels_but_not_from_a_picker() {
     fn show_todos(app: &mut App) {
         app.show_todos = true;
     }
-    fn show_goal(app: &mut App) {
-        app.show_goal = true;
+    fn show_info(app: &mut App) {
+        app.show_info_page = true;
     }
     fn focus_tool_detail(app: &mut App) {
         app.tool_detail_focus = Some(0);
@@ -64,7 +64,7 @@ fn the_search_opens_from_the_editor_and_its_panels_but_not_from_a_picker() {
             KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         )
     };
-    for prepare in [show_todos as fn(&mut App), show_goal] {
+    for prepare in [show_todos as fn(&mut App), show_info] {
         let mut app = test_app();
         prepare(&mut app);
         handle_key(&mut app, search_key(), 80);

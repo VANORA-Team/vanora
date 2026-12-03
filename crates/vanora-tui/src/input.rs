@@ -2661,35 +2661,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    if app.show_goal && !awaiting_reader {
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            app.show_goal = false;
-            app.goal_scroll_from_bottom = 0;
-            app.status = "Closed goal".to_owned();
-            return Action::None;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(1);
-            }
-            KeyCode::PageUp => {
-                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_add(5);
-            }
-            KeyCode::PageDown => {
-                app.goal_scroll_from_bottom = app.goal_scroll_from_bottom.saturating_sub(5);
-            }
-            KeyCode::Home => app.goal_scroll_from_bottom = usize::MAX,
-            KeyCode::End => app.goal_scroll_from_bottom = 0,
-            _ => {}
-        }
-        return Action::None;
-    }
-
     if let Some(dialog) = app.undo_dialog.as_mut() {
         let key = remap_selection_key(&keymap, &key);
         match key.code {

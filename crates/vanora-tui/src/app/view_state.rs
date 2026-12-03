@@ -352,8 +352,6 @@ impl App {
             TranscriptScroll::Todos
         } else if self.show_info_page {
             TranscriptScroll::InfoPage
-        } else if self.show_goal {
-            TranscriptScroll::Goal
         } else if self.show_team {
             TranscriptScroll::Team
         } else {
