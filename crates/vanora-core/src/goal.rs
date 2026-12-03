@@ -58,6 +58,9 @@ pub struct Goal {
     pub id: u64,
     /// The outcome the agent is expected to reach.
     pub title: String,
+    /// Host-generated attachment directory for an objective stored in a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_file: Option<uuid::Uuid>,
     /// Context that helps the agent pursue the outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -573,6 +576,7 @@ impl GoalState {
         self.goal = Some(Goal {
             id,
             title: title.to_owned(),
+            objective_file: None,
             description,
             success_criteria,
             verification,
@@ -598,6 +602,7 @@ impl GoalState {
     pub(crate) fn apply_user_action(
         &mut self,
         input: &Value,
+        files: Option<&crate::goal_files::GoalFiles>,
         persist: &mut dyn FnMut(&GoalState) -> Result<()>,
     ) -> Result<crate::GoalActionResult> {
         if !self.policy.persisted {
@@ -614,7 +619,7 @@ impl GoalState {
         }
         let action = required_string(object, "action")?.to_owned();
         let expected_id = object.remove("expected_goal_id");
-        if action == "replace" || expected_id.is_some() {
+        if matches!(action.as_str(), "replace" | "read_objective") || expected_id.is_some() {
             let expected_id = expected_id
                 .and_then(|value| value.as_u64())
                 .filter(|id| *id > 0)
@@ -624,20 +629,54 @@ impl GoalState {
             }
         }
 
+        if action == "read_objective" {
+            allow_fields(object, &["action"])?;
+            let goal = self
+                .current()
+                .ok_or_else(|| anyhow::anyhow!("no current goal"))?;
+            let text = match goal.objective_file {
+                Some(id) => files
+                    .ok_or_else(|| anyhow::anyhow!("goal attachment filesystem is unavailable"))?
+                    .read(id)?,
+                None => goal.title.clone(),
+            };
+            crate::goal_files::ensure_edit_reply_fits(&text)?;
+            return Ok(crate::GoalActionResult {
+                message: String::new(),
+                goal: self.clone(),
+                objective_text: Some(text),
+            });
+        }
+        let has_title = object.get("title").and_then(Value::as_str).is_some();
+        let mut draft = if matches!(action.as_str(), "set" | "edit" | "replace") {
+            crate::goal_files::PreparedGoalFiles::prepare(files, object)?
+        } else {
+            None
+        };
         let mut next = self.clone();
         let message = match action.as_str() {
             "edit" => next.edit(object)?,
             "replace" => next.set(object, true)?,
             _ => next.execute(&input)?,
         };
+        if matches!(action.as_str(), "set" | "replace" | "edit")
+            && has_title
+            && let Some(goal) = next.goal.as_mut()
+        {
+            goal.objective_file = draft.as_ref().and_then(|files| files.objective_file);
+        }
         if next != *self {
             persist(&next).map_err(|error| error.context("could not persist goal state"))?;
             next.mark_persisted();
             *self = next;
         }
+        if let Some(draft) = draft.as_mut() {
+            draft.publish();
+        }
         Ok(crate::GoalActionResult {
             message,
             goal: self.clone(),
+            objective_text: None,
         })
     }
 
@@ -1276,6 +1315,7 @@ mod tests {
         state
             .apply_user_action(
                 &json!({"action":"edit", "token_budget":20}),
+                None,
                 &mut |_| Ok(()),
             )
             .unwrap();
@@ -1310,6 +1350,7 @@ mod tests {
             let result = state
                 .apply_user_action(
                     &json!({"action": "edit", "objective": "Update the tests"}),
+                    None,
                     &mut |_| Ok(()),
                 )
                 .unwrap();
@@ -1348,7 +1389,7 @@ mod tests {
             json!({"action":"resume","expected_goal_id":id+1}),
         ] {
             state
-                .apply_user_action(&invalid, &mut |_| {
+                .apply_user_action(&invalid, None, &mut |_| {
                     panic!("invalid request must not persist")
                 })
                 .unwrap_err();
@@ -1356,12 +1397,12 @@ mod tests {
         }
         state.execute_model_action(&replace).unwrap_err();
         state
-            .apply_user_action(&replace, &mut |_| bail!("write failed"))
+            .apply_user_action(&replace, None, &mut |_| bail!("write failed"))
             .unwrap_err();
         assert_eq!(state, previous);
 
         let result = state
-            .apply_user_action(&replace, &mut |next| {
+            .apply_user_action(&replace, None, &mut |next| {
                 assert_eq!(next.active().unwrap().title, "New work");
                 Ok(())
             })
@@ -1370,7 +1411,7 @@ mod tests {
         assert_eq!(goal.id, id + 1);
         assert_eq!((goal.tokens_used, goal.time_used_seconds), (0, 0));
         state
-            .apply_user_action(&replace, &mut |_| panic!("stale confirmation"))
+            .apply_user_action(&replace, None, &mut |_| panic!("stale confirmation"))
             .unwrap_err();
     }
 

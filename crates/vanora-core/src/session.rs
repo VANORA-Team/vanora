@@ -128,6 +128,20 @@ pub struct GoalActionResult {
     pub message: String,
     /// Complete goal state after the mutation.
     pub goal: GoalState,
+    /// Full editable text returned by an explicit objective read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective_text: Option<String>,
+}
+
+impl GoalActionResult {
+    /// An editor read only returns the text. Later progress updates can grow the
+    /// goal snapshot without reducing the size of the objective the editor can open.
+    pub fn into_rpc_data(self) -> Value {
+        match self.objective_text {
+            Some(text) => serde_json::json!({ "objectiveText": text }),
+            None => serde_json::json!(self),
+        }
+    }
 }
 
 /// Goal actions that can start automatic work when their resulting goal is active.
@@ -143,6 +157,7 @@ type GoalReply = Box<dyn FnOnce(Result<GoalActionResult>) -> Result<()> + Send>;
 /// Goal commands serviced by the foreground run while it waits for model or tool work.
 #[derive(Default)]
 pub struct SessionGoalControl {
+    files: Option<crate::goal_files::GoalFiles>,
     pending: Mutex<std::collections::VecDeque<(Value, GoalReply)>>,
     ready: tokio::sync::Notify,
     revision: std::sync::atomic::AtomicU64,
@@ -244,7 +259,7 @@ impl SessionGoalControl {
                 return Ok(());
             };
             let previous = goal.current().cloned();
-            let result = goal.apply_user_action(&input, persist);
+            let result = goal.apply_user_action(&input, self.files.as_ref(), persist);
             let current = goal.current();
             if result.is_ok() && previous.as_ref() != current {
                 self.revision.fetch_add(1, Ordering::Relaxed);
@@ -262,11 +277,13 @@ impl SessionGoalControl {
                 }
             }
             let published = match &result {
-                Ok(updated) => sink(AgentEvent::GoalTodoStateChanged {
-                    goal: updated.goal.clone(),
-                    todos: todos.clone(),
-                }),
-                Err(_) => Ok(()),
+                Ok(updated) if updated.objective_text.is_none() => {
+                    sink(AgentEvent::GoalTodoStateChanged {
+                        goal: updated.goal.clone(),
+                        todos: todos.clone(),
+                    })
+                }
+                _ => Ok(()),
             };
             reply(result)?;
             published?;
@@ -293,7 +310,18 @@ impl Drop for SessionGoalControl {
 impl AgentSession {
     /// Accept goal commands for the lifetime of this foreground run.
     pub fn begin_live_goals(&mut self) -> Arc<SessionGoalControl> {
-        let control = Arc::new(SessionGoalControl::default());
+        let control = Arc::new(SessionGoalControl {
+            files: self
+                .tool_workspace
+                .local_root()
+                .map(crate::goal_files::GoalFiles::new),
+            pending: Default::default(),
+            ready: Default::default(),
+            revision: Default::default(),
+            objective_update: Default::default(),
+            stopped_automatic: Default::default(),
+            request: Default::default(),
+        });
         self.live_goals = Arc::downgrade(&control);
         control
     }
@@ -2146,16 +2174,21 @@ impl AgentSession {
                 .as_ref()
                 .and_then(|settings| settings.max_goal_token_budget),
         };
-        self.goal.apply_user_action(input, &mut |state| {
-            append_session_entry_with_trigger(
-                self.persistence.as_ref(),
-                &self.read_snapshot,
-                "goal_state",
-                serde_json::to_value(state)?,
-                true,
-            )?;
-            Ok(())
-        })
+        let files = self
+            .tool_workspace
+            .local_root()
+            .map(crate::goal_files::GoalFiles::new);
+        self.goal
+            .apply_user_action(input, files.as_ref(), &mut |state| {
+                append_session_entry_with_trigger(
+                    self.persistence.as_ref(),
+                    &self.read_snapshot,
+                    "goal_state",
+                    serde_json::to_value(state)?,
+                    true,
+                )?;
+                Ok(())
+            })
     }
 
     /// Return this conversation's serializable TODO list.

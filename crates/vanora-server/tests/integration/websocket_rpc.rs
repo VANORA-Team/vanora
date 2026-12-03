@@ -1883,6 +1883,52 @@ async fn goal_response_and_event(
 }
 
 #[tokio::test]
+async fn remote_goal_editor_reads_large_text_and_image_paths_from_the_session_host() {
+    let server = TestServer::start().await;
+    let client = server.client(OWNER_TOKEN);
+    let session_id = client.create_session().await.unwrap();
+    let (mut writer, mut reader) = client
+        .connect_session(&session_id)
+        .await
+        .unwrap()
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetPlan {
+            id: Some("plan".to_owned()),
+            input: json!({"action":"on"}),
+        }))
+        .await
+        .unwrap();
+    next_success(&mut reader).await;
+    let text = "完成验证\n".repeat(1200);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("goal".to_owned()),
+            input: json!({"action":"set","objective":text,
+            "images":[{"type":"image","mimeType":"image/gif","data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}]}),
+        }))
+        .await
+        .unwrap();
+    let saved = next_success(&mut reader).await.data.unwrap();
+    let goal = &saved["goal"]["goal"];
+    assert!(goal["objective_file"].is_string());
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
+            id: Some("open-editor".to_owned()),
+            input: json!({"action":"read_objective","expected_goal_id":goal["id"]}),
+        }))
+        .await
+        .unwrap();
+    let loaded = next_success(&mut reader).await.data.unwrap();
+    let body = loaded["objectiveText"].as_str().unwrap();
+    assert!(body.starts_with(text.trim_end()));
+    assert!(body.contains("Referenced image files:"));
+    assert!(body.ends_with("/image-1.gif"));
+    writer.close().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn view_grant_request_ids_do_not_starve_shared_idempotency_ledger() {
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);

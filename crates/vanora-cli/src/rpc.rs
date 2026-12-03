@@ -1721,18 +1721,20 @@ pub async fn run(
                     let starts_goal = vanora_core::goal_action_starts_run(&input);
                     match agent.apply_goal_action(&input) {
                         Ok(result) => {
-                            write_session_run_event(
-                                &output,
-                                &mut PiJsonEventMapper::with_vanora_extensions(),
-                                &model_snapshot,
-                                AgentEvent::GoalTodoStateChanged {
-                                    goal: result.goal.clone(),
-                                    todos: agent.todo_state().clone(),
-                                },
-                            )?;
+                            if result.objective_text.is_none() {
+                                write_session_run_event(
+                                    &output,
+                                    &mut PiJsonEventMapper::with_vanora_extensions(),
+                                    &model_snapshot,
+                                    AgentEvent::GoalTodoStateChanged {
+                                        goal: result.goal.clone(),
+                                        todos: agent.todo_state().clone(),
+                                    },
+                                )?;
+                            }
                             write_response(
                                 &output,
-                                RpcResponse::success(id, "set_goal", Some(json!(result))),
+                                RpcResponse::success(id, "set_goal", Some(result.into_rpc_data())),
                             )?;
                         }
                         Err(error) => {
@@ -3273,7 +3275,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             goal_control.submit(input, move |result| match result {
                 Ok(result) => write_response(
                     &output,
-                    RpcResponse::success(id, "set_goal", Some(json!(result))),
+                    RpcResponse::success(id, "set_goal", Some(result.into_rpc_data())),
                 ),
                 Err(error) => write_failure(&output, id, "set_goal", format!("{error:#}")),
             });

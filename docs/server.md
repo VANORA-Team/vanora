@@ -1514,7 +1514,13 @@ and keeps its ID and usage. The other user actions are `pause`, `resume`, and
 The owner can apply goal actions while a model response or tool execution is in
 progress. A mutation response contains `message` and the resulting `goal`
 snapshot. Subscribers use `goal_todo_state_changed` for ordered live updates
-and `get_state` for an initial snapshot.
+and `get_state` for an initial snapshot. The optional `input.images` accepts
+the same image data as a prompt. The host saves the images and appends their
+paths to the objective. It stores objectives over 4,000 characters in
+`.vanora/goal-attachments/<uuid>/goal-objective.md` under the workspace. Files
+remain available to session history and forks. To read the full objective
+into an editor, send `{"action":"read_objective","expected_goal_id":1}` in
+the same RPC and read `data.objectiveText` from the response.
 
 `export_html` requires a persisted session, accepts an optional `outputPath`
 (ending in `.html` or `.htm`), and returns the written path in `data.path`.

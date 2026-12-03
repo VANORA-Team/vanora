@@ -1513,6 +1513,11 @@ fn host_task_rpc_allowed(record: &RpcInputRecord) -> bool {
 }
 
 fn can_influence_prompt(record: &RpcInputRecord) -> bool {
+    if matches!(record, RpcInputRecord::Command(RpcCommand::SetGoal { input, .. })
+        if input["action"] == "read_objective")
+    {
+        return false;
+    }
     matches!(
         record,
         RpcInputRecord::InteractionResponse(_)
@@ -1911,6 +1916,12 @@ mod tests {
         }
         assert!(!can_influence_prompt(&RpcInputRecord::Command(
             RpcCommand::GetState { id: None }
+        )));
+        assert!(!can_influence_prompt(&RpcInputRecord::Command(
+            RpcCommand::SetGoal {
+                id: None,
+                input: serde_json::json!({"action": "read_objective", "expected_goal_id": 1}),
+            }
         )));
     }
 }

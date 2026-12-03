@@ -1904,8 +1904,10 @@ async fn handle_idle_command(
         }
         RpcCommand::SetGoal { id, input } => match agent.apply_goal_action(&input) {
             Ok(result) => {
-                emit_goal_todo_state_changed(events, agent.goal_state(), agent.todo_state());
-                Ok(Some(success(id, "set_goal", Some(json!(result)))))
+                if result.objective_text.is_none() {
+                    emit_goal_todo_state_changed(events, agent.goal_state(), agent.todo_state());
+                }
+                Ok(Some(success(id, "set_goal", Some(result.into_rpc_data()))))
             }
             Err(error) => Ok(Some(failure(id, "set_goal", format!("{error:#}")))),
         },
@@ -2513,7 +2515,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 match result {
                     Ok(result) => send_response(
                         response,
-                        RpcResponse::success(id, "set_goal", Some(json!(result))),
+                        RpcResponse::success(id, "set_goal", Some(result.into_rpc_data())),
                     ),
                     Err(error) => send_failure(response, id, "set_goal", format!("{error:#}")),
                 }

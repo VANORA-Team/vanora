@@ -22,6 +22,7 @@ pub mod durable_agent;
 mod events;
 mod export_html;
 pub mod goal;
+mod goal_files;
 pub mod host_capacity;
 pub mod host_task_files;
 mod html_preview;
