@@ -27,7 +27,6 @@ use crate::{
     Input, Point, Target, target_ids::TargetIds,
 };
 
-const LEGACY_BUNDLE_EXECUTABLE: &str = "VanoraDesktop.app/Contents/MacOS/vanora-desktop-macos";
 const REQUIRES_UNLOCKED_DESKTOP: &str = "A logged-in, unlocked macOS desktop is required";
 const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -53,29 +52,22 @@ pub(crate) fn connect() -> Result<Box<dyn Backend>> {
         let executable = env::current_exe()?
             .canonicalize()
             .context("resolve the installed Vanora executable")?;
-        let path = installed_helper(&executable);
-        ensure!(
-            path.is_file(),
-            "Install the complete Vanora.app to use its Contents/MacOS/vanora-computer-use helper, or set VANORA_MACOS_DESKTOP_HELPER to the helper's absolute executable path."
-        );
-        path
+        installed_helper(&executable)
+            .filter(|path| path.is_file())
+            .context("Install the complete Vanora.app to use its Contents/MacOS/vanora-computer-use helper, or set VANORA_MACOS_DESKTOP_HELPER to the helper's absolute executable path.")?
     };
     Ok(Box::new(MacDesktop::from_helper(Helper::spawn(
         &mut Command::new(path),
     )?)?))
 }
 
-fn installed_helper(executable: &Path) -> PathBuf {
-    if executable.ends_with("Contents/MacOS/vanora")
-        && let Some(bundle) = executable.ancestors().nth(3)
+fn installed_helper(executable: &Path) -> Option<PathBuf> {
+    let bundle = executable.ancestors().nth(3)?;
+    (executable.ends_with("Contents/MacOS/vanora")
         && bundle
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-    {
-        return executable.with_file_name("vanora-computer-use");
-    }
-    // Standalone installations shipped the helper beside the CLI.
-    executable.with_file_name(LEGACY_BUNDLE_EXECUTABLE)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app")))
+    .then(|| executable.with_file_name("vanora-computer-use"))
 }
 
 struct MacDesktop {
@@ -954,18 +946,14 @@ mod tests {
         let bundle = Path::new("/Applications/Vanora (beta).app");
         assert_eq!(
             installed_helper(&bundle.join("Contents/MacOS/vanora")),
-            bundle.join("Contents/MacOS/vanora-computer-use")
+            Some(bundle.join("Contents/MacOS/vanora-computer-use"))
         );
         for executable in [
             "/opt/vanora/bin/vanora",
             "/opt/Contents/MacOS/vanora",
             "/opt/Other.app/Contents/MacOS/other",
         ] {
-            let executable = Path::new(executable);
-            assert_eq!(
-                installed_helper(executable),
-                executable.with_file_name(LEGACY_BUNDLE_EXECUTABLE)
-            );
+            assert_eq!(installed_helper(Path::new(executable)), None);
         }
     }
 
