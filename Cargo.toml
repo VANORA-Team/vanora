@@ -7,6 +7,7 @@ members = [
     "crates/vanora-core",
     "crates/vanora-durable",
     "crates/vanora-im",
+    "crates/vanora-plugin-sdk",
     "crates/vanora-protocol",
     "crates/vanora-server",
     "crates/vanora-session",
@@ -85,6 +86,7 @@ toml = "=0.8.23"
 wasm-encoder = "=0.263.0"
 wasmtime = { version = "=51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
 wat = "=1.263.0"
+wit-bindgen = "=0.63.0"
 wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
 
