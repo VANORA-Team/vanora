@@ -244,14 +244,6 @@ impl<'de> Deserialize<'de> for PluginUiTui {
     }
 }
 
-/// Legacy QuickJS frontend shim kept until `vanora-tui` migrates to WebAssembly components.
-#[derive(Clone, Debug)]
-pub struct PluginTuiEntry {
-    pub plugin: PluginId,
-    pub source: String,
-    pub session_access: SessionAccess,
-}
-
 /// Compiled WebAssembly frontend and capability metadata admitted by TUI plugin discovery.
 #[derive(Clone, Debug)]
 pub struct PluginTuiWasmEntry {
@@ -854,13 +846,6 @@ pub async fn load_plugins(
     config: &PluginLoadConfig<'_>,
 ) -> Vec<PluginError> {
     discovery::load_plugins(manager, &discovery::DiscoveryConfig::from(config)).await
-}
-
-/// Legacy QuickJS frontend discovery shim kept until `vanora-tui` migrates to WebAssembly components.
-pub fn discover_tui_plugins(
-    _config: &PluginLoadConfig<'_>,
-) -> (Vec<PluginTuiEntry>, Vec<PluginError>) {
-    (Vec::new(), Vec::new())
 }
 
 /// Discover trusted WebAssembly frontend entries without starting a package's backend runtime.
