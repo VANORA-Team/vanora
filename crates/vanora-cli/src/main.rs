@@ -30,6 +30,7 @@ use vanora_core::{
 mod acp;
 mod computer_use;
 mod json_events;
+mod mcp;
 mod relay;
 mod remote_control;
 mod rpc;
@@ -40,6 +41,7 @@ enum RunMode {
     Json,
     Rpc,
     Acp,
+    Mcp,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -254,7 +256,7 @@ struct Args {
     #[arg(short, long)]
     print: bool,
 
-    /// Select text, JSON, RPC, or ACP. ACP serves editor clients over stdio.
+    /// Select text, JSON, RPC, ACP, or MCP. ACP and MCP serve stdio clients.
     #[arg(long, value_enum)]
     mode: Option<RunMode>,
 
@@ -817,6 +819,9 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         return Box::pin(acp::run(args)).await;
     }
     ensure!(!args.acp_login, "--acp-login requires --mode acp");
+    if args.mode == Some(RunMode::Mcp) {
+        return Box::pin(mcp::run(args)).await;
+    }
     let tool_dir = args.runtime.tool_dir();
     let user_config_dir = user_config_dir()?;
     let (startup_settings, _) = load_workspace_settings(&tool_dir, &user_config_dir)?;
@@ -3229,6 +3234,8 @@ mod tests {
             &["vanora", "-p", "hi"],
             &["vanora", "--mode", "json"],
             &["vanora", "--mode=rpc"],
+            &["vanora", "--mode", "mcp"],
+            &["vanora", "--mode=mcp"],
             &["vanora", "--list-sessions"],
             &["vanora", "--export", "id"],
             &["vanora", "--no-session"],

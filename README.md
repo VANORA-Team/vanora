@@ -40,6 +40,7 @@ vanora                                      # Interactive TUI
 git diff | vanora -p "Review edge cases"    # One-shot print mode
 vanora --mode json "Summarize this repo"    # JSONL stream (--mode rpc for bidirectional RPC)
 vanora --mode acp                         # ACP over stdio for Zed and other editors
+vanora --mode mcp                         # MCP server over stdio for external agents
 vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 ```
 
@@ -116,7 +117,7 @@ _[Server & relay](docs/server.md) · [Chat IM bridge](docs/im.md)_
 
 The same core runtime powers one-shot piped commands (`-p`), structured event streams (`--mode json`), and long-lived bidirectional RPC integration (`--mode rpc`). Every conversation is stored locally as a lossless JSONL tree you can search offline (`vanora search`) or export to HTML anytime.
 
-Use `vanora --mode acp` to run Vanora inside Zed or another Agent Client Protocol editor. [Editor setup](docs/acp.md)
+Use `vanora --mode acp` to run Vanora inside Zed or another Agent Client Protocol editor ([Editor setup](docs/acp.md)), or `vanora --mode mcp` to expose Vanora sessions to external MCP hosts ([MCP server](docs/mcp.md#expose-vanora-as-an-mcp-server)).
 
 ![Using Vanora from the command line for sandbox checks, piped one-shot prompts (-p), JSON/RPC output modes, and offline session search.](assets/screenshots/cli-json-rpc-sandbox.png)
 

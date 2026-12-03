@@ -269,3 +269,78 @@ Current boundaries:
   continue. Startup connection failures are retried for transient network,
   408, 429, and 5xx errors; a failure after startup is not retried during that
   session.
+
+## Expose Vanora as an MCP server
+
+Launch `vanora --mode mcp` to expose Vanora itself over stdio Model Context
+Protocol (`2025-11-25`, with backward negotiation down to `2024-11-05`) so
+external orchestrators and MCP hosts such as Claude Code, Codex, or Claude
+Desktop can delegate multi-turn coding tasks to Vanora:
+
+```json
+{
+  "mcpServers": {
+    "vanora": {
+      "command": "vanora",
+      "args": ["--mode", "mcp", "--tool-dir", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+Runtime options such as `--provider`, `--model`, `--thinking`,
+`--sandbox-mode`, `--approval-policy`, `--permission-preset`, `--no-session`,
+and `--trust-project` apply to sessions opened by the server. Model credentials
+are resolved when a session is opened rather than during `initialize`, so hosts
+can complete MCP handshake and `tools/list` discovery before sign-in.
+
+### Exposed tools
+
+`vanora --mode mcp` advertises two session-level tools:
+
+- `vanora` starts a new Vanora session and runs one agent turn.
+  - `prompt` (required string): task instructions.
+  - `cwd` (optional string): working directory for file and shell tools
+    (relative to `--tool-dir` or absolute; must resolve within `--tool-dir`).
+  - `sandbox` (optional `"read-only" | "workspace-write" | "danger-full-access"`):
+    per-session confinement; may narrow the server's startup sandbox ceiling
+    but never widen it.
+  - `mode` (optional `"code" | "plan"`): defaults to `"code"`; `"plan"` runs in
+    read-only planning mode.
+  - `model` (optional string): model override (`provider/model` or model ID).
+  - `developerInstructions` (optional string): extra instructions appended to
+    the session system prompt.
+- `vanora_reply` continues an existing session.
+  - `sessionId` (required string): identifier returned by `vanora` or a prior
+    `vanora_reply` call.
+  - `prompt` (required string): follow-up instruction or feedback.
+
+Both tools return `structuredContent` (`{ sessionId, content, stopReason, cwd }`)
+and append `[vanora sessionId: <id>]` to the text block so hosts that strip
+`structuredContent` still pass the session ID back to their model.
+
+### Permissions, progress, and session lifecycle
+
+- **Startup ceiling**: `--sandbox-mode` / `--permission-preset` / `--tool-dir`
+  set the upper bound for the server process. Requests that ask for a broader
+  sandbox or a `cwd` outside `--tool-dir` return `isError: true`.
+- **Unattended approvals**: when neither `--approval-policy` nor
+  `--permission-preset` is supplied on the command line, `--mode mcp` defaults
+  `approval-policy` to `never` so confined workspace calls run unattended and
+  calls requiring interactive approval fail immediately with a clear error.
+- **Progress and cancellation**: calls carrying `_meta.progressToken` receive
+  `notifications/progress` updates on tool boundaries and periodic heartbeats.
+  Tool start/end summaries are emitted via `notifications/message` (filtered by
+  `logging/setLevel`). `ping` completes immediately during active runs, and
+  `notifications/cancelled` aborts the matching turn without sending a stale
+  response.
+- **Hot pool and disk rehydration**: active sessions stay warm in memory across
+  `vanora_reply` turns (up to 4 concurrent turns across distinct sessions;
+  concurrent calls to the same `sessionId` are rejected). Unless `--no-session`
+  is set, sessions are persisted to `SessionStore` with an exclusive writer
+  lock and automatically rehydrated on `vanora_reply` after a subprocess
+  restart.
+- **Recursion guard**: self-referential `vanora --mode mcp` entries in
+  `mcp.json` are stripped and child stdio MCP servers receive
+  `VANORA_MCP_SERVER_DEPTH=1` so nested sessions do not recursively spawn MCP
+  server trees.
