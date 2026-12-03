@@ -1,4 +1,4 @@
-//! Browser sign-in for the Vanora API OIDC desktop client.
+//! Browser sign-in for the Vanora API OIDC client.
 
 use anyhow::{Context, Result, bail};
 use reqwest::Url;

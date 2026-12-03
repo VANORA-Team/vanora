@@ -23,7 +23,7 @@ use crate::{ModelRecord, PlanQuota, PlanQuotaWindow, model_catalog::parse_provid
 pub(crate) const ID: &str = "vanora";
 pub(super) const BASE_URL: &str = "https://vanora.dev/v1";
 const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
-pub(super) const CLIENT_ID: &str = "vanora-desktop";
+pub(super) const CLIENT_ID: &str = "vanora-agent";
 pub(super) const AUTHORIZATION_URL: &str =
     "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth";
 pub(super) const TOKEN_URL: &str =
@@ -706,7 +706,7 @@ impl TokenResponse {
     }
 }
 
-/// Identify access tokens from the same desktop login after a token rotation.
+/// Identify access tokens from the same Vanora login after a token rotation.
 pub(crate) fn oauth_session_id(token: &str) -> Option<String> {
     let claims = token.split('.').nth(1)?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
