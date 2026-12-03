@@ -263,6 +263,15 @@ fn push_dock_blocks(
     push_picker_block(
         lines,
         &mut rows,
+        PickerMouseTarget::GoalConfirmation,
+        PickerMouseActivate::Select,
+        goal_confirmation_block(app, width),
+        width,
+        max_rows,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
         PickerMouseTarget::CompactConfirm,
         PickerMouseActivate::Select,
         compact_confirm_block(app, width),
@@ -407,6 +416,25 @@ fn push_dock_blocks(
         lines,
         block(branch_summary_editor_block(app, width).framed(width).rows),
     );
+    if let Some(editor) = &app.goal_editor {
+        let columns = usize::from(width.max(1));
+        let layout = crate::layout_prompt_input(&editor.text.query, editor.text.cursor, columns);
+        let visible = layout.lines.len().min(max_rows.saturating_sub(5).max(1));
+        let mut block_rows = PickerBlock::new([header_row("Edit goal")]);
+        block_rows.extend(crate::widgets::composer::prompt_rows(
+            &layout, visible, columns, None,
+        ));
+        block_rows.push(hint_row(
+            app,
+            width,
+            &[
+                (&[keymap::INPUT_SUBMIT], "save"),
+                (&[keymap::INPUT_NEW_LINE], "new line"),
+                (&[keymap::SELECT_CANCEL], "cancel"),
+            ],
+        ));
+        push_block(lines, block(block_rows.framed(width).rows));
+    }
     push_block(
         lines,
         block(undo_dialog_block(app, width).framed(width).rows),
@@ -1050,13 +1078,68 @@ fn side_question_picker_block(app: &App, width: u16) -> PickerBlock {
     rows
 }
 
-/// The "Compact the context?" footer: choose, confirm, keep the context.
-fn compact_confirm_hints() -> Vec<PickerHint> {
+/// Shared keys for confirming an action or keeping the current state.
+fn confirmation_hints() -> Vec<PickerHint> {
     vec![
         (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "select"),
         (&[keymap::SELECT_CONFIRM], "confirm"),
         (&[keymap::SELECT_CANCEL], "keep"),
     ]
+}
+
+fn goal_confirmation_block(app: &App, width: u16) -> PickerBlock {
+    if app.state == crate::RunState::AwaitingInteraction {
+        return PickerBlock::default();
+    }
+    let (Some(prompt), Some(goal)) = (&app.goal_confirmation, app.goal_state.current()) else {
+        return PickerBlock::default();
+    };
+    let (title, confirm, description, cancel) = match &prompt.action {
+        crate::GoalConfirmationAction::Replace { .. } => (
+            "Replace goal?",
+            "Replace current goal",
+            "reset usage and start the new objective",
+            "Keep current goal",
+        ),
+        crate::GoalConfirmationAction::Resume => (
+            "Resume goal?",
+            "Resume goal",
+            "continue working on this objective",
+            "Resume later",
+        ),
+    };
+    let columns = usize::from(width.max(1));
+    let mut rows = PickerBlock::new([
+        header_row(title),
+        muted_row(text::clip_text(
+            &format!(
+                "{} · {}",
+                goal.status.label(),
+                sanitize_single_line(&goal.title)
+            ),
+            columns,
+        )),
+    ]);
+    if let crate::GoalConfirmationAction::Replace { draft } = &prompt.action {
+        rows.push(muted_row(text::clip_text(
+            &format!("New · {}", sanitize_single_line(&draft.objective)),
+            columns,
+        )));
+    }
+    rows.push(blank_row());
+    for (index, (label, detail)) in [(confirm, description), (cancel, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let selected = index == prompt.selected;
+        rows.push_item(
+            [select_row(label, detail, selected, width)],
+            index,
+            selected,
+        );
+    }
+    rows.push(hint_row(app, width, &confirmation_hints()));
+    rows
 }
 
 /// The confirmation the status band's compaction icon opens: what compacting does, how full the
@@ -1100,7 +1183,7 @@ fn compact_confirm_block(app: &App, width: u16) -> PickerBlock {
             index == selected,
         );
     }
-    rows.push(hint_row(app, width, &compact_confirm_hints()));
+    rows.push(hint_row(app, width, &confirmation_hints()));
     rows
 }
 

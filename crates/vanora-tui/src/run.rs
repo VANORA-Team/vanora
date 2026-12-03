@@ -2467,6 +2467,14 @@ async fn run_with_args(
                                 );
                             }
                         }
+                        Action::ConfirmGoal => {
+                            let tab = &mut tabs[active_tab];
+                            confirm_goal(&mut tab.app, &tab.setting_tx);
+                        }
+                        Action::SaveGoalEdit => {
+                            let tab = &mut tabs[active_tab];
+                            save_goal_edit(&mut tab.app, &tab.setting_tx);
+                        }
                         Action::RunCommand(command) => {
                             PromptSubmission::new(command.to_owned()).dispatch(CommandContext {
                                 tabs: &mut tabs,

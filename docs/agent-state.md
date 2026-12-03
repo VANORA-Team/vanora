@@ -131,7 +131,7 @@ Most commands work while the agent works:
   `/rename <name>` changes it directly.
 - **Permissions:** `/permissions` updates the preset for subsequent tool calls
   and expires pending approvals made under the previous settings.
-- **Goal controls:** `/goal` shows a summary in the conversation. The owner can edit,
+- **Goal controls:** `/goal` shows a summary in the conversation. The owner can edit, replace,
   pause, resume, or clear the goal while a prompt is running.
 - **The next run:** a model or thinking level chosen with `/model`,
   `/thinking` or their pickers does not change the running task. The run
@@ -175,25 +175,30 @@ progress:
 
 ## `/goal` command
 
-```text
-/goal                                   show a summary of the current goal in the conversation
-/goal <objective>                       create a goal (replacing a completed one)
-/goal --tokens <n> --turns <n> <obj>    create a goal with limits
-/goal edit                              prefill the prompt with the objective
-/goal edit <objective>                  replace the current objective
-/goal edit --tokens <n>                 raise or clear the token budget
-/goal edit --turns <n>                  set the automatic turn cap
-/goal pause | resume | clear            user-requested lifecycle changes
-Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]
-```
+| Command | Effect |
+| --- | --- |
+| `/goal` | Show a summary of the current goal and available commands in the conversation. |
+| `/goal <objective>` | Start a new goal. An unfinished goal prompts for replacement confirmation. |
+| `/goal edit` | Open the current objective in a text editor. Enter saves changes under the same goal ID. Esc cancels the edit. |
+| `/goal pause`, `/goal resume`, `/goal clear` | Pause automatic work, request that it continue, or remove the goal. |
 
-Starting a new goal after completion takes effect directly. Use `/goal edit`
-to revise an unfinished goal.
+Only the complete words `edit`, `pause`, `resume`, and `clear` select a
+control. They are case-insensitive. Every other argument is the literal new
+objective. For example, `/goal edit tests` proposes the goal `edit tests`.
+Likewise, `/goal --tokens 500 tests` proposes the goal `--tokens 500 tests`.
+RPC callers can set `token_budget` and `automatic_turn_limit` as separate fields.
+
+Starting a new goal after completion takes effect directly. Confirming
+replacement of an unfinished goal creates a fresh ID and resets its usage.
+Cancelling the confirmation leaves the current goal intact. If another client
+replaces the goal while an edit or confirmation is open, the session rejects
+the stale request.
 
 Editing preserves the goal ID, tokens used, and elapsed time. Editing a
 completed goal reopens it and clears its previous completion evidence. Editing
 a paused, blocked, or usage-limited goal preserves that state until you
-resume it. An exhausted token budget still applies after either edit or resume.
+resume it. Reopening a session with one of these states offers to resume
+the goal. An exhausted token budget still applies after either edit or resume.
 
 The owner can change the goal from the local TUI or a connected TUI while the
 model or a tool is running. The session saves and publishes the change while

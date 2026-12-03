@@ -31,6 +31,8 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.trust_picker.is_some()
         || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
+        || app.goal_input_owned()
+        || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.undo_dialog.is_some()
@@ -1899,6 +1901,12 @@ pub(crate) fn handle_prompt_autocomplete_key(app: &mut App, key: KeyEvent) -> Op
             Some(Action::None)
         }
         KeyCode::Enter if key.modifiers.is_empty() => {
+            // Every partial goal argument is also a valid literal objective. Only Tab accepts
+            // the suggestion; Enter must submit exactly what the user typed.
+            if matches!(slash_input(&app.prompt), Some(("goal", _))) {
+                app.cancel_prompt_autocomplete();
+                return None;
+            }
             let menu = app.prompt_autocomplete_menu.as_ref()?;
             let item = menu.items.get(menu.selected)?.clone();
             let completion_key = app.prompt_autocomplete_request.clone()?;
@@ -2136,6 +2144,7 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
             .then_some(PickerMouseTarget::Login);
     }
     if app.im_setup.is_some()
+        || app.goal_input_owned()
         || app.tree_label_edit.is_some()
         || app.branch_summary_editor.is_some()
     {
@@ -2189,6 +2198,9 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     }
     if app.bug_report_prompt.is_some() {
         return Some(PickerMouseTarget::BugReport);
+    }
+    if app.goal_confirmation.is_some() && app.state != RunState::AwaitingInteraction {
+        return Some(PickerMouseTarget::GoalConfirmation);
     }
     if app.compact_confirm.is_some() {
         return Some(PickerMouseTarget::CompactConfirm);
@@ -2250,6 +2262,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .as_mut()
             .map(|picker| &mut picker.selected),
         PickerMouseTarget::CompactConfirm => app.compact_confirm.as_mut(),
+        PickerMouseTarget::GoalConfirmation => Some(&mut app.goal_confirmation.as_mut()?.selected),
         PickerMouseTarget::BugReport => app
             .bug_report_prompt
             .as_mut()
@@ -2312,6 +2325,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|_| app.side_questions.len()),
         PickerMouseTarget::CompactConfirm => app.compact_confirm.map(|_| 2),
+        PickerMouseTarget::GoalConfirmation => app.goal_confirmation.as_ref().map(|_| 2),
         PickerMouseTarget::BugReport => app
             .bug_report_prompt
             .as_ref()
@@ -2442,6 +2456,8 @@ pub(crate) fn search_owns_input(app: &App) -> bool {
         && app.trust_picker.is_none()
         && app.local_workspace_trust.is_none()
         && app.side_question_picker.is_none()
+        && !app.goal_input_owned()
+        && app.goal_confirmation.is_none()
         && app.compact_confirm.is_none()
         && app.bug_report_prompt.is_none()
         && app.undo_dialog.is_none()
@@ -2456,6 +2472,48 @@ pub(crate) fn search_owns_input(app: &App) -> bool {
 
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
+    if app.goal_creation_request.is_some() {
+        return Action::None;
+    }
+    if app.goal_input_owned() {
+        if key.code == KeyCode::Esc || keymap.matches(&key, keymap::APP_CLEAR) {
+            app.goal_editor = None;
+            app.status = "Closed goal editor".to_owned();
+            return Action::None;
+        }
+        if let Some(editor) = app.goal_editor.as_mut()
+            && app.goal_edit_request.is_none()
+        {
+            if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) {
+                return Action::PasteClipboard;
+            }
+            if keymap.matches(&key, keymap::INPUT_NEW_LINE) {
+                editor.text.insert("\n");
+            } else if keymap.matches(&key, keymap::INPUT_SUBMIT) {
+                return Action::SaveGoalEdit;
+            } else if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                let layout =
+                    layout_prompt_input(&editor.text.query, editor.text.cursor, input_width);
+                let target = if key.code == KeyCode::Up {
+                    layout.cursor_row.saturating_sub(1)
+                } else {
+                    layout.cursor_row + 1
+                };
+                if let Some((index, _)) = layout
+                    .cursor_positions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (row, _))| *row == target)
+                    .min_by_key(|(_, (_, col))| col.abs_diff(layout.cursor_column))
+                {
+                    editor.text.set_cursor(index);
+                }
+            } else {
+                edit_query_line(&mut editor.text, &mut app.prompt_kill_ring, &keymap, &key);
+            }
+        }
+        return Action::None;
+    }
     // Legacy terminals can send Ctrl+C for Ctrl+Shift+C. Let a selection in the base editor
     // handle that byte before it reaches the draft-clear or double-press exit gestures.
     if key.code == KeyCode::Char('c')
@@ -3756,6 +3814,23 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => {}
         }
         app.bug_report_prompt = Some(prompt);
+        return Action::None;
+    }
+
+    if !awaiting_reader && let Some(confirmation) = app.goal_confirmation.as_mut() {
+        let key = remap_selection_key(&keymap, &key);
+        match if is_ctrl_c { KeyCode::Esc } else { key.code } {
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
+                confirmation.selected = 1 - confirmation.selected.min(1);
+            }
+            KeyCode::Enter if confirmation.selected == 0 => return Action::ConfirmGoal,
+            KeyCode::Char('y' | 'Y') => return Action::ConfirmGoal,
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {
+                app.goal_confirmation = None;
+                app.status = "Kept the current goal".to_owned();
+            }
+            _ => {}
+        }
         return Action::None;
     }
 

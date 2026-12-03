@@ -121,6 +121,8 @@ pub(crate) fn composer_overlay_open(app: &App) -> bool {
         || app.trust_picker.is_some()
         || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
+        || app.goal_input_owned()
+        || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.undo_dialog.is_some()

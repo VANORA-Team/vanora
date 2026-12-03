@@ -442,143 +442,135 @@ pub(crate) fn handle_tui_team_command(
     true
 }
 
-pub(crate) const GOAL_USAGE: &str =
-    "Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]";
-
-/// Optional limits carried by `/goal` and `/goal edit`.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct GoalOptions {
-    pub token_budget: Option<u64>,
-    pub automatic_turn_limit: Option<u32>,
+pub(crate) struct GoalEditor {
+    pub(crate) goal_id: u64,
+    pub(crate) text: LineEditor,
 }
 
-impl GoalOptions {
-    fn is_empty(self) -> bool {
-        self.token_budget.is_none() && self.automatic_turn_limit.is_none()
+pub(crate) struct GoalConfirmation {
+    pub(crate) goal_id: u64,
+    pub(crate) action: GoalConfirmationAction,
+    pub(crate) selected: usize,
+}
+
+pub(crate) enum GoalConfirmationAction {
+    Replace { draft: GoalDraft },
+    Resume,
+}
+
+pub(crate) struct GoalDraft {
+    pub(crate) objective: String,
+}
+
+pub(crate) fn confirm_goal(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+) {
+    let Some(confirmation) = app.goal_confirmation.take() else {
+        return;
+    };
+    if app.goal_state.current().map(|goal| goal.id) != Some(confirmation.goal_id) {
+        app.status = "The goal changed. Open /goal to review it.".to_owned();
+        return;
+    }
+    match confirmation.action {
+        GoalConfirmationAction::Replace { draft } => {
+            submit_goal_draft(
+                app,
+                setting_tx,
+                draft,
+                "replace",
+                Some(confirmation.goal_id),
+            );
+        }
+        GoalConfirmationAction::Resume => {
+            request_goal_change(
+                app,
+                Some(setting_tx),
+                serde_json::json!({ "action": "resume","expected_goal_id":confirmation.goal_id }),
+                "Resuming goal…",
+            );
+        }
     }
 }
 
+fn submit_goal_draft(
+    app: &mut App,
+    tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+    draft: GoalDraft,
+    action: &str,
+    expected_id: Option<u64>,
+) {
+    let mut input = serde_json::json!({"action":action,"objective":draft.objective});
+    if let Some(id) = expected_id {
+        input["expected_goal_id"] = id.into();
+    }
+    if request_goal_change(app, Some(tx), input, "Saving goal…") {
+        app.goal_creation_request = Some(draft);
+    }
+}
+
+pub(crate) fn save_goal_edit(
+    app: &mut App,
+    setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
+) {
+    let Some(editor) = &app.goal_editor else {
+        return;
+    };
+    if app.goal_edit_request.is_some() {
+        return;
+    }
+    let id = editor.goal_id;
+    let objective = editor.text.query.trim();
+    if objective.is_empty() {
+        app.status = "Enter a goal objective".to_owned();
+        return;
+    }
+    let input = serde_json::json!({"action":"edit","expected_goal_id":editor.goal_id,"objective":objective});
+    if request_goal_change(app, Some(setting_tx), input, "Updating goal…") {
+        app.goal_edit_request = Some(id);
+    }
+}
+
+pub(crate) fn open_goal_editor(app: &mut App, id: u64, objective: String) {
+    app.goal_editor = Some(GoalEditor {
+        goal_id: id,
+        text: LineEditor::at_end(objective),
+    });
+    app.cancel_prompt_autocomplete();
+    app.status = "Edit goal · Enter save · Esc cancel".to_owned();
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TuiGoalCommand {
     Show,
-    Set(String, GoalOptions),
-    /// `edit` without an objective prefills the prompt; with one it replaces it.
-    Edit {
-        objective: Option<String>,
-        options: GoalOptions,
-    },
+    Set(String),
+    Edit,
     Pause,
     Resume,
     Clear,
 }
 
-/// Split `key <rest>` case-insensitively, returning the trimmed remainder.
-fn strip_goal_subcommand<'a>(argument: &'a str, key: &str) -> Option<&'a str> {
-    let prefix = argument.get(..key.len())?;
-    if !prefix.eq_ignore_ascii_case(key) {
+pub(crate) fn parse_tui_goal_command(prompt: &str) -> Option<TuiGoalCommand> {
+    let prompt = prompt.trim();
+    let (command, start) = crate::slash_commands::slash_input(prompt)?;
+    if command != "goal" {
         return None;
     }
-    let rest = argument.get(key.len()..)?;
-    if !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim();
-    (!rest.is_empty()).then_some(rest)
-}
-
-pub(crate) fn parse_tui_goal_command(
-    prompt: &str,
-) -> Option<std::result::Result<TuiGoalCommand, String>> {
-    let trimmed = prompt.trim();
-    let argument = trimmed.strip_prefix("/goal")?;
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let argument = argument.trim();
-    let command = if argument.is_empty() {
+    let argument = prompt[start..].trim();
+    Some(if argument.is_empty() {
         TuiGoalCommand::Show
-    } else if argument.eq_ignore_ascii_case("help") {
-        return Some(Err(GOAL_USAGE.to_owned()));
+    } else if argument.eq_ignore_ascii_case("edit") {
+        TuiGoalCommand::Edit
     } else if argument.eq_ignore_ascii_case("clear") {
         TuiGoalCommand::Clear
     } else if argument.eq_ignore_ascii_case("pause") {
         TuiGoalCommand::Pause
     } else if argument.eq_ignore_ascii_case("resume") {
         TuiGoalCommand::Resume
-    } else if argument.eq_ignore_ascii_case("edit") {
-        TuiGoalCommand::Edit {
-            objective: None,
-            options: GoalOptions::default(),
-        }
-    } else if let Some(rest) = strip_goal_subcommand(argument, "edit") {
-        match parse_goal_options(rest) {
-            Ok((options, objective)) => TuiGoalCommand::Edit {
-                objective: (!objective.is_empty()).then(|| objective.to_owned()),
-                options,
-            },
-            Err(message) => return Some(Err(message)),
-        }
     } else {
-        match parse_goal_options(argument) {
-            Ok((options, objective)) if !objective.is_empty() && !objective.starts_with("--") => {
-                // Any remaining text is the objective, matching Codex's
-                // `/goal <objective>`.
-                TuiGoalCommand::Set(objective.to_owned(), options)
-            }
-            Ok(_) => return Some(Err(GOAL_USAGE.to_owned())),
-            Err(message) => return Some(Err(message)),
-        }
-    };
-    Some(Ok(command))
-}
-
-/// Parse leading `--tokens <n>` and `--turns <n>` flags.
-fn parse_goal_options(mut argument: &str) -> Result<(GoalOptions, &str), String> {
-    let mut options = GoalOptions::default();
-    while let Some((flag, rest)) = split_goal_flag(argument) {
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let value = parts.next().unwrap_or_default();
-        let number = value
-            .parse::<u64>()
-            .ok()
-            .filter(|number| *number > 0)
-            .ok_or_else(|| format!("{GOAL_USAGE} ({flag} expects a positive integer)"))?;
-        match flag {
-            "--tokens" => options.token_budget = Some(number),
-            "--turns" => {
-                options.automatic_turn_limit = Some(
-                    u32::try_from(number)
-                        .map_err(|_| format!("{GOAL_USAGE} ({flag} is too large)"))?,
-                );
-            }
-            _ => break,
-        }
-        argument = parts.next().unwrap_or_default().trim_start();
-    }
-    Ok((options, argument))
-}
-
-fn split_goal_flag(argument: &str) -> Option<(&'static str, &str)> {
-    for flag in ["--tokens", "--turns"] {
-        if let Some(rest) = argument.get(..flag.len())
-            && rest.eq_ignore_ascii_case(flag)
-            && argument
-                .get(flag.len()..)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        {
-            return Some((flag, argument[flag.len()..].trim_start()));
-        }
-    }
-    None
-}
-
-/// Copy the optional limits into a goal action payload.
-fn apply_goal_options(input: &mut serde_json::Value, options: GoalOptions) {
-    if let Some(budget) = options.token_budget {
-        input["token_budget"] = serde_json::json!(budget);
-    }
-    if let Some(limit) = options.automatic_turn_limit {
-        input["automatic_turn_limit"] = serde_json::json!(limit);
-    }
+        TuiGoalCommand::Set(argument.to_owned())
+    })
 }
 
 fn goal_change_sender<'a>(
@@ -597,6 +589,10 @@ fn goal_change_sender<'a>(
         app.status = "Goal changes are available when the session is ready or running".to_owned();
         return None;
     }
+    if setting_tx.is_some_and(mpsc::UnboundedSender::is_closed) {
+        app.status = "The session worker is not running".to_owned();
+        return None;
+    }
     if setting_tx.is_none() {
         app.status = "Goal changes are unavailable in this tab".to_owned();
     }
@@ -608,15 +604,19 @@ fn request_goal_change(
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     input: serde_json::Value,
     pending_status: &str,
-) {
+) -> bool {
     let Some(setting_tx) = goal_change_sender(app, setting_tx) else {
-        return;
+        return false;
     };
     match setting_tx.send(SessionSettingRequest::Goal(input)) {
-        Ok(()) => app.status = pending_status.to_owned(),
+        Ok(()) => {
+            app.status = pending_status.to_owned();
+            true
+        }
         Err(_) => {
             app.status =
                 "Goal changes are unavailable; the session worker is not running".to_owned();
+            false
         }
     }
 }
@@ -626,61 +626,93 @@ pub(crate) fn handle_tui_goal_command(
     setting_tx: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     prompt: &str,
 ) -> bool {
-    let Some(parsed) = parse_tui_goal_command(prompt) else {
+    let Some(mut command) = parse_tui_goal_command(prompt) else {
         return false;
     };
-    let command = match parsed {
-        Ok(command) => command,
-        Err(message) => {
-            app.status = message;
-            clear_submitted_command(app, prompt);
-            return true;
-        }
-    };
+    if !matches!(command, TuiGoalCommand::Set(_))
+        && !app.prompt_pastes.is_empty()
+        && matches!(
+            parse_tui_goal_command(&app.prompt),
+            Some(TuiGoalCommand::Set(_))
+        )
+        && app.prompt_matches(prompt)
+        && let Some(("goal", start)) = crate::slash_commands::slash_input(prompt)
+    {
+        // A folded paste is part of the objective even when its expanded text is a control word.
+        command = TuiGoalCommand::Set(prompt[start..].trim().to_owned());
+    }
+    if !matches!(command, TuiGoalCommand::Set(_)) && app.prompt_matches(prompt) {
+        app.pending_images.clear();
+        app.pending_image_source_bytes = 0;
+    }
     match command {
         TuiGoalCommand::Show => {
             let summary = widgets::progress::goal_summary(app);
             app.append_transcript_notice("text", summary);
             app.status = "Goal summary".to_owned();
         }
-        TuiGoalCommand::Edit {
-            objective: None,
-            options,
-        } if options.is_empty() => match app.goal_state.current() {
-            Some(goal) => {
-                let objective = format!("/goal edit {}", goal.title);
-                app.set_prompt(objective);
-                let end = app.prompt.graphemes(true).count();
-                app.cursor = end;
-                app.status =
-                    "Edit the goal objective and press Enter · Esc clears the input".to_owned();
-            }
-            None => app.status = "Create a goal before editing it.".to_owned(),
-        },
-        TuiGoalCommand::Edit { objective, options } => {
-            if app.goal_state.current().is_none() {
+        TuiGoalCommand::Edit => {
+            let Some(goal) = app.goal_state.current() else {
                 app.status = "Create a goal before editing it.".to_owned();
+                app.append_transcript_notice(
+                    "dim",
+                    "No goal to edit. Start one with /goal <objective>.".to_owned(),
+                );
+                clear_submitted_command(app, prompt);
+                return true;
+            };
+            let id = goal.id;
+            let title = goal.title.clone();
+            if goal.objective_file.is_some() {
+                app.status =
+                    "The goal objective is stored in a file on the session host.".to_owned();
                 clear_submitted_command(app, prompt);
                 return true;
             }
-            let mut input = serde_json::json!({ "action": "edit" });
-            if let Some(objective) = objective {
-                input["objective"] = serde_json::Value::String(objective);
+            if app.goal_edit_request.is_some() {
+                app.status = "Saving the previous goal edit…".to_owned();
+                clear_submitted_command(app, prompt);
+                return true;
             }
-            apply_goal_options(&mut input, options);
-            request_goal_change(app, setting_tx, input, "Updating goal…");
+            if goal_change_sender(app, setting_tx).is_some() {
+                open_goal_editor(app, id, title);
+            }
         }
-        TuiGoalCommand::Set(objective, options) => {
-            let mut input = serde_json::json!({ "action": "set", "objective": objective });
-            apply_goal_options(&mut input, options);
-            request_goal_change(app, setting_tx, input, "Updating goal…");
+        TuiGoalCommand::Set(objective) => {
+            let Some(tx) = goal_change_sender(app, setting_tx) else {
+                return true;
+            };
+            if app.goal_creation_request.is_some() {
+                app.status = "Saving goal…".to_owned();
+                return true;
+            }
+            let draft = GoalDraft { objective };
+            if let Some(goal) = app
+                .goal_state
+                .current()
+                .filter(|goal| goal.status != GoalStatus::Completed)
+            {
+                app.goal_confirmation = Some(GoalConfirmation {
+                    goal_id: goal.id,
+                    action: GoalConfirmationAction::Replace { draft },
+                    selected: 0,
+                });
+                app.status = "Confirm goal replacement".to_owned();
+            } else {
+                let expected_id = app.goal_state.current().map(|goal| goal.id);
+                submit_goal_draft(app, tx, draft, "set", expected_id);
+            }
+            // Keep the original paste markers available until persistence succeeds.
+            return true;
         }
         TuiGoalCommand::Pause | TuiGoalCommand::Resume | TuiGoalCommand::Clear => {
-            if app.goal_state.current().is_none() {
+            let Some(goal) = app.goal_state.current() else {
                 app.status = "No goal is currently set.".to_owned();
+                app.append_transcript_notice("dim", app.status.clone());
                 clear_submitted_command(app, prompt);
                 return true;
-            }
+            };
+            let goal_id = goal.id;
             let (action, pending) = match command {
                 TuiGoalCommand::Pause => ("pause", "Pausing goal…"),
                 TuiGoalCommand::Resume => ("resume", "Resuming goal…"),
@@ -689,7 +721,7 @@ pub(crate) fn handle_tui_goal_command(
             request_goal_change(
                 app,
                 setting_tx,
-                serde_json::json!({ "action": action }),
+                serde_json::json!({ "action": action, "expected_goal_id": goal_id }),
                 pending,
             );
         }
@@ -2342,6 +2374,7 @@ pub(crate) enum ClipboardCopyDelivery {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
+    GoalEditor(u64),
     Question {
         interaction: InteractionKey,
         index: usize,
@@ -2815,6 +2848,15 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
 }
 
 pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
+    if let Some(editor) = &app.goal_editor {
+        return app
+            .goal_edit_request
+            .is_none()
+            .then_some(ClipboardPasteTarget::GoalEditor(editor.goal_id));
+    }
+    if app.goal_creation_request.is_some() {
+        return None;
+    }
     if let Some(picker) = &app.host_picker {
         return matches!(
             picker,
@@ -2853,6 +2895,7 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
         || app.thinking_picker.is_some()
         || app.model_thinking_picker.is_some()
         || app.side_question_picker.is_some()
+        || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.undo_dialog.is_some()
@@ -2955,6 +2998,17 @@ pub(crate) fn apply_clipboard_paste(
                 return false;
             }
             match target {
+                ClipboardPasteTarget::GoalEditor(id) => {
+                    if let Some(editor) = app
+                        .goal_editor
+                        .as_mut()
+                        .filter(|editor| editor.goal_id == id)
+                        && app.goal_edit_request.is_none()
+                    {
+                        editor.text.insert(&text);
+                    }
+                    false
+                }
                 ClipboardPasteTarget::LanInvitation => {
                     hosts::handle_picker_paste(app, &text);
                     false

@@ -132,6 +132,13 @@ pub(crate) enum UiEvent {
     GoalChangeFailed {
         message: String,
     },
+    GoalEditFinished {
+        goal_id: u64,
+        result: std::result::Result<String, String>,
+    },
+    GoalCreationFinished {
+        result: std::result::Result<String, String>,
+    },
     /// A `/plan` mutation applied by the session worker.
     PlanChanged {
         active: bool,
@@ -844,6 +851,8 @@ pub(crate) enum Action {
     /// history: a control that stands for a command (the band's compaction icon) answers the way
     /// the command does.
     RunCommand(&'static str),
+    ConfirmGoal,
+    SaveGoalEdit,
     SetTreeLabel {
         target: EntryId,
         label: Option<String>,

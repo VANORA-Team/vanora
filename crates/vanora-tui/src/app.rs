@@ -299,6 +299,13 @@ pub(crate) struct App {
     pub(crate) info_page_scroll_from_bottom: usize,
     /// What the `/session` page shows, from the last time it was read.
     pub(crate) session_page: Option<SessionPage>,
+    pub(crate) goal_confirmation: Option<GoalConfirmation>,
+    /// Only a stopped goal present when the tab opens offers a resume prompt.
+    pub(crate) goal_state_received: bool,
+    /// A draft opened for one goal can outlive that goal on another client.
+    pub(crate) goal_editor: Option<GoalEditor>,
+    pub(crate) goal_edit_request: Option<u64>,
+    pub(crate) goal_creation_request: Option<GoalDraft>,
     pub(crate) expanded_tool_details: HashSet<u64>,
     pub(crate) all_tool_details_expanded: bool,
     pub(crate) tool_detail_focus: Option<usize>,
@@ -735,6 +742,11 @@ impl App {
             show_info_page: false,
             info_page_scroll_from_bottom: 0,
             session_page: None,
+            goal_confirmation: None,
+            goal_state_received: false,
+            goal_editor: None,
+            goal_edit_request: None,
+            goal_creation_request: None,
             expanded_tool_details: HashSet::new(),
             all_tool_details_expanded: false,
             tool_detail_focus: None,
@@ -900,6 +912,10 @@ impl App {
         self.transcript.image_width_cells = self.image_width_cells as u32;
     }
 
+    pub(crate) fn goal_input_owned(&self) -> bool {
+        self.goal_editor.is_some() || self.goal_creation_request.is_some()
+    }
+
     /// Whether a modal overlay owns the transcript rows, so mouse drag selection stays off.
     pub(crate) fn transcript_overlay_blocks_selection(&self) -> bool {
         self.login.is_some()
@@ -918,6 +934,8 @@ impl App {
             || self.warnings_picker.is_some()
             || self.trust_picker.is_some()
             || self.side_question_picker.is_some()
+            || self.goal_input_owned()
+            || self.goal_confirmation.is_some()
             || self.compact_confirm.is_some()
             || self.bug_report_prompt.is_some()
             || self.scoped_models_editor.is_some()

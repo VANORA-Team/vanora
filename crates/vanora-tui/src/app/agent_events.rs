@@ -581,7 +581,7 @@ impl App {
                 self.context_percent = Some(tokens as f64 / context_window as f64 * 100.0);
             }
             AgentEvent::GoalTodoStateChanged { goal, todos } => {
-                self.goal_state = goal;
+                self.update_goal_state(goal, false);
                 self.todo_state = todos;
             }
             AgentEvent::CompactionEnd {

@@ -452,6 +452,7 @@ pub(crate) enum PickerMouseTarget {
     ScopedModels,
     SideQuestions,
     CompactConfirm,
+    GoalConfirmation,
     BugReport,
     Warnings,
     ModelThinking,

@@ -1634,84 +1634,97 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
 }
 
 #[test]
-fn goal_command_parses_the_codex_command_surface() {
-    assert!(matches!(
-        parse_tui_goal_command("/goal"),
-        Some(Ok(TuiGoalCommand::Show))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("  /goal  "),
-        Some(Ok(TuiGoalCommand::Show))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal clear"),
-        Some(Ok(TuiGoalCommand::Clear))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal pause"),
-        Some(Ok(TuiGoalCommand::Pause))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal resume"),
-        Some(Ok(TuiGoalCommand::Resume))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal edit"),
-        Some(Ok(TuiGoalCommand::Edit {
-            objective: None,
-            options
-        })) if options.token_budget.is_none() && options.automatic_turn_limit.is_none()
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal improve benchmark coverage"),
-        Some(Ok(TuiGoalCommand::Set(objective, _))) if objective == "improve benchmark coverage"
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal --tokens 1500 --turns 30 improve benchmark coverage"),
-        Some(Ok(TuiGoalCommand::Set(objective, options)))
-            if objective == "improve benchmark coverage"
-            && options.token_budget == Some(1500)
-            && options.automatic_turn_limit == Some(30)
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal --turns 30 --tokens 1500 improve coverage"),
-        Some(Ok(TuiGoalCommand::Set(_, options)))
-            if options.token_budget == Some(1500)
-            && options.automatic_turn_limit == Some(30)
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal --tokens zero improve coverage"),
-        Some(Err(_))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal --tokens"),
-        Some(Err(_))
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal edit --tokens 25000"),
-        Some(Ok(TuiGoalCommand::Edit {
-            objective: None,
-            options
-        })) if options.token_budget == Some(25000)
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal edit keep the scope"),
-        Some(Ok(TuiGoalCommand::Edit {
-            objective: Some(objective),
-            ..
-        })) if objective == "keep the scope"
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal editor"),
-        Some(Ok(TuiGoalCommand::Set(objective, _))) if objective == "editor"
-    ));
-    assert!(matches!(
-        parse_tui_goal_command("/goal help"),
-        Some(Err(message)) if message == GOAL_USAGE
-    ));
+fn goal_only_recognizes_whole_control_words() {
+    for (command, expected) in [
+        ("", TuiGoalCommand::Show),
+        ("PAUSE", TuiGoalCommand::Pause),
+        ("resuMe", TuiGoalCommand::Resume),
+        (" clear ", TuiGoalCommand::Clear),
+        ("eDit", TuiGoalCommand::Edit),
+    ] {
+        assert_eq!(
+            parse_tui_goal_command(&format!("/goal {command}")),
+            Some(expected)
+        );
+    }
+    let mut tab = test_tab(1);
+    let (tx, mut settings) = mpsc::unbounded_channel();
+    tab.setting_tx = tx;
+    let mut dispatch = test_slash_dispatcher();
+    for objective in [
+        "help",
+        "edit X",
+        "--tokens 7",
+        "--turns 2 ship",
+        "clear this",
+        "pause before upload",
+        "resume tests",
+    ] {
+        assert_eq!(
+            dispatch(
+                std::slice::from_mut(&mut tab),
+                &format!("/goal {objective}")
+            ),
+            SubmissionOutcome::Handled
+        );
+        assert!(
+            matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input))
+            if input == json!({"action":"set","objective":objective}))
+        );
+        tab.app.handle_worker_event(UiEvent::GoalCreationFinished {
+            result: Ok("Goal set".into()),
+        });
+    }
     assert!(parse_tui_goal_command("/goals").is_none());
-    assert!(parse_tui_goal_command("/todos").is_none());
-    assert!(parse_tui_goal_command("goal").is_none());
+}
+
+#[test]
+fn goal_enter_submits_partial_words_and_bare_goal_even_with_completions_open() {
+    let (events, _) = mpsc::unbounded_channel();
+    let (tx, mut settings) = mpsc::unbounded_channel();
+    let mut tab = test_tab(1);
+    tab.setting_tx = tx;
+    let mut dispatch = test_slash_dispatcher();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for draft in ["/goal ", "/goal pa", "/goal edit"] {
+        if draft == "/goal edit" {
+            tab.app.goal_state = test_app_with_active_goal().goal_state;
+            tab.app.state = RunState::Running;
+        }
+        tab.app.set_prompt(draft.to_owned());
+        schedule_prompt_autocomplete(&mut tab.app, 1, None, &events, false);
+        assert!(tab.app.prompt_autocomplete_menu.is_some());
+        assert!(handle_prompt_autocomplete_key(&mut tab.app, enter).is_none());
+        let Action::Submit(submission) = handle_key(&mut tab.app, enter, 80) else {
+            panic!("expected the command exactly as typed");
+        };
+        assert_eq!(submission.text, draft.trim());
+        assert_eq!(
+            dispatch(std::slice::from_mut(&mut tab), &submission.text),
+            SubmissionOutcome::Handled
+        );
+        if draft.ends_with("pa") {
+            assert!(
+                matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input["objective"] == "pa")
+            );
+            tab.app.handle_worker_event(UiEvent::GoalCreationFinished {
+                result: Ok("Goal set".into()),
+            });
+        } else if draft == "/goal edit" {
+            assert_eq!(
+                tab.app.goal_editor.as_ref().unwrap().text.query,
+                "Ship /goal"
+            );
+        } else {
+            assert!(settings.try_recv().is_err());
+            assert!(
+                tab.app
+                    .transcript
+                    .text
+                    .contains("No goal is currently set.")
+            );
+        }
+    }
 }
 
 #[test]
@@ -1790,7 +1803,7 @@ fn plan_command_requests_plan_actions() {
 }
 
 #[test]
-fn goal_command_requests_codex_lifecycle_actions() {
+fn goal_command_requests_lifecycle_actions() {
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     let mut app = test_app_with_active_goal();
 
@@ -1827,6 +1840,7 @@ fn goal_command_requests_codex_lifecycle_actions() {
         Ok(SessionSettingRequest::Goal(input)) if input["action"] == "clear"
     ));
 
+    app.goal_state = GoalState::default();
     assert!(handle_tui_goal_command(
         &mut app,
         Some(&setting_tx),
@@ -1840,37 +1854,17 @@ fn goal_command_requests_codex_lifecycle_actions() {
         _ => panic!("expected a goal request"),
     }
 
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal edit tighten the scope"
-    ));
-    match setting_rx.try_recv().expect("edit request") {
-        SessionSettingRequest::Goal(input) => {
-            assert_eq!(input["action"], "edit");
-            assert_eq!(input["objective"], "tighten the scope");
-        }
-        _ => panic!("expected a goal request"),
-    }
-    assert_eq!(app.status, "Updating goal…");
-
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal --tokens 50000 --turns 40 improve benchmark coverage"
-    ));
-    match setting_rx.try_recv().expect("budgeted set request") {
-        SessionSettingRequest::Goal(input) => {
-            assert_eq!(input["action"], "set");
-            assert_eq!(input["token_budget"], 50000);
-            assert_eq!(input["automatic_turn_limit"], 40);
-        }
-        _ => panic!("expected a goal request"),
-    }
+    let mut app = test_app_with_active_goal();
+    app.goal_state.goal.as_mut().unwrap().status = GoalStatus::Completed;
+    handle_tui_goal_command(&mut app, Some(&setting_tx), "/goal --tokens 50000 new");
+    assert!(
+        matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input))
+        if input["action"] == "set" && input["objective"] == "--tokens 50000 new")
+    );
 }
 
 #[test]
-fn goal_command_reports_missing_goals_and_guards_editing() {
+fn goal_command_handles_missing_goals_and_running_edits() {
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
     assert!(handle_tui_goal_command(
@@ -1889,16 +1883,6 @@ fn goal_command_reports_missing_goals_and_guards_editing() {
     assert_eq!(app.status, "Create a goal before editing it.");
 
     let mut app = test_app_with_active_goal();
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal edit"
-    ));
-    assert_eq!(app.prompt, "/goal edit Ship /goal");
-    assert_eq!(app.cursor, app.prompt.len());
-    assert!(setting_rx.try_recv().is_err());
-
-    let mut app = test_app_with_active_goal();
     app.state = RunState::Running;
     assert!(handle_tui_goal_command(
         &mut app,
@@ -1908,6 +1892,122 @@ fn goal_command_reports_missing_goals_and_guards_editing() {
     assert!(
         matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input["action"] == "pause")
     );
+}
+
+#[test]
+fn goal_replacement_confirms_each_unfinished_status_and_preserves_the_objective() {
+    init_test_theme();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for status in [
+        GoalStatus::Active,
+        GoalStatus::Paused,
+        GoalStatus::Blocked,
+        GoalStatus::UsageLimited,
+        GoalStatus::BudgetLimited,
+    ] {
+        let mut app = test_app_with_active_goal();
+        app.goal_state.goal.as_mut().unwrap().status = status;
+        let goal_id = app.goal_state.current().unwrap().id;
+        let command = "/goal --tokens 900 --turns 4 Finish tests";
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            command
+        ));
+        let rows = widgets::overlays::transcript_overlay(&app, 80);
+        let text = strip_ansi(&text::to_ansi(&rows));
+        assert!(
+            text.contains("Replace goal?")
+                && text.contains("Finish tests")
+                && text.contains("Ship /goal"),
+            "{text}"
+        );
+        assert!(setting_rx.try_recv().is_err());
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Esc), 80),
+            Action::None
+        ));
+        assert!(app.goal_confirmation.is_none());
+        assert!(setting_rx.try_recv().is_err());
+
+        assert!(handle_tui_goal_command(
+            &mut app,
+            Some(&setting_tx),
+            command
+        ));
+        assert!(matches!(
+            handle_key(&mut app, key(KeyCode::Enter), 80),
+            Action::ConfirmGoal
+        ));
+        confirm_goal(&mut app, &setting_tx);
+        assert!(
+            matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input))
+                if input == serde_json::json!({
+                    "action": "replace", "expected_goal_id": goal_id,
+                    "objective": "--tokens 900 --turns 4 Finish tests",
+                })
+            )
+        );
+    }
+}
+
+#[test]
+fn restored_goal_offers_resume_once_and_dismisses_an_outdated_confirmation() {
+    let mut app = test_app_with_active_goal();
+    app.goal_state.goal.as_mut().unwrap().status = GoalStatus::Blocked;
+    let snapshot = |goal| UiEvent::AgentState {
+        goal_and_todos: Some((goal, TodoState::default())),
+        plan_active: false,
+        permission_preset: None,
+        permission: None,
+    };
+    for status in [
+        GoalStatus::Active,
+        GoalStatus::Completed,
+        GoalStatus::BudgetLimited,
+    ] {
+        let mut other = test_app_with_active_goal();
+        other.goal_state.goal.as_mut().unwrap().status = status;
+        other.handle_worker_event(snapshot(other.goal_state.clone()));
+        assert!(other.goal_confirmation.is_none(), "{status:?}");
+    }
+    app.handle_worker_event(snapshot(app.goal_state.clone()));
+    assert!(matches!(
+        app.goal_confirmation.as_ref().map(|prompt| &prompt.action),
+        Some(GoalConfirmationAction::Resume)
+    ));
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    confirm_goal(&mut app, &setting_tx);
+    assert!(
+        matches!(setting_rx.try_recv(), Ok(SessionSettingRequest::Goal(input))
+        if input["action"] == "resume" && input["expected_goal_id"] == app.goal_state.current().unwrap().id)
+    );
+
+    app.handle_worker_event(snapshot(app.goal_state.clone()));
+    assert!(app.goal_confirmation.is_none());
+    assert!(handle_tui_goal_command(
+        &mut app,
+        Some(&setting_tx),
+        "/goal Another"
+    ));
+    let mut updated = app.goal_state.clone();
+    updated.goal.as_mut().unwrap().id += 1;
+    app.handle_agent_event(AgentEvent::GoalTodoStateChanged {
+        goal: updated.clone(),
+        todos: TodoState::default(),
+    });
+    assert!(app.goal_confirmation.is_none());
+    app.handle_worker_event(UiEvent::GoalChanged {
+        message: "Goal updated".to_owned(),
+    });
+    app.handle_worker_event(UiEvent::AgentState {
+        goal_and_todos: None,
+        plan_active: true,
+        permission_preset: None,
+        permission: None,
+    });
+    assert_eq!(app.goal_state, updated);
 }
 
 #[test]
@@ -2238,32 +2338,67 @@ async fn search_opens_the_history_page_with_its_query() {
 }
 
 #[test]
-fn goal_edit_prefill_sets_cursor_to_grapheme_count_for_non_ascii_objective() {
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
-    let mut app = test_app();
-    let objective = "修復日本語 e\u{0301}";
-    app.goal_state
-        .execute(&serde_json::json!({
-            "action": "set",
-            "title": objective,
-            "description": "Verify grapheme cursor",
-        }))
-        .expect("set goal");
-    app.set_prompt("/goal edit".to_owned());
-
-    assert!(handle_tui_goal_command(
-        &mut app,
-        Some(&setting_tx),
-        "/goal edit"
+fn goal_editor_saves_literal_text_and_preserves_drafts_after_failure_or_cancel() {
+    let (setting_tx, mut settings) = mpsc::unbounded_channel();
+    let mut app = test_app_with_active_goal();
+    let title = "--tokens 2 修復日本語";
+    let goal = app.goal_state.goal.as_mut().unwrap();
+    goal.title = title.into();
+    let id = goal.id;
+    app.set_prompt("a separate composer draft".into());
+    handle_tui_goal_command(&mut app, Some(&setting_tx), "/goal edit");
+    let editor = app.goal_editor.as_ref().unwrap();
+    assert_eq!(editor.text.query, title);
+    assert_eq!(editor.text.cursor, title.graphemes(true).count());
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    route_bracketed_paste(&mut app, "\nfinish these tests");
+    let title = format!("{title}\nfinish these tests");
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Enter), 80),
+        Action::SaveGoalEdit
     ));
-    let expected = format!("/goal edit {objective}");
-    assert_eq!(app.prompt, expected);
-    assert_eq!(app.cursor, expected.graphemes(true).count());
-    assert_ne!(
-        app.cursor,
-        expected.len(),
-        "cursor must be grapheme count, not UTF-8 byte length"
+    save_goal_edit(&mut app, &setting_tx);
+    assert!(
+        matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input))
+        if input == json!({"action":"edit","expected_goal_id":id,"objective":title}))
     );
+    app.handle_worker_event(UiEvent::GoalEditFinished {
+        goal_id: id,
+        result: Err("file is unavailable".into()),
+    });
+    assert_eq!(app.goal_editor.as_ref().unwrap().text.query, title);
+    app.state = RunState::Running;
+    assert!(matches!(
+        handle_key(&mut app, key(KeyCode::Esc), 80),
+        Action::None
+    ));
+    assert!(app.goal_editor.is_none());
+    assert_eq!(app.prompt, "a separate composer draft");
+    assert_eq!(app.state, RunState::Running);
+}
+
+#[test]
+fn goal_treats_a_folded_paste_of_a_control_word_as_objective_text() {
+    let (tx, mut settings) = mpsc::unbounded_channel();
+    let mut app = test_app();
+    app.set_prompt("/goal ".into());
+    app.insert_prompt_paste(&format!("pause{}", "\n".repeat(20)));
+    assert!(!app.prompt_pastes.is_empty());
+    let Action::Submit(submission) = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) else {
+        panic!("expected goal submission");
+    };
+    handle_tui_goal_command(&mut app, Some(&tx), &submission.text);
+    assert!(
+        matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input == json!({"action":"set","objective":"pause"}))
+    );
+    app.handle_worker_event(UiEvent::GoalCreationFinished {
+        result: Ok("Goal set".into()),
+    });
+    assert!(app.prompt.is_empty());
 }
 
 #[test]

@@ -599,10 +599,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "<objective>|clear|edit|pause|resume",
         OptionalSettings(handle_tui_goal_command),
     )
-    .arguments(Values(&[
-        "clear", "edit", "pause", "resume", "--tokens", "--turns",
-    ]))
-    .nested_arguments(&[("edit", &["--tokens", "--turns"])])
+    .arguments(Values(&["clear", "edit", "pause", "resume"]))
     .suggest_during(Both)
     .view_only(),
     Command::new(

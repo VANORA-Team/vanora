@@ -3,6 +3,32 @@
 use super::*;
 
 impl App {
+    pub(super) fn update_goal_state(&mut self, state: GoalState, snapshot: bool) {
+        let goal = state.current();
+        if let Some(prompt) = &self.goal_confirmation
+            && goal.is_none_or(|goal| {
+                goal.id != prompt.goal_id
+                    || matches!(prompt.action, GoalConfirmationAction::Resume)
+                        && !goal.status.resumable()
+            })
+        {
+            self.goal_confirmation = None;
+        }
+        if snapshot
+            && !self.goal_state_received
+            && !self.is_view_only()
+            && let Some(goal) = goal.filter(|goal| goal.status.resumable())
+        {
+            self.goal_confirmation = Some(GoalConfirmation {
+                goal_id: goal.id,
+                action: GoalConfirmationAction::Resume,
+                selected: 0,
+            });
+        }
+        self.goal_state_received = true;
+        self.goal_state = state;
+    }
+
     fn update_entry_label(
         &mut self,
         target: EntryId,
@@ -216,7 +242,7 @@ impl App {
                 permission,
             } => {
                 if let Some((goal, todos)) = goal_and_todos {
-                    self.goal_state = goal;
+                    self.update_goal_state(goal, true);
                     self.todo_state = todos;
                 }
                 self.plan_active = plan_active;
@@ -226,6 +252,44 @@ impl App {
                 if permission.is_some() {
                     self.permission_settings = permission;
                 }
+            }
+            UiEvent::GoalEditFinished { goal_id, result } => {
+                if self.goal_edit_request == Some(goal_id) {
+                    self.goal_edit_request = None;
+                    if result.is_ok()
+                        && self
+                            .goal_editor
+                            .as_ref()
+                            .is_some_and(|editor| editor.goal_id == goal_id)
+                    {
+                        self.goal_editor = None;
+                    }
+                }
+                let (color, message) = match result {
+                    Ok(message) => ("dim", message),
+                    Err(error) => ("error", error),
+                };
+                self.status = sanitize_single_line(&message);
+                self.append_transcript_notice(color, message);
+            }
+            UiEvent::GoalCreationFinished { result } => {
+                let draft = self.goal_creation_request.take();
+                let (color, message) = match result {
+                    Ok(message) => {
+                        if let Some(draft) = draft {
+                            let submitted = self.expanded_prompt();
+                            if matches!(crate::slash_commands::slash_input(&submitted), Some(("goal", start)) if submitted[start..].trim() == draft.objective)
+                            {
+                                self.clear_prompt_text();
+                                self.reset_prompt_undo_after_submit();
+                            }
+                        }
+                        ("dim", message)
+                    }
+                    Err(message) => ("error", message),
+                };
+                self.status = sanitize_single_line(&message);
+                self.append_transcript_notice(color, message);
             }
             UiEvent::GoalChanged { message } => {
                 self.status = sanitize_single_line(&message);

@@ -1,6 +1,42 @@
 use super::*;
 use crate::remote_events::RemoteEventDecoder;
 
+#[derive(Clone, Copy)]
+enum GoalReplyKind {
+    Edit(u64),
+    Create,
+    Change,
+}
+
+impl GoalReplyKind {
+    fn from_input(input: &Value) -> Self {
+        match (input["action"].as_str(), input["expected_goal_id"].as_u64()) {
+            (Some("edit"), Some(id)) => Self::Edit(id),
+            (Some("set" | "replace"), _) => Self::Create,
+            _ => Self::Change,
+        }
+    }
+
+    fn event(self, result: std::result::Result<String, String>) -> UiEvent {
+        match self {
+            Self::Edit(goal_id) => UiEvent::GoalEditFinished { goal_id, result },
+            Self::Create => UiEvent::GoalCreationFinished { result },
+            Self::Change => match result {
+                Ok(message) => UiEvent::GoalChanged { message },
+                Err(message) => UiEvent::GoalChangeFailed { message },
+            },
+        }
+    }
+
+    fn local(self, result: anyhow::Result<vanora_core::GoalActionResult>) -> UiEvent {
+        self.event(
+            result
+                .map(|result| result.message)
+                .map_err(|error| format!("{error:#}")),
+        )
+    }
+}
+
 fn decode_remote_model_scope(
     response: vanora_protocol::RpcResponse,
 ) -> std::result::Result<(Vec<ScopedModel>, RemoteModelCatalog), String> {
@@ -354,11 +390,11 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 uncertain: true,
                             }));
                         }
-                        SessionSettingRequest::Goal(_) => {
-                            let _ = event_tx.send((tab_id, UiEvent::GoalChangeFailed {
-                                message: "connection was lost while changing the goal; the session state will be refreshed after reconnect"
-                                    .to_owned(),
-                            }));
+                        SessionSettingRequest::Goal(input) => {
+                            let event = GoalReplyKind::from_input(&input).event(Err(
+                                "Connection lost while processing the goal command".to_owned(),
+                            ));
+                            let _ = event_tx.send((tab_id, event));
                         }
                         SessionSettingRequest::Plan(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::PlanChangeFailed {
@@ -2143,28 +2179,15 @@ pub(crate) async fn run_remote_session_connection(
                         if response.command == "set_goal" =>
                     {
                         if let Some(id) = response.id.as_deref()
-                            && let Some(SessionSettingRequest::Goal(_)) =
-                                pending_settings.remove(id)
+                            && let Some(SessionSettingRequest::Goal(input)) = pending_settings.remove(id)
                         {
-                            let event = if response.success {
-                                let data = response
-                                    .data
-                                    .unwrap_or_else(|| json!({}));
-                                // The ordered event stream may already have delivered a later goal.
-                                UiEvent::GoalChanged {
-                                    message: data
-                                        .get("message")
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or("Goal updated")
-                                        .to_owned(),
-                                }
+                            let result = if response.success {
+                                let data = response.data.unwrap_or(Value::Null);
+                                Ok(data["message"].as_str().unwrap_or("Goal updated").to_owned())
                             } else {
-                                UiEvent::GoalChangeFailed {
-                                    message: response
-                                        .error
-                                        .unwrap_or_else(|| "unknown goal error".to_owned()),
-                                }
+                                Err(response.error.unwrap_or_else(|| "Unknown goal error".to_owned()))
                             };
+                            let event = GoalReplyKind::from_input(&input).event(result);
                             event_tx
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -4073,25 +4096,17 @@ async fn run_session_worker_loop(
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         SessionSettingRequest::Goal(input) => {
-                            let event = match session.apply_goal_action(&input) {
-                                Ok(result) => {
-                                    start_goal = vanora_core::goal_action_starts_run(&input)
-                                        && result.goal.active().is_some()
-                                        && !session.plan_state().is_active();
-                                    event_tx
-                                        .send((tab_id, UiEvent::Agent(AgentEvent::GoalTodoStateChanged {
-                                            goal: result.goal,
-                                            todos: session.todo_state().clone(),
-                                        })))
-                                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                                    UiEvent::GoalChanged {
-                                        message: result.message,
-                                    }
-                                }
-                                Err(error) => UiEvent::GoalChangeFailed {
-                                    message: format!("{error:#}"),
-                                },
-                            };
+                            let result = session.apply_goal_action(&input);
+                            if let Ok(result) = &result && result.objective_text.is_none() {
+                                start_goal = vanora_core::goal_action_starts_run(&input)
+                                    && result.goal.active().is_some()
+                                    && !session.plan_state().is_active();
+                                event_tx.send((tab_id, UiEvent::Agent(AgentEvent::GoalTodoStateChanged {
+                                    goal: result.goal.clone(),
+                                    todos: session.todo_state().clone(),
+                                }))).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            }
+                            let event = GoalReplyKind::from_input(&input).local(result);
                             event_tx
                                 .send((tab_id, event))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -4592,11 +4607,9 @@ async fn run_session_worker_loop(
                     match request {
                         Some(SessionSettingRequest::Goal(input)) => {
                             let event_tx = event_tx.clone();
+                            let kind = GoalReplyKind::from_input(&input);
                             goal_control.submit(input, move |result| {
-                                let event = match result {
-                                    Ok(result) => UiEvent::GoalChanged { message: result.message },
-                                    Err(error) => UiEvent::GoalChangeFailed { message: format!("{error:#}") },
-                                };
+                                let event = kind.local(result);
                                 event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
                             });
                         }

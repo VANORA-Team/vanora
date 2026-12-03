@@ -7,6 +7,7 @@ pub(crate) enum BracketedPasteTarget {
     Login,
     ImSetup,
     TreeLabelEdit,
+    GoalEditor,
     Mcp,
     ModelPicker,
     ScopedModels,
@@ -19,6 +20,12 @@ pub(crate) enum BracketedPasteTarget {
 }
 
 pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
+    if app.goal_editor.is_some() && app.goal_edit_request.is_none() {
+        return BracketedPasteTarget::GoalEditor;
+    }
+    if app.goal_creation_request.is_some() {
+        return BracketedPasteTarget::Ignored;
+    }
     // Active top-most modals take paste before an underlying transcript search so secrets pasted
     // into `/login` or `/im` never leak into a visible search bar.
     if app.login.is_some() {
@@ -63,6 +70,8 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.trust_picker.is_some()
         || app.local_workspace_trust.is_some()
         || app.side_question_picker.is_some()
+        || app.goal_editor.is_some()
+        || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.undo_dialog.is_some()
@@ -99,6 +108,12 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
 /// permission interaction. Returns whether prompt autocomplete should refresh.
 pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
     match bracketed_paste_target(app) {
+        BracketedPasteTarget::GoalEditor => {
+            if let Some(editor) = &mut app.goal_editor {
+                editor.text.insert(&normalize_bracketed_paste(text));
+            }
+            false
+        }
         BracketedPasteTarget::Login => {
             login::handle_paste(app, text);
             false

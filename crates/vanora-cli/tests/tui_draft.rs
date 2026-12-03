@@ -1,9 +1,4 @@
-//! A message the reader types while the agent works is still in the editor once the run ends.
-//!
-//! The real binary runs in a pseudo-terminal against a loopback model that holds its reply open,
-//! so the draft goes into the editor of a running session. Once the TUI reports the run done, Enter
-//! sends whatever the editor holds: the model receives the draft only if the end of the run left it
-//! there.
+//! Composer and command behavior in a real terminal while a loopback model holds its reply open.
 
 use std::{
     fs,
@@ -244,20 +239,16 @@ async fn model(release: Arc<Notify>) -> (String, async_mpsc::UnboundedReceiver<S
     (base, received)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run_ends() {
-    let release = Arc::new(Notify::new());
-    let (base, mut prompts) = model(Arc::clone(&release)).await;
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let workspace = tmp.path().join("workspace");
+fn fixture_terminal(directory: &Path, base: &str) -> Terminal {
+    let home = directory.join("home");
+    let workspace = directory.join("workspace");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     // A decided workspace opens without the trust dialog.
     vanora_core::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, false)
         .unwrap();
-    let models = tmp.path().join("models.json");
+    let models = directory.join("models.json");
     fs::write(
         &models,
         json!({
@@ -276,6 +267,15 @@ async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run
 
     let mut terminal = Terminal::open(&workspace, &home, &models);
     terminal.wait_for(MODEL);
+    terminal
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run_ends() {
+    let release = Arc::new(Notify::new());
+    let (base, mut prompts) = model(Arc::clone(&release)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut terminal = fixture_terminal(tmp.path(), &base);
     terminal.type_text("Start the task.");
     terminal.press_enter();
     let first = tokio::time::timeout(TIMEOUT, prompts.recv())
@@ -301,4 +301,48 @@ async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run
         })
         .unwrap();
     assert_eq!(next, DRAFT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_summary_editor_and_literal_objective_work_through_the_composer() {
+    let (base, mut requests) = model(Arc::new(Notify::new())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut terminal = fixture_terminal(tmp.path(), &base);
+    terminal.type_text("/goal");
+    terminal.press_enter();
+    // The renderer can position each word separately with terminal cursor escapes.
+    terminal.wait_for("currently");
+
+    // The summary leaves the composer ready. The extra word makes the whole argument an objective.
+    terminal.type_text("/goal edit wiring");
+    terminal.press_enter();
+    tokio::time::timeout(TIMEOUT, requests.recv())
+        .await
+        .expect("the new goal reached the provider")
+        .expect("fixture still running");
+    terminal.wait_for("\x1b]7501;state=working");
+    terminal.type_text("/goal edit");
+    terminal.press_enter();
+    terminal.wait_for("Edit");
+    terminal.type_text(" discarded");
+    terminal.wait_for("discarded");
+    terminal.writer.write_all(b"\x1b").unwrap();
+    terminal.writer.flush().unwrap();
+    terminal.wait_for("Closed");
+
+    terminal.type_text("/goal edit next");
+    terminal.press_enter();
+    terminal.wait_for("Replace");
+    let store = vanora_core::SessionStore::from_data_dir(tmp.path().join("home/.vanora"));
+    let sessions = store.list_session_ids().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let snapshot = store.load(sessions[0]).unwrap();
+    let latest = snapshot
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == "goal_state")
+        .unwrap();
+    assert_eq!(latest.data["goal"]["title"], "edit wiring");
+    assert_eq!(latest.data["goal"]["status"], "active");
 }
