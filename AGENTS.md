@@ -116,6 +116,10 @@ touching TUI rendering.
 
 ## Editing rules
 
+- Keep `vanora-tui-sdk` usable by independent Ratatui applications. Put reusable
+  terminal I/O, rendering, and widget primitives there. Keep Vanora session
+  state, slash commands, plugin host APIs and examples, and product-specific
+  panels in the main repository.
 - `.merge-files` lists files that are merged across a rewrite and therefore need
   coordinated edits:
   `crates/vanora-core/src/permissions.rs`, `settings.rs`, `tools/mod.rs`, and

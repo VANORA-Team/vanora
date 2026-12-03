@@ -2,8 +2,13 @@
 
 Vanora pins the independent Rust SDK repository as a Git submodule at
 `crates/vanora-tui-sdk`. The SDK has its own Cargo manifest, lockfile, Rust
-examples, and [plugin author guide](../crates/vanora-tui-sdk/plugins/README.md).
-The Vanora TUI uses a Cargo path dependency to the pinned checkout.
+examples, and tests. The Vanora TUI uses a Cargo path dependency to the pinned
+checkout.
+
+The SDK owns terminal I/O, frame scheduling, rendering, and reusable widgets.
+The Vanora TUI owns session state, the transcript and composer, slash commands,
+and the frontend plugin host. Plugin API documentation and examples belong in
+the Vanora repository. See [TUI plugins](tui-plugins.md) for the host contract.
 
 ## Check out the SDK
 
@@ -33,4 +38,4 @@ The running Vanora TUI uses this runtime for both screen modes. The transcript,
 composer, command completion, host and session management, login, and permission
 panels keep their application state and Ratatui layout through the frame callback.
 The theme picker mounts a shared list and displays its selection in the dock.
-Frontend plugins use the SDK popup directly. See [TUI plugins](tui-plugins.md).
+The plugin host renders frontend views with SDK popups.
