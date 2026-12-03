@@ -223,7 +223,7 @@ fn truncate_for_prompt(text: &str, max_bytes: usize) -> String {
 }
 
 /// Deny unmistakably destructive calls before spending a provider request.
-fn dangerous_request_reason(request: &ReviewRequest) -> Option<&'static str> {
+pub(crate) fn dangerous_request_reason(request: &ReviewRequest) -> Option<&'static str> {
     let raw = request
         .input
         .get("command")

@@ -12,10 +12,12 @@ use std::sync::atomic::AtomicBool;
 use crate::{
     CancellationToken, CompactionActivityGuard, CompactionReason, ProviderRequestOptions,
     model::{
-        COMPACTION_CHECKPOINT_STOP_REASON, Message, PiAssistantContent, ResponsesCompactionOutput,
-        SERVER_COMPACTION_STOP_REASON, ServerCompactionCheckpoint, server_compaction_checkpoint,
+        COMPACTION_CHECKPOINT_STOP_REASON, Message, PiAssistantContent, PiInputContent,
+        PiTextContent, ResponsesCompactionOutput, SERVER_COMPACTION_STOP_REASON,
+        ServerCompactionCheckpoint, server_compaction_checkpoint,
         server_compaction_checkpoint_message,
     },
+    plugins::{PluginActions, PluginEventName, PluginManager},
     provider::ProviderClient,
 };
 use serde::{Deserialize, Serialize};
@@ -84,6 +86,15 @@ pub(super) enum CompactionLifecycleEvent {
     },
 }
 
+/// Optional plugin dispatch context for `before_compact`.
+#[derive(Clone)]
+pub(super) struct BeforeCompactContext<'a> {
+    pub plugins: Option<&'a PluginManager>,
+    pub cwd: &'a std::path::Path,
+    pub session_id: &'a str,
+    pub actions: Option<std::sync::Arc<PluginActions>>,
+}
+
 /// Compact an over-budget context before the next assistant request.
 ///
 /// Summary generation is internal and emits no text deltas. Errors propagate to
@@ -110,6 +121,7 @@ pub(super) async fn compact_if_needed<P>(
     trigger_percent: Option<u8>,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
+    before_compact: Option<BeforeCompactContext<'_>>,
     persist: &mut P,
     events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
     request_view: &mut Option<ContextView>,
@@ -135,6 +147,7 @@ where
         excluded_messages,
         None,
         Some(threshold),
+        before_compact,
         persist,
         CompactionReason::Threshold,
         false,
@@ -159,6 +172,7 @@ pub(super) async fn compact_after_overflow<P>(
     settings: super::CompactionSettings,
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
+    before_compact: Option<BeforeCompactContext<'_>>,
     persist: &mut P,
     will_retry: bool,
     events: &mut impl FnMut(CompactionLifecycleEvent) -> Result<()>,
@@ -180,6 +194,7 @@ where
         excluded_messages,
         None,
         None,
+        before_compact,
         persist,
         CompactionReason::Overflow,
         will_retry,
@@ -204,6 +219,7 @@ pub(super) async fn compact_manually<P>(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
+    before_compact: Option<BeforeCompactContext<'_>>,
     persist: &mut P,
 ) -> Result<CompactionDetails>
 where
@@ -231,6 +247,7 @@ where
         excluded_messages,
         custom_instructions,
         None,
+        before_compact,
         persist,
         CompactionReason::Manual,
         false,
@@ -329,6 +346,7 @@ async fn compact_context<P>(
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
     threshold: Option<u64>,
+    before_compact: Option<BeforeCompactContext<'_>>,
     persist: &mut P,
     reason: CompactionReason,
     will_retry: bool,
@@ -375,9 +393,41 @@ where
             return Ok(CompactionOutcome::Cancelled);
         }
 
+        let mut plugin_summary_override: Option<String> = None;
+        let mut combined_instructions: Option<String> = custom_instructions.map(str::to_owned);
+
+        if let Some(hook_ctx) = &before_compact
+            && let Some(plugins) = hook_ctx.plugins
+            && plugins.subscribes(PluginEventName::BeforeCompact)
+        {
+            let hook_payload = serde_json::json!({
+                "reason": format!("{reason:?}").to_ascii_lowercase(),
+                "tokensBefore": tokens_before,
+                "messageCount": context.len(),
+                "customInstructions": custom_instructions,
+            });
+            let decision = plugins
+                .bus_with_actions(hook_ctx.actions.clone())
+                .before_compact(hook_payload, hook_ctx.cwd, hook_ctx.session_id)
+                .await;
+            if let Some(summary) = decision.summary {
+                plugin_summary_override = Some(summary);
+            }
+            for extra in decision.instructions {
+                match &mut combined_instructions {
+                    Some(existing) => {
+                        existing.push_str("\n\n");
+                        existing.push_str(&extra);
+                    }
+                    None => combined_instructions = Some(extra),
+                }
+            }
+        }
+        let custom_instructions = combined_instructions.as_deref();
+
     // The text summary prompt accepts custom instructions. Native compaction
     // preserves the context as an opaque replay item without a custom focus.
-    let remote_result = if custom_instructions.is_none() {
+    let remote_result = if custom_instructions.is_none() && plugin_summary_override.is_none() {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(CompactionOutcome::Cancelled),
@@ -500,7 +550,9 @@ where
     if history_to_summarize.is_empty() && turn_prefix.is_empty() {
         return Ok(CompactionOutcome::Unchanged);
     }
-    let (summary, usage) = if turn_prefix.is_empty() {
+    let (summary, usage) = if let Some(plugin_summary) = plugin_summary_override {
+        (plugin_summary, None)
+    } else if turn_prefix.is_empty() {
         let prompt = summary_prompt(
             history_to_summarize,
             custom_instructions,
@@ -874,6 +926,152 @@ impl ContextView {
         Cow::Owned(self.to_messages(messages))
     }
 
+    /// Extracts lightweight [`vanora_wasm_host::ContextItemMeta`] descriptors for projected
+    /// transcript records without cloning image attachments or large tool output buffers.
+    pub(super) fn context_item_metas(
+        &self,
+        messages: &[Message],
+    ) -> Vec<vanora_wasm_host::ContextItemMeta> {
+        const MAX_PREVIEW_CHARS: usize = 256;
+        let mut metas = Vec::with_capacity(self.sources.len());
+        for &src_idx in &self.sources {
+            let msg = &messages[src_idx];
+            if server_compaction_checkpoint(msg).is_some() {
+                continue;
+            }
+            let approx_tokens = estimate_message_tokens(msg).min(u64::from(u32::MAX)) as u32;
+            let (role, tool_names, has_images, raw_preview) = match msg {
+                Message::User(text) | Message::UserAt { text, .. } => {
+                    ("user".to_owned(), Vec::new(), false, text.as_str())
+                }
+                Message::UserWithImages { text, images, .. } => (
+                    "user".to_owned(),
+                    Vec::new(),
+                    !images.is_empty(),
+                    text.as_str(),
+                ),
+                Message::Developer { text, .. } => {
+                    ("developer".to_owned(), Vec::new(), false, text.as_str())
+                }
+                Message::Notification { text, .. } => {
+                    ("notification".to_owned(), Vec::new(), false, text.as_str())
+                }
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => (
+                    "assistant".to_owned(),
+                    tool_calls.iter().map(|tc| tc.name.clone()).collect(),
+                    false,
+                    text.as_str(),
+                ),
+                Message::ToolResult {
+                    content, replay, ..
+                } => {
+                    let names = replay
+                        .as_ref()
+                        .map(|r| vec![r.tool_name.clone()])
+                        .unwrap_or_default();
+                    let has_img = replay.as_ref().is_some_and(|r| {
+                        r.content
+                            .iter()
+                            .any(|item| matches!(item, PiInputContent::Image(_)))
+                    });
+                    ("toolResult".to_owned(), names, has_img, content.as_str())
+                }
+            };
+            let preview_text = if raw_preview.chars().count() <= MAX_PREVIEW_CHARS {
+                raw_preview.to_owned()
+            } else {
+                let head: String = raw_preview.chars().take(MAX_PREVIEW_CHARS).collect();
+                format!("{head}...")
+            };
+            metas.push(vanora_wasm_host::ContextItemMeta {
+                transcript_index: u32::try_from(src_idx).unwrap_or(u32::MAX),
+                role,
+                approx_tokens,
+                tool_names,
+                has_images,
+                preview_text,
+            });
+        }
+        metas
+    }
+
+    /// Applies a non-destructive [`vanora_wasm_host::ContextProjectionPatch`] onto the per-turn
+    /// projected `context_messages` and `system_prompt` without mutating the durable `messages` transcript.
+    pub(super) fn apply_projection_patch<'m>(
+        &self,
+        messages: &'m [Message],
+        context_messages: &mut Cow<'m, [Message]>,
+        system_prompt: &mut Cow<'_, str>,
+        patch: &vanora_wasm_host::ContextProjectionPatch,
+    ) {
+        if let Some(prepend) = patch
+            .prepend_system
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if system_prompt.is_empty() {
+                *system_prompt = Cow::Owned(prepend.to_owned());
+            } else {
+                *system_prompt = Cow::Owned(format!("{prepend}\n\n{system_prompt}"));
+            }
+        }
+        self.apply_projection_messages(messages, context_messages, patch);
+    }
+
+    /// Re-applies message omissions, summary replacements, and ephemeral tail messages onto
+    /// `context_messages` without mutating `messages`.
+    pub(super) fn apply_projection_messages<'m>(
+        &self,
+        messages: &'m [Message],
+        context_messages: &mut Cow<'m, [Message]>,
+        patch: &vanora_wasm_host::ContextProjectionPatch,
+    ) {
+        if patch.omit_indices.is_empty()
+            && patch.replace_summaries.is_empty()
+            && patch.ephemeral_tail_messages.is_empty()
+        {
+            return;
+        }
+
+        let mut projected = Vec::with_capacity(
+            self.len()
+                .saturating_add(patch.ephemeral_tail_messages.len()),
+        );
+        projected.extend(self.summary.iter().cloned());
+
+        for &src_idx in &self.sources {
+            let idx_u32 = u32::try_from(src_idx).unwrap_or(u32::MAX);
+            if patch.omit_indices.contains(&idx_u32) {
+                continue;
+            }
+            let base = self.project_message(messages, src_idx);
+            if let Some((_, replacement)) = patch
+                .replace_summaries
+                .iter()
+                .find(|(target_idx, _)| *target_idx == idx_u32)
+            {
+                projected.push(replace_projected_message_text(&base, replacement));
+            } else {
+                projected.push(base.into_owned());
+            }
+        }
+
+        for tail in &patch.ephemeral_tail_messages {
+            let trimmed = tail.trim();
+            if !trimmed.is_empty() {
+                projected.push(Message::Developer {
+                    text: trimmed.to_owned(),
+                    timestamp: 0,
+                });
+            }
+        }
+
+        *context_messages = Cow::Owned(projected);
+    }
+
     /// Estimate the tokens the projected context occupies. The newest visible
     /// provider usage counts everything before it; later records are estimated.
     pub(super) fn estimated_tokens(
@@ -936,6 +1134,82 @@ impl ContextView {
                     .map(|message| estimate_message_tokens(message.as_ref()))
                     .fold(0u64, u64::saturating_add),
             )
+        }
+    }
+}
+
+fn replace_projected_message_text(message: &Message, replacement: &str) -> Message {
+    let text = replacement.to_owned();
+    match message {
+        Message::User(_) => Message::User(text),
+        Message::UserAt { timestamp, .. } => Message::UserAt {
+            text,
+            timestamp: *timestamp,
+        },
+        Message::UserWithImages { timestamp, .. } => Message::UserAt {
+            text,
+            timestamp: *timestamp,
+        },
+        Message::Developer { timestamp, .. } => Message::Developer {
+            text,
+            timestamp: *timestamp,
+        },
+        Message::Notification { timestamp, .. } => Message::Notification {
+            text,
+            timestamp: *timestamp,
+        },
+        Message::Assistant {
+            tool_calls,
+            stop_reason,
+            replay,
+            ..
+        } => {
+            let new_replay = replay.as_ref().map(|existing| {
+                let mut cloned = existing.clone();
+                cloned.response_id = None;
+                cloned
+                    .content
+                    .retain(|block| matches!(block, PiAssistantContent::ToolCall(_)));
+                if !text.is_empty() {
+                    cloned.content.insert(
+                        0,
+                        PiAssistantContent::Text(PiTextContent {
+                            text: text.clone(),
+                            text_signature: None,
+                        }),
+                    );
+                }
+                cloned
+            });
+            Message::Assistant {
+                text,
+                tool_calls: tool_calls.clone(),
+                usage: None,
+                stop_reason: stop_reason.clone(),
+                response_id: None,
+                replay: new_replay,
+            }
+        }
+        Message::ToolResult {
+            id,
+            is_error,
+            replay,
+            ..
+        } => {
+            let new_replay = replay.as_ref().map(|existing| {
+                let mut cloned = existing.clone();
+                cloned.content = vec![PiInputContent::Text(PiTextContent {
+                    text: text.clone(),
+                    text_signature: None,
+                })];
+                cloned
+            });
+            Message::ToolResult {
+                id: id.clone(),
+                content: text,
+                is_error: *is_error,
+                replay: new_replay,
+            }
         }
     }
 }

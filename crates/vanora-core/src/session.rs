@@ -83,6 +83,7 @@ pub struct AgentSession {
     pub(crate) mcp: mcp::McpClientManager,
     pub(crate) plugins: Arc<plugins::PluginManager>,
     pub(crate) plugins_started: bool,
+    pub(crate) plugin_auto_turns: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) settings: Option<Arc<VanoraSettings>>,
     pub(crate) workspace_resource_options:
         Option<crate::workspace_resources::WorkspaceResourceOptions>,
@@ -471,11 +472,22 @@ impl AgentSession {
             &append_system_prompt,
             &context_files,
         );
+        let plugins = config
+            .workspace_trusted
+            .then(plugins::global_plugins)
+            .flatten()
+            .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let mut subagent_config = SubagentConfig::from_run_config(&config);
-        let subagent_catalog = match discover_agents(
+        subagent_config.plugin_subagent_paths = plugins
+            .subagent_paths()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        let subagent_catalog = match crate::subagents::discover_agents_with_extras(
             &subagent_config.agent_user_dir,
             &subagent_config.agent_project_dir,
             AgentScope::Both,
+            &subagent_config.plugin_subagent_paths,
         ) {
             Ok(definitions) => available_subagents_prompt(&definitions),
             Err(error) => {
@@ -508,11 +520,6 @@ impl AgentSession {
             .join(".vanora")
             .join("subagents")
             .join("tasks.json");
-        let plugins = config
-            .workspace_trusted
-            .then(plugins::global_plugins)
-            .flatten()
-            .unwrap_or_else(|| Arc::new(plugins::PluginManager::empty()));
         let session_name = Arc::new(Mutex::new(SessionNameState::default()));
         let queue = AgentQueueHandle::new(defaults);
         let computer_use = crate::ComputerUseControl::default();
@@ -605,6 +612,7 @@ impl AgentSession {
             mcp,
             plugins: Arc::clone(&plugins),
             plugins_started: false,
+            plugin_auto_turns: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             settings: None,
             workspace_resource_options: None,
         };
@@ -658,6 +666,19 @@ impl AgentSession {
     /// Replace the process-wide plugin host (CLI/server inject a loaded manager).
     pub fn set_plugins(&mut self, plugins: Arc<plugins::PluginManager>) {
         self.queue.set_plugins(Arc::clone(&plugins));
+        self.subagent_config.plugin_subagent_paths = plugins
+            .subagent_paths()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        if let Ok(definitions) = crate::subagents::discover_agents_with_extras(
+            &self.subagent_config.agent_user_dir,
+            &self.subagent_config.agent_project_dir,
+            AgentScope::Both,
+            &self.subagent_config.plugin_subagent_paths,
+        ) {
+            self.subagent_catalog = available_subagents_prompt(&definitions);
+        }
         self.plugins = plugins;
         self.plugins_started = false;
         self.invalidate_context_usage();
@@ -756,6 +777,173 @@ impl AgentSession {
             .iter()
             .filter_map(|message| serde_json::to_value(message).ok())
             .collect::<Vec<_>>();
+
+        let sample_provider = self.provider.clone();
+        let sample_base_options = self.provider.side_request_options(&self.request_options);
+        let sample_cancel = cancellation.clone();
+        let llm_sampler: plugins::SamplingCallback = Arc::new(move |req| {
+            let provider = sample_provider.clone();
+            let mut options = sample_base_options.clone();
+            let cancel = sample_cancel.clone();
+            Box::pin(async move {
+                options.session_id = None;
+                let max_tokens = req
+                    .get("maxTokens")
+                    .or_else(|| req.get("max_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1024)
+                    .clamp(1, 4096);
+                options.max_tokens = Some(max_tokens as u32);
+                if let Some(temp) = req.get("temperature").and_then(Value::as_f64) {
+                    options.temperature = Some(temp);
+                }
+                options.signal = Some(cancel);
+
+                let system = req
+                    .get("system")
+                    .or_else(|| req.get("systemPrompt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut sample_messages = Vec::new();
+                if let Some(prompt_text) = req.get("prompt").and_then(Value::as_str) {
+                    sample_messages.push(model::Message::User(prompt_text.to_owned()));
+                } else if let Some(arr) = req.get("messages").and_then(Value::as_array) {
+                    for item in arr {
+                        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let text = item
+                            .get("content")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if role.eq_ignore_ascii_case("assistant") {
+                            sample_messages.push(model::Message::Assistant {
+                                text,
+                                tool_calls: Vec::new(),
+                                usage: None,
+                                stop_reason: Some("stop".to_owned()),
+                                response_id: None,
+                                replay: None,
+                            });
+                        } else {
+                            sample_messages.push(model::Message::User(text));
+                        }
+                    }
+                }
+                if sample_messages.is_empty() {
+                    return Err(plugins::PluginError::new(
+                        plugins::PluginErrorCode::InvalidParams,
+                        "llm-sample request must include 'prompt' or non-empty 'messages'",
+                    ));
+                }
+
+                let completion = provider
+                    .complete(&sample_messages, &system, &[], &options, &mut |_| Ok(()))
+                    .await
+                    .map_err(|err| {
+                        plugins::PluginError::new(
+                            plugins::PluginErrorCode::Runtime,
+                            format!("llm-sample failed: {err:#}"),
+                        )
+                    })?;
+                if completion.stop_reason.as_deref() == Some("error") {
+                    return Err(plugins::PluginError::new(
+                        plugins::PluginErrorCode::Runtime,
+                        completion
+                            .error_message
+                            .unwrap_or_else(|| "llm-sample provider returned an error".to_owned()),
+                    ));
+                }
+                Ok(serde_json::json!({
+                    "text": completion.text,
+                    "stopReason": completion.stop_reason,
+                    "usage": completion.usage,
+                }))
+            })
+        });
+
+        let subagent_root = self.tool_dir.clone();
+        let subagent_ws = self.tool_workspace.clone();
+        let subagent_exec = Arc::clone(&self.command_executor);
+        let subagent_perm = crate::tools::ChildPermission::inherit(&self.permission);
+        let subagent_interaction = self.interaction.clone();
+        let subagent_allowed = self.session_allowed_tools.clone();
+        let mut subagent_cfg = self.subagent_config.clone();
+        subagent_cfg.plugin_subagent_paths = self
+            .plugins
+            .subagent_paths()
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        let subagent_bg = self.background_subagents.clone();
+        let subagent_queue = self.queue.clone();
+        let subagent_cancel = cancellation.clone();
+        let subagent_runner: plugins::SubagentCallback = Arc::new(move |req| {
+            let root = subagent_root.clone();
+            let ws = subagent_ws.clone();
+            let exec = Arc::clone(&subagent_exec);
+            let perm = subagent_perm.clone();
+            let interaction = subagent_interaction.clone();
+            let allowed = subagent_allowed.clone();
+            let cfg = subagent_cfg.clone();
+            let bg = subagent_bg.clone();
+            let queue = subagent_queue.clone();
+            let cancel = subagent_cancel.clone();
+            Box::pin(async move {
+                let normalized_input = if req.get("tasks").is_some() || req.get("task").is_some() {
+                    let mut obj = req.as_object().cloned().unwrap_or_default();
+                    obj.entry("background".to_owned())
+                        .or_insert(Value::Bool(false));
+                    Value::Object(obj)
+                } else {
+                    let agent_name = req
+                        .get("agent")
+                        .or_else(|| req.get("role"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("explorer");
+                    let prompt_str =
+                        req.get("prompt").and_then(Value::as_str).ok_or_else(|| {
+                            plugins::PluginError::new(
+                                plugins::PluginErrorCode::InvalidParams,
+                                "spawn-subagent request must include 'prompt' or 'task'",
+                            )
+                        })?;
+                    serde_json::json!({
+                        "agent": agent_name,
+                        "task": prompt_str,
+                        "background": false,
+                        "agentScope": "both",
+                    })
+                };
+                let call = model::ToolCall {
+                    id: "plugin-subagent".to_owned(),
+                    name: "agent".to_owned(),
+                    input: normalized_input,
+                    arguments_error: None,
+                };
+                let (result, _) = crate::tools::execute_subagent_nested(
+                    call,
+                    root,
+                    ws,
+                    exec,
+                    perm,
+                    interaction,
+                    allowed,
+                    cfg,
+                    Some(bg),
+                    Some(queue),
+                    cancel,
+                )
+                .await;
+                Ok(serde_json::json!({
+                    "content": result.content,
+                    "isError": result.is_error,
+                    "details": result.details,
+                }))
+            })
+        });
+
         Arc::new(plugins::PluginActions {
             session_info: serde_json::json!({
                 "id": session_id,
@@ -778,6 +966,10 @@ impl AgentSession {
             mcp: self.mcp.clone(),
             cancellation: cancellation.clone(),
             image_resize,
+            plugin_auto_turns: Arc::clone(&self.plugin_auto_turns),
+            llm_sampler: Some(llm_sampler),
+            subagent_runner: Some(subagent_runner),
+            notification_sink: None,
         })
     }
 
@@ -2137,10 +2329,17 @@ impl AgentSession {
             &self.append_system_prompt,
             &context_files,
         );
-        let subagent_catalog = match discover_agents(
+        self.subagent_config.plugin_subagent_paths = self
+            .plugins
+            .subagent_paths()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        let subagent_catalog = match crate::subagents::discover_agents_with_extras(
             &self.subagent_config.agent_user_dir,
             &self.subagent_config.agent_project_dir,
             AgentScope::Both,
+            &self.subagent_config.plugin_subagent_paths,
         ) {
             Ok(definitions) => available_subagents_prompt(&definitions),
             Err(error) => {

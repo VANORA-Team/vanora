@@ -23,6 +23,8 @@ use self::{
     bash::run_shell, edit::edit_file, find::find_files, grep::grep_files, ls::list_directory,
     read::read_file, write::write_file, write_stdin::run_write_stdin,
 };
+#[cfg(test)]
+use crate::subagents::discover_agent_catalog;
 use crate::{
     AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
     InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
@@ -44,7 +46,7 @@ use crate::{
         StepProgress, execute_indexed_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
-    subagents::{SubagentDefinition, discover_agent_catalog, strip_subagent_catalog},
+    subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
     tool_command::{SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
@@ -3261,10 +3263,11 @@ async fn run_subagents(
     } else {
         (parse_subagent_invocation(&invocation_input)?, None)
     };
-    let (definitions, project_agent_names) = discover_agent_catalog(
+    let (definitions, project_agent_names) = discover_agent_catalog_with_extras(
         &config.agent_user_dir,
         &config.agent_project_dir,
         parsed.agent_scope,
+        &config.plugin_subagent_paths,
     )?;
     let tasks = invocation_tasks(&parsed.invocation);
     for task in &tasks {
@@ -4217,8 +4220,12 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         bail!("unknown subagent listing field {field:?}");
     }
 
-    let (definitions, project_ids) =
-        discover_agent_catalog(&config.agent_user_dir, &config.agent_project_dir, scope)?;
+    let (definitions, project_ids) = discover_agent_catalog_with_extras(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        scope,
+        &config.plugin_subagent_paths,
+    )?;
     let scope_name = match scope {
         AgentScope::User => "user",
         AgentScope::Project => "project",
@@ -7510,6 +7517,7 @@ mod tool_alignment_tests {
             google_cloud_location: None,
             agent_user_dir: root.join("agents"),
             agent_project_dir: root.join("project-agents"),
+            plugin_subagent_paths: Vec::new(),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
@@ -7645,6 +7653,7 @@ mod subagent_list_tests {
             google_cloud_location: None,
             agent_user_dir: root.join("user-agents"),
             agent_project_dir: root.join("project-agents"),
+            plugin_subagent_paths: Vec::new(),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
@@ -7844,6 +7853,7 @@ mod subagent_result_tests {
             google_cloud_location: None,
             agent_user_dir: root.join("user-agents"),
             agent_project_dir: root.join("project-agents"),
+            plugin_subagent_paths: Vec::new(),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
@@ -7992,6 +8002,7 @@ mod flat_tool_tests {
             google_cloud_location: None,
             agent_user_dir: dir.path().join("agents"),
             agent_project_dir: main_ws.join(".vanora/agents"),
+            plugin_subagent_paths: Vec::new(),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
             request_options: crate::ProviderRequestOptions::default(),
@@ -8270,6 +8281,7 @@ pub(crate) mod subagent_sync_tests {
             google_cloud_location: None,
             agent_user_dir: root.join("agents"),
             agent_project_dir: root.join("project-agents"),
+            plugin_subagent_paths: Vec::new(),
             subagent_models: Default::default(),
             fork_messages: Default::default(),
             request_options: ProviderRequestOptions {

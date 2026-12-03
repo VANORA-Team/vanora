@@ -430,8 +430,8 @@ mod tests {
     fn hash_is_deterministic_and_changes_with_content() {
         let directory = tempdir().expect("tempdir");
         let root = directory.path();
-        fs::write(root.join("plugin.json"), r#"{"name":"x"}"#).unwrap();
-        fs::write(root.join("index.js"), "module.exports = () => {};").unwrap();
+        fs::write(root.join("plugin.json"), r#"{"id":"x"}"#).unwrap();
+        fs::write(root.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
         fs::create_dir(root.join("skills")).unwrap();
         fs::write(root.join("skills/a.md"), "a").unwrap();
 
@@ -465,7 +465,7 @@ mod tests {
         use std::time::Duration;
 
         let directory = tempdir().expect("tempdir");
-        let path = directory.path().join("index.js");
+        let path = directory.path().join("plugin.wasm");
         fs::write(&path, "first").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         let len = metadata.len();
@@ -492,7 +492,7 @@ mod tests {
 
         let directory = tempdir().expect("tempdir");
         let root = directory.path();
-        let path = root.join("index.js");
+        let path = root.join("plugin.wasm");
         fs::write(&path, "first").unwrap();
         let first = compute_plugin_hash(root).unwrap();
         let original = fs::metadata(&path).unwrap().modified().unwrap();
@@ -535,8 +535,8 @@ mod tests {
 
         let directory = tempdir().expect("tempdir");
         let root = directory.path();
-        fs::write(root.join("index.js"), "").unwrap();
-        symlink(root.join("index.js"), root.join("link.js")).unwrap();
+        fs::write(root.join("plugin.wasm"), b"").unwrap();
+        symlink(root.join("plugin.wasm"), root.join("link.wasm")).unwrap();
         let error = compute_plugin_hash(root).expect_err("symlink must be rejected");
         assert!(error.to_string().contains("symlink"));
     }

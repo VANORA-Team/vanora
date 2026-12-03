@@ -2,8 +2,10 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{Arc, Mutex, atomic::AtomicU32},
     time::Duration,
 };
 
@@ -21,6 +23,14 @@ use crate::{
     tools,
 };
 
+pub(crate) type SamplingCallback =
+    Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = PluginResult<Value>> + Send>> + Send + Sync>;
+
+pub(crate) type SubagentCallback =
+    Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = PluginResult<Value>> + Send>> + Send + Sync>;
+
+pub(crate) type NotificationCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub(crate) struct PluginActions {
     pub session_info: Value,
     pub session_messages: Arc<Mutex<Vec<Value>>>,
@@ -36,6 +46,10 @@ pub(crate) struct PluginActions {
     pub mcp: McpClientManager,
     pub cancellation: CancellationToken,
     pub image_resize: Option<ModelImageResizeOptions>,
+    pub plugin_auto_turns: Arc<AtomicU32>,
+    pub llm_sampler: Option<SamplingCallback>,
+    pub subagent_runner: Option<SubagentCallback>,
+    pub notification_sink: Option<NotificationCallback>,
 }
 
 impl PluginActions {
@@ -477,6 +491,10 @@ mod tests {
             mcp: McpClientManager::empty(root.to_path_buf()),
             cancellation: CancellationToken::new(),
             image_resize: None,
+            plugin_auto_turns: Arc::new(AtomicU32::new(0)),
+            llm_sampler: None,
+            subagent_runner: None,
+            notification_sink: None,
         }
     }
 

@@ -370,6 +370,15 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
+        if matches!(kind, model::UserInputKind::User) {
+            self.plugin_auto_turns.store(0, Ordering::Release);
+        }
+        self.subagent_config.plugin_subagent_paths = self
+            .plugins
+            .subagent_paths()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
         self.subagent_config.request_options = self.request_options.clone();
         self.subagent_config.request_options.model_speed = None;
         self.subagent_config.provider_overrides = self.runtime_provider_overrides.clone();
@@ -424,8 +433,17 @@ impl AgentSession {
         let notification_cwd = self.tool_dir.clone();
         let notification_session_id = session_id.clone();
         let mut tracked_sink = |event| {
-            if let Some((name, payload)) =
-                subscribed_plugin_notification(notification_plugins.as_ref(), &event)
+            let synced_in_agent_loop = matches!(
+                &event,
+                AgentEvent::TurnEnd {
+                    tool_calls: 0,
+                    stop_reason,
+                    ..
+                } if !matches!(stop_reason.as_deref(), Some("error" | "aborted"))
+            );
+            if !synced_in_agent_loop
+                && let Some((name, payload)) =
+                    subscribed_plugin_notification(notification_plugins.as_ref(), &event)
             {
                 let plugins = Arc::clone(&notification_plugins);
                 let actions = Arc::clone(&notification_actions);
@@ -1144,6 +1162,13 @@ impl AgentSession {
             let persistence = self.persistence.as_ref();
             let read_snapshot = &self.read_snapshot;
             let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
+            let session_id = self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .id
+                .to_string();
+            let plugin_actions = self.plugin_actions(&cancellation);
             let mut persist = |message: &model::Message| -> Result<()> {
                 append_conversation_message(
                     persistence,
@@ -1166,6 +1191,10 @@ impl AgentSession {
                 compaction_active.as_ref(),
                 &self.retry_excluded_messages,
                 custom_instructions,
+                Some(self.plugins.as_ref()),
+                &self.tool_dir,
+                &session_id,
+                Some(plugin_actions),
                 &message_entry_ids,
                 &mut persist,
             )
@@ -1220,23 +1249,27 @@ mod queue_tests {
     #[tokio::test]
     async fn queued_plugin_command_executes_at_turn_boundary() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(
-            directory.path().join("index.js"),
-            r#"
-module.exports = function (vanora) {
-  vanora.registerCommand("greet", {
-    description: "Greet",
-    handler(args) { return { prompt: "Handled " + args }; }
-  });
-};
-"#,
-        )
-        .unwrap();
+        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+            serde_json::json!({
+                "commands": [{ "name": "greet", "description": "Greet" }]
+            })
+            .to_string(),
+        );
+        spec.commands.insert(
+            "greet".to_owned(),
+            vanora_wasm_host::component_builder::ScriptedAction::ok(
+                serde_json::json!({ "prompt": "Handled Ada" }).to_string(),
+            ),
+        );
+        let wasm =
+            vanora_wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
+        std::fs::write(directory.path().join("plugin.wasm"), wasm).unwrap();
         let manifest: plugins::PluginManifest = serde_json::from_value(serde_json::json!({
-            "apiVersion": 1,
-            "name": "queue-plugin",
+            "apiVersion": 2,
+            "id": "queue-plugin",
             "version": "0.1.0",
-            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
         }))
         .unwrap();
         let mut manager = plugins::PluginManager::empty();

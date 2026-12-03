@@ -755,6 +755,7 @@ async fn compact_and_retry_overflow<P, R, F>(
     compaction_settings: CompactionSettings,
     compaction_active: &AtomicBool,
     retry_excluded_messages: &mut HashSet<usize>,
+    before_compact: Option<compaction::BeforeCompactContext<'_>>,
     failed_message_indices: &[usize],
     goal: &mut GoalState,
     persist: &mut P,
@@ -795,6 +796,7 @@ where
         compaction_settings,
         compaction_active,
         retry_excluded_messages,
+        before_compact,
         persist,
         true,
         &mut compaction_events,
@@ -879,9 +881,19 @@ pub(super) async fn compact_manually(
     compaction_active: &AtomicBool,
     excluded_messages: &HashSet<usize>,
     custom_instructions: Option<&str>,
+    plugins: Option<&PluginManager>,
+    cwd: &std::path::Path,
+    session_id: &str,
+    plugin_actions: Option<Arc<PluginActions>>,
     message_entry_ids: &[crate::EntryId],
     persist: &mut impl FnMut(&Message) -> Result<()>,
 ) -> Result<crate::ManualCompactionResult> {
+    let before_compact = Some(compaction::BeforeCompactContext {
+        plugins,
+        cwd,
+        session_id,
+        actions: plugin_actions,
+    });
     let details = compaction::compact_manually(
         provider,
         messages,
@@ -895,6 +907,7 @@ pub(super) async fn compact_manually(
         compaction_active,
         excluded_messages,
         custom_instructions,
+        before_compact,
         persist,
     )
     .await?;
@@ -1334,6 +1347,27 @@ async fn run_prompt_inner(
         persist_review_usage,
         mut sink,
     } = callbacks;
+    let plugin_reviewer = plugins
+        .filter(|p| p.has_seam("permission_reviewer"))
+        .map(|p| {
+            crate::plugins::PluginAutoReviewer::new(
+                p,
+                reviewer,
+                tool_dir.to_path_buf(),
+                session_id.to_owned(),
+            )
+            .with_actions(plugin_actions.cloned())
+        });
+    let reviewer: Option<&dyn AutoReviewer> = match &plugin_reviewer {
+        Some(pr) => Some(pr as &dyn AutoReviewer),
+        None => reviewer,
+    };
+    let before_compact_ctx = compaction::BeforeCompactContext {
+        plugins,
+        cwd: tool_dir,
+        session_id,
+        actions: plugin_actions.cloned(),
+    };
     // A session in a team reads as working to its teammates for the length of the run, and takes
     // the mail they sent at each turn. A session that joined no team registers nowhere.
     let _team_run = (!session_id.is_empty()).then(|| {
@@ -1477,15 +1511,15 @@ async fn run_prompt_inner(
             goal.active().is_some(),
             |id| command_executor.session_available(id),
         );
-        let mut system_prompt = model_system_prompt(base_system_prompt, &tool_specs);
+        let mut system_prompt_buf = model_system_prompt(base_system_prompt, &tool_specs);
         if let Some(settings) = &session_permissions {
-            system_prompt = crate::session::active_system_prompt(&system_prompt, permissions);
+            system_prompt_buf =
+                crate::session::active_system_prompt(&system_prompt_buf, permissions);
             if let Some(context) = &settings.goal_context {
-                system_prompt.push_str("\n\n");
-                system_prompt.push_str(context);
+                system_prompt_buf.push_str("\n\n");
+                system_prompt_buf.push_str(context);
             }
         }
-        let system_prompt = system_prompt.as_str();
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
             && !session_id.is_empty()
@@ -1557,6 +1591,29 @@ async fn run_prompt_inner(
         for message in pending_wire_messages.drain(..) {
             emit_message_start_end(&message, sink)?;
         }
+        if let Some(plugins) = plugins
+            && plugins.subscribes(crate::plugins::PluginEventName::BeforeTurn)
+        {
+            let available_names: Vec<String> =
+                tool_specs.iter().map(|spec| spec.name.clone()).collect();
+            let mask = plugins
+                .bus_with_actions(plugin_actions.cloned())
+                .before_turn(turn, &available_names, tool_dir, session_id)
+                .await;
+            if !mask.is_noop() {
+                mask.apply(&mut tool_specs);
+                system_prompt_buf = model_system_prompt(base_system_prompt, &tool_specs);
+                if let Some(settings) = &session_permissions {
+                    system_prompt_buf =
+                        crate::session::active_system_prompt(&system_prompt_buf, permissions);
+                    if let Some(context) = &settings.goal_context {
+                        system_prompt_buf.push_str("\n\n");
+                        system_prompt_buf.push_str(context);
+                    }
+                }
+            }
+        }
+        let system_prompt = system_prompt_buf.as_str();
         if cancellation.is_cancelled() {
             return finish_cancelled(
                 messages,
@@ -1594,6 +1651,7 @@ async fn run_prompt_inner(
             compaction_trigger_percent,
             compaction_active,
             retry_excluded_messages,
+            Some(before_compact_ctx.clone()),
             persist,
             &mut compaction_events,
             &mut request_view,
@@ -1625,6 +1683,26 @@ async fn run_prompt_inner(
             )
         });
         let mut context_messages = request_view.request_messages(messages);
+        let mut effective_system_prompt: std::borrow::Cow<'_, str> =
+            std::borrow::Cow::Borrowed(system_prompt);
+        let context_projection_patch = if let Some(plugins) = plugins
+            && plugins.subscribes(crate::plugins::PluginEventName::ContextBuild)
+        {
+            let metas = request_view.context_item_metas(messages);
+            let patch = plugins
+                .bus_with_actions(plugin_actions.cloned())
+                .context_build(&metas, tool_dir, session_id)
+                .await;
+            request_view.apply_projection_patch(
+                messages,
+                &mut context_messages,
+                &mut effective_system_prompt,
+                &patch,
+            );
+            Some(patch)
+        } else {
+            None
+        };
         let mut desktop_request_cancellation = None;
         if let Some(permit) = desktop
             .as_ref()
@@ -1690,7 +1768,7 @@ async fn run_prompt_inner(
         let request_tokens = (context_window > 0).then(|| {
             crate::provider::estimate::estimate_context_tokens(
                 &context_messages,
-                system_prompt,
+                effective_system_prompt.as_ref(),
                 &tool_specs,
             )
         });
@@ -1727,7 +1805,11 @@ async fn run_prompt_inner(
         let retry_response = RetryResponseObserver::default();
         let mut private_tool_stream_blocks = HashSet::new();
         if pending_mid_convo.is_none() {
-            pending_mid_convo = mid_convo_updates(mid_convo_state, system_prompt, &tool_specs);
+            pending_mid_convo = mid_convo_updates(
+                mid_convo_state,
+                effective_system_prompt.as_ref(),
+                &tool_specs,
+            );
         }
         let mut observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());
@@ -1925,7 +2007,7 @@ async fn run_prompt_inner(
                     });
                     let completion_future = provider.complete_with_stream_events(
                         &context_messages,
-                        system_prompt,
+                        effective_system_prompt.as_ref(),
                         &tool_specs,
                         live_request_options
                             .as_ref()
@@ -1954,6 +2036,9 @@ async fn run_prompt_inner(
                 // The adapter can retry its serialized payload before the stream starts.
                 // Rebuild this request from the transcript after its observation grant ends.
                 context_messages = request_view.request_messages(messages);
+                if let Some(patch) = &context_projection_patch {
+                    request_view.apply_projection_messages(messages, &mut context_messages, patch);
+                }
                 desktop_request_cancellation = None;
                 browser_request_cancellation = None;
                 desktop_frame = None;
@@ -2203,6 +2288,7 @@ async fn run_prompt_inner(
                     compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
+                    Some(before_compact_ctx.clone()),
                     &[assistant_message_index],
                     goal,
                     persist,
@@ -2305,6 +2391,9 @@ async fn run_prompt_inner(
             retry_attempt = 0;
         }
         if call_count == 0 {
+            let sync_turn_end_message = plugins
+                .is_some_and(|p| p.subscribes(crate::plugins::PluginEventName::TurnEnd))
+                .then(|| assistant_event_value.clone());
             sink(AgentEvent::TurnEnd {
                 turn,
                 tool_calls: 0,
@@ -2332,6 +2421,7 @@ async fn run_prompt_inner(
                     compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
+                    Some(before_compact_ctx.clone()),
                     &[assistant_message_index],
                     goal,
                     persist,
@@ -2388,6 +2478,7 @@ async fn run_prompt_inner(
                     compaction_settings,
                     compaction_active,
                     retry_excluded_messages,
+                    Some(before_compact_ctx.clone()),
                     persist,
                     false,
                     &mut compaction_events,
@@ -2434,6 +2525,7 @@ async fn run_prompt_inner(
                     compaction_trigger_percent,
                     compaction_active,
                     retry_excluded_messages,
+                    Some(before_compact_ctx.clone()),
                     persist,
                     &mut compaction_events,
                     &mut None,
@@ -2451,6 +2543,21 @@ async fn run_prompt_inner(
                 }
             }
             enforce_goal_budget(goal, messages, persist, persist_goal)?;
+            if let Some((plugins, turn_end_msg)) = plugins.zip(sync_turn_end_message) {
+                plugins
+                    .bus_with_actions(plugin_actions.cloned())
+                    .session_event(
+                        crate::plugins::PluginEventName::TurnEnd,
+                        serde_json::json!({
+                            "turnIndex": turn.saturating_sub(1),
+                            "message": turn_end_msg,
+                            "toolResults": [],
+                        }),
+                        tool_dir,
+                        session_id,
+                    )
+                    .await;
+            }
             if let Some(pending) = pending_switch
                 && pending.has_pending()
                 && queued_for_turn.is_empty()
@@ -3229,6 +3336,7 @@ async fn run_prompt_inner(
                 compaction_settings,
                 compaction_active,
                 retry_excluded_messages,
+                Some(before_compact_ctx.clone()),
                 &overflow_recovery_indices,
                 goal,
                 persist,
@@ -4667,32 +4775,61 @@ mod parallel_tool_tests {
         let root = directory.path();
         std::fs::write(root.join("original.txt"), "original file").unwrap();
         std::fs::write(root.join("rewritten.txt"), "rewritten file").unwrap();
-        std::fs::write(
-            root.join("plugin.js"),
-            r#"
-module.exports = function (vanora) {
-  vanora.on("tool_call", function (event) {
-    if (event.toolCallId === "blocked") {
-      return { block: true, reason: "denied by hook" };
-    }
-    if (event.toolCallId === "rewritten") {
-      return { input: { path: "rewritten.txt" } };
-    }
-  });
-  vanora.on("tool_result", function (event) {
-    if (event.toolCallId === "rewritten") {
-      return { content: "hooked:" + event.content.trim() };
-    }
-  });
-};
-"#,
-        )
-        .unwrap();
+        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+            json!({ "events": ["tool_call", "tool_result"] }).to_string(),
+        );
+        spec.hooks.insert(
+            "tool_call".to_owned(),
+            vanora_wasm_host::component_builder::ScriptedAction::Sequence {
+                steps: vec![
+                    vanora_wasm_host::component_builder::ScriptedAction::ok(
+                        r#"{"block":true,"reason":"denied by hook"}"#,
+                    ),
+                    vanora_wasm_host::component_builder::ScriptedAction::ok(
+                        r#"{"input":{"path":"rewritten.txt"}}"#,
+                    ),
+                ],
+            },
+        );
+        spec.hooks.insert(
+            "tool_result".to_owned(),
+            vanora_wasm_host::component_builder::ScriptedAction::Sequence {
+                steps: vec![
+                    vanora_wasm_host::component_builder::ScriptedAction::ok("{}"),
+                    vanora_wasm_host::component_builder::ScriptedAction::ok(
+                        r#"{"content":"hooked:rewritten file"}"#,
+                    ),
+                ],
+            },
+        );
+        let has_blocked_wat = r#"
+  (func $has_blocked (param $p i32) (param $l i32) (result i32)
+    (local $i i32)
+    (block $done
+      (loop $scan
+        (br_if $done (i32.gt_u (i32.add (local.get $i) (i32.const 7)) (local.get $l)))
+        (if (i32.and
+              (i32.eq (i32.load (i32.add (local.get $p) (local.get $i))) (i32.const 0x636f6c62))
+              (i32.eq (i32.load (i32.add (local.get $p) (i32.add (local.get $i) (i32.const 3)))) (i32.const 0x64656b63)))
+          (then (return (i32.const 1))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $scan)))
+    (i32.const 0))
+  (func $streq"#;
+        let wat = vanora_wasm_host::component_builder::render_scripted_wat(&spec)
+            .replace("  (func $streq", has_blocked_wat)
+            .replace(
+                "(i32.load8_u (i32.const 64))",
+                "(call $has_blocked (local.get $p_ptr) (local.get $p_len))",
+            );
+        let wasm = vanora_wasm_host::component_builder::compile_wat_component(&wat).unwrap();
+        std::fs::write(root.join("plugin.wasm"), wasm).unwrap();
         let manifest: crate::plugins::PluginManifest = serde_json::from_value(json!({
-            "apiVersion": 1,
-            "name": "parallel-hook-test",
+            "apiVersion": 2,
+            "id": "parallel-hook-test",
             "version": "0.1.0",
-            "runtime": { "kind": "inprocess-quickjs", "entry": "plugin.js" }
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
         }))
         .unwrap();
         let mut manager = PluginManager::empty();

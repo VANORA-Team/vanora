@@ -9,7 +9,7 @@ mod bedrock;
 #[cfg(not(feature = "bedrock"))]
 #[path = "bedrock_disabled.rs"]
 mod bedrock;
-mod callbacks;
+pub(crate) mod callbacks;
 mod catalog;
 mod completions;
 mod credentials;
@@ -245,21 +245,41 @@ impl FromStr for ProviderKind {
 
     fn from_str(value: &str) -> Result<Self> {
         let id = value.to_ascii_lowercase();
-        get_provider(&id)
-            .map(|spec| {
-                let kind = Self {
-                    spec: Some(spec),
-                    configured: None,
-                };
+        if let Some(spec) = get_provider(&id) {
+            let kind = Self {
+                spec: Some(spec),
+                configured: None,
+            };
+            return Ok(
                 if spec.id == vanora_api::ID
                     && let Some(models) = vanora_api::current_catalog()
                 {
                     kind.with_discovered_models(models)
                 } else {
                     kind
-                }
-            })
-            .ok_or_else(|| anyhow::anyhow!("unknown Vanora provider {value:?}"))
+                },
+            );
+        }
+        if let Some(plugins) = crate::plugins::global_plugins()
+            && plugins
+                .provider_adapter(&id, "", std::path::PathBuf::new())
+                .is_some()
+        {
+            return Ok(Self::with_runtime(
+                None,
+                ConfiguredProviderRuntime {
+                    id,
+                    name: None,
+                    base_url: None,
+                    api_key: None,
+                    api: Some(ChatApi::PluginSeam),
+                    headers: BTreeMap::new(),
+                    auth_header: false,
+                    models: Vec::new(),
+                },
+            ));
+        }
+        Err(anyhow::anyhow!("unknown Vanora provider {value:?}"))
     }
 }
 
@@ -346,6 +366,7 @@ enum ProviderAdapter {
     GoogleVertex(GoogleVertexProvider),
     Mistral(MistralProvider),
     PiMessages(PiMessagesProvider),
+    PluginSeam(crate::plugins::PluginProviderAdapter),
 }
 
 pub(crate) struct ServerCompaction {
@@ -369,6 +390,30 @@ fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
 }
 
 impl ProviderClient {
+    /// Constructs a [`ProviderClient`] directly from an active [`crate::plugins::PluginProviderAdapter`].
+    #[allow(dead_code)]
+    pub(crate) fn from_plugin_adapter(
+        adapter: crate::plugins::PluginProviderAdapter,
+        model_record: Option<ModelRecord>,
+    ) -> Self {
+        let provider_id = adapter.provider_id().to_owned();
+        let model = adapter.model().to_owned();
+        let model_cost = model_record.as_ref().map(|r| r.cost.clone());
+        Self {
+            adapter: std::sync::Arc::new(ProviderAdapter::PluginSeam(adapter)),
+            model_cost,
+            dynamic_oauth: None,
+            vanora_plan_auth: None,
+            model_record: model_record.map(std::sync::Arc::new),
+            model_sampling_params: None,
+            model_sampling_params_by_thinking_level: None,
+            supports_mid_convo_system_messages: false,
+            provider_id,
+            api: ChatApi::PluginSeam,
+            model,
+        }
+    }
+
     pub(crate) fn new(
         kind: ProviderKind,
         requested_api: Option<ChatApi>,
@@ -444,6 +489,7 @@ impl ProviderClient {
                     | ChatApi::GoogleVertex
                     | ChatApi::MistralConversations
                     | ChatApi::PiMessages
+                    | ChatApi::PluginSeam
             )
         {
             bail!("provider API credential is empty");
@@ -473,7 +519,9 @@ impl ProviderClient {
             ChatApi::AzureOpenAiResponses => {
                 Some(resolve_azure_base_url(base_url, model_base_url)?)
             }
-            ChatApi::GoogleVertex | ChatApi::BedrockConverseStream => base_url.or(default_url),
+            ChatApi::GoogleVertex | ChatApi::BedrockConverseStream | ChatApi::PluginSeam => {
+                base_url.or(default_url)
+            }
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
         let dynamic_oauth = if kind.id() == vanora_api::ID {
@@ -691,6 +739,18 @@ impl ProviderClient {
                     api_key,
                     model_headers: model_headers.clone(),
                 })
+            }
+            ChatApi::PluginSeam => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let adapter = crate::plugins::global_plugins()
+                    .and_then(|plugins| plugins.provider_adapter(kind.id(), model, cwd))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no active model_provider seam plugin found for provider {:?}",
+                            kind.id()
+                        )
+                    })?;
+                ProviderAdapter::PluginSeam(adapter)
             }
         };
         Ok(Self {
@@ -1008,6 +1068,28 @@ impl ProviderClient {
                 "reasoning",
                 "mistral_prompt_mode",
                 "mistral_reasoning_effort",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::PluginSeam(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
                 "cache_retention",
                 "session_id",
             ],
@@ -1521,6 +1603,18 @@ impl ProviderClient {
                     )
                     .await
             }
+            ProviderAdapter::PluginSeam(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
         };
         drop(emit_stream_event);
         if let Some(error) = stream_callback_error
@@ -1601,6 +1695,7 @@ impl ProviderClient {
             ProviderAdapter::GoogleVertex(_) => "google-vertex",
             ProviderAdapter::Mistral(_) => "mistral-conversations",
             ProviderAdapter::PiMessages(_) => "pi-messages",
+            ProviderAdapter::PluginSeam(_) => "plugin-seam",
         }
     }
 }
@@ -1729,7 +1824,8 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
         ChatApi::AzureOpenAiResponses
         | ChatApi::OpenAiCodexResponses
         | ChatApi::GoogleVertex
-        | ChatApi::BedrockConverseStream => None,
+        | ChatApi::BedrockConverseStream
+        | ChatApi::PluginSeam => None,
     }
 }
 

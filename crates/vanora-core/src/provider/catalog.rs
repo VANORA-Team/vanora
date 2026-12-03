@@ -18,6 +18,7 @@ pub enum ChatApi {
     GoogleVertex,
     MistralConversations,
     PiMessages,
+    PluginSeam,
 }
 
 impl ChatApi {
@@ -33,6 +34,7 @@ impl ChatApi {
             Self::GoogleVertex => "google-vertex",
             Self::MistralConversations => "mistral-conversations",
             Self::PiMessages => "pi-messages",
+            Self::PluginSeam => "plugin-seam",
         }
     }
 }
@@ -58,6 +60,7 @@ impl FromStr for ChatApi {
             "google-vertex" => Ok(Self::GoogleVertex),
             "mistral-conversations" => Ok(Self::MistralConversations),
             "pi-messages" => Ok(Self::PiMessages),
+            "plugin-seam" => Ok(Self::PluginSeam),
             _ => bail!("unknown Pi chat API {value:?}"),
         }
     }

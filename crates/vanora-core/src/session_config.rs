@@ -449,6 +449,7 @@ pub(crate) struct SubagentConfig {
     pub google_cloud_location: Option<String>,
     pub agent_user_dir: PathBuf,
     pub agent_project_dir: PathBuf,
+    pub plugin_subagent_paths: Vec<PathBuf>,
     pub subagent_models: SubagentModels,
     /// Conversation snapshot captured when a tool call asks for a forked child.
     pub fork_messages: std::sync::Arc<Mutex<Option<Vec<crate::model::Message>>>>,
@@ -485,6 +486,7 @@ impl SubagentConfig {
             } else {
                 PathBuf::new()
             },
+            plugin_subagent_paths: Vec::new(),
             subagent_models: SubagentModels::default(),
             fork_messages: std::sync::Arc::new(Mutex::new(None)),
             request_options: config.request_options.clone(),

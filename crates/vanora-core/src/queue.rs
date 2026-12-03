@@ -1056,15 +1056,24 @@ mod tests {
     async fn queued_commands_keep_their_text_and_delivery_order() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        std::fs::write(
-            root.join("index.js"),
-            r#"module.exports = api => api.registerCommand("greet", {
-                description: "Greet", handler: args => ({prompt: "Hello " + args})
-            });"#,
-        )?;
+        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+            serde_json::json!({
+                "commands": [{ "name": "greet", "description": "Greet" }]
+            })
+            .to_string(),
+        );
+        spec.commands.insert(
+            "greet".to_owned(),
+            vanora_wasm_host::component_builder::ScriptedAction::ok(
+                serde_json::json!({ "prompt": "Hello Ada" }).to_string(),
+            ),
+        );
+        let wasm = vanora_wasm_host::component_builder::build_json_scripted_component(&spec)?;
+        std::fs::write(root.join("plugin.wasm"), wasm)?;
         let manifest = serde_json::from_value(serde_json::json!({
-            "apiVersion": 1, "name": "greetings", "version": "0.1.0",
-            "runtime": {"kind": "inprocess-quickjs", "entry": "index.js"}
+            "apiVersion": 2, "id": "greetings", "version": "0.1.0",
+            "runtime": {"kind": "wasm", "entry": "plugin.wasm"}
         }))?;
         let mut plugins = plugins::PluginManager::empty();
         plugins.load_plugin(manifest, root.to_owned()).await?;

@@ -449,24 +449,31 @@ mod session_initialization_tests {
     #[tokio::test]
     async fn plugin_commands_are_listed_and_executed() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(
-            directory.path().join("index.js"),
-            r#"
-module.exports = function (vanora) {
-  vanora.registerCommand("hello", {
-    description: "Say hello",
-    argumentHint: "<name>",
-    handler(args) { return { prompt: "Handled " + args }; }
-  });
-};
-"#,
-        )
-        .unwrap();
+        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+            json!({
+                "commands": [{
+                    "name": "hello",
+                    "description": "Say hello",
+                    "argumentHint": "<name>"
+                }]
+            })
+            .to_string(),
+        );
+        spec.commands.insert(
+            "hello".to_owned(),
+            vanora_wasm_host::component_builder::ScriptedAction::ok(
+                json!({ "prompt": "Handled Ada" }).to_string(),
+            ),
+        );
+        let wasm =
+            vanora_wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
+        std::fs::write(directory.path().join("plugin.wasm"), wasm).unwrap();
         let manifest: plugins::PluginManifest = serde_json::from_value(json!({
-            "apiVersion": 1,
-            "name": "cli-plugin",
+            "apiVersion": 2,
+            "id": "cli-plugin",
             "version": "0.1.0",
-            "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
         }))
         .unwrap();
         let mut manager = plugins::PluginManager::empty();

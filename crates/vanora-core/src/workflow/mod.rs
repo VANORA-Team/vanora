@@ -73,6 +73,7 @@ mod tests {
                 google_cloud_location: None,
                 agent_user_dir: root.join("agent"),
                 agent_project_dir: root.join("project"),
+                plugin_subagent_paths: Vec::new(),
                 subagent_models: Default::default(),
                 fork_messages: Default::default(),
                 request_options: ProviderRequestOptions::default(),

@@ -1,16 +1,22 @@
-//! Plugin directory discovery and project trust checks.
+//! Plugin directory discovery, `plugins.lock` overlay, TUI `.wasm` entry loading,
+//! and project trust checks.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
+use indexmap::IndexMap;
+use serde_json::json;
+
 use super::{
-    PluginError, PluginErrorCode, PluginLoadConfig, PluginManager, PluginManifest, PluginResult,
-    PluginTuiEntry,
+    LockedPluginEntry, PluginError, PluginErrorCode, PluginLoadConfig, PluginManager,
+    PluginManifest, PluginResult, PluginRuntime, PluginTuiWasmEntry, UnitMeta, read_plugins_lock,
     trust::{compute_plugin_hash, compute_plugin_hash_uncached, hash_with_tui_sources},
+    wasm_driver::{VanoraHostSpec, build_driver_for_manifest},
 };
 use crate::settings::VanoraSettings;
 
@@ -58,13 +64,14 @@ fn stderr_diagnostic(error: PluginError) {
 
 /// Discover plugins in precedence order: CLI, settings, project, global.
 ///
-/// Duplicate plugin names keep the first occurrence. Invalid manifests and
+/// Duplicate plugin IDs keep the first occurrence. Invalid manifests and
 /// missing directories are skipped with a diagnostic on stderr.
+#[cfg(test)]
 pub(crate) fn discover(config: &DiscoveryConfig<'_>) -> Vec<DiscoveredPlugin> {
     discover_with_diagnostics(config, &mut stderr_diagnostic)
 }
 
-fn discover_with_diagnostics(
+pub(crate) fn discover_with_diagnostics(
     config: &DiscoveryConfig<'_>,
     report: &mut impl FnMut(PluginError),
 ) -> Vec<DiscoveredPlugin> {
@@ -111,13 +118,48 @@ fn discover_with_diagnostics(
     plugins
 }
 
-/// Load every trusted plugin into `manager`.
-pub(crate) async fn load_plugins(
-    manager: &mut PluginManager,
+pub(crate) fn read_merged_locks(
     config: &DiscoveryConfig<'_>,
-) -> Vec<PluginError> {
+    errors: &mut Vec<PluginError>,
+) -> BTreeMap<String, LockedPluginEntry> {
+    let mut merged = match read_plugins_lock(config.user_config_dir) {
+        Ok(lock) => lock.plugins,
+        Err(err) => {
+            errors.push(err);
+            BTreeMap::new()
+        }
+    };
+
+    if config.workspace_trusted {
+        let ws_vanora = config.workspace.join(".vanora");
+        match read_plugins_lock(&ws_vanora) {
+            Ok(ws_lock) => {
+                for (id, entry) in ws_lock.plugins {
+                    merged.insert(id, entry);
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    merged
+}
+
+pub(crate) fn build_desired_units(
+    config: &DiscoveryConfig<'_>,
+) -> (
+    Vec<tenon::BatchUnitSpec<VanoraHostSpec>>,
+    IndexMap<tenon::PluginId, UnitMeta>,
+    Vec<PluginError>,
+) {
     let mut errors = Vec::new();
-    for plugin in discover(config) {
+    let locks = read_merged_locks(config, &mut errors);
+    let discovered = discover_with_diagnostics(config, &mut |err| errors.push(err));
+
+    let mut specs = Vec::new();
+    let mut meta = IndexMap::new();
+
+    for plugin in discovered {
         match is_trusted(&plugin, config) {
             Ok(true) => {}
             Ok(false) => {
@@ -129,14 +171,49 @@ pub(crate) async fn load_plugins(
                 continue;
             }
         }
-        if let Err(error) = manager
-            .load_plugin(plugin.manifest.clone(), plugin.root.clone())
-            .await
-        {
-            errors.push(error);
+
+        let lock_entry = locks.get(&plugin.manifest.id);
+        let enabled = lock_entry.is_none_or(|entry| entry.enabled);
+        let raw_config = lock_entry
+            .and_then(|entry| entry.config.clone())
+            .unwrap_or_else(|| json!({}));
+
+        let mut descriptor =
+            tenon::UnitDescriptor::new(plugin.manifest.id.clone(), plugin.manifest.version.clone())
+                .with_provides(plugin.manifest.provides.iter().cloned())
+                .with_requires(plugin.manifest.requires.iter().cloned())
+                .with_volatile_paths(plugin.manifest.volatile_config.iter().cloned())
+                .with_activation_timeout(Duration::from_secs(10));
+        if let Some(desc) = &plugin.manifest.description {
+            descriptor = descriptor.with_description(desc.clone());
         }
+        if let Some(schema) = &plugin.manifest.config_schema {
+            descriptor = descriptor.with_config_schema(schema.clone());
+        }
+
+        let driver = build_driver_for_manifest(&plugin.manifest, &plugin.root);
+        let tenon_id = tenon::PluginId::new(plugin.manifest.id.clone());
+        meta.insert(
+            tenon_id,
+            UnitMeta {
+                manifest: plugin.manifest,
+                root: plugin.root,
+            },
+        );
+        specs.push(tenon::BatchUnitSpec::new(
+            descriptor, driver, raw_config, enabled,
+        ));
     }
-    errors
+
+    (specs, meta, errors)
+}
+
+/// Load every trusted plugin into `manager`.
+pub(crate) async fn load_plugins(
+    manager: &mut PluginManager,
+    config: &DiscoveryConfig<'_>,
+) -> Vec<PluginError> {
+    manager.reload_from_discovery(config).await
 }
 
 fn needs_saved_trust(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) -> bool {
@@ -147,19 +224,22 @@ fn has_saved_trust(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>, hash
     config
         .settings
         .trusted_plugins
-        .get(&plugin.manifest.name)
+        .get(&plugin.manifest.id)
         .is_some_and(|trusted| trusted == hash)
 }
 
 fn trust_required(plugin: &DiscoveredPlugin) -> PluginError {
     PluginError::for_plugin(
         PluginErrorCode::TrustRequired,
-        plugin.manifest.name.clone(),
+        plugin.manifest.id.clone(),
         format!("project plugin {} is not trusted", plugin.root.display()),
     )
 }
 
-fn is_trusted(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) -> PluginResult<bool> {
+pub(crate) fn is_trusted(
+    plugin: &DiscoveredPlugin,
+    config: &DiscoveryConfig<'_>,
+) -> PluginResult<bool> {
     if !needs_saved_trust(plugin, config) {
         return Ok(true);
     }
@@ -169,18 +249,53 @@ fn is_trusted(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) -> Plugin
     Ok(has_saved_trust(plugin, config, &hash))
 }
 
-const MAX_TUI_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_TUI_WASM_BYTES: usize = 32 * 1024 * 1024;
 
-pub(crate) fn discover_tui_plugins(
+pub(crate) fn discover_tui_wasm_plugins(
     config: &DiscoveryConfig<'_>,
-) -> (Vec<PluginTuiEntry>, Vec<PluginError>) {
+) -> (Vec<PluginTuiWasmEntry>, Vec<PluginError>) {
     let mut errors = Vec::new();
+    let locks = read_merged_locks(config, &mut errors);
     let mut entries = Vec::new();
+
     for plugin in discover_with_diagnostics(config, &mut |error| errors.push(error)) {
-        let Some(tui) = &plugin.manifest.tui else {
+        let lock_entry = locks.get(&plugin.manifest.id);
+        if lock_entry.is_some_and(|entry| !entry.enabled) {
+            continue;
+        }
+
+        let resolved_entry =
+            if let Some(ui_tui) = plugin.manifest.ui.as_ref().and_then(|ui| ui.tui.as_ref()) {
+                match ui_tui
+                    .entry
+                    .clone()
+                    .or_else(|| match &plugin.manifest.runtime {
+                        Some(PluginRuntime::Wasm { entry, .. }) => Some(entry.clone()),
+                        _ => None,
+                    }) {
+                    Some(entry) => Some(entry),
+                    None => {
+                        errors.push(PluginError::for_plugin(
+                            PluginErrorCode::InvalidManifest,
+                            plugin.manifest.id.clone(),
+                            "ui.tui requires an explicit entry or a wasm runtime entry",
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                plugin.manifest.tui.as_ref().map(|tui| tui.entry.clone())
+            };
+
+        let Some(entry_path) = resolved_entry else {
             continue;
         };
-        match load_tui_entry(&plugin, &tui.entry, config) {
+
+        let raw_config = lock_entry
+            .and_then(|entry| entry.config.clone())
+            .unwrap_or_else(|| json!({}));
+
+        match load_tui_entry(&plugin, &entry_path, &raw_config, config) {
             Ok(entry) => entries.push(entry),
             Err(error) => errors.push(error),
         }
@@ -191,11 +306,11 @@ pub(crate) fn discover_tui_plugins(
 fn load_tui_entry(
     plugin: &DiscoveredPlugin,
     entry: &Path,
+    raw_config: &serde_json::Value,
     config: &DiscoveryConfig<'_>,
-) -> PluginResult<PluginTuiEntry> {
-    let error =
-        |code, message| PluginError::for_plugin(code, plugin.manifest.name.clone(), message);
-    if plugin.manifest.api_version != 1 {
+) -> PluginResult<PluginTuiWasmEntry> {
+    let error = |code, message| PluginError::for_plugin(code, plugin.manifest.id.clone(), message);
+    if !matches!(plugin.manifest.api_version, 1 | 2) {
         return Err(error(
             PluginErrorCode::InvalidManifest,
             format!("unsupported apiVersion {}", plugin.manifest.api_version),
@@ -208,23 +323,34 @@ fn load_tui_entry(
     {
         return Err(error(
             PluginErrorCode::InvalidManifest,
-            "tui.entry must be a relative path inside the plugin root".to_owned(),
+            "tui entry must be a relative path inside the plugin root".to_owned(),
         ));
     }
     let entry: PathBuf = entry
         .components()
         .filter(|part| *part != Component::CurDir)
         .collect();
-    let source = if needs_saved_trust(plugin, config) {
+
+    let effective_config =
+        tenon::validate_and_apply_defaults(raw_config, plugin.manifest.config_schema.as_ref())
+            .map_err(|msg| {
+                error(
+                    PluginErrorCode::InvalidParams,
+                    format!("invalid plugin config: {msg}"),
+                )
+            })?;
+    let config_json = serde_json::to_string(&effective_config).unwrap_or_else(|_| "{}".to_owned());
+
+    let wasm_bytes = if needs_saved_trust(plugin, config) {
         if !config
             .settings
             .trusted_plugins
-            .contains_key(&plugin.manifest.name)
+            .contains_key(&plugin.manifest.id)
         {
             return Err(trust_required(plugin));
         }
-        // Use the same bytes for the trust digest and evaluation, even if a file
-        // is replaced between discovery and loading.
+        // Use the same bytes for the trust digest and Wasm compilation, even if
+        // a file is replaced between discovery and loading.
         let snapshot = hash_with_tui_sources(&plugin.root, &entry)?;
         if !has_saved_trust(plugin, config, &snapshot.digest) {
             return Err(trust_required(plugin));
@@ -260,14 +386,14 @@ fn load_tui_entry(
         if !path.starts_with(&root) || !path.is_file() {
             return Err(error(
                 PluginErrorCode::InvalidManifest,
-                "tui.entry must name a regular file inside the plugin root".to_owned(),
+                "tui entry must name a regular file inside the plugin root".to_owned(),
             ));
         }
-        let mut source = Vec::new();
+        let mut bytes = Vec::new();
         fs::File::open(&path)
             .and_then(|file| {
-                file.take((MAX_TUI_SOURCE_BYTES + 1) as u64)
-                    .read_to_end(&mut source)
+                file.take((MAX_TUI_WASM_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
             })
             .map_err(|cause| {
                 error(
@@ -275,31 +401,39 @@ fn load_tui_entry(
                     format!("cannot read TUI entry {}: {cause}", path.display()),
                 )
             })?;
-        source
+        bytes
     };
-    if source.len() > MAX_TUI_SOURCE_BYTES {
+
+    if wasm_bytes.len() > MAX_TUI_WASM_BYTES {
         return Err(error(
             PluginErrorCode::ResourceLimit,
-            format!("TUI entry exceeds {MAX_TUI_SOURCE_BYTES} bytes"),
+            format!("TUI entry exceeds {MAX_TUI_WASM_BYTES} bytes"),
         ));
     }
-    let source = String::from_utf8(source).map_err(|cause| {
-        error(
-            PluginErrorCode::InvalidManifest,
-            format!("TUI entry must be UTF-8: {cause}"),
-        )
-    })?;
-    Ok(PluginTuiEntry {
-        plugin: plugin.manifest.name.clone().into(),
-        source,
+
+    let mut tui_permissions = plugin.manifest.permissions.tui.clone();
+    if let Some(ui_tui) = plugin.manifest.ui.as_ref().and_then(|ui| ui.tui.as_ref()) {
+        for cap in &ui_tui.capabilities {
+            if !tui_permissions.contains(cap) {
+                tui_permissions.push(cap.clone());
+            }
+        }
+    }
+
+    Ok(PluginTuiWasmEntry {
+        plugin: plugin.manifest.id.clone().into(),
+        wasm_bytes,
+        config_json,
+        cache_dir: Some(config.user_config_dir.join("cache").join("wasm")),
         session_access: plugin.manifest.permissions.session,
+        tui_permissions,
     })
 }
 
 /// Hashes conventionally placed and explicitly configured project plugins.
 ///
 /// Uses the same workspace boundary and project precedence as plugin discovery.
-/// The result is sorted by plugin name.
+/// The result is sorted by plugin ID.
 pub fn project_plugin_hashes(workspace: &Path) -> PluginResult<Vec<(String, String)>> {
     project_plugin_hashes_with(workspace, compute_plugin_hash)
 }
@@ -328,7 +462,7 @@ fn project_plugin_hashes_with(
         .into_iter()
         .map(|plugin| {
             let hash = hash(&plugin.root)?;
-            Ok((plugin.manifest.name, hash))
+            Ok((plugin.manifest.id, hash))
         })
         .collect::<PluginResult<Vec<_>>>()?;
     hashes.sort_by(|left, right| left.0.cmp(&right.0));
@@ -452,7 +586,18 @@ fn add_plugin(
             return;
         }
     };
-    if let Err(reason) = validate_plugin_name(&manifest.name) {
+    if !matches!(manifest.api_version, 1 | 2) {
+        report(PluginError::new(
+            PluginErrorCode::InvalidManifest,
+            format!(
+                "invalid plugin manifest {}: unsupported apiVersion {}",
+                manifest_path.display(),
+                manifest.api_version,
+            ),
+        ));
+        return;
+    }
+    if let Err(reason) = validate_plugin_name(&manifest.id) {
         report(PluginError::new(
             PluginErrorCode::InvalidManifest,
             format!(
@@ -462,12 +607,12 @@ fn add_plugin(
         ));
         return;
     }
-    if !names.insert(manifest.name.clone()) {
+    if !names.insert(manifest.id.clone()) {
         report(PluginError::new(
             PluginErrorCode::InvalidManifest,
             format!(
                 "plugin {} already loaded from a higher-precedence source; skipping {}",
-                manifest.name,
+                manifest.id,
                 root.display(),
             ),
         ));
@@ -481,7 +626,7 @@ fn add_plugin(
     });
 }
 
-fn validate_plugin_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_plugin_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("plugin name must not be empty".to_owned());
     }
@@ -504,8 +649,17 @@ fn validate_plugin_name(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::{LockedPluginEntry, PluginsLockFile, write_plugins_lock};
     use std::fs;
     use tempfile::tempdir;
+    use vanora_wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
+
+    fn dummy_wasm_bytes(tag: &str) -> Vec<u8> {
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(json!({ "tools": [], "commands": [] }).to_string());
+        spec.default_tui_init = Some(ScriptedAction::ok(tag));
+        build_json_scripted_component(&spec).expect("valid scripted wasm component")
+    }
 
     fn write_plugin(root: &Path, name: &str) -> PathBuf {
         let directory = root.join(name);
@@ -513,43 +667,54 @@ mod tests {
         fs::write(
             directory.join("plugin.json"),
             serde_json::json!({
-                "apiVersion": 1,
-                "name": name,
+                "apiVersion": 2,
+                "id": name,
                 "version": "0.1.0",
-                "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
             })
             .to_string(),
         )
         .unwrap();
-        fs::write(
-            directory.join("index.js"),
-            "module.exports = function () {};",
-        )
-        .unwrap();
+        fs::write(directory.join("plugin.wasm"), dummy_wasm_bytes(name)).unwrap();
         directory
     }
 
     #[test]
-    fn frontend_discovery_rechecks_project_source_on_reload() {
+    fn frontend_discovery_rechecks_project_source_on_reload_and_applies_schema_defaults() {
         let workspace = tempdir().unwrap();
         let user = tempdir().unwrap();
         let plugins = workspace.path().join(".vanora/plugins");
         write_plugin(&plugins, "legacy");
         let project = write_plugin(&plugins, "frontend");
+        let first_wasm = dummy_wasm_bytes("v1");
         fs::write(
             project.join("plugin.json"),
             serde_json::json!({
-                "apiVersion": 1,
-                "name": "frontend",
+                "apiVersion": 2,
+                "id": "frontend",
                 "version": "0.1.0",
-                "tui": { "entry": "./tui.js" },
-                "permissions": { "session": "read" }
+                "runtime": { "kind": "wasm", "entry": "plugin.wasm" },
+                "ui": {
+                    "tui": {
+                        "panels": [{ "id": "main", "title": "Main" }]
+                    }
+                },
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "refreshMs": { "type": "integer", "default": 250 }
+                    }
+                },
+                "permissions": {
+                    "session": "read",
+                    "tui": ["session.recentMessages", "draft.insert"]
+                }
             })
             .to_string(),
         )
         .unwrap();
-        let first = "module.exports = () => 1;";
-        fs::write(project.join("tui.js"), first).unwrap();
+        fs::write(project.join("plugin.wasm"), &first_wasm).unwrap();
+
         let settings = VanoraSettings::default();
         let config = DiscoveryConfig {
             workspace: workspace.path(),
@@ -559,7 +724,7 @@ mod tests {
             workspace_trusted: true,
             trust_project: false,
         };
-        let (entries, errors) = discover_tui_plugins(&config);
+        let (entries, errors) = discover_tui_wasm_plugins(&config);
         assert!(entries.is_empty());
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].code, PluginErrorCode::TrustRequired);
@@ -575,16 +740,87 @@ mod tests {
             settings: &settings,
             ..config
         };
-        let (entries, errors) = discover_tui_plugins(&config);
+        let (entries, errors) = discover_tui_wasm_plugins(&config);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].source, first);
+        assert_eq!(entries[0].wasm_bytes, first_wasm);
+        assert_eq!(entries[0].config_json, r#"{"refreshMs":250}"#);
+        assert_eq!(
+            entries[0].cache_dir,
+            Some(user.path().join("cache").join("wasm"))
+        );
         assert_eq!(entries[0].session_access, super::super::SessionAccess::Read);
+        assert_eq!(
+            entries[0].tui_permissions,
+            vec!["session.recentMessages", "draft.insert"]
+        );
 
-        fs::write(project.join("tui.js"), "module.exports = () => 2;").unwrap();
-        let (entries, errors) = discover_tui_plugins(&config);
+        let second_wasm = dummy_wasm_bytes("v2-longer-tag");
+        fs::write(project.join("plugin.wasm"), second_wasm).unwrap();
+        let (entries, errors) = discover_tui_wasm_plugins(&config);
         assert!(entries.is_empty());
         assert_eq!(errors[0].code, PluginErrorCode::TrustRequired);
+    }
+
+    #[test]
+    fn plugins_lock_disables_tui_entry_and_supplies_config() {
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let pkg = write_plugin(&user.path().join("plugins"), "configurable-tui");
+        fs::write(
+            pkg.join("plugin.json"),
+            serde_json::json!({
+                "apiVersion": 2,
+                "id": "configurable-tui",
+                "version": "0.2.0",
+                "tui": { "entry": "./plugin.wasm" },
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "theme": { "type": "string", "default": "dark" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut lock = PluginsLockFile {
+            lock_version: 1,
+            plugins: BTreeMap::new(),
+        };
+        lock.plugins.insert(
+            "configurable-tui".to_owned(),
+            LockedPluginEntry {
+                version: "0.2.0".to_owned(),
+                source: "local".to_owned(),
+                sha256: "sha256:abc".to_owned(),
+                approved_permissions_hash: "sha256:def".to_owned(),
+                enabled: false,
+                config: Some(json!({ "theme": "solarized" })),
+            },
+        );
+        write_plugins_lock(user.path(), &lock).unwrap();
+
+        let cfg = DiscoveryConfig {
+            workspace: workspace.path(),
+            user_config_dir: user.path(),
+            settings: &VanoraSettings::default(),
+            cli_plugins: &[],
+            workspace_trusted: true,
+            trust_project: false,
+        };
+        let (entries, errors) = discover_tui_wasm_plugins(&cfg);
+        assert!(errors.is_empty());
+        assert!(entries.is_empty());
+
+        lock.plugins.get_mut("configurable-tui").unwrap().enabled = true;
+        write_plugins_lock(user.path(), &lock).unwrap();
+
+        let (entries, errors) = discover_tui_wasm_plugins(&cfg);
+        assert!(errors.is_empty());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].config_json, r#"{"theme":"solarized"}"#);
     }
 
     #[test]
@@ -595,15 +831,15 @@ mod tests {
         fs::write(
             package.join("plugin.json"),
             serde_json::json!({
-                "apiVersion": 1,
-                "name": "frontend",
+                "apiVersion": 2,
+                "id": "frontend",
                 "version": "0.1.0",
-                "tui": { "entry": "../outside.js" }
+                "tui": { "entry": "../outside.wasm" }
             })
             .to_string(),
         )
         .unwrap();
-        let (entries, errors) = discover_tui_plugins(&DiscoveryConfig {
+        let (entries, errors) = discover_tui_wasm_plugins(&DiscoveryConfig {
             workspace: workspace.path(),
             user_config_dir: user.path(),
             settings: &VanoraSettings::default(),
@@ -644,14 +880,12 @@ mod tests {
         let discovered = discover(&config);
         let names = discovered
             .iter()
-            .map(|plugin| plugin.manifest.name.as_str())
+            .map(|plugin| plugin.manifest.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["shared", "settings-only", "project-only"]);
         assert_eq!(discovered[0].source, PluginSource::Cli);
         assert_eq!(discovered[1].source, PluginSource::Settings);
         assert_eq!(discovered[2].source, PluginSource::Project);
-
-        // The global duplicate is not loaded.
         assert!(!discovered.iter().any(|plugin| plugin.root == global_plugin));
     }
 
@@ -740,16 +974,16 @@ mod tests {
             fs::write(
                 directory.join("plugin.json"),
                 serde_json::json!({
-                    "apiVersion": 1,
-                    "name": "shared",
+                    "apiVersion": 2,
+                    "id": "shared",
                     "version": "0.1.0",
-                    "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                    "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
                 })
                 .to_string(),
             )
             .unwrap();
         }
-        fs::write(second.join("index.js"), "module.exports = 1;").unwrap();
+        fs::write(second.join("plugin.wasm"), dummy_wasm_bytes("different")).unwrap();
 
         assert_eq!(
             project_plugin_hashes(workspace.path()).unwrap(),
@@ -784,8 +1018,7 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert!(is_trusted(&discovered[0], &config).unwrap());
 
-        // A content change invalidates the saved hash.
-        fs::write(project.join("index.js"), "module.exports = 1;").unwrap();
+        fs::write(project.join("plugin.wasm"), dummy_wasm_bytes("modified")).unwrap();
         let discovered = discover(&config);
         assert!(!is_trusted(&discovered[0], &config).unwrap());
 
@@ -799,9 +1032,8 @@ mod tests {
         let workspace = tempdir().unwrap();
         let user = tempdir().unwrap();
         let project = write_plugin(&workspace.path().join(".vanora/plugins"), "project");
-        let index = project.join("index.js");
+        let wasm_file = project.join("plugin.wasm");
 
-        // Populate the display cache with the approved bytes.
         let approved = compute_plugin_hash(&project).unwrap();
         let trusted = VanoraSettings {
             trusted_plugins: [(String::from("project"), approved.clone())].into(),
@@ -818,13 +1050,12 @@ mod tests {
         let discovered = discover(&config);
         assert!(is_trusted(&discovered[0], &config).unwrap());
 
-        // Same length and the original mtime: the display cache still returns
-        // the approved digest, but the trust decision must hash the new bytes.
-        let original = fs::metadata(&index).unwrap().modified().unwrap();
-        let mut changed = fs::read(&index).unwrap();
-        changed[0] = b'M';
-        fs::write(&index, &changed).unwrap();
-        let handle = fs::File::options().write(true).open(&index).unwrap();
+        let original = fs::metadata(&wasm_file).unwrap().modified().unwrap();
+        let mut changed = fs::read(&wasm_file).unwrap();
+        let last_idx = changed.len() - 1;
+        changed[last_idx] ^= 0xff;
+        fs::write(&wasm_file, &changed).unwrap();
+        let handle = fs::File::options().write(true).open(&wasm_file).unwrap();
         handle.set_modified(original).unwrap();
 
         assert_eq!(compute_plugin_hash(&project).unwrap(), approved);
@@ -855,15 +1086,15 @@ mod tests {
             fs::write(
                 dir.join("plugin.json"),
                 serde_json::json!({
-                    "apiVersion": 1,
+                    "apiVersion": 2,
                     "name": bad_name,
                     "version": "0.1.0",
-                    "runtime": { "kind": "inprocess-quickjs", "entry": "index.js" }
+                    "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
                 })
                 .to_string(),
             )
             .unwrap();
-            fs::write(dir.join("index.js"), "module.exports = function () {};").unwrap();
+            fs::write(dir.join("plugin.wasm"), dummy_wasm_bytes("bad")).unwrap();
         }
         let settings = VanoraSettings::default();
         let config = DiscoveryConfig {

@@ -4525,6 +4525,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenon"
+version = "0.1.0"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "termcolor"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5195,12 +5206,14 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rquickjs",
+ "rusqlite",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tenon",
  "time",
  "tokio",
  "tokio-tungstenite",
@@ -5212,6 +5225,7 @@ dependencies = [
  "vanora-durable",
  "vanora-protocol",
  "vanora-session",
+ "vanora-wasm-host",
  "windows-sys 0.61.2",
  "yaml-rust2",
  "zstd",

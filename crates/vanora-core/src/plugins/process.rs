@@ -67,7 +67,8 @@ impl Drop for RequestTaintGuard<'_> {
     }
 }
 
-pub(crate) struct ProcessHost {
+/// Live handle to an external plugin process speaking Vanora's length-prefixed JSON protocol.
+pub struct ProcessHost {
     plugin: PluginId,
     io: Mutex<ProcessIo>,
     tools: Vec<PluginToolSpec>,
@@ -77,7 +78,7 @@ pub(crate) struct ProcessHost {
 
 impl ProcessHost {
     pub(crate) async fn spawn(manifest: &PluginManifest, root: &Path) -> PluginResult<Self> {
-        if manifest.api_version != 1 {
+        if !matches!(manifest.api_version, 1 | 2) {
             return Err(PluginError::for_plugin(
                 PluginErrorCode::InvalidManifest,
                 manifest.name.clone(),
@@ -158,7 +159,7 @@ impl ProcessHost {
                 &json!({
                     "type": "initialize",
                     "id": id,
-                    "apiVersion": 1,
+                    "apiVersion": manifest.api_version,
                     "plugin": {
                         "name": manifest.name,
                         "version": manifest.version,
@@ -420,8 +421,7 @@ impl ProcessHost {
         write_message(io, &response).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn shutdown(&mut self) {
+    pub(crate) async fn shutdown(&self) {
         let mut io = self.io.lock().await;
         let id = next_id(&mut io);
         let _ = write_message(&mut io, &json!({ "type": "shutdown", "id": id })).await;
@@ -498,48 +498,11 @@ fn log_message(message: &Value) {
 }
 
 fn event_name(event: PluginEventName) -> &'static str {
-    match event {
-        PluginEventName::SessionStart => "session_start",
-        PluginEventName::SessionShutdown => "session_shutdown",
-        PluginEventName::Input => "input",
-        PluginEventName::BeforeAgentStart => "before_agent_start",
-        PluginEventName::ToolCall => "tool_call",
-        PluginEventName::ToolResult => "tool_result",
-        PluginEventName::AgentStart => "agent_start",
-        PluginEventName::AgentEnd => "agent_end",
-        PluginEventName::AgentSettled => "agent_settled",
-        PluginEventName::TurnStart => "turn_start",
-        PluginEventName::TurnEnd => "turn_end",
-        PluginEventName::MessageStart => "message_start",
-        PluginEventName::MessageUpdate => "message_update",
-        PluginEventName::MessageEnd => "message_end",
-        PluginEventName::ToolExecutionStart => "tool_execution_start",
-        PluginEventName::ToolExecutionUpdate => "tool_execution_update",
-        PluginEventName::ToolExecutionEnd => "tool_execution_end",
-    }
+    event.as_str()
 }
 
 fn event_from_str(name: &str) -> Option<PluginEventName> {
-    Some(match name {
-        "session_start" => PluginEventName::SessionStart,
-        "session_shutdown" => PluginEventName::SessionShutdown,
-        "input" => PluginEventName::Input,
-        "before_agent_start" => PluginEventName::BeforeAgentStart,
-        "tool_call" => PluginEventName::ToolCall,
-        "tool_result" => PluginEventName::ToolResult,
-        "agent_start" => PluginEventName::AgentStart,
-        "agent_end" => PluginEventName::AgentEnd,
-        "agent_settled" => PluginEventName::AgentSettled,
-        "turn_start" => PluginEventName::TurnStart,
-        "turn_end" => PluginEventName::TurnEnd,
-        "message_start" => PluginEventName::MessageStart,
-        "message_update" => PluginEventName::MessageUpdate,
-        "message_end" => PluginEventName::MessageEnd,
-        "tool_execution_start" => PluginEventName::ToolExecutionStart,
-        "tool_execution_update" => PluginEventName::ToolExecutionUpdate,
-        "tool_execution_end" => PluginEventName::ToolExecutionEnd,
-        _ => return None,
-    })
+    PluginEventName::from_event_str(name)
 }
 
 #[derive(Deserialize)]
@@ -745,19 +708,17 @@ while True:
         )
         .unwrap();
         std::fs::write(directory.path().join("input.txt"), "hello action").unwrap();
-        let manifest = PluginManifest {
-            api_version: 1,
-            name: "process-test".to_owned(),
-            version: "0.1.0".to_owned(),
-            description: None,
-            runtime: Some(PluginRuntime::Process {
-                command: vec!["python3".to_owned(), "plugin.py".to_owned()],
-            }),
-            tui: None,
-            resources: Default::default(),
-            permissions: Default::default(),
-        };
-        let mut host = ProcessHost::spawn(&manifest, directory.path())
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 2,
+            "id": "process-test",
+            "version": "0.1.0",
+            "runtime": {
+                "kind": "process",
+                "command": ["python3", "plugin.py"]
+            }
+        }))
+        .unwrap();
+        let host = ProcessHost::spawn(&manifest, directory.path())
             .await
             .unwrap();
         assert_eq!(host.tools()[0].name, "hello");
@@ -823,6 +784,10 @@ while True:
             mcp: crate::mcp::McpClientManager::empty(directory.path().to_path_buf()),
             cancellation: crate::CancellationToken::new(),
             image_resize: None,
+            plugin_auto_turns: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            llm_sampler: None,
+            subagent_runner: None,
+            notification_sink: None,
         });
         let permissions = PluginPermissions {
             tools: vec!["read".to_owned()],
@@ -902,20 +867,18 @@ while True:
 "#,
         )
         .unwrap();
-        let manifest = PluginManifest {
-            api_version: 1,
-            name: "slow-plugin".to_owned(),
-            version: "0.1.0".to_owned(),
-            description: None,
-            runtime: Some(PluginRuntime::Process {
-                command: vec!["python3".to_owned(), "slow_plugin.py".to_owned()],
-            }),
-            tui: None,
-            resources: Default::default(),
-            permissions: Default::default(),
-        };
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 2,
+            "id": "slow-plugin",
+            "version": "0.1.0",
+            "runtime": {
+                "kind": "process",
+                "command": ["python3", "slow_plugin.py"]
+            }
+        }))
+        .unwrap();
 
-        let mut host = ProcessHost::spawn(&manifest, directory.path())
+        let host = ProcessHost::spawn(&manifest, directory.path())
             .await
             .unwrap();
         let error = host

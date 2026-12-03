@@ -251,15 +251,41 @@ pub fn discover_agents(
     project_dir: impl AsRef<Path>,
     scope: AgentScope,
 ) -> Result<Vec<SubagentDefinition>> {
-    let (definitions, _) = discover_agent_catalog(user_dir.as_ref(), project_dir.as_ref(), scope)?;
+    discover_agents_with_extras(user_dir, project_dir, scope, &[])
+}
+
+/// Read `.toml` and frontmatter `.md` subagent definitions from user, project, and
+/// plugin-contributed `extra_paths`.
+pub fn discover_agents_with_extras(
+    user_dir: impl AsRef<Path>,
+    project_dir: impl AsRef<Path>,
+    scope: AgentScope,
+    extra_paths: &[PathBuf],
+) -> Result<Vec<SubagentDefinition>> {
+    let (definitions, _) = discover_agent_catalog_with_extras(
+        user_dir.as_ref(),
+        project_dir.as_ref(),
+        scope,
+        extra_paths,
+    )?;
     Ok(definitions.into_values().collect())
 }
 
 /// Load definitions and track project provenance from the same filesystem read.
+#[cfg(test)]
 pub(crate) fn discover_agent_catalog(
     user_dir: &Path,
     project_dir: &Path,
     scope: AgentScope,
+) -> Result<(BTreeMap<String, SubagentDefinition>, HashSet<String>)> {
+    discover_agent_catalog_with_extras(user_dir, project_dir, scope, &[])
+}
+
+pub(crate) fn discover_agent_catalog_with_extras(
+    user_dir: &Path,
+    project_dir: &Path,
+    scope: AgentScope,
+    extra_paths: &[PathBuf],
 ) -> Result<(BTreeMap<String, SubagentDefinition>, HashSet<String>)> {
     let mut definitions = builtin_agents()
         .into_iter()
@@ -267,6 +293,7 @@ pub(crate) fn discover_agent_catalog(
         .collect::<BTreeMap<_, _>>();
 
     if matches!(scope, AgentScope::User | AgentScope::Both) {
+        read_extra_paths(extra_paths, &mut definitions)?;
         read_scope(user_dir, &mut definitions)?;
     }
 
@@ -279,6 +306,22 @@ pub(crate) fn discover_agent_catalog(
     let project_ids = project_definitions.keys().cloned().collect();
     definitions.extend(project_definitions);
     Ok((definitions, project_ids))
+}
+
+fn read_extra_paths(
+    extra_paths: &[PathBuf],
+    definitions: &mut BTreeMap<String, SubagentDefinition>,
+) -> Result<()> {
+    for extra in extra_paths {
+        if extra.is_file() {
+            if let Some(def) = parse_definition_any(extra)? {
+                definitions.insert(def.id.clone(), def);
+            }
+        } else if extra.is_dir() {
+            read_scope(extra, definitions)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_scope(
@@ -302,10 +345,12 @@ fn read_scope(
     let mut source_paths = BTreeMap::<String, PathBuf>::new();
 
     for path in paths {
-        if path.extension().is_none_or(|extension| extension != "toml") || !path.is_file() {
+        if !path.is_file() {
             continue;
         }
-        let definition = parse_definition(&path)?;
+        let Some(definition) = parse_definition_any(&path)? else {
+            continue;
+        };
         if let Some(previous_path) = source_paths.get(&definition.id) {
             bail!(
                 "duplicate subagent id {:?} in {} and {}",
@@ -387,6 +432,152 @@ struct AgentToml {
     isolation: Option<String>,
     #[serde(default)]
     developer_instructions: String,
+}
+
+fn parse_definition_any(path: &Path) -> Result<Option<SubagentDefinition>> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("toml") => parse_definition(path).map(Some),
+        Some("md") => parse_markdown_definition(path),
+        _ => Ok(None),
+    }
+}
+
+fn parse_markdown_definition(path: &Path) -> Result<Option<SubagentDefinition>> {
+    use yaml_rust2::Yaml;
+
+    let source = fs::read_to_string(path)
+        .with_context(|| format!("read subagent markdown definition {}", path.display()))?;
+    let (frontmatter, body) = crate::prompt_templates::parse_markdown_resource(&source)
+        .with_context(|| format!("parse subagent markdown frontmatter {}", path.display()))?;
+    let Yaml::Hash(map) = frontmatter else {
+        // Plain documentation Markdown without a YAML frontmatter mapping is ignored.
+        return Ok(None);
+    };
+
+    let get_str = |keys: &[&str]| -> Option<String> {
+        for key in keys {
+            if let Some(val) = map.get(&Yaml::String((*key).to_owned()))
+                && let Some(s) = val.as_str()
+            {
+                return Some(s.trim().to_owned());
+            }
+        }
+        None
+    };
+
+    let get_str_list = |keys: &[&str]| -> Result<Vec<String>> {
+        for key in keys {
+            if let Some(val) = map.get(&Yaml::String((*key).to_owned())) {
+                return match val {
+                    Yaml::Null => Ok(Vec::new()),
+                    Yaml::String(csv) => Ok(csv
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()),
+                    Yaml::Array(items) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            let s = item.as_str().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "subagent field '{key}' in {} must contain strings",
+                                    path.display()
+                                )
+                            })?;
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.push(trimmed.to_owned());
+                            }
+                        }
+                        Ok(out)
+                    }
+                    _ => bail!(
+                        "subagent field '{key}' in {} must be a list of strings",
+                        path.display()
+                    ),
+                };
+            }
+        }
+        Ok(Vec::new())
+    };
+
+    let fallback_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let name = get_str(&["name"]).unwrap_or(fallback_stem);
+    if name.is_empty() {
+        bail!(
+            "subagent definition {} is missing a non-empty name",
+            path.display()
+        );
+    }
+    validate_name(&name).with_context(|| format!("invalid subagent name in {}", path.display()))?;
+
+    let description = get_str(&["description"]).unwrap_or_default();
+    if description.is_empty() {
+        bail!(
+            "subagent definition {} is missing a non-empty description",
+            path.display()
+        );
+    }
+
+    let max_turns = match map
+        .get(&Yaml::String("max_turns".to_owned()))
+        .or_else(|| map.get(&Yaml::String("maxTurns".to_owned())))
+    {
+        None | Some(Yaml::Null) => None,
+        Some(Yaml::Integer(n)) if *n > 0 => Some(*n as u64),
+        Some(_) => bail!(
+            "subagent definition {} must set max_turns to a positive integer",
+            path.display()
+        ),
+    };
+
+    let permission_mode = get_str(&["permission_mode", "permissionMode"]);
+    if let Some(mode) = permission_mode.as_deref()
+        && !matches!(mode, "default" | "accept-edits" | "plan" | "read-only")
+    {
+        bail!(
+            "subagent definition {} has unsupported permission_mode {mode:?}; expected default, accept-edits, plan, or read-only",
+            path.display()
+        );
+    }
+
+    let effort = get_str(&["model_reasoning_effort", "effort"]);
+    if let Some(eff) = effort.as_deref()
+        && !matches!(eff, "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+    {
+        bail!(
+            "subagent definition {} has unsupported model_reasoning_effort {eff:?}; expected minimal, low, medium, high, xhigh, or max",
+            path.display()
+        );
+    }
+
+    let isolation_raw = get_str(&["isolation"]);
+    let instructions = if !body.trim().is_empty() {
+        body.trim().to_owned()
+    } else {
+        get_str(&["developer_instructions", "developerInstructions"]).unwrap_or_default()
+    };
+
+    Ok(Some(SubagentDefinition {
+        id: name.clone(),
+        name,
+        builtin: false,
+        description,
+        tools: get_str_list(&["tools"])?,
+        model: get_str(&["model"]).filter(|m| !m.is_empty()),
+        isolation: parse_isolation(isolation_raw.as_deref(), path)?,
+        disallowed_tools: get_str_list(&["disallowed_tools", "disallowedTools"])?,
+        permission_mode,
+        max_turns,
+        effort,
+        instructions,
+    }))
 }
 
 fn parse_definition(path: &Path) -> Result<SubagentDefinition> {
