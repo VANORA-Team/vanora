@@ -484,7 +484,12 @@ fn dispatch_worker_event(
     );
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-        tab.app.handle_worker_event(event);
+        match event {
+            UiEvent::PluginPanelLoaded(request, result) => {
+                crate::plugin_panel::deliver(tab, request, result)
+            }
+            event => tab.app.handle_worker_event(event),
+        }
     }
     if history_changed
         && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)

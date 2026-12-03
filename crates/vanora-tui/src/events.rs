@@ -20,6 +20,10 @@ pub(crate) enum SavedSessionMutation {
 pub(crate) enum UiEvent {
     HistorySearchReady,
     TuiPluginResult(Box<tui_plugins::ClientResult>),
+    PluginPanelLoaded(
+        u64,
+        std::result::Result<crate::plugin_panel::Snapshot, String>,
+    ),
     HostTask(Box<host_tasks::Event>),
     PromptAutocompleteResults {
         request_id: u64,

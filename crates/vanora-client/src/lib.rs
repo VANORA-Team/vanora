@@ -485,6 +485,27 @@ impl RemoteServerClient {
             .context("read Core project plugin trust")
     }
 
+    /// List plugins in the Core owner's server catalog.
+    pub async fn server_plugins(&self) -> Result<serde_json::Value> {
+        let url = self.endpoint(&["v2", "plugins"])?;
+        self.get_json(self.http.get(url)).await
+    }
+
+    /// Rediscover plugins on a running Core host.
+    pub async fn reload_server_plugins(&self) -> Result<serde_json::Value> {
+        let url = self.endpoint(&["v2", "plugins", "reload"])?;
+        self.get_json(self.http.post(url)).await
+    }
+
+    /// Enable or disable a plugin in the running Core catalog.
+    pub async fn set_server_plugin_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let operation = if enabled { "enable" } else { "disable" };
+        let url = self.endpoint(&["v2", "plugins", id, operation])?;
+        self.get_json::<serde_json::Value>(self.http.post(url))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn update_project_plugin_trust(
         &self,
         session_id: &str,

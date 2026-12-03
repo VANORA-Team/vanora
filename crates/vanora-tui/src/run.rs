@@ -1883,6 +1883,12 @@ async fn run_with_args(
             }
             tui_plugins::bind(&mut tabs[active_tab], &tui_plugin_catalog);
             if !trust_dialog_open
+                && crate::plugin_panel::dispatch(&mut tabs[active_tab], &terminal_event, &event_tx)
+            {
+                changed = true;
+                continue;
+            }
+            if !trust_dialog_open
                 && tui_plugins::dispatch_with_tab_row(
                     &mut tabs[active_tab].app,
                     &terminal_event,
@@ -4114,6 +4120,11 @@ async fn run_with_args(
                     if app.history_search.is_none() && tui_plugins::is_open(app) {
                         tui_plugins::draw(app, frame);
                         rows.images.clear();
+                    }
+                    if let Some(panel) = &app.plugin_panel {
+                        crate::plugin_panel::draw(panel, frame);
+                        rows.images.clear();
+                        rows.caret = None;
                     }
                     rows
                 },

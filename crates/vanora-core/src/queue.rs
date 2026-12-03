@@ -420,6 +420,15 @@ impl AgentQueueHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plugins);
     }
 
+    /// Manager used by this session for plugin tools and commands.
+    pub fn plugin_manager(&self) -> Option<Arc<plugins::PluginManager>> {
+        self.0
+            .plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn set_prompt_templates(&self, templates: Arc<PromptTemplates>) {
         self.0
             .prompt_resources

@@ -29,6 +29,7 @@ mod pairing_qr;
 mod panels;
 mod paste;
 mod pickers;
+mod plugin_panel;
 mod preferences;
 mod program_status;
 mod prompt;

@@ -1549,7 +1549,8 @@ Settings and Core plugin registrations are captured when the session opens.
 
 From a remote TUI tab, `/trust` shows plugins in the attached Core workspace.
 The Core verifies publisher signatures using `trustedPluginSigners` in its user
-settings. `/trust` records approvals for verified packages only.
+settings. `/trust` records approvals for verified packages only. The `/plugins`
+panel provides Core owners with live catalog controls.
 Owner and paired-device access can save the decision to the Core user's
 `trustedPlugins` settings. The Core rehashes the project packages before
 saving. If the reviewed workspace or package hashes changed, open `/trust`

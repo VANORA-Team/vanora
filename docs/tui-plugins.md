@@ -170,6 +170,14 @@ package digest and invalidates saved trust on the next load or `/reload`. For si
 review the new signature with `/trust` after the publisher signs the updated package, then run
 `/reload` to activate it.
 
+## Plugin management
+
+Open `/plugins` to see installed plugins, enable or disable the selected plugin,
+or reload the catalog. In a local tab, press **A** to install a package into the
+current project or **Delete** to remove the selected package after confirming.
+In a Core owner tab, the panel manages the running Core catalog. Install or
+remove package files on the Core host before reloading.
+
 ## Publisher signatures
 
 `/trust` verifies an Ed25519 signature over the package contents and shows whether

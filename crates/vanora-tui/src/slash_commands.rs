@@ -988,6 +988,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both)
     .view_only(),
     Command::new(
+        "plugins",
+        "Manage Vanora plugins",
+        "",
+        Session(crate::plugin_panel::open),
+    )
+    .requires_settled_session()
+    .requires_host_access(),
+    Command::new(
         "trust",
         "Save project trust decision for future sessions",
         "",
