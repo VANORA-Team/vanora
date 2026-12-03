@@ -290,6 +290,85 @@ async fn openai_codex_exchange_stores_the_jwt_account_id() {
     assert!(request.contains("code_verifier=verifier-2"));
 }
 
+const VANORA_DEVICE_AUTHORIZATION: &str = r#"{
+    "device_code":"device-secret",
+    "user_code":"TEST-CODE",
+    "verification_uri":"https://auth.vanora.dev/realms/vanora/device",
+    "expires_in":60,
+    "interval":1
+}"#;
+
+#[tokio::test]
+async fn vanora_device_login_polls_until_approved_and_returns_oauth_credentials() {
+    let (device_url, device_request) =
+        one_shot_json_server(200, VANORA_DEVICE_AUTHORIZATION.to_owned()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+    let token_requests = tokio::spawn(async move {
+        let pending =
+            serve_json_response(&listener, 400, r#"{"error":"authorization_pending"}"#).await;
+        let approved = serve_json_response(
+            &listener,
+            200,
+            r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}"#,
+        )
+        .await;
+        [pending, approved]
+    });
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let login = interaction(Vec::new(), notices.clone());
+    let credential = super::vanora_api::device_code_login(&device_url, &token_url, &login)
+        .await
+        .expect("device login succeeds after approval");
+
+    let device_request = device_request.await.unwrap();
+    assert!(device_request.contains("client_id=vanora-agent"));
+    assert!(device_request.contains("scope=openid+offline_access"));
+    for token_request in token_requests.await.unwrap() {
+        assert!(token_request.contains("client_id=vanora-agent"));
+        assert!(
+            token_request
+                .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
+        );
+        assert!(token_request.contains("device_code=device-secret"));
+    }
+    assert!(matches!(
+        notices.lock().unwrap().as_slice(),
+        [LoginNotice::DeviceCode {
+            user_code,
+            verification_uri,
+            expires_in_seconds: Some(60),
+        }] if user_code == "TEST-CODE"
+            && verification_uri == "https://auth.vanora.dev/realms/vanora/device"
+    ));
+    assert_eq!(credential["type"], "oauth");
+    assert_eq!(credential["access"], "access-1");
+    assert_eq!(credential["refresh"], "refresh-1");
+    assert!(credential["expires"].as_u64().unwrap() > super::support::now_millis().unwrap() as u64);
+}
+
+#[tokio::test]
+async fn vanora_device_login_stops_when_authorization_is_denied_or_expired() {
+    for (error, message) in [
+        (
+            "access_denied",
+            "Vanora API device authorization was denied",
+        ),
+        ("expired_token", "Vanora API device code expired"),
+    ] {
+        let (device_url, device_request) =
+            one_shot_json_server(200, VANORA_DEVICE_AUTHORIZATION.to_owned()).await;
+        let (token_url, token_request) =
+            one_shot_json_server(400, json!({"error": error}).to_string()).await;
+        let result =
+            super::vanora_api::device_code_login(&device_url, &token_url, &quiet_interaction())
+                .await;
+        assert_eq!(result.unwrap_err().to_string(), message);
+        device_request.await.unwrap();
+        token_request.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn openrouter_exchange_returns_a_permanent_key_and_no_refresh_token() {
     let (token_url, request) =
@@ -614,60 +693,62 @@ async fn one_shot_json_server(status: u16, body: String) -> (String, JoinHandle<
         .await
         .expect("bind fake token server");
     let address = listener.local_addr().expect("read fake server address");
-    let task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept token request");
-        let mut buffer = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let header_end = loop {
-            let count = stream.read(&mut chunk).await.expect("read token request");
-            if count == 0 {
-                break None;
-            }
-            buffer.extend_from_slice(&chunk[..count]);
-            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                break Some(position);
-            }
-        };
-        let Some(header_end) = header_end else {
-            return String::new();
-        };
-        let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        let body_start = header_end + 4;
-        while buffer.len() < body_start + content_length {
-            let count = stream.read(&mut chunk).await.expect("read token body");
-            if count == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..count]);
-        }
-        let request_body = buffer
-            .get(body_start..body_start + content_length)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default();
-        let response = format!(
-            "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            if (200..300).contains(&status) {
-                "OK"
-            } else {
-                "Error"
-            },
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .await
-            .expect("write token response");
-        stream.shutdown().await.expect("close token response");
-        request_body
-    });
+    let task = tokio::spawn(async move { serve_json_response(&listener, status, &body).await });
     (format!("http://{address}/token"), task)
+}
+
+async fn serve_json_response(listener: &TcpListener, status: u16, body: &str) -> String {
+    let (mut stream, _) = listener.accept().await.expect("accept token request");
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        let count = stream.read(&mut chunk).await.expect("read token request");
+        if count == 0 {
+            break None;
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break Some(position);
+        }
+    };
+    let Some(header_end) = header_end else {
+        return String::new();
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        let count = stream.read(&mut chunk).await.expect("read token body");
+        if count == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..count]);
+    }
+    let request_body = buffer
+        .get(body_start..body_start + content_length)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    let response = format!(
+        "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        if (200..300).contains(&status) {
+            "OK"
+        } else {
+            "Error"
+        },
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .expect("write token response");
+    stream.shutdown().await.expect("close token response");
+    request_body
 }

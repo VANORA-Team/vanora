@@ -298,9 +298,15 @@ For browser OAuth, paste the final redirect URL or authorization code into
 the prompt if the browser cannot reach the host's loopback callback. The
 masked field scrolls horizontally as you edit long values. For
 device-code OAuth, use the verification URL and code when the provider
-offers that method. Providers that use credentials from a file or a local
-tool, such as Google Application Default Credentials, resolve them on the
-Core machine. Prepare those credentials on the host first.
+offers that method. For Vanora API, run `/login vanora` and choose **Sign in with
+Vanora**, then choose browser sign-in or **Sign in with a device code**. With a
+device code, open the displayed verification URL in any browser and enter the
+code. Vanora completes sign-in automatically after you approve the request.
+The same choices are available when signing in locally.
+
+Providers that use credentials from a file or a local tool, such as Google
+Application Default Credentials, resolve them on the Core machine. Prepare
+those credentials on the host first.
 
 Credential changes apply to newly started workers. Active sessions retain
 the credentials they already loaded. Environment variables and explicit

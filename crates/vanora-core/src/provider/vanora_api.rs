@@ -26,6 +26,8 @@ const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
 pub(super) const CLIENT_ID: &str = "vanora-agent";
 pub(super) const AUTHORIZATION_URL: &str =
     "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth";
+pub(super) const DEVICE_AUTHORIZATION_URL: &str =
+    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth/device";
 pub(super) const TOKEN_URL: &str =
     "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/token";
 const ORIGIN: &str = "https://vanora.dev";
