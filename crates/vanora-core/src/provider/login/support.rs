@@ -173,20 +173,47 @@ pub(super) fn callback_host(options: Option<&str>) -> String {
         .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
+/// Returns `$BROWSER` when it names a single executable path or binary without
+/// whitespace or control characters so it can be launched directly without a
+/// shell.
+fn browser_command_from_env(value: Option<&std::ffi::OsStr>) -> Option<std::ffi::OsString> {
+    let trimmed = value?.to_str()?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    Some(std::ffi::OsString::from(trimmed))
+}
+
 pub(super) fn open_browser(url: &str) {
     let Some(url) = trusted_http_url(Some(url)) else {
         return;
     };
+    if let Some(program) = browser_command_from_env(std::env::var_os("BROWSER").as_deref())
+        && std::process::Command::new(program)
+            .arg(&url)
+            .env_remove(crate::OSC7577_TOKEN_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    {
+        return;
+    }
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = std::process::Command::new("xdg-open");
-        command.arg(url);
+        command.arg(&url);
         command
     };
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut command = std::process::Command::new("open");
-        command.arg(url);
+        command.arg(&url);
         command
     };
     #[cfg(target_os = "windows")]
@@ -198,7 +225,7 @@ pub(super) fn open_browser(url: &str) {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let mut command = {
         let mut command = std::process::Command::new("true");
-        command.arg(url);
+        command.arg(&url);
         command
     };
     let _ = command
@@ -711,4 +738,36 @@ where
         bail!("{timeout_message} after one or more slow_down responses");
     }
     bail!("{timeout_message}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::browser_command_from_env;
+
+    #[test]
+    fn browser_env_accepts_direct_executable_paths_and_rejects_shell_strings() {
+        assert_eq!(
+            browser_command_from_env(Some(OsStr::new(
+                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+            )))
+            .as_deref(),
+            Some(OsStr::new(
+                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
+            ))
+        );
+        assert_eq!(
+            browser_command_from_env(Some(OsStr::new("  firefox  "))).as_deref(),
+            Some(OsStr::new("firefox"))
+        );
+        for rejected in ["", "   ", "firefox --private", "open\n--evil", "sh\t-c"] {
+            assert_eq!(
+                browser_command_from_env(Some(OsStr::new(rejected))),
+                None,
+                "{rejected:?} must not be invoked as a browser executable"
+            );
+        }
+        assert_eq!(browser_command_from_env(None), None);
+    }
 }
