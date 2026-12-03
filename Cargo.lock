@@ -5309,6 +5309,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "mdns-sd",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5320,6 +5321,7 @@ dependencies = [
  "vanora-core",
  "vanora-durable",
  "vanora-protocol",
+ "vanora-wasm-host",
 ]
 
 [[package]]

@@ -427,7 +427,7 @@ async fn serve_inner(
     if lan_pairing {
         app = crate::pairing::routes(app);
     }
-    let app = crate::host_tasks::routes(app).with_state(state);
+    let app = crate::plugins_http::routes(crate::host_tasks::routes(app)).with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {

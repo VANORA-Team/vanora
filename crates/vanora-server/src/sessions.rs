@@ -1178,6 +1178,7 @@ pub struct SessionManager {
     refresh_provider_auth: bool,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
+    plugins: Arc<vanora_core::plugins::PluginManager>,
     session_defaults: SessionDefaults,
     settings: Arc<VanoraSettings>,
     workspace_resource_options: WorkspaceResourceOptions,
@@ -1263,6 +1264,8 @@ impl SessionManager {
             refresh_provider_auth: false,
             prompt_templates,
             skills,
+            plugins: vanora_core::plugins::global_plugins()
+                .unwrap_or_else(|| Arc::new(vanora_core::plugins::PluginManager::empty())),
             session_defaults: SessionDefaults::default(),
             settings,
             workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
@@ -1286,6 +1289,52 @@ impl SessionManager {
     pub fn with_workspace_resource_options(mut self, options: WorkspaceResourceOptions) -> Self {
         self.workspace_resource_options = options;
         self
+    }
+
+    /// Attach an explicit plugin manager to this server instance.
+    pub fn with_plugins(mut self, plugins: Arc<vanora_core::plugins::PluginManager>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    /// Return the server's plugin manager.
+    pub fn plugins(&self) -> &Arc<vanora_core::plugins::PluginManager> {
+        &self.plugins
+    }
+
+    pub(crate) async fn reload_plugins(&self) -> Vec<vanora_core::plugins::PluginError> {
+        let Some(cli_plugins) = &self.workspace_resource_options.cli_plugins else {
+            return Vec::new();
+        };
+        let workspace = self.default_workspace().to_path_buf();
+        let user_config_dir = self.workspace_resource_options.user_config_dir.clone();
+        let default_trusted = self.config.workspace_trusted;
+        let trust_store = self.workspace_trust_store();
+        let (workspace_trusted, settings) = tokio::task::spawn_blocking(move || {
+            let trusted = trust_store
+                .status(&workspace)
+                .ok()
+                .and_then(|status| status.trusted)
+                .unwrap_or(default_trusted);
+            let settings = if trusted {
+                VanoraSettings::read_for_workspace(&workspace, &user_config_dir)
+            } else {
+                VanoraSettings::read_for_user(&user_config_dir)
+            };
+            (trusted, settings)
+        })
+        .await
+        .unwrap_or_else(|_| (default_trusted, (*self.settings).clone()));
+
+        let load_config = vanora_core::plugins::PluginLoadConfig {
+            workspace: self.default_workspace(),
+            user_config_dir: &self.workspace_resource_options.user_config_dir,
+            settings: &settings,
+            cli_plugins,
+            workspace_trusted,
+            trust_project: false,
+        };
+        self.plugins.reload_from_config(&load_config).await
     }
 
     pub(crate) fn plugin_trust_settings_path(&self) -> PathBuf {

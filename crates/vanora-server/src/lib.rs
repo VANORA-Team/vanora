@@ -15,6 +15,7 @@ mod host_capacity;
 mod host_tasks;
 mod http;
 mod pairing;
+mod plugins_http;
 mod provider_auth;
 mod remote;
 mod rpc_ledger;

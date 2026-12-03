@@ -467,7 +467,7 @@ pub(crate) fn grant_recheck_delay(principal: &AuthenticatedPrincipal) -> std::ti
     std::time::Duration::from_millis(remaining_ms.min(1_000))
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     // Hash both sides to fixed 32-byte digests before comparing so differing
     // lengths cannot return early and leak the secret's length via timing.
     let left_digest: [u8; 32] = Sha256::digest(left).into();

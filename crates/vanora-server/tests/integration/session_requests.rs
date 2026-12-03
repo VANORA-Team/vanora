@@ -42,11 +42,16 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     fs::create_dir_all(&plugin).unwrap();
     fs::write(
         plugin.join("plugin.json"),
-        r#"{"apiVersion":1,"name":"demo","version":"0.1.0","tui":{"entry":"tui.js"}}"#,
+        r#"{"apiVersion":2,"id":"demo","name":"demo","version":"0.1.0","runtime":{"kind":"wasm","entry":"plugin.wasm"}}"#,
     )
     .unwrap();
-    let code = plugin.join("tui.js");
-    fs::write(&code, "module.exports = () => 1;").unwrap();
+    let code = plugin.join("plugin.wasm");
+    let spec_v1 = vanora_wasm_host::ScriptedPluginSpec {
+        activate: vanora_wasm_host::ScriptedAction::ok(r#"{"tools":[]}"#),
+        ..Default::default()
+    };
+    let wasm_v1 = vanora_wasm_host::build_json_scripted_component(&spec_v1).unwrap();
+    fs::write(&code, &wasm_v1).unwrap();
     fs::write(
         workspace.join(".vanora/settings.json"),
         r#"{"trustedPlugins":{"demo":"project-supplied"}}"#,
@@ -85,7 +90,14 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     );
     update.reviewed = initial.plugins;
     let modified = fs::metadata(&code).unwrap().modified().unwrap();
-    fs::write(&code, "module.exports = () => 2;").unwrap();
+    let spec_v2 = vanora_wasm_host::ScriptedPluginSpec {
+        activate: vanora_wasm_host::ScriptedAction::ok(r#"{"seams":[]}"#),
+        ..Default::default()
+    };
+    let wasm_v2 = vanora_wasm_host::build_json_scripted_component(&spec_v2).unwrap();
+    assert_eq!(wasm_v1.len(), wasm_v2.len());
+    assert_ne!(wasm_v1, wasm_v2);
+    fs::write(&code, &wasm_v2).unwrap();
     fs::File::options()
         .write(true)
         .open(&code)
