@@ -1,0 +1,18 @@
+{
+  "apiVersion": 2,
+  "id": "vanora-channel-wecom",
+  "name": "vanora-channel-wecom",
+  "version": "0.1.0",
+  "description": "WeCom callback and Bot API channel adapter for the Vanora IM bridge.",
+  "runtime": {
+    "kind": "process",
+    "command": ["vanora-channel-wecom"]
+  },
+  "permissions": {
+    "seams": ["im_channel"],
+    "fs": false,
+    "session": "none",
+    "tools": [],
+    "exec": false
+  }
+}

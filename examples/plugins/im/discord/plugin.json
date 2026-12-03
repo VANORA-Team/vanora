@@ -1,0 +1,18 @@
+{
+  "apiVersion": 2,
+  "id": "vanora-channel-discord",
+  "name": "vanora-channel-discord",
+  "version": "0.1.0",
+  "description": "Discord Gateway and REST channel adapter for the Vanora IM bridge.",
+  "runtime": {
+    "kind": "process",
+    "command": ["vanora-channel-discord"]
+  },
+  "permissions": {
+    "seams": ["im_channel"],
+    "fs": false,
+    "session": "none",
+    "tools": [],
+    "exec": false
+  }
+}
