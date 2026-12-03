@@ -188,6 +188,11 @@ objective. For example, `/goal edit tests` proposes the goal `edit tests`.
 Likewise, `/goal --tokens 500 tests` proposes the goal `--tokens 500 tests`.
 RPC callers can set `token_budget` and `automatic_turn_limit` as separate fields.
 
+Pasted text becomes part of the objective. The session host saves attached
+images and includes their paths in the objective. For objectives longer than
+4,000 characters it saves the full text to a file and gives the model the file
+reference. Opening `/goal edit` loads the text from the host.
+
 Starting a new goal after completion takes effect directly. Confirming
 replacement of an unfinished goal creates a fresh ID and resets its usage.
 Cancelling the confirmation leaves the current goal intact. If another client

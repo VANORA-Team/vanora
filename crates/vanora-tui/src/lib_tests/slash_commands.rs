@@ -2378,6 +2378,121 @@ fn goal_editor_saves_literal_text_and_preserves_drafts_after_failure_or_cancel()
 }
 
 #[test]
+fn file_backed_goal_editor_loads_the_full_objective_and_ignores_canceled_reads() {
+    let (tx, mut settings) = mpsc::unbounded_channel();
+    let mut app = test_app_with_active_goal();
+    let goal = app.goal_state.goal.as_mut().unwrap();
+    goal.objective_file = Some(uuid::Uuid::new_v4());
+    let id = goal.id;
+    let request_read = |app: &mut App| {
+        handle_tui_goal_command(app, Some(&tx), "/goal edit");
+    };
+    let objective = "First line\n--tokens 7\n/goal clear";
+    request_read(&mut app);
+    assert!(
+        matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input == json!({"action":"read_objective","expected_goal_id":id}))
+    );
+    assert!(!prompt_editor_active(&app));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    app.handle_worker_event(UiEvent::GoalObjectiveLoaded {
+        goal_id: id,
+        result: Ok(objective.into()),
+    });
+    assert!(app.goal_editor.is_none());
+    request_read(&mut app);
+    assert!(settings.try_recv().is_ok());
+    app.handle_worker_event(UiEvent::GoalObjectiveLoaded {
+        goal_id: id,
+        result: Err("Cannot read file".into()),
+    });
+    assert!(app.goal_editor.is_none());
+    assert!(app.status.contains("Cannot read file"));
+    request_read(&mut app);
+    assert!(settings.try_recv().is_ok());
+    app.handle_worker_event(UiEvent::GoalObjectiveLoaded {
+        goal_id: id,
+        result: Ok(objective.into()),
+    });
+    assert_eq!(app.goal_editor.as_ref().unwrap().text.query, objective);
+    save_goal_edit(&mut app, &tx);
+    assert!(
+        matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input)) if input["objective"] == objective && input["expected_goal_id"] == id)
+    );
+    app.handle_worker_event(UiEvent::GoalEditFinished {
+        goal_id: id,
+        result: Ok("Saved".into()),
+    });
+    assert!(app.goal_editor.is_none());
+
+    request_read(&mut app);
+    assert!(settings.try_recv().is_ok());
+    let mut replacement = app.goal_state.clone();
+    replacement.goal.as_mut().unwrap().id += 1;
+    app.handle_worker_event(UiEvent::AgentState {
+        goal_and_todos: Some((replacement, TodoState::default())),
+        plan_active: false,
+        permission_preset: None,
+        permission: None,
+    });
+    app.handle_worker_event(UiEvent::GoalObjectiveLoaded {
+        goal_id: id,
+        result: Ok(objective.into()),
+    });
+    assert!(app.goal_editor.is_none());
+    assert!(prompt_editor_active(&app));
+}
+
+#[test]
+fn goal_creation_keeps_images_through_confirmation_and_expands_pasted_text() {
+    let (setting_tx, mut settings) = mpsc::unbounded_channel();
+    let mut app = test_app_with_active_goal();
+    let image =
+        RawImageContent::from_image_bytes(&STANDARD.decode(test_png_base64()).unwrap()).unwrap();
+    app.pending_images.push(image.clone());
+    app.set_prompt("/goal ".into());
+    let pasted = "Review this change\n".repeat(20);
+    app.insert_prompt_paste(&pasted);
+    let Action::Submit(submission) = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        80,
+    ) else {
+        panic!("expected command submission");
+    };
+    handle_tui_goal_command(&mut app, Some(&setting_tx), &submission.text);
+    assert!(app.goal_confirmation.is_some());
+    assert_eq!(app.pending_images.as_slice(), std::slice::from_ref(&image));
+    confirm_goal(&mut app, &setting_tx);
+    assert!(
+        matches!(settings.try_recv(), Ok(SessionSettingRequest::Goal(input))
+        if input["objective"] == pasted.trim() && input["images"] == json!([image.to_rpc_value()]))
+    );
+    app.handle_worker_event(UiEvent::GoalCreationFinished {
+        result: Err("Disk full".into()),
+    });
+    assert_eq!(app.expanded_prompt().trim(), submission.text);
+    assert_eq!(app.pending_images.as_slice(), std::slice::from_ref(&image));
+    handle_tui_goal_command(&mut app, Some(&setting_tx), &submission.text);
+    confirm_goal(&mut app, &setting_tx);
+    assert!(matches!(
+        settings.try_recv(),
+        Ok(SessionSettingRequest::Goal(_))
+    ));
+    app.handle_worker_event(UiEvent::GoalCreationFinished {
+        result: Ok("Goal updated".into()),
+    });
+    assert!(app.prompt.is_empty());
+    assert!(app.pending_images.is_empty());
+}
+
+#[test]
 fn goal_treats_a_folded_paste_of_a_control_word_as_objective_text() {
     let (tx, mut settings) = mpsc::unbounded_channel();
     let mut app = test_app();

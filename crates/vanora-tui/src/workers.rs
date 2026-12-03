@@ -3,6 +3,7 @@ use crate::remote_events::RemoteEventDecoder;
 
 #[derive(Clone, Copy)]
 enum GoalReplyKind {
+    Read(u64),
     Edit(u64),
     Create,
     Change,
@@ -11,18 +12,30 @@ enum GoalReplyKind {
 impl GoalReplyKind {
     fn from_input(input: &Value) -> Self {
         match (input["action"].as_str(), input["expected_goal_id"].as_u64()) {
+            (Some("read_objective"), Some(id)) => Self::Read(id),
             (Some("edit"), Some(id)) => Self::Edit(id),
             (Some("set" | "replace"), _) => Self::Create,
             _ => Self::Change,
         }
     }
 
-    fn event(self, result: std::result::Result<String, String>) -> UiEvent {
+    fn event(self, result: std::result::Result<(String, Option<String>), String>) -> UiEvent {
         match self {
-            Self::Edit(goal_id) => UiEvent::GoalEditFinished { goal_id, result },
-            Self::Create => UiEvent::GoalCreationFinished { result },
+            Self::Read(goal_id) => UiEvent::GoalObjectiveLoaded {
+                goal_id,
+                result: result.and_then(|(_, text)| {
+                    text.ok_or_else(|| "Host did not return the goal objective".to_owned())
+                }),
+            },
+            Self::Edit(goal_id) => UiEvent::GoalEditFinished {
+                goal_id,
+                result: result.map(|(message, _)| message),
+            },
+            Self::Create => UiEvent::GoalCreationFinished {
+                result: result.map(|(message, _)| message),
+            },
             Self::Change => match result {
-                Ok(message) => UiEvent::GoalChanged { message },
+                Ok((message, _)) => UiEvent::GoalChanged { message },
                 Err(message) => UiEvent::GoalChangeFailed { message },
             },
         }
@@ -31,7 +44,7 @@ impl GoalReplyKind {
     fn local(self, result: anyhow::Result<vanora_core::GoalActionResult>) -> UiEvent {
         self.event(
             result
-                .map(|result| result.message)
+                .map(|result| (result.message, result.objective_text))
                 .map_err(|error| format!("{error:#}")),
         )
     }
@@ -1314,14 +1327,15 @@ pub(crate) async fn run_remote_session_connection(
                                 .await?;
                         }
                         SessionSettingRequest::Goal(input) => {
-                            pending_settings
-                                .insert(id.clone(), SessionSettingRequest::Goal(input.clone()));
-                            writer
-                                .send_record(RpcInputRecord::Command(RpcCommand::SetGoal {
-                                    id: Some(id),
-                                    input,
-                                }))
-                                .await?;
+                            let correlation = json!({ "action": input["action"], "expected_goal_id": input["expected_goal_id"] });
+                            let record = RpcInputRecord::Command(RpcCommand::SetGoal { id: Some(id.clone()), input });
+                            if vanora_client::serialized_record_size(&record)? > vanora_protocol::MAX_WEBSOCKET_MESSAGE_BYTES {
+                                let event = GoalReplyKind::from_input(&correlation).event(Err("Goal and attachments exceed the WebSocket message limit".to_owned()));
+                                event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                                continue;
+                            }
+                            pending_settings.insert(id, SessionSettingRequest::Goal(correlation));
+                            writer.send_record(record).await?;
                         }
                         SessionSettingRequest::Plan(input) => {
                             pending_settings
@@ -2183,7 +2197,7 @@ pub(crate) async fn run_remote_session_connection(
                         {
                             let result = if response.success {
                                 let data = response.data.unwrap_or(Value::Null);
-                                Ok(data["message"].as_str().unwrap_or("Goal updated").to_owned())
+                                Ok((data["message"].as_str().unwrap_or("Goal updated").to_owned(), data["objectiveText"].as_str().map(str::to_owned)))
                             } else {
                                 Err(response.error.unwrap_or_else(|| "Unknown goal error".to_owned()))
                             };

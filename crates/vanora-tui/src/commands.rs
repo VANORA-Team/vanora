@@ -460,6 +460,29 @@ pub(crate) enum GoalConfirmationAction {
 
 pub(crate) struct GoalDraft {
     pub(crate) objective: String,
+    pub(crate) images: Vec<RawImageContent>,
+}
+
+impl GoalDraft {
+    fn new(app: &App, objective: String) -> Self {
+        Self {
+            objective,
+            images: app.pending_images.clone(),
+        }
+    }
+
+    fn request(&self, action: &str) -> Value {
+        let mut input = serde_json::json!({"action": action, "objective": self.objective});
+        if !self.images.is_empty() {
+            input["images"] = Value::Array(
+                self.images
+                    .iter()
+                    .map(RawImageContent::to_rpc_value)
+                    .collect(),
+            );
+        }
+        input
+    }
 }
 
 pub(crate) fn confirm_goal(
@@ -501,7 +524,7 @@ fn submit_goal_draft(
     action: &str,
     expected_id: Option<u64>,
 ) {
-    let mut input = serde_json::json!({"action":action,"objective":draft.objective});
+    let mut input = draft.request(action);
     if let Some(id) = expected_id {
         input["expected_goal_id"] = id.into();
     }
@@ -663,19 +686,29 @@ pub(crate) fn handle_tui_goal_command(
             };
             let id = goal.id;
             let title = goal.title.clone();
-            if goal.objective_file.is_some() {
-                app.status =
-                    "The goal objective is stored in a file on the session host.".to_owned();
-                clear_submitted_command(app, prompt);
-                return true;
-            }
+            let file_backed = goal.objective_file.is_some();
             if app.goal_edit_request.is_some() {
                 app.status = "Saving the previous goal edit…".to_owned();
                 clear_submitted_command(app, prompt);
                 return true;
             }
             if goal_change_sender(app, setting_tx).is_some() {
-                open_goal_editor(app, id, title);
+                if file_backed {
+                    if app.goal_read_request == Some(id) {
+                        app.loading_goal_objective = Some(id);
+                        app.status = "Loading goal objective…".to_owned();
+                    } else if request_goal_change(
+                        app,
+                        setting_tx,
+                        serde_json::json!({"action":"read_objective","expected_goal_id":id}),
+                        "Loading goal objective…",
+                    ) {
+                        app.goal_read_request = Some(id);
+                        app.loading_goal_objective = Some(id);
+                    }
+                } else {
+                    open_goal_editor(app, id, title);
+                }
             }
         }
         TuiGoalCommand::Set(objective) => {
@@ -686,7 +719,7 @@ pub(crate) fn handle_tui_goal_command(
                 app.status = "Saving goal…".to_owned();
                 return true;
             }
-            let draft = GoalDraft { objective };
+            let draft = GoalDraft::new(app, objective);
             if let Some(goal) = app
                 .goal_state
                 .current()
@@ -702,7 +735,7 @@ pub(crate) fn handle_tui_goal_command(
                 let expected_id = app.goal_state.current().map(|goal| goal.id);
                 submit_goal_draft(app, tx, draft, "set", expected_id);
             }
-            // Keep the original paste markers available until persistence succeeds.
+            // Keep the original paste markers and attachments available until persistence succeeds.
             return true;
         }
         TuiGoalCommand::Pause | TuiGoalCommand::Resume | TuiGoalCommand::Clear => {
@@ -2854,7 +2887,7 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
             .is_none()
             .then_some(ClipboardPasteTarget::GoalEditor(editor.goal_id));
     }
-    if app.goal_creation_request.is_some() {
+    if app.loading_goal_objective.is_some() || app.goal_creation_request.is_some() {
         return None;
     }
     if let Some(picker) = &app.host_picker {

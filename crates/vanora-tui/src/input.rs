@@ -2478,6 +2478,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     if app.goal_input_owned() {
         if key.code == KeyCode::Esc || keymap.matches(&key, keymap::APP_CLEAR) {
             app.goal_editor = None;
+            app.loading_goal_objective = None;
             app.status = "Closed goal editor".to_owned();
             return Action::None;
         }

@@ -306,6 +306,8 @@ pub(crate) struct App {
     pub(crate) goal_editor: Option<GoalEditor>,
     pub(crate) goal_edit_request: Option<u64>,
     pub(crate) goal_creation_request: Option<GoalDraft>,
+    pub(crate) loading_goal_objective: Option<u64>,
+    pub(crate) goal_read_request: Option<u64>,
     pub(crate) expanded_tool_details: HashSet<u64>,
     pub(crate) all_tool_details_expanded: bool,
     pub(crate) tool_detail_focus: Option<usize>,
@@ -747,6 +749,8 @@ impl App {
             goal_editor: None,
             goal_edit_request: None,
             goal_creation_request: None,
+            loading_goal_objective: None,
+            goal_read_request: None,
             expanded_tool_details: HashSet::new(),
             all_tool_details_expanded: false,
             tool_detail_focus: None,
@@ -913,7 +917,9 @@ impl App {
     }
 
     pub(crate) fn goal_input_owned(&self) -> bool {
-        self.goal_editor.is_some() || self.goal_creation_request.is_some()
+        self.goal_editor.is_some()
+            || self.loading_goal_objective.is_some()
+            || self.goal_creation_request.is_some()
     }
 
     /// Whether a modal overlay owns the transcript rows, so mouse drag selection stays off.

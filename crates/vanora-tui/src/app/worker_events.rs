@@ -5,6 +5,12 @@ use super::*;
 impl App {
     pub(super) fn update_goal_state(&mut self, state: GoalState, snapshot: bool) {
         let goal = state.current();
+        if self
+            .loading_goal_objective
+            .is_some_and(|id| goal.is_none_or(|goal| goal.id != id))
+        {
+            self.loading_goal_objective = None;
+        }
         if let Some(prompt) = &self.goal_confirmation
             && goal.is_none_or(|goal| {
                 goal.id != prompt.goal_id
@@ -253,6 +259,27 @@ impl App {
                     self.permission_settings = permission;
                 }
             }
+            UiEvent::GoalObjectiveLoaded { goal_id, result } => {
+                if self.goal_read_request == Some(goal_id) {
+                    self.goal_read_request = None;
+                }
+                if self.loading_goal_objective == Some(goal_id) {
+                    self.loading_goal_objective = None;
+                    if self
+                        .goal_state
+                        .current()
+                        .is_some_and(|goal| goal.id == goal_id)
+                    {
+                        match result {
+                            Ok(objective) => open_goal_editor(self, goal_id, objective),
+                            Err(error) => {
+                                self.status = sanitize_single_line(&error);
+                                self.append_transcript_notice("error", error);
+                            }
+                        }
+                    }
+                }
+            }
             UiEvent::GoalEditFinished { goal_id, result } => {
                 if self.goal_edit_request == Some(goal_id) {
                     self.goal_edit_request = None;
@@ -282,6 +309,10 @@ impl App {
                             {
                                 self.clear_prompt_text();
                                 self.reset_prompt_undo_after_submit();
+                            }
+                            if self.pending_images == draft.images {
+                                self.pending_images.clear();
+                                self.pending_image_source_bytes = 0;
                             }
                         }
                         ("dim", message)

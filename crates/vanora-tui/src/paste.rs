@@ -23,7 +23,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.goal_editor.is_some() && app.goal_edit_request.is_none() {
         return BracketedPasteTarget::GoalEditor;
     }
-    if app.goal_creation_request.is_some() {
+    if app.loading_goal_objective.is_some() || app.goal_creation_request.is_some() {
         return BracketedPasteTarget::Ignored;
     }
     // Active top-most modals take paste before an underlying transcript search so secrets pasted

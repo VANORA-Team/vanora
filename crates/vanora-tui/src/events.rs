@@ -132,6 +132,10 @@ pub(crate) enum UiEvent {
     GoalChangeFailed {
         message: String,
     },
+    GoalObjectiveLoaded {
+        goal_id: u64,
+        result: std::result::Result<String, String>,
+    },
     GoalEditFinished {
         goal_id: u64,
         result: std::result::Result<String, String>,
