@@ -455,7 +455,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal".to_owned(),
-            description: "Manage the persistent outcome contract for this session: set an objective with success criteria, verification surface, and constraints, record progress, read it back, complete an unfinished goal with concrete evidence, or block it after a repeated impasse. The runtime continues an active goal automatically. Pause only when the user explicitly asks; only the user can resume or clear a goal.".to_owned(),
+            description: "Create a persistent goal only when explicitly requested. Set a token budget only when the user specifies one. The runtime continues an active goal automatically. Record progress, read the current goal, and mark it complete only when concrete evidence verifies the full objective. Include final token usage when reporting a budgeted goal complete. Block after the same impasse on three consecutive goal turns. An explicit user request is required to pause. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

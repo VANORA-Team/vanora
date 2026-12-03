@@ -721,8 +721,7 @@ pub(crate) async fn run_worker(
                         .await
                         .expect("operation gate is never closed");
                     let starts_goal = matches!(&command, RpcCommand::SetGoal { input, .. }
-                    if matches!(input.get("action").and_then(serde_json::Value::as_str),
-                        Some("set" | "edit" | "resume")));
+                    if vanora_core::goal_action_starts_run(input));
                     let response = handle_idle_command(
                         command,
                         &mut agent,

@@ -320,7 +320,7 @@ async fn validate_fork_preview(
 }
 
 impl AgentSession {
-    /// Create a conversation that saves to the store when its first message arrives.
+    /// Create a conversation that saves with its first message or explicit goal.
     /// Provider credentials are never included in session metadata.
     pub fn create(config: impl Into<SessionStartConfig>, store: SessionStore) -> Result<Self> {
         Self::create_with_parent(config, store, None)
@@ -336,7 +336,7 @@ impl AgentSession {
     }
 
     /// Create a conversation at a reserved ID. The ID is usable immediately,
-    /// and its session file is written when the first message arrives.
+    /// and its session file is written with the first message or explicit goal.
     pub fn create_with_id(
         config: impl Into<SessionStartConfig>,
         store: SessionStore,

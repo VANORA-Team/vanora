@@ -560,10 +560,23 @@ mod session_initialization_tests {
         session
             .apply_goal_action(&json!({
                 "action": "set",
-                "objective": "At the cap",
-                "token_budget": 5000
+                "objective": "Use configured default"
             }))
-            .expect("budget at the configured cap is accepted");
+            .expect("omitted budget uses the configured maximum");
+        assert_eq!(
+            session.goal_state().current().unwrap().token_budget,
+            Some(5000)
+        );
+        session
+            .apply_goal_action(&json!({"action":"edit", "token_budget": 20}))
+            .unwrap();
+        session
+            .apply_goal_action(&json!({"action":"edit", "token_budget": null}))
+            .unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().token_budget,
+            Some(5000)
+        );
         let error = session
             .apply_goal_action(&json!({"action": "edit", "token_budget": 5001}))
             .expect_err("edit above the configured cap must be rejected");
@@ -1197,46 +1210,57 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn frontend_goal_actions_persist_and_accept_codex_objective_keys() {
+    fn frontend_goal_actions_persist_and_accept_objective_keys() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path().join("data"));
-        let mut session = AgentSession::create(run_config(directory.path()), store).unwrap();
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
         assert!(session.goal_state().current().is_none());
 
         let result = session
             .apply_goal_action(&json!({
                 "action": "set",
-                "objective": "Align /goal with Codex"
+                "objective": "Migrate the database"
             }))
             .unwrap();
-        assert!(result.message.contains("Align /goal with Codex"));
+        assert!(result.message.contains("Migrate the database"));
         assert_eq!(
             session.goal_state().current().unwrap().title,
-            "Align /goal with Codex"
+            "Migrate the database"
         );
         let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
-        assert_eq!(snapshot.goal["goal"]["title"], "Align /goal with Codex");
+        assert_eq!(snapshot.goal["goal"]["title"], "Migrate the database");
 
-        // Codex refuses a second goal while the first one is unfinished.
+        // A goal set before any conversation is recoverable from the on-disk session.
+        let stored = store.load(session.session_id().unwrap()).unwrap();
+        assert_eq!(stored.entries.last().unwrap().kind, "goal_state");
+        assert_eq!(
+            stored.entries.last().unwrap().data["goal"]["title"],
+            "Migrate the database"
+        );
+
+        // A second goal requires confirmation while the first one is unfinished.
         let error = session
             .apply_goal_action(&json!({"action": "set", "objective": "Replace it"}))
             .unwrap_err();
         assert!(error.to_string().contains("unfinished goal"), "{error:#}");
         assert_eq!(
             session.goal_state().current().unwrap().title,
-            "Align /goal with Codex"
+            "Migrate the database"
         );
 
         // `edit` keeps the goal identity and replaces only the objective.
         let first_id = session.goal_state().current().unwrap().id;
         let edited = session
-            .apply_goal_action(&json!({"action": "edit", "objective": "Align /goal exactly"}))
+            .apply_goal_action(
+                &json!({"action": "edit", "objective": "Migrate and verify the database"}),
+            )
             .unwrap();
         assert!(edited.message.contains("objective updated"), "{edited:?}");
         assert_eq!(session.goal_state().current().unwrap().id, first_id);
         assert_eq!(
             session.goal_state().current().unwrap().title,
-            "Align /goal exactly"
+            "Migrate and verify the database"
         );
 
         // `edit` also raises or clears the limits without touching the objective.
@@ -1254,7 +1278,7 @@ mod session_initialization_tests {
         let goal = session.goal_state().current().unwrap();
         assert_eq!(goal.token_budget, Some(5000));
         assert_eq!(goal.automatic_turn_limit, Some(20));
-        assert_eq!(goal.title, "Align /goal exactly");
+        assert_eq!(goal.title, "Migrate and verify the database");
         session
             .apply_goal_action(&json!({"action": "edit", "token_budget": null}))
             .unwrap();
@@ -1305,6 +1329,9 @@ mod session_initialization_tests {
             .apply_goal_action(&json!({"action": "clear"}))
             .unwrap();
         assert!(session.goal_state().current().is_none());
+        session
+            .apply_goal_action(&json!({"action":"clear"}))
+            .expect("clearing an empty goal is idempotent");
         let error = session
             .apply_goal_action(&json!({"action": "edit", "objective": "Nothing to edit"}))
             .unwrap_err();

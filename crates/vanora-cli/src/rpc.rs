@@ -1718,10 +1718,7 @@ pub async fn run(
                         images,
                     }
                 } else if let RpcCommand::SetGoal { id, input } = command {
-                    let starts_goal = matches!(
-                        input.get("action").and_then(serde_json::Value::as_str),
-                        Some("set" | "edit" | "resume")
-                    );
+                    let starts_goal = vanora_core::goal_action_starts_run(&input);
                     match agent.apply_goal_action(&input) {
                         Ok(result) => write_response(
                             &output,

@@ -6,7 +6,8 @@ persists changes with the session so they survive a restart and resume.
 
 ## Goal
 
-Use the `goal` tool for one substantial objective attached to the conversation.
+Create a persistent goal when the user explicitly requests one. The `goal` tool
+tracks one objective attached to the conversation.
 Define the outcome and, when available, its success condition, verification
 surface, and constraints:
 
@@ -40,11 +41,14 @@ The model can set, update, read, complete, block, and pause a goal:
 - `pause` is only for an explicit user request.
 - `resume` and `clear` are user decisions; the goal tool rejects them.
 
-`token_budget` is optional. When usage reaches it the runtime marks the goal
-`budget_limited`, appends a wrap-up instruction to the transcript, and stops
-automatic continuation. `/goal edit --tokens <n>` raises the budget;
-`/goal resume` keeps a budget the user raised above the spent amount and drops a
-spent one so the work can continue instead of stopping again immediately.
+If configured, `maxGoalTokenBudget` supplies the default token budget and caps
+explicit budgets. Without it, a new goal can have an unlimited budget. When
+usage reaches the budget the runtime sets
+`budget_limited`, appends a wrap-up instruction, and stops automatic
+continuation. Resuming preserves both the budget and the recorded usage. To
+continue a budget-limited goal, the session owner can raise its budget above
+recorded usage through RPC, for example
+`{"type":"set_goal","input":{"action":"edit","token_budget":200000}}`.
 
 `automatic_turn_limit` is optional as well. The goal is marked `blocked` when
 the cap is reached, and three automatic turns in a row without tool activity
@@ -57,13 +61,8 @@ A recognized provider usage or
 billing limit marks it `usage_limited`; blocked and usage-limited goals stop
 automatic continuation until the user resumes them.
 
-Users can request pause, resume, and clear in the conversation; the agent uses
-the goal tool to apply a requested pause, while `resume` and `clear` go through
-the frontend session state (`/goal resume`, `/goal clear`).
-
-The corresponding lifecycle actions are `{"action":"pause"}` (active to
-paused), `{"action":"resume"}` (paused, blocked, usage-limited, or
-budget-limited to active), and `{"action":"clear"}` (remove the current goal).
+Interrupting an active goal pauses it. In each case the user controls when work
+resumes. An explicit `/goal resume` on an already active goal is safe.
 
 ## TODO checklist
 
@@ -173,8 +172,6 @@ progress:
 
 ## `/goal` command
 
-The command surface follows Codex's goal command:
-
 ```text
 /goal                                   open the goal panel
 /goal <objective>                       create a goal (replacing a completed one)
@@ -187,11 +184,13 @@ The command surface follows Codex's goal command:
 Usage: /goal [--tokens <n>] [--turns <n>] [<objective>|clear|edit|pause|resume]
 ```
 
-Creating a second goal while the current goal is unfinished (active or paused) is
-refused, matching Codex: `cannot create a new goal because this session has an
-unfinished goal; complete the existing goal first, or use /goal edit to change
-the objective`. `/goal edit` keeps the goal ID and lifecycle state and replaces
-only the objective, so it is the way to steer an in-flight goal.
+Starting a new goal after completion takes effect directly. Use `/goal edit`
+to revise an unfinished goal.
+
+Editing preserves the goal ID, tokens used, and elapsed time. Editing a
+completed goal reopens it and clears its previous completion evidence. Editing
+a paused, blocked, or usage-limited goal preserves that state until you
+resume it. An exhausted token budget still applies after either edit or resume.
 
 The panel lists the `Objective` plus description, progress, success criteria,
 verification, constraints, evidence, and the commands that apply to the current

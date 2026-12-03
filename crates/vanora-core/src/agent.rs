@@ -76,7 +76,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
             ),
             (
                 has("goal"),
-                "Use goal to track a substantial outcome and its verification. Pause, resume, or clear a goal only when the user asks.",
+                "Create a goal only when the user explicitly requests one. Track its objective and verification until it is complete.",
             ),
             (
                 has("todo"),

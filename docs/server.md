@@ -519,7 +519,8 @@ server startup.
 Local and server-backed sessions save their first conversation message and
 any draft settings together. A new session or a fork without copied messages
 is available by ID while its worker is live. Saved history lists, archive,
-and history downloads become available after its first message. An unused
+and history downloads become available after its first message or an explicit
+goal is saved. An unused
 draft expires when its idle worker retires or the server stops.
 
 Sessions are stored under `~/.vanora/sessions/` unless the `sessionDir`
@@ -597,7 +598,7 @@ and session grant tokens; permissions differ by route.
 | `GET` | `/v2/models` | Owner, paired device, or full grant | List provider models currently available to the server process. |
 | `GET` | `/v2/sessions` | Owner, paired device, or grant | List active sessions. A grant sees only its granted session. |
 | `GET` | `/v2/sessions?archived=true` | Owner or paired device | List archived sessions. |
-| `POST` | `/v2/sessions` | Owner or paired device | Start a session using server startup configuration. History is saved on the first message. |
+| `POST` | `/v2/sessions` | Owner or paired device | Start a session using server startup configuration. History is saved on the first message or explicit goal. |
 | `POST` | `/v2/session-requests` | Owner or paired device | Create or fork a session using a durable request ID. |
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner or paired device | Archive a session and stop its worker. |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner or paired device | Return an archived session to the active list. |
@@ -1270,7 +1271,7 @@ The command records are:
   to apply a preset and/or explicit sandbox mode, approval policy, and automatic
   review axes. Changes are accepted during a turn and apply to subsequent tool calls;
 - `set_session_name` to set the display name for the session;
-- `set_goal` to apply a user-requested goal mutation (set, pause, resume, or clear);
+- `set_goal` to apply a user-requested goal mutation (set, replace, edit, pause, resume, or clear);
 - `export_html` to write a standalone HTML copy of a persisted session;
 - `new_session` for replacing the session attached to this connection;
 - `fork` and `clone` for creating a separate branch session;
@@ -1500,16 +1501,19 @@ available while a prompt, Bash command, or compaction is running. `get_state`
 includes `sessionName` when a name has been set; starting a fresh session clears
 the name, while a fork inherits the copied session metadata.
 
-`set_goal` accepts the `goal` tool input under `input`, for example
-`{"action":"set","objective":"Ship the release"}`, `{"action":"edit","objective":"…"}`,
-or `{"action":"pause"}`. It applies the change through the owning session only
-while the session is idle, so the persisted `goal_state` entry is written exactly
-like a model-driven goal change. Matching Codex, `set` is refused while the
-current goal is unfinished, and `edit` replaces only the objective of the current
-goal while keeping its identity and status. The response returns `message` and the complete `goal` state, and the
-server broadcasts `goal_todo_state_changed`. While a turn is running the command
-fails instead of racing the session; Goal/TODO snapshots are otherwise delivered
-by `get_state`.
+`set_goal` takes an `input` object and applies the change through the session
+owner. For example, `{"action":"set","objective":"Ship the release"}` creates a
+goal when none exists or the previous one is complete. For an unfinished goal,
+clients present a confirmation and send
+`{"action":"replace","expected_goal_id":1,"objective":"Prepare the patch"}`.
+The owner validates the replacement and its expected ID in one operation.
+`{"action":"edit","objective":"Verify the patch"}` updates the existing goal
+and keeps its ID and usage. The other user actions are `pause`, `resume`, and
+`clear`. See [goal commands](agent-state.md#goal-command) for status transitions.
+
+The owner handles goal actions while the session is idle. A mutation response contains `message` and the resulting `goal`
+snapshot. Subscribers use `goal_todo_state_changed` for ordered live updates
+and `get_state` for an initial snapshot.
 
 `export_html` requires a persisted session, accepts an optional `outputPath`
 (ending in `.html` or `.htm`), and returns the written path in `data.path`.

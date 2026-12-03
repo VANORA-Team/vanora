@@ -129,6 +129,14 @@ pub struct GoalActionResult {
     pub goal: GoalState,
 }
 
+/// Goal actions that can start automatic work when their resulting goal is active.
+pub fn goal_action_starts_run(input: &Value) -> bool {
+    matches!(
+        input.get("action").and_then(Value::as_str),
+        Some("set" | "replace" | "edit" | "resume")
+    )
+}
+
 /// Apply permission settings while an operation owns the session.
 #[derive(Clone)]
 pub struct SessionPermissionControl {
@@ -1966,135 +1974,24 @@ impl AgentSession {
         &self.goal
     }
 
-    /// Apply a frontend-requested goal mutation outside a model turn.
-    ///
-    /// The frontend `/goal` command uses this instead of calling the `goal`
-    /// tool, so a user-driven change persists exactly like a tool-driven one.
-    /// Codex names the objective `objective`; that key is accepted as an alias
-    /// for Vanora's `title` so the command surface stays aligned.
-    ///
-    /// Like Codex's goal command, creating a goal refuses while an unfinished
-    /// goal exists: only a completed goal can be replaced. `edit` changes the
-    /// objective of the current goal and keeps its identity and status.
+    /// Apply a user-requested goal action and persist its result.
     pub fn apply_goal_action(&mut self, input: &serde_json::Value) -> Result<GoalActionResult> {
-        if self.persistence.is_none() {
-            anyhow::bail!(
-                "goal actions require a persisted session; start without --no-session to set a goal"
-            );
-        }
         self.goal.policy = GoalPolicy {
-            persisted: true,
+            persisted: self.persistence.is_some(),
             token_budget_cap: self
                 .settings
                 .as_ref()
                 .and_then(|settings| settings.max_goal_token_budget),
         };
-        let token_budget_cap = self.goal.policy.token_budget_cap;
-        let mut input = input.clone();
-        let object = input
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("goal action must be a JSON object"))?;
-        if !object.contains_key("title")
-            && let Some(objective) = object.get("objective").cloned()
-        {
-            object.insert("title".to_owned(), objective);
-        }
-        object.remove("objective");
-        let action = input
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-
-        let previous = self.goal.clone();
-        let message = match action.as_str() {
-            "set" => self.goal.execute(&input)?,
-            "edit" => {
-                let objective = input
-                    .get("title")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map(str::to_owned);
-                if let Some(objective) = objective.as_deref() {
-                    crate::goal::validate_goal_title(objective)?;
-                }
-                let token_budget = match input.get("token_budget") {
-                    None => None,
-                    Some(serde_json::Value::Null) => Some(None),
-                    Some(value) => match value.as_u64().filter(|budget| *budget > 0) {
-                        Some(budget) => {
-                            if let Some(cap) = token_budget_cap
-                                && budget > cap
-                            {
-                                anyhow::bail!(
-                                    "goal token budget {budget} exceeds the configured maximum of {cap}"
-                                );
-                            }
-                            Some(Some(budget))
-                        }
-                        None => anyhow::bail!("goal token budget must be a positive integer"),
-                    },
-                };
-                let turn_limit = match input.get("automatic_turn_limit") {
-                    None => None,
-                    Some(serde_json::Value::Null) => Some(None),
-                    Some(value) => match value.as_u64().and_then(|limit| u32::try_from(limit).ok())
-                    {
-                        Some(limit) if limit > 0 => Some(Some(limit)),
-                        _ => anyhow::bail!("goal turn limit must be a positive integer"),
-                    },
-                };
-                if objective.is_none() && token_budget.is_none() && turn_limit.is_none() {
-                    anyhow::bail!(
-                        "goal edit requires an objective, a token budget, or an automatic turn limit"
-                    );
-                }
-                let goal = self
-                    .goal
-                    .goal
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("cannot edit: no current goal"))?;
-                let mut changes = Vec::new();
-                if let Some(objective) = objective {
-                    goal.title = objective.clone();
-                    changes.push(format!("objective updated: {objective}"));
-                }
-                if let Some(budget) = token_budget {
-                    goal.token_budget = budget;
-                    changes.push(match budget {
-                        Some(budget) => format!("token budget set to {budget}"),
-                        None => "token budget cleared".to_owned(),
-                    });
-                }
-                if let Some(limit) = turn_limit {
-                    goal.automatic_turn_limit = limit;
-                    changes.push(match limit {
-                        Some(limit) => format!("automatic turn limit set to {limit}"),
-                        None => "automatic turn limit cleared".to_owned(),
-                    });
-                }
-                format!("Goal #{} {}", goal.id, changes.join("; "))
-            }
-            _ => self.goal.execute(&input)?,
-        };
-        if self.goal != previous
-            && let Err(error) = append_session_entry(
+        self.goal.apply_user_action(input, &mut |state| {
+            append_session_entry_with_trigger(
                 self.persistence.as_ref(),
                 &self.read_snapshot,
                 "goal_state",
-                serde_json::to_value(&self.goal)?,
-            )
-        {
-            self.goal = previous;
-            return Err(error.context("could not persist goal state"));
-        }
-        if self.goal != previous {
-            self.goal.mark_persisted();
-        }
-        Ok(GoalActionResult {
-            message,
-            goal: self.goal.clone(),
+                serde_json::to_value(state)?,
+                true,
+            )?;
+            Ok(())
         })
     }
 

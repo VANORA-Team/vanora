@@ -37,7 +37,7 @@ pub struct GoalPolicy {
     /// Whether the session persists goal state. Ephemeral sessions reject
     /// model goal actions because the result could not survive a restart.
     pub persisted: bool,
-    /// Optional upper bound for `token_budget`, from `maxGoalTokenBudget`.
+    /// Default and maximum token budget from `maxGoalTokenBudget`.
     pub token_budget_cap: Option<u64>,
 }
 
@@ -90,7 +90,7 @@ pub struct Goal {
     /// Wall-clock seconds the goal spent running, excluding idle time.
     #[serde(default)]
     pub time_used_seconds: u64,
-    /// Positive token budget, if the user set one.
+    /// Positive token budget from the request or session settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
     /// Automatic continuation turn cap, if the user set one.
@@ -102,6 +102,12 @@ pub struct Goal {
 }
 
 impl Goal {
+    fn clear_completion(&mut self) {
+        self.completion_evidence = None;
+        self.summary = None;
+        self.progress = None;
+    }
+
     fn copy_usage_from(&mut self, source: &Self) {
         self.tokens_used = source.tokens_used;
         self.time_used_seconds = source.time_used_seconds;
@@ -131,12 +137,9 @@ impl GoalStatus {
         matches!(self, Self::Active)
     }
 
-    /// Whether the user can resume this goal without creating a new one.
+    /// Whether to offer a resume prompt for this status.
     pub fn resumable(self) -> bool {
-        matches!(
-            self,
-            Self::Paused | Self::Blocked | Self::UsageLimited | Self::BudgetLimited
-        )
+        matches!(self, Self::Paused | Self::Blocked | Self::UsageLimited)
     }
 
     /// Short label used by status lines and panels.
@@ -166,7 +169,7 @@ pub struct GoalState {
     /// starts a fresh empty-turn audit.
     #[serde(skip)]
     pub empty_turns: u8,
-    /// Runtime policy for model-initiated mutations.
+    /// Runtime policy supplied by the owning session.
     #[serde(skip)]
     pub policy: GoalPolicy,
     /// Goal snapshot at the last successful `goal_state` append, used to
@@ -219,7 +222,9 @@ impl GoalState {
             next.copy_usage_from(current);
             updated.subsecond_millis = self.subsecond_millis;
         }
-        if updated.empty_turns == original.empty_turns {
+        if updated.empty_turns == original.empty_turns
+            && updated.current().map(|g| g.id) == original.current().map(|g| g.id)
+        {
             updated.empty_turns = self.empty_turns;
         }
         updated.persisted.clone_from(&self.persisted);
@@ -280,9 +285,13 @@ impl GoalState {
         true
     }
 
-    /// Move an active goal to [`GoalStatus::UsageLimited`].
+    /// A provider quota can stop the same turn that consumed the last budgeted token.
     pub fn limit_for_usage(&mut self, reason: Option<String>) -> bool {
-        let Some(goal) = self.active_mut() else {
+        let Some(goal) = self
+            .goal
+            .as_mut()
+            .filter(|goal| matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited))
+        else {
             return false;
         };
         goal.status = GoalStatus::UsageLimited;
@@ -410,64 +419,7 @@ impl GoalState {
         let action = required_string(object, "action")?;
 
         match action {
-            "set" => {
-                allow_fields(
-                    object,
-                    &[
-                        "action",
-                        "title",
-                        "description",
-                        "success_criteria",
-                        "verification",
-                        "constraints",
-                        "token_budget",
-                        "automatic_turn_limit",
-                    ],
-                )?;
-                if self
-                    .current()
-                    .is_some_and(|goal| goal.status != GoalStatus::Completed)
-                {
-                    bail!(
-                        "cannot create a new goal because this session has an unfinished goal; complete the existing goal first, or use /goal edit to change the objective"
-                    );
-                }
-                let title = nonempty_string(object, "title")?;
-                validate_goal_title(title)?;
-                let description = optional_string(object, "description")?;
-                let success_criteria = optional_string(object, "success_criteria")?;
-                let verification = optional_string(object, "verification")?;
-                let constraints = optional_string(object, "constraints")?;
-                let token_budget = optional_positive_integer(object, "token_budget")?;
-                if let (Some(cap), Some(budget)) = (self.policy.token_budget_cap, token_budget)
-                    && budget > cap
-                {
-                    bail!("goal token budget {budget} exceeds the configured maximum of {cap}");
-                }
-                let automatic_turn_limit = optional_positive_u32(object, "automatic_turn_limit")?;
-                let id = self.allocate_id()?;
-                self.goal = Some(Goal {
-                    id,
-                    title: title.to_owned(),
-                    description,
-                    success_criteria,
-                    verification,
-                    constraints,
-                    progress: None,
-                    completion_evidence: None,
-                    summary: None,
-                    blocker: None,
-                    status: GoalStatus::Active,
-                    tokens_used: 0,
-                    time_used_seconds: 0,
-                    token_budget,
-                    automatic_turn_limit,
-                    automatic_turns: 0,
-                });
-                self.empty_turns = 0;
-                self.subsecond_millis = 0;
-                Ok(format!("Goal #{id} set: {title}"))
-            }
+            "set" => self.set(object, false),
             "update" => {
                 allow_fields(object, &["action", "progress"])?;
                 let progress = optional_string(object, "progress")?;
@@ -506,10 +458,20 @@ impl GoalState {
             "block" => {
                 allow_fields(object, &["action", "reason"])?;
                 let reason = optional_string(object, "reason")?;
-                if !self.mark_blocked(reason.clone()) {
-                    bail!("cannot block: no active goal");
+                let goal = self
+                    .goal
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("cannot block: no current goal"))?;
+                if goal.status == GoalStatus::BudgetLimited {
+                    return Ok(format_goal(goal));
                 }
-                let goal = self.current().expect("goal was checked above");
+                if goal.status == GoalStatus::Completed {
+                    goal.clear_completion();
+                }
+                if goal.status != GoalStatus::Blocked || reason.is_some() {
+                    goal.blocker.clone_from(&reason);
+                }
+                goal.status = GoalStatus::Blocked;
                 Ok(match reason {
                     Some(reason) => {
                         format!("Goal #{} blocked: {reason}", goal.id)
@@ -544,6 +506,198 @@ impl GoalState {
         }
     }
 
+    fn set(&mut self, object: &Map<String, Value>, replace: bool) -> Result<String> {
+        allow_fields(
+            object,
+            &[
+                "action",
+                "title",
+                "description",
+                "success_criteria",
+                "verification",
+                "constraints",
+                "token_budget",
+                "automatic_turn_limit",
+            ],
+        )?;
+        if !replace
+            && self
+                .current()
+                .is_some_and(|goal| goal.status != GoalStatus::Completed)
+        {
+            bail!(
+                "this session has an unfinished goal; use /goal edit to change it, or enter /goal <new objective> to confirm replacement"
+            );
+        }
+        let title = nonempty_string(object, "title")?;
+        validate_goal_title(title)?;
+        let description = optional_string(object, "description")?;
+        let success_criteria = optional_string(object, "success_criteria")?;
+        let verification = optional_string(object, "verification")?;
+        let constraints = optional_string(object, "constraints")?;
+        let token_budget = self.token_budget(object)?;
+        let automatic_turn_limit = optional_positive_u32(object, "automatic_turn_limit")?;
+        let id = self.allocate_id()?;
+        self.goal = Some(Goal {
+            id,
+            title: title.to_owned(),
+            description,
+            success_criteria,
+            verification,
+            constraints,
+            progress: None,
+            completion_evidence: None,
+            summary: None,
+            blocker: None,
+            status: GoalStatus::Active,
+            tokens_used: 0,
+            time_used_seconds: 0,
+            token_budget,
+            automatic_turn_limit,
+            automatic_turns: 0,
+        });
+        self.empty_turns = 0;
+        self.subsecond_millis = 0;
+        Ok(format!("Goal #{id} set: {title}"))
+    }
+
+    /// Apply one frontend action and publish the new state only after it is durable.
+    pub(crate) fn apply_user_action(
+        &mut self,
+        input: &Value,
+        persist: &mut dyn FnMut(&GoalState) -> Result<()>,
+    ) -> Result<crate::GoalActionResult> {
+        if !self.policy.persisted {
+            bail!(
+                "goal actions require a persisted session; start without --no-session to set a goal"
+            );
+        }
+        let mut input = input.clone();
+        let object = input
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("goal action must be a JSON object"))?;
+        if let Some(objective) = object.remove("objective") {
+            object.entry("title").or_insert(objective);
+        }
+        let action = required_string(object, "action")?.to_owned();
+        let expected_id = object.remove("expected_goal_id");
+        if action == "replace" || expected_id.is_some() {
+            let expected_id = expected_id
+                .and_then(|value| value.as_u64())
+                .filter(|id| *id > 0)
+                .ok_or_else(|| anyhow::anyhow!("a positive expected_goal_id is required"))?;
+            if self.current().map(|goal| goal.id) != Some(expected_id) {
+                bail!("goal #{expected_id} is no longer current");
+            }
+        }
+
+        let mut next = self.clone();
+        let message = match action.as_str() {
+            "edit" => next.edit(object)?,
+            "replace" => next.set(object, true)?,
+            _ => next.execute(&input)?,
+        };
+        if next != *self {
+            persist(&next).map_err(|error| error.context("could not persist goal state"))?;
+            next.mark_persisted();
+            *self = next;
+        }
+        Ok(crate::GoalActionResult {
+            message,
+            goal: self.clone(),
+        })
+    }
+
+    fn token_budget(&self, object: &Map<String, Value>) -> Result<Option<u64>> {
+        let cap = self.policy.token_budget_cap;
+        let budget = optional_positive_integer(object, "token_budget")?.or(cap);
+        if let (Some(cap), Some(budget)) = (cap, budget)
+            && budget > cap
+        {
+            bail!("goal token budget {budget} exceeds the configured maximum of {cap}");
+        }
+        Ok(budget)
+    }
+
+    fn edit(&mut self, object: &Map<String, Value>) -> Result<String> {
+        allow_fields(
+            object,
+            &["action", "title", "token_budget", "automatic_turn_limit"],
+        )?;
+        let title = optional_string(object, "title")?;
+        if let Some(title) = &title {
+            validate_goal_title(title)?;
+        }
+        let budget = object
+            .contains_key("token_budget")
+            .then(|| self.token_budget(object))
+            .transpose()?;
+        let turn_limit = object
+            .contains_key("automatic_turn_limit")
+            .then(|| optional_positive_u32(object, "automatic_turn_limit"))
+            .transpose()?;
+        if title.is_none() && budget.is_none() && turn_limit.is_none() {
+            bail!("goal edit requires an objective, a token budget, or an automatic turn limit");
+        }
+        let goal = self
+            .goal
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot edit: no current goal"))?;
+        let mut changes = Vec::new();
+        if let Some(title) = title {
+            if goal.title != title {
+                self.empty_turns = 0;
+            }
+            changes.push(format!("objective updated: {title}"));
+            goal.title = title;
+        }
+        if let Some(budget) = budget {
+            goal.token_budget = budget;
+            changes.push(match budget {
+                Some(budget) => format!("token budget set to {budget}"),
+                None => "token budget cleared".to_owned(),
+            });
+        }
+        if let Some(limit) = turn_limit {
+            goal.automatic_turn_limit = limit;
+            changes.push(match limit {
+                Some(limit) => format!("automatic turn limit set to {limit}"),
+                None => "automatic turn limit cleared".to_owned(),
+            });
+        }
+        let id = goal.id;
+        if matches!(
+            goal.status,
+            GoalStatus::Completed | GoalStatus::BudgetLimited
+        ) {
+            changes.push(self.resume()?);
+        } else if self.budget_exhausted() {
+            self.limit_for_budget();
+            changes.push("token budget exhausted".to_owned());
+        }
+        Ok(format!("Goal #{id} {}", changes.join("; ")))
+    }
+
+    /// Pause the current goal at the user's request.
+    pub fn pause(&mut self) -> Result<String> {
+        if self.budget_exhausted() {
+            self.limit_for_budget();
+        }
+        let goal = self
+            .goal
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot pause: no current goal"))?;
+        if goal.status == GoalStatus::BudgetLimited {
+            return Ok(format_goal(goal));
+        }
+        if goal.status == GoalStatus::Completed {
+            goal.clear_completion();
+        }
+        goal.status = GoalStatus::Paused;
+        goal.blocker = None;
+        Ok(format!("Goal #{} paused: {}", goal.id, goal.title))
+    }
+
     /// Execute a goal action requested by the model.
     ///
     /// The model owns completion, blockers, progress, and a pause the user asked
@@ -556,8 +710,8 @@ impl GoalState {
             .unwrap_or_default();
         match action {
             "set" | "update" | "complete" | "block" | "get" | "pause" => self.execute(input),
-            "resume" | "clear" => {
-                bail!("the goal tool cannot {action} a goal; only the user can resume or clear it")
+            "resume" | "clear" | "edit" | "replace" => {
+                bail!("the goal tool cannot {action} a goal; only the user can do that")
             }
             _ => self.execute(input),
         }
@@ -580,53 +734,43 @@ impl GoalState {
         false
     }
 
-    /// Pause an active goal under user control.
-    pub fn pause(&mut self) -> Result<String> {
-        let goal = self
-            .active_goal_mut()
-            .ok_or_else(|| anyhow::anyhow!("cannot pause: no active goal"))?;
-        goal.status = GoalStatus::Paused;
-        Ok(format!("Goal #{} paused: {}", goal.id, goal.title))
-    }
-
-    /// Resume a goal the user paused, blocked, or ran into a limit.
-    ///
-    /// Resuming a budget-limited goal drops the spent budget: continuing under
-    /// the same budget would immediately limit the goal again.
+    /// Activate the current goal when its existing budget allows further work.
     pub fn resume(&mut self) -> Result<String> {
         let goal = self
             .goal
             .as_mut()
-            .filter(|goal| goal.status.resumable())
-            .ok_or_else(|| anyhow::anyhow!("cannot resume: no paused goal"))?;
-        let spent_budget = goal.status == GoalStatus::BudgetLimited
-            && goal
-                .token_budget
-                .is_some_and(|budget| goal.tokens_used >= budget);
-        let dropped_budget = if spent_budget {
-            goal.token_budget.take()
-        } else {
-            None
-        };
+            .ok_or_else(|| anyhow::anyhow!("cannot resume: no current goal"))?;
+        if goal.status == GoalStatus::Completed {
+            goal.clear_completion();
+        }
+        if let Some(budget) = goal.token_budget
+            && goal.tokens_used >= budget
+        {
+            goal.status = GoalStatus::BudgetLimited;
+            goal.blocker = None;
+            return Ok(format!(
+                "Goal #{} has used {} of {budget} tokens. Raise the goal's token budget above current usage to continue.",
+                goal.id, goal.tokens_used
+            ));
+        }
+        if goal.status == GoalStatus::Active {
+            return Ok(format!(
+                "Goal #{} is already active: {}",
+                goal.id, goal.title
+            ));
+        }
         goal.status = GoalStatus::Active;
         goal.blocker = None;
         goal.automatic_turns = 0;
         self.empty_turns = 0;
-        Ok(match dropped_budget {
-            Some(budget) => format!(
-                "Goal #{} resumed without its {budget}-token budget: {}",
-                goal.id, goal.title
-            ),
-            None => format!("Goal #{} resumed: {}", goal.id, goal.title),
-        })
+        Ok(format!("Goal #{} resumed: {}", goal.id, goal.title))
     }
 
     /// Remove the current goal from the session state.
     pub fn clear(&mut self) -> Result<String> {
-        let goal = self
-            .goal
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("cannot clear: no current goal"))?;
+        let Some(goal) = self.goal.as_ref() else {
+            return Ok("No current goal.".to_owned());
+        };
         // Older snapshots can have a goal but no persisted nextId. Preserve
         // monotonicity before dropping the only record of its ID.
         self.next_id = self.next_id.max(goal.id.saturating_add(1));
@@ -1051,7 +1195,11 @@ mod tests {
         set_goal(&mut state);
         state.note_goal_pass(1, 1, 1);
         state.note_goal_pass(1, 1, 1);
-        state.resume().expect_err("active goal is not resumable");
+        state
+            .resume()
+            .expect("resuming an active goal is idempotent");
+        assert_eq!(state.empty_turns, 2);
+        assert_eq!(state.current().unwrap().automatic_turns, 2);
         state.mark_blocked(Some("needs credentials".to_owned()));
         state.resume().expect("resume blocked goal");
         assert_eq!(state.empty_turns, 0);
@@ -1061,20 +1209,118 @@ mod tests {
     }
 
     #[test]
-    fn resuming_a_budget_limited_goal_drops_the_spent_budget() {
+    fn resuming_a_budget_limited_goal_preserves_the_spent_budget() {
         let mut state = GoalState::default();
         state
             .execute(&json!({"action": "set", "title": "Bounded work", "token_budget": 10}))
             .expect("set goal");
         state.record_usage(10, 1);
-        assert!(state.budget_exhausted());
-        assert!(state.limit_for_budget());
-        let message = state.resume().expect("resume budget limited goal");
-        assert!(message.contains("without its 10-token budget"), "{message}");
-        let goal = state.current().unwrap();
-        assert_eq!(goal.status, GoalStatus::Active);
-        assert_eq!(goal.token_budget, None);
-        assert!(!state.budget_exhausted());
+        state.limit_for_budget();
+        let previous = state.clone();
+        let message = state.resume().expect("resume request is accepted");
+        assert!(
+            message.contains("Raise the goal's token budget"),
+            "{message}"
+        );
+        assert_eq!(state, previous);
+
+        state
+            .apply_user_action(
+                &json!({"action":"edit", "token_budget":20}),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let goal = state.active().unwrap();
+        assert_eq!(goal.token_budget, Some(20));
+        assert_eq!(goal.tokens_used, 10);
+    }
+
+    #[test]
+    fn editing_reopens_completion_and_preserves_suspended_states() {
+        for status in [
+            GoalStatus::Active,
+            GoalStatus::Paused,
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::Completed,
+        ] {
+            let mut state = GoalState::default();
+            set_goal(&mut state);
+            state.record_usage(15, 2);
+            state.note_goal_pass(2, 2, 2);
+            let goal = state.goal.as_mut().unwrap();
+            let id = goal.id;
+            goal.status = status;
+            goal.progress = Some("ran tests".to_owned());
+            if status == GoalStatus::Completed {
+                goal.completion_evidence = Some("tests passed".to_owned());
+                goal.summary = Some("done".to_owned());
+            }
+
+            let result = state
+                .apply_user_action(
+                    &json!({"action": "edit", "objective": "Update the tests"}),
+                    &mut |_| Ok(()),
+                )
+                .unwrap();
+            let goal = result.goal.current().unwrap();
+            assert_eq!(goal.id, id);
+            assert_eq!(goal.title, "Update the tests");
+            assert_eq!(state.empty_turns, 0);
+            assert_eq!((goal.tokens_used, goal.time_used_seconds), (15, 2));
+            if status == GoalStatus::Completed {
+                assert_eq!(goal.status, GoalStatus::Active);
+                assert_eq!(goal.completion_evidence, None);
+                assert_eq!(goal.summary, None);
+                assert_eq!(goal.progress, None);
+            } else {
+                assert_eq!(goal.status, status);
+                assert_eq!(goal.automatic_turns, 2);
+                assert_eq!(goal.progress.as_deref(), Some("ran tests"));
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_an_unfinished_goal_requires_current_confirmation_and_a_durable_write() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        state.record_usage(100, 2);
+        let previous = state.clone();
+        let id = state.current().unwrap().id;
+        let replace = json!({"action":"replace","objective":"New work","expected_goal_id":id});
+        for invalid in [
+            json!({"action":"replace","objective":"New work"}),
+            json!({"action":"replace","objective":"New work","expected_goal_id":id+1}),
+            json!({"action":"replace","objective":"  ","expected_goal_id":id}),
+            json!({"action":"replace","objective":"New work","token_budget":0,"expected_goal_id":id}),
+            json!({"action":"resume","expected_goal_id":id+1}),
+        ] {
+            state
+                .apply_user_action(&invalid, &mut |_| {
+                    panic!("invalid request must not persist")
+                })
+                .unwrap_err();
+            assert_eq!(state, previous);
+        }
+        state.execute_model_action(&replace).unwrap_err();
+        state
+            .apply_user_action(&replace, &mut |_| bail!("write failed"))
+            .unwrap_err();
+        assert_eq!(state, previous);
+
+        let result = state
+            .apply_user_action(&replace, &mut |next| {
+                assert_eq!(next.active().unwrap().title, "New work");
+                Ok(())
+            })
+            .unwrap();
+        let goal = result.goal.active().unwrap();
+        assert_eq!(goal.id, id + 1);
+        assert_eq!((goal.tokens_used, goal.time_used_seconds), (0, 0));
+        state
+            .apply_user_action(&replace, &mut |_| panic!("stale confirmation"))
+            .unwrap_err();
     }
 
     #[test]
@@ -1088,6 +1334,24 @@ mod tests {
         let goal = state.current().unwrap();
         assert_eq!(goal.status, GoalStatus::Active);
         assert!(goal.blocker.is_none());
+    }
+
+    #[test]
+    fn repeatable_block_and_pause_respect_a_published_budget_limit() {
+        let mut state = GoalState::default();
+        set_goal(&mut state);
+        let block = json!({"action":"block","reason":"needs input"});
+        let pause = json!({"action":"pause"});
+        for action in [&block, &block, &pause, &pause, &block] {
+            state.execute_model_action(action).unwrap();
+        }
+        assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
+        state.resume().unwrap();
+        assert!(state.limit_for_budget());
+        for action in [&block, &pause] {
+            state.execute_model_action(action).unwrap();
+            assert_eq!(state.current().unwrap().status, GoalStatus::BudgetLimited);
+        }
     }
 
     #[test]
