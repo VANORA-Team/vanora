@@ -69,16 +69,17 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 ## Checks and tests
 
-Run format and Clippy checks after code changes and run the affected tests,
-including any test you add or modify. CI treats Clippy warnings as errors.
-See [CI](.github/workflows/ci.yml) for the platform-specific submodule commands.
+### Local verification
+
+Run format and Clippy checks after code changes.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
 ```
 
+- Run the affected tests, including any test you add or modify. Use
+  `cargo test --locked -p <crate> <filter>` to select a test or group of tests.
 - Keep unit tests in their module or a sibling test module, and integration
   tests under `crates/<crate>/tests/`. Use offline fixtures, such as the provider
   in `crates/vanora-cli/tests/local_sessions.rs`, for provider-dependent tests.
@@ -87,6 +88,13 @@ cargo test --workspace --locked
 - Use `cargo build --release --locked --package vanora-cli` to verify the release
   binary. For fast local builds without the AWS and Google providers, use
   `cargo build -p vanora-cli --no-default-features`.
+
+### CI
+
+[CI](.github/workflows/ci.yml) runs `cargo test --workspace --locked` and defines
+platform-specific submodule checks. CI treats Clippy warnings as errors.
+Run the full workspace test suite locally only when the scope of the change
+warrants it or the user explicitly requests it.
 
 ## Git and reviews
 
