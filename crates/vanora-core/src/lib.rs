@@ -30,6 +30,7 @@ pub mod interaction;
 mod js_sandbox;
 mod lsp;
 mod mcp;
+pub mod mcp_server;
 mod model;
 pub mod model_catalog;
 mod model_config;
