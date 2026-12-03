@@ -13,6 +13,7 @@ members = [
     "crates/vanora-session",
     "crates/vanora-tui",
     "crates/vanora-wasm-host",
+    "examples/plugins/grill-me",
     "examples/plugins/im/discord",
     "examples/plugins/im/feishu",
     "examples/plugins/im/telegram",

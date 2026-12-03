@@ -1,16 +1,17 @@
 {
-  "apiVersion": 1,
+  "apiVersion": 2,
+  "id": "grill-me",
   "name": "grill-me",
-  "version": "0.1.0",
-  "description": "Chat-driven design interview with a Markdown result.",
+  "version": "0.2.0",
+  "description": "Interactive plan stress-test interview plugin powered by WebAssembly.",
   "runtime": {
-    "kind": "inprocess-quickjs",
-    "entry": "index.js"
+    "kind": "wasm",
+    "entry": "plugin.wasm"
   },
   "permissions": {
-    "tools": [],
-    "session": "read",
     "fs": true,
+    "session": "read",
+    "tools": [],
     "exec": false
   }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "vanora-plugin-grill-me"
+edition.workspace = true
+license.workspace = true
+version = "0.2.0"
+description = "Interactive plan stress-test interview plugin powered by WebAssembly."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+vanora-plugin-sdk = { path = "../../../crates/vanora-plugin-sdk" }
+
+[dev-dependencies]
+tempfile.workspace = true
+wasmtime.workspace = true
+wat.workspace = true
+wit-component.workspace = true
+wit-parser.workspace = true

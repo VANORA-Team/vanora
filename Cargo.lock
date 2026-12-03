@@ -5254,6 +5254,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-plugin-grill-me"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vanora-plugin-sdk",
+ "wasmtime",
+ "wat",
+ "wit-component 0.263.0",
+ "wit-parser 0.263.0",
+]
+
+[[package]]
 name = "vanora-plugin-sdk"
 version = "0.1.0"
 dependencies = [
