@@ -7580,11 +7580,9 @@ mod tool_alignment_tests {
                 "host_tasks",
                 json!({
                     "operation": "delegate",
-                    "host": "build",
-                    "workspace": "/work",
+                    "selection": "test-selection",
                     "task": "run",
-                    "reason": "test",
-                    "version": {"from": "source_workspace"}
+                    "reason": "test"
                 }),
             ),
             root: &root,

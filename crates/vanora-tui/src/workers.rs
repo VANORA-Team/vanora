@@ -1,5 +1,21 @@
 use super::*;
 use crate::remote_events::RemoteEventDecoder;
+use vanora_protocol::{COMMAND_REPLY_INTERACTION, InteractionReplyStatus, ReplyInteractionResult};
+
+fn interaction_ack(
+    response: vanora_protocol::RpcResponse,
+    interaction_id: u64,
+) -> std::result::Result<(), String> {
+    if response.command != COMMAND_REPLY_INTERACTION {
+        return Err("Core did not acknowledge the Host approval".to_owned());
+    }
+    let result: ReplyInteractionResult = remote_response_data(response)?;
+    if result.interaction_id != interaction_id || result.status != InteractionReplyStatus::Accepted
+    {
+        return Err("Core did not accept this Host approval".to_owned());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum GoalReplyKind {
@@ -949,6 +965,10 @@ pub(crate) async fn run_remote_session_connection(
     let mut resync_history_id: Option<String> = None;
     let mut resync_state_id: Option<String> = None;
     let mut resync_in_progress = false;
+    let mut host_scope = uuid::Uuid::new_v4();
+    // These belong to this stream only. Disconnect or resync drops the senders; nothing can
+    // acknowledge an approval from a different stream or cause it to be retried automatically.
+    let mut interaction_acks = HashMap::new();
     let mut latest_stats_id: Option<String> = None;
     let mut refresh_state_ids = HashMap::<String, u64>::new();
     if *clear_queue_pending {
@@ -1539,13 +1559,36 @@ pub(crate) async fn run_remote_session_connection(
             }
             response = interaction_rx.recv(), if *interactions_open => {
                 match response {
-                    Some(response) => writer.send_record(RpcInputRecord::InteractionResponse(
-                        InteractionResponseMessage {
-                            message_type: InteractionResponseType::Response,
-                            id: response.id,
-                            response: response.response,
-                        },
-                    )).await?,
+                    Some(response) => {
+                        let host_reply = matches!(&response.response, RpcInteractionResponse::HostCoordination(_));
+                        if host_reply && response.host_scope != Some(host_scope) {
+                            if let Some(ack) = response.ack {
+                                let _ = ack.send(Err("the source connection changed".to_owned()));
+                            }
+                            continue;
+                        }
+                        let record = if let Some(ack) = response.ack {
+                            if ack.is_closed() {
+                                continue;
+                            }
+                            interaction_acks.retain(|_, (_, ack): &mut (_, tokio::sync::oneshot::Sender<_>)| !ack.is_closed());
+                            let id = format!("t{tab_id}-interaction-{next_command_id}");
+                            *next_command_id += 1;
+                            interaction_acks.insert(id.clone(), (response.id, ack));
+                            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                                id: Some(id),
+                                interaction_id: response.id,
+                                response: response.response,
+                            })
+                        } else {
+                            RpcInputRecord::InteractionResponse(InteractionResponseMessage {
+                                message_type: InteractionResponseType::Response,
+                                id: response.id,
+                                response: response.response,
+                            })
+                        };
+                        writer.send_record(record).await?;
+                    }
                     None => *interactions_open = false,
                 }
             }
@@ -1700,6 +1743,18 @@ pub(crate) async fn run_remote_session_connection(
                 let history_changed = control_type == Some(vanora_protocol::EVENT_SESSION_HISTORY_CHANGED);
                 if history_changed || control_type == Some("server_resync_required") {
                     if history_changed || !resync_in_progress {
+                        host_scope = uuid::Uuid::new_v4();
+                        interaction_acks.clear();
+                        event_tx
+                            .send((
+                                tab_id,
+                                UiEvent::RemoteEventsResyncing {
+                                    active_prompt: active_prompt.id.is_some()
+                                        && !active_prompt.failure_reported,
+                                    history_changed,
+                                },
+                            ))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         history_loaded = false;
                         let history_id = format!("t{tab_id}-resync-history-{}", *next_command_id);
                         *next_command_id += 1;
@@ -1734,19 +1789,27 @@ pub(crate) async fn run_remote_session_connection(
                             .filter(|_| !active_prompt.failure_reported)
                             .cloned();
                     }
-                    event_tx
-                        .send((
-                            tab_id,
-                            UiEvent::RemoteEventsResyncing {
-                                active_prompt: active_prompt.id.is_some()
-                                    && !active_prompt.failure_reported,
-                                history_changed,
-                            },
-                        ))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                     continue;
                 }
                 match record {
+                    RpcOutputRecord::Response(response)
+                        if let Some((interaction_id, ack)) = response.id.as_deref()
+                            .and_then(|id| interaction_acks.remove(id)) =>
+                    {
+                        let _ = ack.send(interaction_ack(response, interaction_id));
+                    }
+                    RpcOutputRecord::InteractionRequest(request)
+                        if matches!(&request.kind, InteractionKind::HostCoordination { .. }) =>
+                    {
+                        event_tx
+                            .send((tab_id, UiEvent::Interaction(UiInteractionRequest::RemoteHost {
+                                id: request.id,
+                                kind: request.kind,
+                                deferred: request.deferred,
+                                scope: host_scope,
+                            })))
+                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                    }
                     RpcOutputRecord::Response(response)
                         if response.command == "get_messages"
                             && (response.id.as_deref() == Some(history_id.as_str())

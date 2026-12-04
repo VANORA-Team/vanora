@@ -38,7 +38,7 @@ A `bash` launch still goes through command permission checks. If the configured 
 
 ### Verify a delegated Host task
 
-On the destination Host, set the test desktop's `workspace` to the project directory selected when submitting the task. A task submitted with the destination's owner credentials can use the matching test desktop during its foreground run. The desktop settings come from the destination Host's user configuration. The model runs project commands from the selected directory inside the verified private checkout, with the destination's command policy in effect.
+On the destination Host, set the test desktop's `workspace` to the execution directory selected for the task. A task submitted with the destination's owner credentials can use the matching test desktop during its foreground run. The desktop settings come from the destination Host's user configuration. The model runs project commands from the selected directory, with the destination's command policy in effect.
 
 Open the task details through `/host-task` and press Enter to attach to its session. The task run owns the grant; completing or cancelling the run closes it. [Host tasks](server.md#delegate-work-to-another-host)
 

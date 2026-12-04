@@ -1,4 +1,6 @@
-//! Discover capacity, approve submissions, and follow Host tasks from the source tab.
+//! Select execution locations, approve submissions, and follow Host tasks from the source tab.
+
+mod picker;
 
 use std::{future::Future, io::Write as _, time::SystemTime};
 
@@ -11,8 +13,9 @@ use vanora_protocol::{
     InteractionRequestMessage,
     host_capacity::HostCapacity,
     host_task::{
-        HostTaskFileChange, HostTaskObservation, HostTaskRecord, HostTaskRequest, HostTaskStatus,
-        HostTaskVersion, HostTaskVersionSource,
+        HostCoordinationRequest, HostTaskCodeProbe, HostTaskExecution, HostTaskFileChange,
+        HostTaskObservation, HostTaskRecord, HostTaskRequest, HostTaskStatus, HostTaskVersion,
+        HostTaskVersionSource,
     },
 };
 
@@ -30,8 +33,10 @@ pub(crate) struct TaskUi {
     announced: HashSet<(String, String)>,
     delivering: HashSet<(String, String)>,
     delivered: HashSet<(String, String)>,
-    proposal: Option<ProposalId>,
-    approved_proposal: Option<ProposalId>,
+    proposal: Option<UiInteractionRequest>,
+    submitting: HashSet<ProposalId>,
+    selection: Option<Selection>,
+    last_select: Option<ProposalId>,
     resumed: bool,
     request_id: u64,
 }
@@ -61,21 +66,45 @@ impl TaskUi {
     }
 
     pub(crate) fn withdraw_proposal(&mut self, id: ProposalId) {
-        if self.proposal == Some(id) {
-            self.proposal = None;
+        if self.proposal.as_ref().map(proposal_id) == Some(id) {
+            self.finish_proposal();
+        }
+    }
+
+    pub(crate) fn finish_proposal(&mut self) {
+        if self.proposal.take().is_some() {
             self.next_request();
             self.panel = None;
         }
     }
 
-    pub(crate) fn finish_proposal(&mut self) {
-        if let Some(id) = self.proposal {
-            self.withdraw_proposal(id);
+    pub(crate) fn invalidate_remote_proposal(&mut self) {
+        self.selection = None;
+        self.last_select = None;
+        if self
+            .proposal
+            .as_ref()
+            .is_some_and(|request| request.remote_id().is_some())
+        {
+            self.finish_proposal();
         }
+    }
+
+    pub(crate) fn confirmation_id(&self) -> Option<&str> {
+        match self.panel.as_ref()? {
+            Panel::Confirm { approval, .. } => Some(&approval.id),
+            _ => None,
+        }
+    }
+
+    fn selection_for(&self, origin: &OriginId, id: &str) -> Option<&Selection> {
+        self.selection
+            .as_ref()
+            .filter(|selection| selection.id == id && selection.is_current(origin))
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) enum ProposalId {
     Local(u64),
     Remote(u64),
@@ -83,16 +112,7 @@ pub(crate) enum ProposalId {
 
 enum Panel {
     Loading(&'static str),
-    Targets {
-        draft: Draft,
-        targets: Vec<Target>,
-        selected: usize,
-    },
-    Directory(Draft),
-    Version {
-        draft: Draft,
-        selected: usize,
-    },
+    Picker(Box<picker::Picker>),
     Confirm {
         approval: Box<Approval>,
         trust: bool,
@@ -118,7 +138,6 @@ enum Panel {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Target {
     host: String,
-    workspace: String,
     purpose: Option<String>,
 }
 
@@ -166,15 +185,28 @@ impl RetainOrigin {
 }
 
 impl Source {
-    async fn version(self) -> Result<HostTaskVersion> {
-        match self {
+    async fn code(self) -> HostTaskCodeProbe {
+        let result = match self {
             Self::Local(directory) => {
-                tokio::task::spawn_blocking(move || host_task_files::inspect(&directory)).await?
+                async {
+                    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                    let permit = PROBES.try_acquire().context("local code probes are busy")?;
+                    let probe = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        host_task_files::probe_code(&directory)
+                    });
+                    tokio::time::timeout(Duration::from_secs(5), probe)
+                        .await
+                        .context("timed out reading source code evidence")?
+                        .context("read source code evidence")
+                }
+                .await
             }
             Self::Remote {
                 client, session, ..
-            } => client.host_task_source_version(&session).await,
-        }
+            } => client.host_task_source_code(&session).await,
+        };
+        result.unwrap_or_else(|error| HostTaskCodeProbe::unknown(format!("{error:#}")))
     }
 
     async fn capacity(self) -> Result<HostCapacity> {
@@ -187,38 +219,102 @@ impl Source {
     }
 }
 
-struct Origin {
+#[derive(Debug, Eq, PartialEq)]
+struct OriginId {
     host: String,
     session: String,
+}
+
+impl OriginId {
+    fn owns(&self, request: &HostTaskRequest) -> bool {
+        request.source_session_id == self.session && request.source_host == self.host
+    }
+}
+
+struct Origin {
+    id: OriginId,
     source: Source,
 }
 
-pub(crate) struct Draft {
+#[derive(Clone)]
+struct Destination {
+    host: String,
+    client: RemoteServerClient,
+}
+
+struct Selection {
     id: String,
-    origin: Origin,
-    target: Option<Target>,
+    origin: OriginId,
+    destination: Destination,
+    execution: HostTaskExecution,
+    evidence: serde_json::Value,
+    expires_at: Instant,
+    requester: Option<ProposalId>,
+}
+
+impl Selection {
+    fn is_current(&self, origin: &OriginId) -> bool {
+        &self.origin == origin && Instant::now() < self.expires_at
+    }
+
+    fn response(&self) -> serde_json::Value {
+        serde_json::json!({
+            "selection": self.id,
+            "host": self.destination.host,
+            "execution": self.execution,
+            "evidence": self.evidence,
+        })
+    }
+}
+
+#[cfg_attr(test, derive(Clone))]
+struct Delegation {
+    selection: String,
     task: String,
-    reason: Option<String>,
-    working_directory: String,
-    requester: Option<UiInteractionRequest>,
+    reason: String,
 }
 
 struct Approval {
     id: String,
-    target: Target,
+    destination: Destination,
     request: HostTaskRequest,
-    version_source: HostTaskVersionSource,
-    reason: Option<String>,
-    requester: Option<UiInteractionRequest>,
+    selection: String,
+    reason: String,
+}
+
+impl Approval {
+    fn new(id: String, chosen: Selection, proposal: Delegation) -> Self {
+        Self {
+            id,
+            destination: chosen.destination,
+            request: HostTaskRequest {
+                source_session_id: chosen.origin.session,
+                source_host: chosen.origin.host,
+                workspace: String::new(),
+                working_directory: String::new(),
+                task: proposal.task,
+                execution: Some(chosen.execution),
+                version: None,
+                trust_workspace: false,
+                legacy_snapshot: None,
+            },
+            selection: chosen.id,
+            reason: proposal.reason,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct Receipt {
+pub(crate) struct Receipt {
     id: String,
     target_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_binding: Option<String>,
     request: HostTaskRequest,
     #[serde(default)]
     version_source: Option<HostTaskVersionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<String>,
     #[serde(default)]
     reason: Option<String>,
     /// Model-initiated tasks can notify their source after submission.
@@ -228,22 +324,20 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn matches_proposal(
-        &self,
-        draft: &Draft,
-        host: &str,
-        workspace: &str,
-        version: &HostTaskVersionSource,
-    ) -> bool {
-        self.target_host == host
-            && self.request.source_session_id == draft.origin.session
-            && self.request.source_host == draft.origin.host
-            && self.request.workspace == workspace
-            && self.request.working_directory == draft.working_directory
-            && self.request.task == draft.task
-            && self.version_source.as_ref() == Some(version)
-            && self.request.version.is_some()
-            && self.reason == draft.reason
+    fn check_destination(&self, client: &RemoteServerClient) -> Result<()> {
+        ensure!(
+            self.target_binding.as_deref() == Some(client.host_task_destination_binding().as_str()),
+            "the approved Host connection changed; select and approve the destination again"
+        );
+        Ok(())
+    }
+
+    fn matches_proposal(&self, origin: &OriginId, proposal: &Delegation) -> bool {
+        origin.owns(&self.request)
+            && self.request.execution.is_some()
+            && self.selection.as_deref() == Some(proposal.selection.as_str())
+            && self.request.task == proposal.task
+            && self.reason.as_deref() == Some(proposal.reason.as_str())
             && self.model_requested
     }
 }
@@ -292,11 +386,18 @@ impl TaskRow {
 
     fn can_retry(&self) -> bool {
         self.record.is_none()
-            && self
-                .receipt
-                .as_ref()
-                .is_some_and(|receipt| receipt.request.version.is_some())
+            && self.receipt.as_ref().is_some_and(|receipt| {
+                receipt.request.execution.is_some() && receipt.target_binding.is_some()
+            })
     }
+
+    fn can_download(&self) -> bool {
+        self.record.as_ref().is_some_and(legacy_changes_available)
+    }
+}
+
+fn legacy_changes_available(record: &HostTaskRecord) -> bool {
+    record.request.execution.is_none() && record.changes_available
 }
 
 #[derive(Serialize)]
@@ -304,6 +405,8 @@ impl TaskRow {
 pub(crate) struct CandidateCapacity {
     #[serde(flatten)]
     target: Target,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
     available: bool,
     capacity: Option<HostCapacity>,
     error: Option<String>,
@@ -311,9 +414,8 @@ pub(crate) struct CandidateCapacity {
 
 pub(crate) enum TaskAction {
     Command(String),
-    Target(usize),
-    ChooseVersion,
-    InspectVersion(HostTaskVersionSource),
+    Pick,
+    Back,
     Confirm(bool),
     Dismiss,
     Show(usize),
@@ -335,16 +437,16 @@ pub(crate) enum Observation {
 }
 
 pub(crate) enum Event {
-    VersionInspected {
-        generation: u64,
-        result: Result<HostTaskVersion>,
-        draft: Box<Draft>,
-        version_source: HostTaskVersionSource,
-    },
+    Picker(Box<picker::Event>),
     Submitted {
         generation: Option<u64>,
         row: Box<TaskRow>,
         requester: Option<UiInteractionRequest>,
+    },
+    ApprovalFailed {
+        generation: u64,
+        proposal: ProposalId,
+        error: anyhow::Error,
     },
     Records {
         generation: Option<u64>,
@@ -365,6 +467,10 @@ pub(crate) enum Event {
         requester: UiInteractionRequest,
         result: Result<serde_json::Value>,
     },
+    ApprovedReceipt {
+        requester: UiInteractionRequest,
+        result: Result<Box<Receipt>>,
+    },
     Delivered {
         key: (String, String),
         result: Result<bool>,
@@ -384,8 +490,10 @@ fn origin(tab: &Tab, hosts: &hosts::Hosts) -> Result<Origin> {
                 .as_ref()
                 .context("local workspace is unavailable")?;
             Ok(Origin {
-                host: "local".to_owned(),
-                session,
+                id: OriginId {
+                    host: "local".to_owned(),
+                    session,
+                },
                 source: Source::Local(local.directory.clone()),
             })
         }
@@ -395,48 +503,30 @@ fn origin(tab: &Tab, hosts: &hosts::Hosts) -> Result<Origin> {
                 "Host tasks require access to the source Core"
             );
             Ok(Origin {
-                host: tab.host.as_deref().unwrap_or("connected-core").to_owned(),
                 source: Source::Remote {
                     client: remote.client.clone(),
                     session: session.clone(),
                     workspace: tab.remote_workspace.as_deref().map(str::to_owned),
                 },
-                session,
+                id: OriginId {
+                    host: tab.host.as_deref().unwrap_or("connected-core").to_owned(),
+                    session,
+                },
             })
         }
     }
 }
 
-fn selected_targets(origin_tab: &Tab, tabs: &[Tab], hosts: &hosts::Hosts) -> Vec<Target> {
-    tabs.iter().filter_map(|tab| {
-        let host = tab.host.as_deref()?;
-        let workspace = tab.remote_workspace.as_deref()?;
-        if origin_tab.host.as_deref() == Some(host)
-            || tab.app.is_view_only()
-            || !matches!(hosts.mode(tab), SessionMode::Remote(remote) if remote.access.session_id().is_none())
-            || workspace.split(['/', '\\']).collect::<Vec<_>>().windows(2)
-                .any(|pair| pair == [".vanora", "host-tasks"])
-        {
-            return None;
-        }
-        Some(Target {
-            host: host.to_owned(),
-            workspace: workspace.to_owned(),
-            purpose: hosts.purpose(host).map(str::to_owned),
+fn configured_targets(tab: &Tab, hosts: &hosts::Hosts) -> Vec<Target> {
+    hosts
+        .autocomplete
+        .iter()
+        .filter(|item| item.value != "local" && Some(item.value.as_str()) != tab.host.as_deref())
+        .map(|item| Target {
+            host: item.value.clone(),
+            purpose: hosts.purpose(&item.value).map(str::to_owned),
         })
-    }).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
-}
-
-fn source_target(origin: &Origin) -> Target {
-    let workspace = match &origin.source {
-        Source::Local(directory) => directory.display().to_string(),
-        Source::Remote { workspace, .. } => workspace.clone().unwrap_or_default(),
-    };
-    Target {
-        host: origin.host.clone(),
-        workspace,
-        purpose: None,
-    }
+        .collect()
 }
 
 fn event(tx: EventTx, id: usize, job: impl Future<Output = Event> + Send + 'static) {
@@ -468,38 +558,10 @@ pub(crate) fn cancel_managed_task(tab: &mut Tab, mode: &SessionMode, event_tx: &
     true
 }
 
-fn list_hosts(
-    tab: &Tab,
-    hosts: &hosts::Hosts,
-    selected: &[Target],
-) -> Vec<(Target, Result<RemoteServerClient>)> {
-    let open: std::collections::BTreeSet<_> =
-        selected.iter().map(|target| target.host.as_str()).collect();
-    let unopened = hosts
-        .autocomplete
-        .iter()
-        .filter(|item| item.value != "local" && Some(item.value.as_str()) != tab.host.as_deref())
-        .filter(|item| !open.contains(item.value.as_str()))
-        .map(|item| Target {
-            host: item.value.clone(),
-            workspace: String::new(),
-            purpose: hosts.purpose(&item.value).map(str::to_owned),
-        });
-    selected
-        .iter()
-        .cloned()
-        .chain(unopened)
-        .map(|target| {
-            let client = hosts.client_for(&target.host);
-            (target, client)
-        })
-        .collect()
-}
-
 fn read_capacity(
     tab: &mut Tab,
     origin: Origin,
-    candidates: Vec<(Target, Result<RemoteServerClient>)>,
+    hosts: &hosts::Hosts,
     requester: Option<UiInteractionRequest>,
     event_tx: &EventTx,
 ) {
@@ -507,26 +569,33 @@ fn read_capacity(
         tab.app.host_tasks.panel = Some(Panel::Loading("Reading Host capacity…"));
         tab.app.host_tasks.next_request()
     });
+    let candidates = configured_targets(tab, hosts)
+        .into_iter()
+        .map(|target| {
+            let client = hosts.client_for(&target.host);
+            (target, client)
+        })
+        .collect::<Vec<_>>();
     event(event_tx.clone(), tab.id, async move {
-        let source_target = source_target(&origin);
         let source = tokio::spawn(async move {
-            let result = origin.source.capacity().await;
-            candidate_capacity(source_target, result)
+            let workspace = match &origin.source {
+                Source::Local(directory) => Some(directory.display().to_string()),
+                Source::Remote { workspace, .. } => workspace.clone(),
+            };
+            let target = Target {
+                host: origin.id.host,
+                purpose: None,
+            };
+            candidate_capacity(target, workspace, origin.source.capacity().await)
         });
         let mut queries = tokio::task::JoinSet::new();
         for (target, client) in candidates {
             queries.spawn(async move {
                 let result = match client {
-                    Ok(client) => {
-                        client
-                            .host_capacity(
-                                (!target.workspace.is_empty()).then_some(target.workspace.as_str()),
-                            )
-                            .await
-                    }
+                    Ok(client) => client.host_capacity(None).await,
                     Err(error) => Err(error),
                 };
-                candidate_capacity(target, result)
+                candidate_capacity(target, None, result)
             });
         }
         let mut hosts = Vec::new();
@@ -545,65 +614,21 @@ fn read_capacity(
     });
 }
 
-fn candidate_capacity(target: Target, result: Result<HostCapacity>) -> CandidateCapacity {
+fn candidate_capacity(
+    target: Target,
+    workspace: Option<String>,
+    result: Result<HostCapacity>,
+) -> CandidateCapacity {
     let (capacity, error) = match result {
         Ok(capacity) => (Some(capacity), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
     CandidateCapacity {
         target,
+        workspace,
         available: capacity.is_some(),
         capacity,
         error,
-    }
-}
-
-fn prepare_version(
-    tab: &mut Tab,
-    hosts: &hosts::Hosts,
-    draft: Draft,
-    version_source: HostTaskVersionSource,
-    event_tx: &EventTx,
-) {
-    tab.app.host_tasks.panel = Some(Panel::Loading("Checking code version…"));
-    let generation = tab.app.host_tasks.next_request();
-    let client = destination_client(hosts, &draft);
-    event(event_tx.clone(), tab.id, async move {
-        let result = inspect_version(&draft, client, &version_source).await;
-        Event::VersionInspected {
-            generation,
-            result,
-            draft: Box::new(draft),
-            version_source,
-        }
-    });
-}
-
-fn destination_client(hosts: &hosts::Hosts, draft: &Draft) -> Result<RemoteServerClient> {
-    let target = draft
-        .target
-        .as_ref()
-        .context("select a target Host workspace")?;
-    hosts.client_for(&target.host)
-}
-
-async fn inspect_version(
-    draft: &Draft,
-    client: Result<RemoteServerClient>,
-    version_source: &HostTaskVersionSource,
-) -> Result<HostTaskVersion> {
-    let target = draft
-        .target
-        .as_ref()
-        .context("select a target Host workspace")?;
-    match version_source {
-        HostTaskVersionSource::SourceWorkspace => draft.origin.source.clone().version().await,
-        HostTaskVersionSource::DestinationWorkspace => {
-            client?
-                .host_task_destination_version(&target.workspace)
-                .await
-        }
-        HostTaskVersionSource::Expected { version } => Ok(version.clone()),
     }
 }
 
@@ -614,128 +639,73 @@ pub(crate) fn coordinate(
     hosts: &hosts::Hosts,
     event_tx: &EventTx,
 ) {
-    use vanora_protocol::host_task::HostCoordinationRequest;
-    let Some(index) = tabs.iter().position(|tab| tab.id == tab_id) else {
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
         return;
     };
     let InteractionKind::HostCoordination { request } = requester.kind() else {
         return;
     };
+    if !requester.is_pending() {
+        return;
+    }
+    let proposal = proposal_id(&requester);
+    let ui = &tab.app.host_tasks;
+    if ui.proposal.as_ref().map(proposal_id) == Some(proposal) || ui.submitting.contains(&proposal)
+    {
+        // A reconnected event stream can replay a request that is still open.
+        return;
+    }
     let request = request.clone();
-    let tab = &tabs[index];
-    let targets = selected_targets(tab, tabs, hosts);
-    let source = origin(tab, hosts);
-    let tab_data = match source {
-        Ok(source) => source,
-        Err(error) => return reply(tab, requester, Err(error)),
+    let origin = match origin(tab, hosts) {
+        Ok(origin) => origin,
+        Err(error) => {
+            reply(tab, requester, Err(error));
+            return;
+        }
     };
     match request {
         HostCoordinationRequest::Discover => {
-            let candidates = list_hosts(tab, hosts, &targets);
-            read_capacity(
-                &mut tabs[index],
-                tab_data,
-                candidates,
-                Some(requester),
-                event_tx,
-            );
+            read_capacity(tab, origin, hosts, Some(requester), event_tx);
         }
-        HostCoordinationRequest::Inspect { host, workspace } => {
-            let client = targets
-                .iter()
-                .find(|target| target.host == host && target.workspace == workspace)
-                .context("open the target Host workspace in a Vanora tab before inspecting it")
-                .and_then(|target| hosts.client_for(&target.host));
-            event(event_tx.clone(), tab_id, async move {
-                let result = async {
-                    let client = client?;
-                    let (source, destination) = tokio::join!(
-                        tab_data.source.version(),
-                        client.host_task_destination_version(&workspace),
-                    );
-                    let inspection = |result: Result<HostTaskVersion>| match result {
-                        Ok(version) => (Some(version), None),
-                        Err(error) => (None, Some(format!("{error:#}"))),
-                    };
-                    let (source_version, source_error) = inspection(source);
-                    let (destination_version, destination_error) = inspection(destination);
-                    Ok(serde_json::json!({
-                        "host": host,
-                        "workspace": workspace,
-                        "sourceVersion": source_version,
-                        "sourceError": source_error,
-                        "destinationVersion": destination_version,
-                        "destinationError": destination_error,
-                    }))
-                }
-                .await;
-                Event::Status { requester, result }
-            });
-        }
-        HostCoordinationRequest::Delegate {
-            host,
-            workspace,
-            task,
-            reason,
-            working_directory,
-            version,
-        } => {
-            let proposal = proposal_id(&requester);
-            if tabs[index].app.host_tasks.proposal == Some(proposal)
-                || tabs[index].app.host_tasks.approved_proposal == Some(proposal)
-            {
-                // A reconnected event stream can replay a pending proposal.
-                return;
-            }
-            let busy = tabs[index].app.host_tasks.is_open();
-            if busy && matches!(proposal, ProposalId::Local(_)) {
-                return reply(
-                    &tabs[index],
+        HostCoordinationRequest::Select { host } => {
+            let ui = &tab.app.host_tasks;
+            if ui.last_select == Some(proposal) {
+                let result = ui
+                    .selection
+                    .as_ref()
+                    .filter(|selection| {
+                        selection.requester == Some(proposal) && selection.is_current(&origin.id)
+                    })
+                    .map(Selection::response)
+                    .context("the previous Host selection is no longer available; select again");
+                reply(tab, requester, result);
+            } else if ui.is_open() {
+                reply(
+                    tab,
                     requester,
                     Err(anyhow::anyhow!("a Host task panel is already open")),
                 );
-            }
-            let target = targets
-                .into_iter()
-                .find(|target| target.host == host && target.workspace == workspace);
-            if target.is_none() && matches!(proposal, ProposalId::Local(_)) {
-                return reply(
-                    &tabs[index],
-                    requester,
-                    Err(anyhow::anyhow!(
-                        "open the target Host workspace in a Vanora tab before proposing a task"
-                    )),
-                );
-            }
-            let id = match proposal {
-                ProposalId::Local(_) => uuid::Uuid::new_v4().to_string(),
-                ProposalId::Remote(id) => replay_task_id(&tab_data.session, id),
-            };
-            let draft = Draft {
-                id,
-                origin: tab_data,
-                target,
-                task,
-                reason: Some(reason),
-                working_directory,
-                requester: Some(requester),
-            };
-            if !busy {
-                tabs[index].app.host_tasks.proposal = Some(proposal);
-            }
-            if matches!(proposal, ProposalId::Remote(_)) {
-                resume_or_prepare(
-                    &mut tabs[index],
-                    hosts,
-                    draft,
-                    host,
-                    workspace,
-                    *version,
-                    event_tx,
-                );
             } else {
-                prepare_version(&mut tabs[index], hosts, draft, *version, event_tx);
+                let targets = configured_targets(tab, hosts);
+                picker::open(tab, origin, targets, host.as_deref(), None, Some(requester));
             }
+        }
+        HostCoordinationRequest::Delegate {
+            selection,
+            task,
+            reason,
+        } => {
+            delegate(
+                tab,
+                origin.id,
+                requester,
+                Delegation {
+                    selection,
+                    task,
+                    reason,
+                },
+                event_tx,
+            );
         }
         HostCoordinationRequest::Status { host, id } => {
             let client = hosts.client_for(&host);
@@ -743,20 +713,17 @@ pub(crate) fn coordinate(
                 let result = async {
                     let record = client?.host_task(&id).await?;
                     ensure!(
-                        record.request.source_session_id == tab_data.session,
+                        record.request.source_session_id == origin.id.session,
                         "Host task belongs to a different originating session"
                     );
                     Ok(serde_json::json!({
                         "id": record.id,
                         "host": host,
-                        "workspace": record.workspace,
+                        "execution": record.request.execution,
                         "workingDirectory": record.working_directory,
-                        "expectedVersion": record.request.version,
-                        "observedVersion": record.observed_version,
                         "status": record.status,
                         "result": record.result,
                         "error": record.error,
-                        "changesAvailable": record.changes_available,
                     }))
                 }
                 .await;
@@ -766,80 +733,106 @@ pub(crate) fn coordinate(
     }
 }
 
-fn replay_task_id(session: &str, interaction: u64) -> String {
+fn delegate(
+    tab: &mut Tab,
+    origin: OriginId,
+    requester: UiInteractionRequest,
+    delegation: Delegation,
+    event_tx: &EventTx,
+) {
+    if delegation.task.trim().is_empty()
+        || delegation.task.len() > 65_536
+        || delegation.reason.trim().is_empty()
+        || delegation.reason.len() > 65_536
+    {
+        reply(
+            tab,
+            requester,
+            Err(anyhow::anyhow!(
+                "provide a task and a concise reason for the Host task"
+            )),
+        );
+        return;
+    }
+    let proposal = proposal_id(&requester);
+    let ui = &mut tab.app.host_tasks;
+    let id = match proposal {
+        ProposalId::Local(_) => uuid::Uuid::new_v4().to_string(),
+        ProposalId::Remote(id) => replay_task_id(&origin, id),
+    };
+    if ui.selection_for(&origin, &delegation.selection).is_some() {
+        if ui.is_open() {
+            reply(
+                tab,
+                requester,
+                Err(anyhow::anyhow!("a Host task panel is already open")),
+            );
+            return;
+        }
+        // Consumed on the first proposal, even if the user later declines it.
+        let chosen = ui
+            .selection
+            .take()
+            .expect("checked for the current selection");
+        ui.proposal = Some(requester);
+        ui.panel = Some(Panel::Confirm {
+            approval: Box::new(Approval::new(id, chosen, delegation)),
+            trust: false,
+            first_row: 0,
+        });
+        tab.app.cancel_prompt_autocomplete();
+    } else if matches!(proposal, ProposalId::Remote(_)) {
+        ui.submitting.insert(proposal);
+        resume_approved(tab, origin, id, requester, delegation, event_tx);
+    } else {
+        reply(tab, requester, Err(selection_required()));
+    }
+}
+
+fn selection_required() -> anyhow::Error {
+    anyhow::anyhow!(
+        "select a Host and directory in this session first; the selection is missing, expired, or already used"
+    )
+}
+
+fn replay_task_id(origin: &OriginId, interaction: u64) -> String {
     // Core reseeds the remote ID sequence on worker restarts. Across stream
     // and frontend restarts a pending interaction keeps its original ID.
-    let key = format!("vanora/host-task/remote-interaction/v1/{session}/{interaction}");
+    let key = format!(
+        "vanora/host-task/remote-interaction/v2/{}/{}/{interaction}",
+        origin.host, origin.session
+    );
     let hash = host_task_files::digest(key.as_bytes());
     uuid::Uuid::parse_str(&hash[..32])
         .expect("SHA-256 provides a 16-byte task identity")
         .to_string()
 }
 
-fn resume_or_prepare(
-    tab: &mut Tab,
-    hosts: &hosts::Hosts,
-    mut draft: Draft,
-    host: String,
-    workspace: String,
-    version_source: HostTaskVersionSource,
+fn resume_approved(
+    tab: &Tab,
+    origin: OriginId,
+    id: String,
+    requester: UiInteractionRequest,
+    delegation: Delegation,
     event_tx: &EventTx,
 ) {
-    let generation = (!tab.app.host_tasks.is_open()).then(|| {
-        tab.app.host_tasks.panel = Some(Panel::Loading("Checking approval for Host task…"));
-        tab.app.host_tasks.next_request()
-    });
-    let client = hosts.client_for(&host);
-    let retain = RetainOrigin::from_tab(tab, hosts);
+    // Only a receipt persisted for this exact interaction can bypass a new
+    // selection. A token from another proposal, even an approved one, cannot.
     event(event_tx.clone(), tab.id, async move {
-        let source_id = draft.origin.session.clone();
-        let task_id = draft.id.clone();
-        let recovered = async {
-            let directory = receipt_directory(&source_id, &task_id)?;
-            tokio::task::spawn_blocking(move || read_receipt(&directory, &source_id, &task_id))
-                .await?
-        }
-        .await;
-        let result = match recovered {
-            Ok(Some(receipt))
-                if receipt.matches_proposal(&draft, &host, &workspace, &version_source) =>
-            {
-                let row = submit(receipt, client, retain).await;
-                return Event::Submitted {
-                    generation,
-                    row: Box::new(row),
-                    requester: draft.requester.take(),
-                };
-            }
-            Ok(Some(_)) => Err(anyhow::anyhow!(
+        let result = tokio::task::spawn_blocking(move || {
+            let directory = receipt_directory(&origin.session, &id)?;
+            let receipt =
+                read_receipt(&directory, &origin.session, &id)?.ok_or_else(selection_required)?;
+            ensure!(
+                receipt.matches_proposal(&origin, &delegation),
                 "this remote proposal conflicts with an approved task"
-            )),
-            Ok(None) if generation.is_none() => {
-                Err(anyhow::anyhow!("a Host task panel is already open"))
-            }
-            Ok(None) if draft.target.is_some() => {
-                inspect_version(&draft, client, &version_source).await
-            }
-            Ok(None) => Err(anyhow::anyhow!(
-                "open the target Host workspace in a Vanora tab before proposing a task"
-            )),
-            Err(error) => Err(error),
-        };
-        match generation {
-            Some(generation) => Event::VersionInspected {
-                generation,
-                draft: Box::new(draft),
-                result,
-                version_source,
-            },
-            None => Event::Status {
-                requester: draft
-                    .requester
-                    .take()
-                    .expect("a remote delegation has a requester"),
-                result: result.map(|_| serde_json::Value::Null),
-            },
-        }
+            );
+            Ok(Box::new(receipt))
+        })
+        .await
+        .context("read approved Host task receipt")
+        .and_then(|result| result);
+        Event::ApprovedReceipt { requester, result }
     });
 }
 
@@ -851,17 +844,20 @@ fn proposal_id(requester: &UiInteractionRequest) -> ProposalId {
         .expect("each interaction has a local or remote ID")
 }
 
-fn reply(tab: &Tab, requester: UiInteractionRequest, result: Result<serde_json::Value>) {
+fn reply(tab: &Tab, requester: UiInteractionRequest, result: Result<serde_json::Value>) -> bool {
     use vanora_protocol::host_task::HostCoordinationResponse;
     let (value, error) = match result {
         Ok(value) => (Some(value), None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
     let response = InteractionResponse::HostCoordination(HostCoordinationResponse { value, error });
-    if let Ok(Some(remote)) = requester.respond(response)
-        && let Some(sender) = &tab.remote_interaction_tx
-    {
-        let _ = sender.send(remote);
+    match requester.respond(response) {
+        Ok(None) => true,
+        Ok(Some(remote)) => tab
+            .remote_interaction_tx
+            .as_ref()
+            .is_some_and(|sender| sender.send(remote).is_ok()),
+        Err(_) => false,
     }
 }
 
@@ -873,45 +869,11 @@ pub(crate) fn perform(
     hosts: &mut hosts::Hosts,
     event_tx: &EventTx,
 ) {
-    if let TaskAction::Command(arguments) = action {
-        let tab = &tabs[*active];
-        let request = (|| {
-            let source = origin(tab, hosts)?;
-            let targets = selected_targets(tab, tabs, hosts);
-            Ok::<_, anyhow::Error>((source, targets))
-        })();
-        let tab = &mut tabs[*active];
-        match request {
-            Ok((origin, targets)) => command(tab, hosts, origin, targets, &arguments, event_tx),
-            Err(error) => report(&mut tab.app, &format!("{error:#}")),
-        }
-        return;
-    }
     let tab = &mut tabs[*active];
     match action {
         TaskAction::Dismiss => dismiss(tab),
-        TaskAction::Target(index) => {
-            let Some(Panel::Targets {
-                mut draft, targets, ..
-            }) = tab.app.host_tasks.panel.take()
-            else {
-                return;
-            };
-            draft.target = targets.get(index).cloned();
-            tab.app.host_tasks.panel = Some(Panel::Directory(draft));
-        }
-        TaskAction::ChooseVersion => {
-            let Some(Panel::Directory(draft)) = tab.app.host_tasks.panel.take() else {
-                return;
-            };
-            tab.app.host_tasks.panel = Some(Panel::Version { draft, selected: 0 });
-        }
-        TaskAction::InspectVersion(version) => {
-            let Some(Panel::Version { draft, .. }) = tab.app.host_tasks.panel.take() else {
-                return;
-            };
-            prepare_version(tab, hosts, draft, version, event_tx);
-        }
+        TaskAction::Pick => picker::perform(tab, hosts, event_tx, false),
+        TaskAction::Back => picker::perform(tab, hosts, event_tx, true),
         TaskAction::Confirm(trust_workspace) => {
             let Some(Panel::Confirm { approval, .. }) = tab.app.host_tasks.panel.take() else {
                 return;
@@ -996,11 +958,7 @@ pub(crate) fn perform(
             });
         }
         TaskAction::Download => {
-            let Some(row) = active_row(&tab.app.host_tasks).filter(|row| {
-                row.record
-                    .as_ref()
-                    .is_some_and(|record| record.changes_available)
-            }) else {
+            let Some(row) = active_row(&tab.app.host_tasks).filter(|row| row.can_download()) else {
                 return;
             };
             tab.app.host_tasks.panel = Some(Panel::Download {
@@ -1018,12 +976,21 @@ pub(crate) fn perform(
             let Some(Panel::Download { key, .. }) = tab.app.host_tasks.panel.take() else {
                 return;
             };
-            let client = hosts.client_for(&key.0);
-            let output = resolve_download_directory(tab, &directory);
             tab.app.host_tasks.panel = Some(Panel::Detail {
                 key: key.clone(),
                 first_row: 0,
             });
+            if !tab
+                .app
+                .host_tasks
+                .records
+                .get(&key)
+                .is_some_and(TaskRow::can_download)
+            {
+                return;
+            }
+            let client = hosts.client_for(&key.0);
+            let output = resolve_download_directory(tab, &directory);
             event(event_tx.clone(), tab.id, async move {
                 let result = async {
                     let directory = output?;
@@ -1037,18 +1004,18 @@ pub(crate) fn perform(
                 Event::Notice(result)
             });
         }
-        TaskAction::Command(_) => unreachable!(),
+        TaskAction::Command(arguments) => command(tab, hosts, &arguments, event_tx),
     }
 }
 
-fn command(
-    tab: &mut Tab,
-    hosts: &mut hosts::Hosts,
-    origin: Origin,
-    targets: Vec<Target>,
-    arguments: &str,
-    event_tx: &EventTx,
-) {
+fn command(tab: &mut Tab, hosts: &mut hosts::Hosts, arguments: &str, event_tx: &EventTx) {
+    let origin = match origin(tab, hosts) {
+        Ok(origin) => origin,
+        Err(error) => {
+            report(&mut tab.app, &format!("{error:#}"));
+            return;
+        }
+    };
     let args = arguments.trim();
     let (verb, task) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     dismiss(tab);
@@ -1060,34 +1027,29 @@ fn command(
                     first_row: 0,
                 });
             } else {
-                refresh(tab, hosts, origin.session, true, event_tx);
+                refresh(tab, hosts, origin.id.session, true, event_tx);
             }
         }
-        "list" => refresh(tab, hosts, origin.session, true, event_tx),
-        "hosts" => {
-            let candidates = list_hosts(tab, hosts, &targets);
-            read_capacity(tab, origin, candidates, None, event_tx);
-        }
-        "new" if !task.trim().is_empty() && !targets.is_empty() => {
-            let draft = Draft {
-                id: uuid::Uuid::new_v4().to_string(),
+        "list" => refresh(tab, hosts, origin.id.session, true, event_tx),
+        "hosts" => read_capacity(tab, origin, hosts, None, event_tx),
+        "new" if !task.trim().is_empty() => {
+            if !picker::manual_prompt_available(tab) {
+                report(
+                    &mut tab.app,
+                    "Start /host-task new when the source session is ready for a prompt",
+                );
+                return;
+            }
+            let targets = configured_targets(tab, hosts);
+            picker::open(
+                tab,
                 origin,
-                target: None,
-                task: task.trim().to_owned(),
-                reason: None,
-                working_directory: String::new(),
-                requester: None,
-            };
-            tab.app.host_tasks.panel = Some(Panel::Targets {
-                draft,
                 targets,
-                selected: 0,
-            });
+                None,
+                Some(task.trim().to_owned()),
+                None,
+            );
         }
-        "new" if targets.is_empty() => report(
-            &mut tab.app,
-            "Open a destination workspace with /host first",
-        ),
         "purpose" if !task.trim().is_empty() => {
             let (host, description) = task
                 .trim()
@@ -1114,15 +1076,15 @@ fn active_row(ui: &TaskUi) -> Option<&TaskRow> {
 
 fn dismiss(tab: &mut Tab) {
     tab.app.host_tasks.next_request();
-    tab.app.host_tasks.proposal = None;
-    if let Some(Panel::Confirm { approval, .. }) = tab.app.host_tasks.panel.take()
-        && let Some(requester) = approval.requester
-    {
-        reply(
-            tab,
-            requester,
-            Err(anyhow::anyhow!("the user declined the Host task")),
-        );
+    tab.app.host_tasks.panel = None;
+    if let Some(requester) = tab.app.host_tasks.proposal.take() {
+        let error = match requester.kind() {
+            InteractionKind::HostCoordination {
+                request: HostCoordinationRequest::Select { .. },
+            } => "the user cancelled the Host selection",
+            _ => "the user declined the Host task",
+        };
+        reply(tab, requester, Err(anyhow::anyhow!(error)));
     }
 }
 
@@ -1133,29 +1095,84 @@ fn confirm(
     trust_workspace: bool,
     event_tx: &EventTx,
 ) {
+    let Some(requester) = tab
+        .app
+        .host_tasks
+        .proposal
+        .take()
+        .filter(UiInteractionRequest::is_pending)
+    else {
+        return;
+    };
+    if !origin(tab, hosts).is_ok_and(|origin| origin.id.owns(&approval.request)) {
+        reply(tab, requester, Err(selection_required()));
+        return;
+    }
     approval.request.trust_workspace = trust_workspace;
     tab.app.host_tasks.panel = Some(Panel::Loading("Submitting approved task…"));
-    if let Some(proposal) = tab.app.host_tasks.proposal.take() {
-        tab.app.host_tasks.approved_proposal = Some(proposal);
-    }
+    tab.app
+        .host_tasks
+        .submitting
+        .insert(proposal_id(&requester));
     let generation = tab.app.host_tasks.next_request();
-    let client = hosts.client_for(&approval.target.host);
     let retain = RetainOrigin::from_tab(tab, hosts);
+    let proposal = proposal_id(&requester);
+    let acknowledgement = requester.remote_id().map(|id| {
+        let (ack, accepted) = tokio::sync::oneshot::channel();
+        let scope = requester.host_scope().context("the source connection changed")?;
+        let packet = RemoteInteractionReply {
+            id,
+            response: RpcInteractionResponse::HostCoordination(vanora_protocol::host_task::HostCoordinationResponse {
+                value: Some(serde_json::json!({
+                    "id": approval.id,
+                    "host": approval.destination.host,
+                    "execution": approval.request.execution,
+                    "status": "approved",
+                    "note": "Submission to the destination follows this acknowledgement. The TUI will report its actual status."
+                })),
+                error: None,
+            }),
+            host_scope: Some(scope),
+            ack: Some(ack),
+        };
+        let sender = tab.remote_interaction_tx.as_ref().context("the source connection is unavailable")?;
+        sender.send(packet).map_err(|_| anyhow::anyhow!("the source connection was closed"))?;
+        Ok::<_, anyhow::Error>(accepted)
+    });
     let receipt = Receipt {
         id: approval.id,
-        target_host: approval.target.host,
+        target_host: approval.destination.host,
+        target_binding: Some(approval.destination.client.host_task_destination_binding()),
         request: approval.request,
-        version_source: Some(approval.version_source),
-        reason: approval.reason,
-        model_requested: approval.requester.is_some(),
+        version_source: None,
+        selection: Some(approval.selection),
+        reason: Some(approval.reason),
+        model_requested: true,
         delivered: false,
     };
     event(event_tx.clone(), tab.id, async move {
-        let row = submit(receipt, client, retain).await;
+        if let Some(acknowledgement) = acknowledgement {
+            let accepted = async {
+                tokio::time::timeout(Duration::from_secs(8), acknowledgement?)
+                    .await
+                    .context("the source did not acknowledge the approval in time")?
+                    .context("the source connection was interrupted")?
+                    .map_err(anyhow::Error::msg)
+            }
+            .await;
+            if let Err(error) = accepted {
+                return Event::ApprovalFailed {
+                    generation,
+                    proposal,
+                    error,
+                };
+            }
+        }
+        let row = submit(receipt, Ok(approval.destination.client), retain).await;
         Event::Submitted {
             generation: Some(generation),
             row: Box::new(row),
-            requester: approval.requester,
+            requester: Some(requester),
         }
     });
 }
@@ -1172,12 +1189,14 @@ async fn submit(
         error: None,
     };
     let result: Result<()> = async {
+        let client = client?;
+        receipt.check_destination(&client)?;
         let directory = receipt_directory(&receipt.request.source_session_id, &receipt.id)?;
         let persisted = receipt.clone();
         tokio::task::spawn_blocking(move || save_receipt(&directory, &persisted)).await??;
         retain?.retain().await?;
         row.record = Some(
-            client?
+            client
                 .host_task_submit(&receipt.id, &receipt.request)
                 .await?,
         );
@@ -1359,7 +1378,7 @@ pub(crate) fn poll(tab: &mut Tab, hosts: &hosts::Hosts, event_tx: &EventTx) {
         && let Ok(origin) = origin(tab, hosts)
     {
         tab.app.host_tasks.resumed = true;
-        refresh(tab, hosts, origin.session, false, event_tx);
+        refresh(tab, hosts, origin.id.session, false, event_tx);
     }
 }
 
@@ -1633,78 +1652,7 @@ pub(crate) fn receive(
         return;
     };
     match next {
-        Event::VersionInspected {
-            generation,
-            result,
-            draft,
-            version_source,
-        } => {
-            if generation != tab.app.host_tasks.request_id {
-                if let Some(requester) = draft.requester {
-                    reply(
-                        tab,
-                        requester,
-                        Err(anyhow::anyhow!("the user closed the Host task proposal")),
-                    );
-                }
-                return;
-            }
-            tab.app.host_tasks.panel = None;
-            match result {
-                Ok(version) => {
-                    let Draft {
-                        id,
-                        origin,
-                        target,
-                        task,
-                        reason,
-                        working_directory,
-                        requester,
-                    } = *draft;
-                    let target = target.expect("choose the Host workspace before inspecting");
-                    let approval = Approval {
-                        id,
-                        request: HostTaskRequest {
-                            source_session_id: origin.session,
-                            source_host: origin.host,
-                            workspace: target.workspace.clone(),
-                            working_directory,
-                            task,
-                            execution: None,
-                            version: Some(version),
-                            trust_workspace: false,
-                            legacy_snapshot: None,
-                        },
-                        target,
-                        version_source,
-                        reason,
-                        requester,
-                    };
-                    tab.app.host_tasks.panel = Some(Panel::Confirm {
-                        approval: Box::new(approval),
-                        trust: false,
-                        first_row: 0,
-                    });
-                    tab.app.cancel_prompt_autocomplete();
-                }
-                Err(error) => {
-                    tab.app.host_tasks.proposal = None;
-                    report(&mut tab.app, &format!("{error:#}"));
-                    if let Some(requester) = draft.requester {
-                        reply(tab, requester, Err(error));
-                    } else {
-                        let selected = usize::from(matches!(
-                            version_source,
-                            HostTaskVersionSource::DestinationWorkspace
-                        ));
-                        tab.app.host_tasks.panel = Some(Panel::Version {
-                            draft: *draft,
-                            selected,
-                        });
-                    }
-                }
-            }
-        }
+        Event::Picker(next) => picker::receive(tab, hosts, *next),
         Event::Submitted {
             generation,
             row,
@@ -1720,25 +1668,26 @@ pub(crate) fn receive(
             }
             report(&mut tab.app, &message);
             if let Some(requester) = requester {
-                if tab.app.host_tasks.approved_proposal == Some(proposal_id(&requester)) {
-                    tab.app.host_tasks.approved_proposal = None;
+                tab.app
+                    .host_tasks
+                    .submitting
+                    .remove(&proposal_id(&requester));
+                if requester.remote_id().is_none() {
+                    let result = if let Some(error) = &row.error {
+                        Err(anyhow::anyhow!(
+                            "Check the approved task with /host-task. {error}"
+                        ))
+                    } else {
+                        Ok(serde_json::json!({
+                            "id": row.id(),
+                            "host": row.host,
+                            "workingDirectory": row.record.as_ref().and_then(|record| record.working_directory.as_deref()),
+                            "execution": row.request().execution,
+                            "status": status,
+                        }))
+                    };
+                    reply(tab, requester, result);
                 }
-                if tab.app.host_tasks.proposal == Some(proposal_id(&requester)) {
-                    tab.app.host_tasks.proposal = None;
-                }
-                let result = if let Some(error) = &row.error {
-                    Err(anyhow::anyhow!(
-                        "Check the approved task with /host-task. {error}"
-                    ))
-                } else {
-                    Ok(serde_json::json!({
-                        "id": row.id(),
-                        "host": row.host,
-                        "workspace": row.request().workspace,
-                        "status": status,
-                    }))
-                };
-                reply(tab, requester, result);
             }
             let finished_before_poll = fresh
                 && row
@@ -1757,24 +1706,34 @@ pub(crate) fn receive(
             }
             monitor(tab, hosts, &row, event_tx);
         }
+        Event::ApprovalFailed {
+            generation,
+            proposal,
+            error,
+        } => {
+            tab.app.host_tasks.submitting.remove(&proposal);
+            if generation == tab.app.host_tasks.request_id {
+                tab.app.host_tasks.panel = None;
+            }
+            report(
+                &mut tab.app,
+                &format!("Host task was not submitted: {error:#}"),
+            );
+        }
         Event::Records { generation, rows } => {
             let empty = rows.is_empty();
             for mut row in rows {
                 let fresh = remember_row(&mut tab.app.host_tasks, &mut row);
                 if fresh
                     && generation.is_none()
-                    && row
-                        .receipt
-                        .as_ref()
-                        .is_some_and(|receipt| !receipt.delivered)
+                    && row.receipt.is_some()
                     && row
                         .record
                         .as_ref()
                         .is_some_and(|record| record.status.is_terminal())
                 {
-                    // A previous process may have sent this result just before
-                    // losing its response. Explicit forwarding is available
-                    // in the recovered review panel.
+                    // Show the persisted result even if forwarding to the model
+                    // was attempted on an earlier connection.
                     announce_completion(tab, &row);
                 }
                 monitor(tab, hosts, &row, event_tx);
@@ -1844,7 +1803,25 @@ pub(crate) fn receive(
                 });
             }
         }
-        Event::Status { requester, result } => reply(tab, requester, result),
+        Event::Status { requester, result } => {
+            reply(tab, requester, result);
+        }
+        Event::ApprovedReceipt { requester, result } => {
+            tab.app
+                .host_tasks
+                .submitting
+                .remove(&proposal_id(&requester));
+            let result = result.and_then(|receipt| {
+                ensure!(origin(tab, hosts).is_ok_and(|origin| origin.id.owns(&receipt.request)),
+                    "the originating session changed");
+                Ok(serde_json::json!({
+                    "id": receipt.id, "host": receipt.target_host,
+                    "status": "previously approved",
+                    "note": "Use status or /host-task to check this task; replay did not submit another task."
+                }))
+            });
+            reply(tab, requester, result);
+        }
         Event::Delivered { key, result } => {
             tab.app.host_tasks.delivering.remove(&key);
             match result {
@@ -1956,12 +1933,18 @@ fn announce_completion(tab: &mut Tab, row: &TaskRow) {
         None,
         &format!("◆ Host task · {} · {}", row.host, row.status()),
     );
+    if let Some(directory) = &record.working_directory {
+        tab.app.transcript.push_str(&format!(
+            "\nWorking directory: {}",
+            sanitize_single_line(directory)
+        ));
+    }
     let body = sanitize_terminal_text(details.trim());
     if !body.is_empty() {
         tab.app.transcript.push('\n');
         tab.app.transcript.push_str(&body);
     }
-    if record.changes_available {
+    if row.can_download() {
         tab.app.transcript.push('\n');
         tab.app
             .transcript
@@ -2026,7 +2009,7 @@ fn deliver_completion(
         status: record.status,
         result: record.result.clone(),
         error: record.error.clone(),
-        changes_available: record.changes_available,
+        changes_available: row.can_download(),
     };
     let destination = RetainOrigin::from_tab(tab, hosts);
     let queue = tab.queue_control.clone();
@@ -2098,22 +2081,16 @@ fn report(app: &mut App, text: &str) {
     app.set_flash(text, Duration::from_secs(4));
 }
 
-fn checkout_path(workspace: &str, id: &str) -> String {
-    let windows = workspace.starts_with('\\')
-        || workspace
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-            && workspace.as_bytes().get(1) == Some(&b':');
-    let (workspace, separator) = if windows {
-        (workspace.trim_end_matches(['/', '\\']), '\\')
-    } else {
-        (workspace.trim_end_matches('/'), '/')
-    };
-    format!("{workspace}{separator}.vanora{separator}host-tasks{separator}{id}{separator}checkout")
+#[cfg(test)]
+pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+    handle_painted_key(app, key, None)
 }
 
-pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
+pub(crate) fn handle_painted_key(
+    app: &mut App,
+    key: KeyEvent,
+    painted_confirmation: Option<&str>,
+) -> Option<Action> {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return None;
     }
@@ -2122,40 +2099,24 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     if key.code == KeyCode::Esc {
         return Some(Action::HostTask(TaskAction::Dismiss));
     }
+    // Holding Enter must not advance through the picker or accept a new approval prompt.
+    if key.code == KeyCode::Enter && key.kind != KeyEventKind::Press {
+        return Some(Action::None);
+    }
     let action = match panel {
         Panel::Loading(_) => None,
-        Panel::Targets {
-            targets, selected, ..
-        } => {
-            if key.code == KeyCode::Enter {
-                Some(TaskAction::Target(*selected))
-            } else {
-                move_selection(selected, targets.len(), key.code);
-                None
-            }
-        }
-        Panel::Directory(_) if key.code == KeyCode::Enter => Some(TaskAction::ChooseVersion),
-        Panel::Directory(draft) => {
-            edit_text(&mut draft.working_directory, &key);
-            None
-        }
-        Panel::Version { selected, .. } => {
-            if key.code == KeyCode::Enter {
-                let version = if *selected == 0 {
-                    HostTaskVersionSource::SourceWorkspace
-                } else {
-                    HostTaskVersionSource::DestinationWorkspace
-                };
-                Some(TaskAction::InspectVersion(version))
-            } else {
-                move_selection(selected, 2, key.code);
-                None
-            }
-        }
+        Panel::Picker(picker) => picker.handle_key(key.code),
         Panel::Confirm {
-            trust, first_row, ..
+            approval,
+            trust,
+            first_row,
         } => match key.code {
-            KeyCode::Enter => Some(TaskAction::Confirm(*trust)),
+            KeyCode::Enter
+                if key.modifiers.is_empty()
+                    && painted_confirmation == Some(approval.id.as_str()) =>
+            {
+                Some(TaskAction::Confirm(*trust))
+            }
             KeyCode::Char('t' | 'T') => {
                 *trust = !*trust;
                 None
@@ -2173,11 +2134,16 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent) -> Option<Action> {
                 None
             }
         }
-        Panel::Detail { first_row, .. } => match key.code {
+        Panel::Detail {
+            key: task,
+            first_row,
+        } => match key.code {
             KeyCode::Enter => Some(TaskAction::Open),
             KeyCode::Char('c' | 'C') => Some(TaskAction::Cancel),
             KeyCode::Char('r' | 'R') => Some(TaskAction::Retry),
-            KeyCode::Char('d' | 'D') => Some(TaskAction::Download),
+            KeyCode::Char('d' | 'D') if ui.records.get(task).is_some_and(TaskRow::can_download) => {
+                Some(TaskAction::Download)
+            }
             KeyCode::Char('m' | 'M') => Some(TaskAction::Forward),
             KeyCode::Char('b' | 'B') => Some(TaskAction::Details),
             _ => {
@@ -2204,10 +2170,11 @@ pub(crate) fn handle_paste(app: &mut App, pasted: &str) -> bool {
     let Some(panel) = app.host_tasks.panel.as_mut() else {
         return false;
     };
-    let input = match panel {
-        Panel::Directory(draft) => &mut draft.working_directory,
-        Panel::Download { directory, .. } => directory,
-        _ => return true,
+    let Panel::Download {
+        directory: input, ..
+    } = panel
+    else {
+        return true;
     };
     let pasted = pasted.trim();
     if !pasted.contains(['\r', '\n', '\0']) && pasted.len() <= 8192 {
@@ -2217,10 +2184,9 @@ pub(crate) fn handle_paste(app: &mut App, pasted: &str) -> bool {
     true
 }
 
-pub(crate) fn clipboard_directory(app: &App) -> Option<(&str, bool)> {
+pub(crate) fn clipboard_directory(app: &App) -> Option<&str> {
     match app.host_tasks.panel.as_ref()? {
-        Panel::Directory(draft) => Some((&draft.working_directory, false)),
-        Panel::Download { directory, .. } => Some((directory, true)),
+        Panel::Download { directory, .. } => Some(directory),
         _ => None,
     }
 }
@@ -2312,62 +2278,13 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
             output.push(row("text", message));
             "Esc close"
         }
-        Panel::Targets {
-            targets, selected, ..
-        } => {
-            for (index, target) in targets
-                .iter()
-                .enumerate()
-                .skip(selected.saturating_sub(visible - 1))
-                .take(visible)
-            {
-                output.push(choose(
-                    index == *selected,
-                    &format!("{} · {}", target.host, target.workspace),
-                ));
-            }
-            "↑/↓ select workspace · Enter continue · Esc cancel"
-        }
-        Panel::Directory(draft) => {
-            if let Some(target) = &draft.target {
-                output.push(row(
-                    "text",
-                    &format!("{} · {}", target.host, target.workspace),
-                ));
-            }
-            output.push(row(
-                "text",
-                &format!(
-                    "Working directory within target workspace  {}",
-                    draft.working_directory
-                ),
-            ));
-            "Enter continue · Empty uses workspace root · Ctrl+U clear · Esc cancel"
-        }
-        Panel::Version { selected, .. } => {
-            let options = [
-                "Match files in the source workspace",
-                "Use files prepared on the destination Host",
-            ];
-            for (index, option) in options
-                .into_iter()
-                .enumerate()
-                .skip(selected.saturating_sub(visible - 1))
-                .take(visible)
-            {
-                output.push(choose(index == *selected, option));
-            }
-            "↑/↓ select version source · Enter check version · Esc cancel"
-        }
+        Panel::Picker(picker) => return picker.render(width, max_rows),
         Panel::Confirm {
             approval,
             trust,
             first_row,
         } => {
-            output.push(row(
-                "text",
-                &format!("{} · {}", approval.target.host, approval.target.workspace),
-            ));
+            output.push(row("text", &format!("Host  {}", approval.destination.host)));
             output.push(row(
                 "text",
                 &format!(
@@ -2379,30 +2296,17 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
                     }
                 ),
             ));
-            detail.push(format!(
-                "Checkout  {}",
-                checkout_path(&approval.target.workspace, &approval.id)
-            ));
-            detail.push(format!(
-                "Working directory in checkout  {}",
-                relative_directory_label(&approval.request.working_directory)
-            ));
+            let execution = approval
+                .request
+                .execution
+                .as_ref()
+                .expect("a new task has a selected location");
+            detail.push(format!("Working directory  {}", directory_label(execution)));
             detail.push(format!("Task  {}", approval.request.task));
-            if let Some(reason) = &approval.reason {
-                detail.push(format!("Why this Host  {reason}"));
-            }
-            let version_source = match approval.version_source {
-                HostTaskVersionSource::SourceWorkspace => "Source workspace",
-                HostTaskVersionSource::DestinationWorkspace => "Destination workspace",
-                HostTaskVersionSource::Expected { .. } => "Provided version",
-            };
-            detail.push(format!("Version source  {version_source}"));
-            if let Some(version) = &approval.request.version {
-                detail.extend(version_lines("Expected", version));
-            }
+            detail.push(format!("Why this Host  {}", approval.reason));
             output.push(row(
                 "dim",
-                "The target verifies its prepared files. Only version metadata is sent.",
+                "Runs directly in this location. No files are copied.",
             ));
             scroll = Some(*first_row);
             "Enter approve and run · T change task trust · ↑/↓ scroll · Esc decline"
@@ -2447,17 +2351,28 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
                     }
                 }
                 detail.push(format!("Task  {}", task.request().task));
-                detail.push(format!("Target workspace  {}", task.request().workspace));
-                if let Some(version) = &task.request().version {
-                    detail.extend(version_lines("Expected", version));
+                if let Some(execution) = &task.request().execution {
+                    let directory = task
+                        .record
+                        .as_ref()
+                        .and_then(|record| record.working_directory.as_deref())
+                        .unwrap_or_else(|| directory_label(execution));
+                    detail.push(format!("Working directory  {directory}"));
+                } else {
+                    detail.push(format!("Target workspace  {}", task.request().workspace));
+                    if let Some(version) = &task.request().version {
+                        detail.extend(version_lines("Expected", version));
+                    }
                 }
                 if let Some(record) = &task.record {
-                    detail.push(format!("Checkout  {}", record.checkout));
-                    if let Some(directory) = &record.working_directory {
-                        detail.push(format!("Working directory  {directory}"));
-                    }
-                    if let Some(version) = &record.observed_version {
-                        detail.extend(version_lines("Observed", version));
+                    if task.request().execution.is_none() {
+                        detail.push(format!("Checkout  {}", record.checkout));
+                        if let Some(directory) = &record.working_directory {
+                            detail.push(format!("Working directory  {directory}"));
+                        }
+                        if let Some(version) = &record.observed_version {
+                            detail.extend(version_lines("Observed", version));
+                        }
                     }
                     if let Some(session) = &record.session_id {
                         detail.push(format!("Session  {session}"));
@@ -2471,8 +2386,15 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
             scroll = Some(*first_row);
             if waiting.is_some() {
                 "Enter respond in task session · C cancel · B list"
+            } else if app
+                .host_tasks
+                .records
+                .get(key)
+                .is_some_and(TaskRow::can_download)
+            {
+                "Enter open session · D download · M send result to model · B list"
             } else {
-                "Enter open session · C cancel · R retry · D download · M send result to model · B list"
+                "Enter open session · C cancel · R retry · M send result to model · B list"
             }
         }
         Panel::Download { directory, .. } => {
@@ -2532,7 +2454,10 @@ fn interaction_summary(kind: &InteractionKind) -> String {
 
 fn capacity_lines(candidate: &CandidateCapacity) -> Vec<String> {
     let target = &candidate.target;
-    let mut lines = vec![format!("{} · {}", target.host, target.workspace)];
+    let mut lines = vec![candidate.workspace.as_ref().map_or_else(
+        || target.host.clone(),
+        |workspace| format!("{} · {workspace}", target.host),
+    )];
     if let Some(purpose) = &target.purpose {
         lines.push(format!("  {purpose}"));
     }
@@ -2608,8 +2533,11 @@ fn bytes_label(bytes: Option<u64>) -> String {
     )
 }
 
-fn relative_directory_label(path: &str) -> &str {
-    if path.is_empty() { "." } else { path }
+fn directory_label(execution: &HostTaskExecution) -> &str {
+    match execution {
+        HostTaskExecution::Directory { path } => path,
+        HostTaskExecution::Temporary => "Host-generated temporary directory",
+    }
 }
 
 fn version_lines(label: &str, version: &HostTaskVersion) -> [String; 2] {

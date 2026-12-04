@@ -195,84 +195,77 @@ dynamic measurements carry the Host's sampling time.
 
 ### Delegate work to another Host
 
-Open the destination workspaces with `/host`. From the source session,
-`/host-task hosts` shows the source machine and available Host samples.
-`/host-task purpose build Windows compatibility and packaging` adds a purpose
-for a Host on this client. The model can inspect the same information and
-propose a task when another Host suits the work. If the intended project files
-are missing on that Host, the model can investigate how to make them available
-using the tools and access already available to you. Include any required
-unpushed or uncommitted changes and nested project files when preparing the
-workspace. The Host task protocol sends the task and the expected file version.
+Use an updated TUI and Core on each participating Host. Describe the work
+in the source session, or open the picker directly with `/host-task new <task>`.
+In the Host picker, select a Host and then either **Select directory** or
+**Use temporary directory**. The directory picker lets you browse the Host's
+filesystems and choose a directory without typing a path or opening a workspace
+tab. The selected directory is the working directory for the task. If you
+choose a temporary directory, the destination Core creates a new empty one for
+that task and reports the actual path once prepared.
 
-To delegate manually, enter `/host-task new <task>` in the source session.
-Choose a destination, an optional working directory within it, and whether to
-match the source workspace or use the files ready on the destination. Review
-the destination, task, and expected file fingerprint before approving. A task
-can also run from an empty workspace when it needs no project files. **T**
-controls trust in project instructions for the task. It defaults to restricted.
+Before proposing the task, the model checks whether the selected location
+has code and whether it can establish that it is the same as the source.
+The two machines inspect their own files locally and exchange only bounded
+observations. The comparison does not rely on Git or assume that two worktrees
+at the same commit have the same uncommitted changes. It covers only the probe's
+scope; a limit, unsupported entry or read error can leave the answer unknown.
+The model reports what it found and recommends how to proceed in the source
+conversation. A code finding is not a prerequisite for execution. You can
+continue, change the task, or choose a different location.
 
-The destination Core copies the already-present files into a private task
-workspace under the selected project directory and verifies that copy. The
-worker starts only when the file fingerprint matches the approved version.
-The fingerprint uses relative paths, directories and exact file contents. It
-excludes `.git` and `.vanora` administration entries, with the exception of
-project `.vanora/permissions.json` files. A materialized submodule
-contributes its files in the same way as any other nested directory. Prepare
-any staged-only or alternate version in a workspace with those files checked
-out before approving the task. Links and non-regular files require a prepared
-workspace with ordinary files and directories.
+Review and approve the task at the selected location. Dispatch sends the task
+and its execution choice. It does not change how project files reach the Host.
+The task runs in place, under the destination Core's command, sandbox and
+approval policy. On Windows and macOS the in-place and temporary task modes
+use a read-only boundary so task approval does not grant writes to a broader
+sandbox or fall back to an unconfined shell. Project resources are restricted
+by default; trust for this
+task is a separate explicit decision. A directory that is no longer available
+causes the task to fail rather than run somewhere else. Tool-permitted writes
+in an existing directory affect that directory; cancellation does not undo them.
 
-Open `/host-task` in the source session to see the task list. Select a task and
-press Enter to see its details. The source session shows when a task needs a
-reply. In that case, `/host-task` opens the waiting task directly and lists
-its pending requests. Press Enter to respond in the task session from the
-client that submitted the task. Prompts include `ask` questions, sandbox
-approvals, and other tool approvals. A delegated `ask` waits for a reply before
-continuing. **B** returns to the task list. **C** cancels from task details,
-and Esc cancels while answering in the task session. **R** retries an
-unconfirmed submission with its original task ID, and **D** downloads the
-review files to a new local directory. The manifest identifies changed paths
-and their before and after digests. It includes the current contents of
-changed files that fit within the review limit. The task directory on the
-destination retains larger files, links and special entries. The task record
-reports links and special entries omitted from the review. **M** sends a
-finished result to the source session's model.
+Open `/host-task` in the source session to see the task list and details.
+Tasks report their state, working directory and result back to the source
+session. If a task needs your reply, `/host-task` opens it directly. Press
+Enter to respond in the task session. Pending requests can include `ask`
+questions and sandbox or tool approvals. **B** returns to the task list and
+**C** requests cancellation. **R** retries an unconfirmed submission with the
+same task ID. **M** sends a finished result to the source session's model.
+The task reports paths to relevant logs or output on the destination.
+
+`/host-task hosts` shows Host capacity. `/host-task purpose build Windows
+compatibility and packaging` records the purpose of `build` on this client.
 
 ### Host task records and API
 
-The destination Core keeps the task record and the associated session. On that
-machine, `vanora remote-control tasks` lists the latest records and
-`vanora remote-control tasks <id>` shows a record even when Core is offline.
-Records contain the source device and session, selected and actual workspaces,
-expected and verified versions, status, summary and review availability. The
-task workspace is kept at `.vanora/host-tasks/<id>/checkout` under the selected
-project directory.
+The destination Core keeps the task record and associated session. On that
+machine, `vanora remote-control tasks` lists records and
+`vanora remote-control tasks <id>` shows one even when Core is offline.
+Records include the source, selected execution mode, actual directory, state
+and result. Temporary task directories are retained on the destination for
+inspection. Selected existing directories are not managed as temporary storage.
 
-The destination Core applies its configured command, sandbox and approval
-policy to task sessions. The task tab receives any tool approvals that policy
-requires. Built-in file tools operate within the verified private copy, and
-commands start in the selected directory within that copy. Trusted tasks can
-read the project instructions and permission rules included in the copy. Task
-sessions disable plugins, MCP and LSP processes.
+Built-in file tools are scoped to the execution directory. Task sessions
+cannot start plugins, MCP servers or LSP processes. The matching test desktop
+can be available to an owner-submitted task when the destination's
+administrator configured it for that execution directory. Open the running
+task session to preview, pause, resume or stop the grant.
+[Computer Use setup](computer-use.md#verify-a-delegated-host-task)
 
-During an owner-submitted task, an image-capable model can use a test desktop
-whose destination Host configuration matches the selected project directory.
-Commands still start inside the private checkout and follow the Host's
-configured command policy. Open the running task session from its details to
-preview, pause, resume or stop the grant. [Computer Use setup](computer-use.md#verify-a-delegated-host-task)
-
-Host-authorized API clients can inspect a destination fingerprint with
-`GET /v2/host-task-version?workspace=...` and the source session's workspace
-fingerprint with `GET /v2/sessions/{id}/host-task-version`. Submit a task with
-`PUT /v2/host-tasks/{id}`. A repeated request with the same ID, origin and
-approved version returns the existing task. Changing the request for an
-existing ID returns HTTP 409. `GET` reads the record and any pending live
-interactions, `DELETE` requests cancellation, and
-`GET /v2/host-tasks/{id}/changes` returns the review files. Authorized task
-session connections receive and answer interactions using the session protocol.
-After Core restarts, a task that was still in progress is marked interrupted
-and its workspace is retained for inspection.
+Host-authorized clients start browsing with `GET /v2/host-task-directories/roots`
+and use `GET /v2/host-task-directories?path=...` to navigate. Follow the `next`
+cursor using `after` to browse more entries. Advisory code evidence is
+available at `GET /v2/host-task-code?path=...` and
+`GET /v2/sessions/{id}/host-task-code`. Neither endpoint returns file contents.
+Submit a task with `PUT /v2/host-tasks/{id}` and `execution` set to
+`{"kind":"directory","path":"<canonical path>"}` or `{"kind":"temporary"}`.
+A repeated submission by the same principal with the same ID and request
+returns the existing task; a changed request for that ID returns HTTP 409.
+`GET` reads the record and pending interactions, and `DELETE` requests
+cancellation. Authorized connections answer those interactions using the
+session protocol. After a Core restart, unfinished tasks are reported as
+interrupted; their records and prepared directories remain on the Host.
 
 ### Manage a host's provider credentials
 
@@ -1714,7 +1707,7 @@ For an owner-submitted Host task, `computerUse=true` attaches controls to the
 running task's desktop grant. The task run holds the grant until completion,
 cancellation, or revocation. The owner can reconnect to the running task to
 continue observing it. Eligible test desktops come from the administrator's
-configuration for the task's exact selected workspace.
+configuration for the task's execution directory.
 
 Creating a Full session grant or accepting a paired-device request that can
 change model input revokes active desktop control and disables Computer Use

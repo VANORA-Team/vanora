@@ -14,36 +14,16 @@ pub(crate) const TOOL_NAME: &str = "host_tasks";
 pub(crate) fn definition() -> ToolSpec {
     ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Discover configured Vanora Hosts, their workspaces, platform, hardware, availability, and purpose. Consider them proactively whenever another Host may suit the work. Use inspect to check whether the intended files are already present. If preparation is needed, actively investigate and propose a suitable way to make the intended files available, based on the real tools, access, project layout, and data size. Include any needed unpushed, uncommitted, or nested project files in that plan. Use existing authorizations and ask before actions that need user approval. Delegation itself submits the task and a file version, using code already present on the destination. The user approves the target, task, and expected version. Use status to follow a submitted task."
+        description: "Discover configured Vanora Hosts and their capabilities. Use select to let the user browse and choose a directory on a Host, or choose a temporary directory, without typing a path or opening a workspace tab. Select returns a selection ID and bounded, read-only code evidence for the selected location and the source. Always use that evidence to judge whether there is code at the destination and whether it is the same as the source, even if the task needs no code. State any uncertainty or scope limits; equal fingerprints only establish equality within the reported probe scope. Tell the user what you found and what you recommend doing in the conversation before calling delegate. Delegate uses that selection and asks for normal task approval. Code findings are not an admission requirement. Use the selected directory as-is: do not transfer, copy, fetch, or synchronize code as part of dispatch. Use status to follow a submitted task."
             .to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "operation": {"type": "string", "enum": ["discover", "inspect", "delegate", "status"]},
-                "host": {"type": "string", "description": "Required for inspect, delegate, and status."},
-                "workspace": {"type": "string", "description": "Required for inspect and delegate. Use the discovered target's exact path."},
-                "task": {"type": "string", "description": "Required for delegate. Give the worker concrete instructions."},
-                "reason": {"type": "string", "description": "Required for delegate. Explain why this host is suited to the work."},
-                "working_directory": {"type": "string", "description": "Optional path within the workspace, using forward slashes. Omit to run at its root."},
-                "version": {
-                    "type": "object",
-                    "description": "Required for delegate. Use source_workspace for the same files as the source session, destination_workspace if the user should review the files already present on the target, or expected with independently verified identity.",
-                    "properties": {
-                        "from": {"type": "string", "enum": ["source_workspace", "destination_workspace", "expected"]},
-                        "version": {
-                            "type": "object",
-                            "properties": {
-                                "sha256": {"type": "string"},
-                                "files": {"type": "integer"},
-                                "bytes": {"type": "integer"}
-                            },
-                            "required": ["sha256", "files", "bytes"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "required": ["from"],
-                    "additionalProperties": false
-                },
+                "operation": {"type": "string", "enum": ["discover", "select", "delegate", "status"]},
+                "host": {"type": "string", "description": "Required for status. Optional for select to preselect a Host in the UI."},
+                "selection": {"type": "string", "description": "Required for delegate. Use the selection ID returned by select in this session."},
+                "task": {"type": "string", "description": "Required for delegate. Give the worker concrete instructions, including what result to report."},
+                "reason": {"type": "string", "description": "Required for delegate. Explain why this Host is suited to the work."},
                 "id": {"type": "string", "description": "Required for status. Use a submitted task ID."}
             },
             "required": ["operation"],

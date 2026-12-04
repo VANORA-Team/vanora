@@ -416,7 +416,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .view_only(),
     Command::new(
         "host-task",
-        "Delegate, monitor, or compare capacity for cross-Host tasks",
+        "Choose where to delegate on a Vanora Host, monitor tasks, or compare capacity",
         "[list | hosts | new <task> | purpose <host> <description>]",
         Handler::ImmediateWithArgument(|arguments| {
             Action::HostTask(host_tasks::TaskAction::Command(arguments.to_owned()))

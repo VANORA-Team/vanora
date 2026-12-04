@@ -1660,6 +1660,7 @@ impl App {
                 self.status = "Unsupported remote protocol item".to_owned();
             }
             UiEvent::RemoteReconnecting(message) => {
+                self.host_tasks.invalidate_remote_proposal();
                 let status = if self.remote_turn_uncertain && self.is_view_only() {
                     "Turn state uncertain · view-only access cannot abort · close and reattach or ask an owner to check the session"
                         .to_owned()
@@ -1674,6 +1675,7 @@ impl App {
                 status,
                 active_prompt,
             } => {
+                self.host_tasks.invalidate_remote_proposal();
                 self.pending_interactions.clear();
                 self.reset_interaction_input();
                 self.remote_turn_uncertain = active_prompt;
@@ -1694,6 +1696,7 @@ impl App {
                 active_prompt,
                 history_changed,
             } => {
+                self.host_tasks.invalidate_remote_proposal();
                 self.pending_interactions.clear();
                 self.reset_interaction_input();
                 self.remote_turn_uncertain = active_prompt;

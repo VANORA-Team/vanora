@@ -21,7 +21,7 @@ pub(crate) enum BracketedPasteTarget {
     PluginInput(vanora_tui_sdk::ComponentAddress),
     HostPath,
     LanInvitation,
-    HostTaskDirectory { download: bool },
+    HostTaskDirectory,
     Prompt,
     Interaction,
     Ignored,
@@ -46,9 +46,8 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
             .unwrap_or(Target::Ignored);
     }
     if app.host_tasks.is_open() {
-        return host_tasks::clipboard_directory(app).map_or(Target::Ignored, |(_, download)| {
-            Target::HostTaskDirectory { download }
-        });
+        return host_tasks::clipboard_directory(app)
+            .map_or(Target::Ignored, |_| Target::HostTaskDirectory);
     }
     if let Some(picker) = &app.host_picker {
         return match picker {
@@ -262,7 +261,7 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             hosts::handle_picker_paste(app, text);
             false
         }
-        BracketedPasteTarget::HostTaskDirectory { .. } => {
+        BracketedPasteTarget::HostTaskDirectory => {
             host_tasks::handle_paste(app, text);
             false
         }
@@ -329,7 +328,7 @@ pub(crate) fn focused_clipboard_text(
             };
             ("workspace path", input)
         }
-        Target::HostTaskDirectory { .. } => ("directory", host_tasks::clipboard_directory(app)?.0),
+        Target::HostTaskDirectory => ("directory", host_tasks::clipboard_directory(app)?),
         Target::Interaction => ("answer text", &app.interaction_input),
         Target::Login => ("provider search", login::clipboard_query(app)?),
         Target::ImSetup | Target::LanInvitation | Target::Prompt | Target::Ignored => return None,

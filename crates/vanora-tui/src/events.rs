@@ -433,11 +433,19 @@ pub(crate) enum UiInteractionRequest {
         kind: InteractionKind,
         deferred: bool,
     },
+    RemoteHost {
+        id: u64,
+        kind: InteractionKind,
+        deferred: bool,
+        scope: uuid::Uuid,
+    },
 }
 
 pub(crate) struct RemoteInteractionReply {
     pub(crate) id: u64,
     pub(crate) response: RpcInteractionResponse,
+    pub(crate) host_scope: Option<uuid::Uuid>,
+    pub(crate) ack: Option<tokio::sync::oneshot::Sender<std::result::Result<(), String>>>,
 }
 
 #[derive(Default)]
@@ -476,42 +484,50 @@ impl UiInteractionRequest {
     pub(crate) fn kind(&self) -> &InteractionKind {
         match self {
             Self::Local(request) => request.kind(),
-            Self::Remote { kind, .. } => kind,
+            Self::Remote { kind, .. } | Self::RemoteHost { kind, .. } => kind,
         }
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
         match self {
             Self::Local(request) => request.is_deferred(),
-            Self::Remote { deferred, .. } => *deferred,
-        }
-    }
-
-    pub(crate) fn is_background(&self) -> bool {
-        match self {
-            Self::Local(request) => request.is_background(),
-            Self::Remote { .. } => false,
+            Self::Remote { deferred, .. } | Self::RemoteHost { deferred, .. } => *deferred,
         }
     }
 
     pub(crate) fn is_pending(&self) -> bool {
         match self {
             Self::Local(request) => request.is_pending(),
-            Self::Remote { .. } => true,
+            // The Core withdraws remote requests with RemoteInteractionResolved.
+            Self::Remote { .. } | Self::RemoteHost { .. } => true,
+        }
+    }
+
+    pub(crate) fn is_background(&self) -> bool {
+        match self {
+            Self::Local(request) => request.is_background(),
+            Self::Remote { .. } | Self::RemoteHost { .. } => false,
         }
     }
 
     pub(crate) fn remote_id(&self) -> Option<u64> {
         match self {
             Self::Local(_) => None,
-            Self::Remote { id, .. } => Some(*id),
+            Self::Remote { id, .. } | Self::RemoteHost { id, .. } => Some(*id),
         }
     }
 
     pub(crate) fn local_id(&self) -> Option<u64> {
         match self {
             Self::Local(request) => Some(request.id()),
-            Self::Remote { .. } => None,
+            Self::Remote { .. } | Self::RemoteHost { .. } => None,
+        }
+    }
+
+    pub(crate) fn host_scope(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::RemoteHost { scope, .. } => Some(*scope),
+            _ => None,
         }
     }
 
@@ -519,16 +535,21 @@ impl UiInteractionRequest {
         self,
         response: InteractionResponse,
     ) -> Result<Option<RemoteInteractionReply>> {
+        let host_scope = self.host_scope();
         match self {
             Self::Local(request) => {
                 request.respond(response)?;
                 Ok(None)
             }
             // A Core that predates forms reads only a typed answer.
-            Self::Remote { id, kind, .. } => Ok(Some(RemoteInteractionReply {
-                id,
-                response: response.for_request(&kind),
-            })),
+            Self::Remote { id, kind, .. } | Self::RemoteHost { id, kind, .. } => {
+                Ok(Some(RemoteInteractionReply {
+                    id,
+                    response: response.for_request(&kind),
+                    host_scope,
+                    ack: None,
+                }))
+            }
         }
     }
 }

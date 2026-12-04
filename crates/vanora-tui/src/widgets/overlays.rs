@@ -87,6 +87,7 @@ pub(crate) struct DockPickerRows {
     /// The dock row of every selectable item row, with the picker row it stands for.
     items: Vec<(usize, PickerMouseRow)>,
     login_scroll: Option<login::LoginScroll>,
+    pub(crate) host_tasks: Option<std::ops::Range<usize>>,
 }
 
 impl DockPickerRows {
@@ -157,12 +158,17 @@ fn wrap_dock_rows(
         .iter()
         .filter_map(|(dock_row, row)| Some((start_of(*dock_row)?, *row)))
         .collect();
+    let host_tasks = rows
+        .host_tasks
+        .as_ref()
+        .and_then(|range| Some(start_of(range.start)?..end_of(range.end.checked_sub(1)?)));
     (
         wrapped,
         DockPickerRows {
             panels,
             items,
             login_scroll: rows.login_scroll,
+            host_tasks,
         },
     )
 }
@@ -447,8 +453,12 @@ fn push_dock_blocks(
     };
     let hosts = crate::hosts::render_picker(app, width, panel_rows_left(lines));
     push_block(lines, hosts);
+    let host_task_start = lines.len();
     let tasks = crate::host_tasks::render(app, width, panel_rows_left(lines));
     push_block(lines, tasks);
+    if lines.len() > host_task_start {
+        rows.host_tasks = Some(host_task_start..lines.len());
+    }
     let im_setup = crate::im_setup::render_panel(app, width, panel_rows_left(lines));
     push_block(lines, im_setup.unwrap_or_default());
     rows

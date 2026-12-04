@@ -9,18 +9,14 @@ use crate::InteractionRequestMessage;
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostCoordinationRequest {
     Discover,
-    Inspect {
-        host: String,
-        workspace: String,
+    Select {
+        #[serde(default)]
+        host: Option<String>,
     },
     Delegate {
-        host: String,
-        workspace: String,
+        selection: String,
         task: String,
         reason: String,
-        #[serde(default)]
-        working_directory: String,
-        version: Box<HostTaskVersionSource>,
     },
     Status {
         host: String,
@@ -28,7 +24,7 @@ pub enum HostCoordinationRequest {
     },
 }
 
-/// How the source session selects the expected files for the task.
+/// Version source recorded by frontends for legacy private-checkout tasks.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostTaskVersionSource {
@@ -277,6 +273,26 @@ impl HostTaskCompletion {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn host_dispatch_uses_selection_instead_of_model_supplied_paths() {
+        let select = serde_json::from_value::<HostCoordinationRequest>(json!({
+            "operation": "select", "host": "windows"
+        }))
+        .unwrap();
+        assert_eq!(
+            select,
+            HostCoordinationRequest::Select {
+                host: Some("windows".into())
+            }
+        );
+        let mut delegate = json!({
+            "operation": "delegate", "selection": "selection-id", "task": "Run tests", "reason": "Windows"
+        });
+        assert!(serde_json::from_value::<HostCoordinationRequest>(delegate.clone()).is_ok());
+        delegate["workspace"] = json!("D:\\unexpected");
+        assert!(serde_json::from_value::<HostCoordinationRequest>(delegate).is_err());
+    }
 
     #[test]
     fn probes_compare_only_complete_evidence_from_a_supported_profile() {

@@ -80,7 +80,9 @@ pub(crate) struct SessionWebSocketQuery {
     after: Option<u64>,
     #[serde(default)]
     subagents: bool,
-    #[serde(default, rename = "hostCoordination")]
+    // Older frontends cannot render selection requests, and opting in with
+    // the legacy copy-based flag must not offer the new protocol to them.
+    #[serde(default, rename = "hostDispatchV1")]
     host_coordination: bool,
     #[serde(default, rename = "computerUse")]
     computer_use: bool,
@@ -1570,6 +1572,16 @@ async fn request_session_command(session: &SessionHandle, command: RpcCommand) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_dispatch_requires_the_matching_frontend_capability() {
+        let legacy: super::SessionWebSocketQuery =
+            serde_json::from_value(serde_json::json!({"hostCoordination": true})).unwrap();
+        assert!(!legacy.host_coordination);
+        let current: super::SessionWebSocketQuery =
+            serde_json::from_value(serde_json::json!({"hostDispatchV1": true})).unwrap();
+        assert!(current.host_coordination);
+    }
+
     use super::*;
     use serde_json::json;
     use vanora_protocol::computer_use::{Access, Capabilities, Scope, SessionState};

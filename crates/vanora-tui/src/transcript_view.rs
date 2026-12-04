@@ -22,6 +22,8 @@ pub(crate) struct DrawnRows {
     pub(crate) hyperlinks: Vec<HyperlinkHit>,
     /// The docked picker rows the frame painted, empty when no picker is open.
     pub(crate) picker: PickerMouseHits,
+    pub(crate) host_task_tab: Option<usize>,
+    pub(crate) host_task_confirmation: Option<String>,
     /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
     pub(crate) editor_input: Option<EditorInputHit>,
     pub(crate) feedback: Option<crate::feedback::FeedbackHit>,

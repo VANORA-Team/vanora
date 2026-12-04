@@ -256,6 +256,57 @@ pub(crate) fn send_prompt(tab: &Tab, remote: bool, prompt: TuiPrompt) -> bool {
         .is_ok()
 }
 
+/// Start a prompt while leaving the editor draft and attachments alone. Callers that
+/// submit the draft clear it after the session accepted the prompt.
+pub(crate) fn start_prompt(
+    tab: &mut Tab,
+    remote: bool,
+    prompt: &str,
+    images: Vec<RawImageContent>,
+) -> bool {
+    let image_count = images.len();
+    if !send_prompt(
+        tab,
+        remote,
+        TuiPrompt {
+            text: prompt.to_owned(),
+            images,
+        },
+    ) {
+        tab.app.state = RunState::Unavailable;
+        tab.app.status = "Session unavailable · press Esc or q to close".to_owned();
+        return false;
+    }
+    tab.app.notification_prompt = Some(prompt.to_owned());
+    tab.app.notification_assistant_text = None;
+    tab.app.uncertain_queue_drafts.clear();
+    if remote {
+        tab.app.pending_remote_prompt = Some(PendingRemotePrompt {
+            text: prompt.to_owned(),
+            image_count,
+        });
+    }
+    let attached = if image_count == 0 {
+        String::new()
+    } else {
+        format!(" [{image_count} image(s) attached]")
+    };
+    append_submitted_prompt(&mut tab.app.transcript, prompt, &attached);
+    tab.app.painted_submitted_prompt = true;
+    tab.app.painted_submitted_prompt_text = Some(prompt.to_owned());
+    if !prompt.is_empty() && tab.app.session_name.is_none() && tab.title.starts_with("Session ") {
+        tab.set_session_title(prompt);
+    }
+    tab.app.state = RunState::Running;
+    tab.app.status = if image_count == 0 {
+        "Starting agent…".to_owned()
+    } else {
+        format!("Starting agent · sending {image_count} image(s)…")
+    };
+    tab.app.follow_output();
+    true
+}
+
 /// Send a subagent request from the tab. A local session's runs, workflow cells and team answer
 /// at once through the tab's handle on them, even while the session runs a turn; a remote tab
 /// asks its Core, which answers these right away as well.
@@ -1988,7 +2039,16 @@ async fn run_with_args(
                             hosts::handle_picker_key(app, key)
                         }
                     } else {
-                        host_tasks::handle_key(&mut tabs[active_tab].app, key)
+                        let painted = (last_rows.host_task_tab == Some(tab_id))
+                            .then_some(last_rows.host_task_confirmation.as_deref());
+                        painted
+                            .and_then(|confirmation| {
+                                host_tasks::handle_painted_key(
+                                    &mut tabs[active_tab].app,
+                                    key,
+                                    confirmation,
+                                )
+                            })
                             .or_else(|| hosts::handle_picker_key(&mut tabs[active_tab].app, key))
                     };
                     let login_handled = host_action.is_none()
@@ -2244,63 +2304,18 @@ async fn run_with_args(
                                 tabs[active_tab].app.status = error;
                                 tabs[active_tab].app.follow_output();
                             } else {
-                                let pending_images = tabs[active_tab].app.pending_images.clone();
-                                let prompt_request = TuiPrompt {
-                                    text: prompt.to_owned(),
-                                    images: pending_images.clone(),
-                                };
-                                let remote = matches!(mode, SessionMode::Remote(_));
-                                let sent = send_prompt(&tabs[active_tab], remote, prompt_request);
-                                if sent {
-                                    tabs[active_tab].app.notification_prompt =
-                                        Some(prompt.to_owned());
-                                    tabs[active_tab].app.notification_assistant_text = None;
-                                    tabs[active_tab].app.uncertain_queue_drafts.clear();
-                                    if matches!(mode, SessionMode::Remote(_)) {
-                                        tabs[active_tab].app.pending_remote_prompt =
-                                            Some(PendingRemotePrompt {
-                                                text: prompt.to_owned(),
-                                                image_count: pending_images.len(),
-                                            });
-                                    }
-                                    let attached = if pending_images.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" [{} image(s) attached]", pending_images.len())
-                                    };
-                                    append_submitted_prompt(
-                                        &mut tabs[active_tab].app.transcript,
-                                        prompt,
-                                        &attached,
-                                    );
-                                    tabs[active_tab].app.painted_submitted_prompt = true;
-                                    tabs[active_tab].app.painted_submitted_prompt_text =
-                                        Some(prompt.to_owned());
-                                    tabs[active_tab].app.pending_images.clear();
-                                    tabs[active_tab].app.pending_image_source_bytes = 0;
-                                    if !prompt.is_empty()
-                                        && tabs[active_tab].app.session_name.is_none()
-                                        && tabs[active_tab].title.starts_with("Session ")
-                                    {
-                                        tabs[active_tab].set_session_title(prompt);
-                                    }
-                                    tabs[active_tab].app.state = RunState::Running;
-                                    tabs[active_tab].app.status = if pending_images.is_empty() {
-                                        "Starting agent…".to_owned()
-                                    } else {
-                                        format!(
-                                            "Starting agent · sending {} image(s)…",
-                                            pending_images.len()
-                                        )
-                                    };
-                                    tabs[active_tab].app.follow_output();
-                                    tabs[active_tab].app.clear_prompt_text();
-                                    tabs[active_tab].app.cursor = 0;
-                                    tabs[active_tab].app.reset_prompt_undo_after_submit();
-                                } else {
-                                    tabs[active_tab].app.state = RunState::Unavailable;
-                                    tabs[active_tab].app.status =
-                                        "Session unavailable · press Esc or q to close".to_owned();
+                                let tab = &mut tabs[active_tab];
+                                let pending_images = tab.app.pending_images.clone();
+                                if start_prompt(
+                                    tab,
+                                    matches!(mode, SessionMode::Remote(_)),
+                                    prompt,
+                                    pending_images,
+                                ) {
+                                    tab.app.pending_images.clear();
+                                    tab.app.pending_image_source_bytes = 0;
+                                    tab.app.clear_prompt_text();
+                                    tab.app.reset_prompt_undo_after_submit();
                                 }
                             }
                             // Command handlers that bail out before touching the

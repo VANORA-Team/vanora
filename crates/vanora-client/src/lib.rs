@@ -840,7 +840,7 @@ impl RemoteServerClient {
         self.connect_session_after(session_id, None).await
     }
 
-    /// Offer user-mediated Host coordination over this client's session connections.
+    /// Offer the directory-picker Host dispatch protocol on session connections.
     pub fn with_host_coordination(mut self) -> Self {
         self.host_coordination = true;
         self
@@ -913,7 +913,7 @@ impl RemoteServerClient {
         if self.host_coordination {
             websocket_url
                 .query_pairs_mut()
-                .append_pair("hostCoordination", "true");
+                .append_pair("hostDispatchV1", "true");
         }
         if self.computer_use {
             websocket_url

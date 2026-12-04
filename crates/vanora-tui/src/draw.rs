@@ -1728,6 +1728,17 @@ fn draw_inner(
         agent_diagnostics,
         tabs: tab_hits,
         picker: picker_hits,
+        host_task_tab: dock_picker_rows
+            .host_tasks
+            .as_ref()
+            .filter(|range| range.start < dock_overlay_rows)
+            .and_then(|_| tabs.get(active_tab).map(|tab| tab.id)),
+        host_task_confirmation: dock_picker_rows
+            .host_tasks
+            .as_ref()
+            .filter(|range| range.end <= dock_overlay_rows && overlay_width >= 24)
+            .and_then(|_| app.host_tasks.confirmation_id())
+            .map(str::to_owned),
         editor_input: prompt_input,
         caret,
         autocomplete: autocomplete_hits,
