@@ -44,7 +44,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   at sibling implementations before designing a fix and explain any deviation.
 - Ask before removing existing functionality or apparently intentional code
   unless the user has authorized it. Update the relevant guide in `docs/` when
-  behavior changes.
+  a change affects the functionality or usage the guide is meant to explain.
 - Keep `vanora-tui-sdk` usable by independent Ratatui applications. Put reusable
   terminal I/O, rendering, and widget primitives there. Keep Vanora session
   state, slash commands, plugin host APIs and examples, and product-specific
