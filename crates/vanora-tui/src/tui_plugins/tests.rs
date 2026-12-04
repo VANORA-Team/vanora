@@ -313,12 +313,32 @@ async fn wasm_panel_opens_navigates_nested_widgets_and_draws_without_invoking_wa
         &Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
         0
     ));
-    assert!(dispatch_with_tab_row(
-        &mut tab.app,
-        &Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
-        0
-    ));
+    let target = crate::clipboard_paste_target(&tab.app).expect("focused plugin input");
+    tab.app.clipboard_paste_focus = Some(target.clone());
+    tab.app
+        .handle_worker_event(crate::UiEvent::ClipboardPasteFinished {
+            target,
+            focus_version: tab.app.clipboard_focus_version,
+            payload: crate::ClipboardPayload::Text("x".to_owned()),
+        });
     assert_eq!(tab.app.status, "Filter updated");
+    assert_eq!(
+        with_clipboard_input(&tab.app, |_, value| value.to_owned()).as_deref(),
+        Some("initx")
+    );
+    assert_eq!(
+        crate::handle_clipboard_event(
+            &mut tab,
+            &Event::Paste("y".to_owned()),
+            &crate::DrawnRows::default(),
+            &event_tx,
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        with_clipboard_input(&tab.app, |_, value| value.to_owned()).as_deref(),
+        Some("initxy")
+    );
 
     // Enter submits the input -> `submit` event replaces panel view
     assert!(dispatch_with_tab_row(
