@@ -838,6 +838,28 @@ fn a_batchs_overview_lists_its_agents_and_result() {
 }
 
 #[test]
+fn the_agents_overview_copies_the_error_behind_its_preview() {
+    let mut app = agents_app();
+    let error = "Validation failed\nDetails outside the preview";
+    app.subagent_runs[1].steps[1].error = Some(error.to_owned());
+    let key = AgentKey::Run("batch".to_owned());
+    let text = page_text(&app, &key, 90);
+    assert!(text.contains("Validation failed"));
+    assert!(!text.contains("Details outside the preview"));
+    app.open_agent(key);
+
+    let backend = ratatui::backend::TestBackend::new(90, 26);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| {
+            let rows = draw(&app, &[], 0, frame, ImageProtocol::Off);
+            let feedback = crate::feedback::draw(frame, &app, 0, &rows).unwrap();
+            assert_eq!(feedback.text, error);
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_workflows_runs_are_listed_under_it() {
     let mut app = agents_app();
     app.subagent_runs[2].origin = Some("wf-3".to_owned());

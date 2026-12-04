@@ -794,10 +794,9 @@ impl Hosts {
         let client = match self.client_for(&name) {
             Ok(client) => client,
             Err(error) => {
-                requester.app.status = sanitize_single_line(&format!("{error:#}"));
                 requester
                     .app
-                    .set_flash(requester.app.status.clone(), Duration::from_secs(4));
+                    .report_diagnostic(&format!("{error:#}"), Duration::from_secs(4));
                 return;
             }
         };
@@ -1292,8 +1291,7 @@ pub(crate) fn finish_workspace_browse(
                 host: name,
                 input: path.unwrap_or_default(),
             });
-            app.status = sanitize_single_line(&error);
-            app.set_flash(app.status.clone(), Duration::from_secs(5));
+            app.report_diagnostic(&error, Duration::from_secs(5));
         }
     }
 }
@@ -1513,6 +1511,22 @@ mod tests {
             Some(Action::HostWorkspace(HostWorkspaceAction::Open { host, path, decision: Some(false) }))
                 if host == name && path == directory
         ));
+    }
+
+    #[test]
+    fn remote_workspace_error_keeps_its_details_for_copying() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        let name = Arc::<str>::from("build-host");
+        app.host_picker = Some(HostPicker::WorkspaceLoading { host: name.clone() });
+        let error = "Could not browse workspace\nCaused by: permission denied";
+
+        finish_workspace_browse(&mut app, name, None, Err(error.to_owned()));
+
+        assert_eq!(app.status, error);
+        assert_eq!(
+            app.flash.as_ref().unwrap().message,
+            "Could not browse workspace Caused by: permission denied"
+        );
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub(crate) struct AgentPage {
     pub(crate) lines: Vec<Line<'static>>,
     /// Each entry with its first row and the row after its last.
     pub(crate) entries: Vec<(PageEntry, usize, usize)>,
+    /// The original messages for diagnostics this page renders, including folded details.
+    pub(crate) diagnostics: String,
 }
 
 /// How many rows a folded message shows.
@@ -56,6 +58,7 @@ const OPEN_KEY: &str = "enter";
 struct Page<'a> {
     lines: Vec<Line<'static>>,
     entries: Vec<(PageEntry, usize, usize)>,
+    diagnostics: String,
     width: usize,
     state: &'a AgentPageState,
 }
@@ -65,6 +68,7 @@ impl<'a> Page<'a> {
         Self {
             lines: Vec::new(),
             entries: Vec::new(),
+            diagnostics: String::new(),
             width: width.max(GUTTER + 8),
             state,
         }
@@ -137,10 +141,26 @@ impl<'a> Page<'a> {
         )]));
     }
 
+    fn record_diagnostic(&mut self, message: &str) {
+        if !message.trim().is_empty() {
+            if !self.diagnostics.is_empty() {
+                self.diagnostics.push('\n');
+            }
+            self.diagnostics.push_str(message);
+        }
+    }
+
+    fn error_section(&mut self, error: &str) {
+        self.record_diagnostic(error);
+        self.section("Error", "error");
+        self.rows(text_rows(error, theme::fg("error"), 2, self.width));
+    }
+
     fn finish(self) -> AgentPage {
         AgentPage {
             lines: self.lines,
             entries: self.entries,
+            diagnostics: self.diagnostics,
         }
     }
 }
@@ -383,7 +403,10 @@ fn history_rows(page: &mut Page, app: &App, history: &AgentHistory, end: &Histor
         let open = page.expanded(&key);
         let inner = page.inner();
         let rows = match &entry.event {
-            SubagentHistoryEvent::Turn { .. } => {
+            SubagentHistoryEvent::Turn { error, .. } => {
+                if let Some(error) = error {
+                    page.record_diagnostic(error);
+                }
                 page.gap();
                 let width = page.width;
                 page.rows(turn_rows(entry, width));
@@ -412,8 +435,19 @@ fn history_rows(page: &mut Page, app: &App, history: &AgentHistory, end: &Histor
                 max_attempts,
                 delay_ms,
                 error,
-            } => retry_rows(*attempt, *max_attempts, *delay_ms, error, open, inner),
-            SubagentHistoryEvent::Notice { level, message } => notice_rows(*level, message, inner),
+            } => {
+                page.record_diagnostic(error);
+                retry_rows(*attempt, *max_attempts, *delay_ms, error, open, inner)
+            }
+            SubagentHistoryEvent::Notice { level, message } => {
+                if matches!(
+                    level,
+                    SubagentNoticeLevel::Warning | SubagentNoticeLevel::Error
+                ) {
+                    page.record_diagnostic(message);
+                }
+                notice_rows(*level, message, inner)
+            }
         };
         page.gap();
         page.entry(key, rows);
@@ -439,9 +473,7 @@ fn history_rows(page: &mut Page, app: &App, history: &AgentHistory, end: &Histor
         page.rows(markdown_rows(output, 2, width));
     }
     if let Some(error) = end.error {
-        page.section("Error", "error");
-        let width = page.width;
-        page.rows(text_rows(error, theme::fg("error"), 2, width));
+        page.error_section(error);
     }
 }
 
@@ -650,13 +682,16 @@ fn summary_rows(
     let note = match history {
         Some(AgentHistory {
             error: Some(error), ..
-        }) => Some((
-            format!(
-                "What the agent did could not be read: {}",
-                sanitize_single_line(error)
-            ),
-            "warning",
-        )),
+        }) => {
+            page.record_diagnostic(error);
+            Some((
+                format!(
+                    "What the agent did could not be read: {}",
+                    sanitize_single_line(error)
+                ),
+                "warning",
+            ))
+        }
         Some(history) if history.loaded => {
             if run.status == vanora_core::BackgroundSubagentStatus::Interrupted {
                 Some((
@@ -693,6 +728,7 @@ fn summary_rows(
         page.section("Activity", "accent");
         for entry in &step.log {
             let style = if entry.starts_with('✗') {
+                page.record_diagnostic(entry);
                 theme::fg("error")
             } else if entry.starts_with('“') {
                 theme::fg("text")
@@ -717,8 +753,7 @@ fn summary_rows(
         page.rows(markdown_rows(output, 2, width));
     }
     if let Some(error) = step.error.as_deref() {
-        page.section("Error", "error");
-        page.rows(text_rows(error, theme::fg("error"), 2, width));
+        page.error_section(error);
     }
 }
 
@@ -740,6 +775,9 @@ fn run_overview(page: &mut Page, app: &App, run: &BackgroundSubagentSnapshot, no
     }
     page.section("Agents", "accent");
     for (index, step) in run.steps.iter().enumerate() {
+        if let Some(error) = &step.error {
+            page.record_diagnostic(error);
+        }
         let inner = page.inner();
         page.gap();
         page.entry(PageEntry::Agent(index), agent_rows(step, inner, now_ms));
@@ -754,9 +792,7 @@ fn run_overview(page: &mut Page, app: &App, run: &BackgroundSubagentSnapshot, no
         page.rows(markdown_rows(output, 2, width));
     }
     if let Some(error) = run.error.as_deref() {
-        page.section("Error", "error");
-        let width = page.width;
-        page.rows(text_rows(error, theme::fg("error"), 2, width));
+        page.error_section(error);
     }
     page.gap();
     page.line(text::line(vec![text::span(
@@ -1000,6 +1036,7 @@ fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
     }
 
     if let Some(error) = read.and_then(|read| read.history.error.as_deref()) {
+        page.record_diagnostic(error);
         page.gap();
         page.note(
             &format!(

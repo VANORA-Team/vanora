@@ -4101,8 +4101,7 @@ async fn run_with_args(
                         rows.images.clear();
                         rows.caret = None;
                     }
-                    rows.feedback =
-                        crate::feedback::draw(frame, app, active.id, rows.side_question.is_some());
+                    rows.feedback = crate::feedback::draw(frame, app, active.id, &rows);
                     if app.feedback_focused {
                         rows.caret = None;
                     }

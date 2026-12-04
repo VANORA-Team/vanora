@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use ratatui::{Frame, layout::Rect, style::Modifier};
 
 use crate::{
-    App, display_width, draw::paint_line_at, host_tasks, hosts, im_setup, keymap, login,
+    App, DrawnRows, display_width, draw::paint_line_at, host_tasks, hosts, im_setup, keymap, login,
     sanitize_terminal_text, theme, widgets::text,
 };
 
@@ -31,12 +31,19 @@ fn join_messages<'a>(mut messages: impl Iterator<Item = &'a str>) -> Option<Cow<
     )
 }
 
-fn current_message(app: &App, side_question_visible: bool) -> Option<Cow<'_, str>> {
+fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<Cow<'a, str>> {
+    let status = || (!app.status.trim().is_empty()).then(|| app.status.as_str().into());
+    if crate::trust_prompt::workspace_dialog_open(app) {
+        return None;
+    }
     if let Some(search) = &app.history_search {
         return search.diagnostic().map(Into::into);
     }
     if let Some(panel) = &app.plugin_panel {
         return panel.diagnostic().map(Into::into);
+    }
+    if crate::tui_plugins::is_open(app) {
+        return status();
     }
     if app.host_tasks.is_open() {
         if let Some(message) = join_messages(host_tasks::diagnostics(app)) {
@@ -63,13 +70,16 @@ fn current_message(app: &App, side_question_visible: bool) -> Option<Cow<'_, str
             return Some(message);
         }
     }
-    if side_question_visible
+    if rows.side_question.is_some()
         && let Some(question) = app.shown_side_question()
         && let crate::SideQuestionStatus::Failed(error) = &question.status
     {
         return Some(error.as_str().into());
     }
-    (!app.status.trim().is_empty()).then(|| app.status.as_str().into())
+    if !rows.agent_diagnostics.is_empty() {
+        return Some(rows.agent_diagnostics.as_str().into());
+    }
+    status()
 }
 
 /// Paint one shared focus control and keep the full text independently of terminal width.
@@ -77,9 +87,9 @@ pub(crate) fn draw(
     frame: &mut Frame<'_>,
     app: &App,
     tab_id: usize,
-    side_question_visible: bool,
+    rows: &DrawnRows,
 ) -> Option<FeedbackHit> {
-    let message = sanitize_terminal_text(&current_message(app, side_question_visible)?);
+    let message = sanitize_terminal_text(&current_message(app, rows)?);
     let bounds = frame.area();
     if message.trim().is_empty() {
         return None;

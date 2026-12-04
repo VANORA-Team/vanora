@@ -647,6 +647,12 @@ impl App {
         });
     }
 
+    /// Retains the full diagnostic for the status display and clipboard, with a one-line flash.
+    pub(crate) fn report_diagnostic(&mut self, message: &str, duration: Duration) {
+        self.status = sanitize_terminal_text(message);
+        self.set_flash(sanitize_single_line(message), duration);
+    }
+
     /// Drops a flash whose deadline passed and reports it, so the frame that cleared the message is
     /// painted once the copy confirmation ran out.
     pub(crate) fn expire_flash(&mut self, now: Instant) -> bool {

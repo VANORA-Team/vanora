@@ -401,6 +401,10 @@ from the live run. It uses the **Fullscreen scrollbar** setting. In **Auto**
 mode, scrolling a long history or hovering at the page's right edge shows
 the scrollbar. Click the track or drag its thumb to move through the page.
 
+Press `Alt+C` to focus the page's diagnostic messages and `Ctrl+X` to copy
+their complete text, including details folded in the overview. Press `Esc`
+to return to the page controls.
+
 - **One agent** (a run of one, or an agent of a batch or chain): its state,
   time, model, turns, tool calls and tokens, then its history. Model turns are
   rules across the page; messages, reasoning and replies follow in order, and

@@ -601,7 +601,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
         let mut feedback = None;
         terminal
-            .draw(|frame| feedback = crate::feedback::draw(frame, &app, 0, false))
+            .draw(|frame| feedback = crate::feedback::draw(frame, &app, 0, &DrawnRows::default()))
             .unwrap();
         let feedback = feedback.unwrap();
         assert_eq!(feedback.text, error);

@@ -1240,6 +1240,7 @@ fn draw_inner(
     });
     // The agent page also says where each of its entries lies, for the keys and the mouse.
     let mut agent_page_entries = None;
+    let mut agent_diagnostics = String::new();
     let base_lines = if let Some(panel) = &app.durable_panel {
         Some(render_durable_panel(panel))
     } else if let Some(panel) = app.access_panel.as_ref() {
@@ -1248,6 +1249,7 @@ fn draw_inner(
         let page =
             widgets::agent_page::agent_page(app, key, output_width, widgets::agents::now_ms());
         agent_page_entries = Some(page.entries);
+        agent_diagnostics = page.diagnostics;
         Some(page.lines)
     } else if app.sidebar_focused && !sidebar_visible {
         // A terminal too narrow for the sidebar shows its list as the page, so the keys it takes
@@ -1723,6 +1725,7 @@ fn draw_inner(
     DrawnRows {
         sidebar,
         agent_page: agent_page_frame,
+        agent_diagnostics,
         tabs: tab_hits,
         picker: picker_hits,
         editor_input: prompt_input,

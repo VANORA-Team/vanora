@@ -70,6 +70,7 @@ pub(crate) struct DrawnRows {
     pub(crate) sidebar: widgets::agents::SidebarHits,
     /// The agent page the frame painted: its rows, its window, and where each entry lies.
     pub(crate) agent_page: Option<crate::AgentPageFrame>,
+    pub(crate) agent_diagnostics: String,
     /// The screen row the tab strip painted on.
     pub(crate) tab_strip_row: u16,
 }

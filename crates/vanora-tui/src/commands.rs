@@ -802,9 +802,7 @@ const SESSION_PICKER_LOADING_STATUS: &str = "Loading sessions…";
 
 /// Give a resume failure a visible message even while the editor owns the dock.
 pub(crate) fn report_resume_error(app: &mut App, message: &str) {
-    let message = sanitize_single_line(message);
-    app.status = message.clone();
-    app.set_flash(message, Duration::from_secs(4));
+    app.report_diagnostic(message, Duration::from_secs(4));
 }
 
 /// Open the `/resume` picker over `items`; an empty listing keeps the picker closed and says so.

@@ -142,6 +142,7 @@ workspace** to open the directory shown at the top of the picker. Press
 path and **Ctrl+N** creates a directory there. You can also enter
 `/host build /srv/projects/engine` to start browsing at a specific path.
 Paths use the host's conventions, including Windows drive letters.
+If browsing fails, use `Alt+C` then `Ctrl+X` to copy the full diagnostic.
 
 The first time you open a workspace, choose whether to trust its project
 settings and instructions or open it in restricted mode with user-level
