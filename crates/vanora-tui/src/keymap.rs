@@ -115,6 +115,7 @@ pub(crate) const MESSAGE_COPY: &str = "app.message.copy";
 pub(crate) const MESSAGE_FOLLOW_UP: &str = "app.message.followUp";
 pub(crate) const MESSAGE_DEQUEUE: &str = "app.message.dequeue";
 pub(crate) const CLIPBOARD_PASTE_IMAGE: &str = "app.clipboard.pasteImage";
+pub(crate) const FOCUS_FEEDBACK: &str = "app.clipboard.focusMessage";
 pub(crate) const EDITOR_EXTERNAL: &str = "app.editor.external";
 pub(crate) const SUSPEND: &str = "app.suspend";
 pub(crate) const TAB_NEW: &str = "vanora.tab.new";
@@ -627,6 +628,11 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             action: CLIPBOARD_PASTE_IMAGE,
             description: "Paste clipboard text or attach an image to the prompt",
             default_keys: paste,
+        },
+        KeyBindingDefinition {
+            action: FOCUS_FEEDBACK,
+            description: "Focus the displayed status or diagnostic for copying",
+            default_keys: vec!["alt+c"],
         },
         KeyBindingDefinition {
             action: EDITOR_EXTERNAL,
@@ -1294,7 +1300,7 @@ fn hotkey_section(action: &str) -> HotkeySection {
         || action.starts_with("tui.select.")
         || matches!(
             action,
-            CLIPBOARD_PASTE_IMAGE | MESSAGE_COPY | EDITOR_EXTERNAL
+            CLIPBOARD_PASTE_IMAGE | FOCUS_FEEDBACK | MESSAGE_COPY | EDITOR_EXTERNAL
         )
     {
         return HotkeySection::Editing;

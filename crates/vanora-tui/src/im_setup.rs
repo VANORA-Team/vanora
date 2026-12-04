@@ -649,6 +649,40 @@ pub(super) fn paste_focus(app: &App) -> Option<usize> {
     }
 }
 
+pub(super) fn diagnostics(app: &App) -> impl Iterator<Item = &str> {
+    app.im_setup.iter().flat_map(|ui| {
+        let mut notes = None;
+        let messages = match &ui.step {
+            Step::Platform { .. } => [ui.existing.problem.as_deref(), None, None],
+            Step::Credentials => [ui.form_error.as_deref(), None, None],
+            Step::CheckFailed { message } => [Some(message.as_str()), None, None],
+            Step::Review { error } => [error.as_deref(), None, None],
+            Step::Pair => {
+                notes = ui
+                    .verified
+                    .as_ref()
+                    .map(|verified| verified.notes.as_slice());
+                ui.pairing.as_ref().map_or([None; 3], |pairing| {
+                    [
+                        match &pairing.state {
+                            PairState::Stopped(message) => Some(message.as_str()),
+                            _ => None,
+                        },
+                        pairing.hint,
+                        pairing.manual_error.as_deref(),
+                    ]
+                })
+            }
+            _ => [None; 3],
+        };
+        notes
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(messages.into_iter().flatten())
+    })
+}
+
 /// Close `/im` cleanly, stopping any running pairing probe without clearing the prompt draft.
 pub(super) fn cancel(app: &mut App) -> bool {
     let Some(mut ui) = app.im_setup.take() else {

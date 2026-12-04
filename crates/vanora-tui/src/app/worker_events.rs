@@ -1460,12 +1460,17 @@ impl App {
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
+                    ClipboardCopySource::Feedback => "displayed message",
                     ClipboardCopySource::ImSetup(label) | ClipboardCopySource::Editor(label) => {
                         label
                     }
                 };
                 let (status, delivery) = clipboard_copy_outcome(subject, &text, truncated, attempt);
-                self.report_clipboard_copy(status, delivery);
+                if source == ClipboardCopySource::Feedback {
+                    self.set_flash(status, CLIPBOARD_FLASH_DURATION);
+                } else {
+                    self.report_clipboard_copy(status, delivery);
+                }
             }
             UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
                 let insert_at = self.transcript.history_insert_offset();

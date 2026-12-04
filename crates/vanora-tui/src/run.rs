@@ -1531,9 +1531,9 @@ async fn run_with_args(
         }
     }
     if let Some(warning) = plugin_diagnostics.first() {
-        tabs[0]
-            .app
-            .set_flash(sanitize_single_line(warning), Duration::from_secs(8));
+        let app = &mut tabs[0].app;
+        app.status = sanitize_terminal_text(&plugin_diagnostics.join("\n"));
+        app.set_flash(sanitize_single_line(warning), Duration::from_secs(8));
     }
     let mut active_tab = 0usize;
     let mut clipboard_tab_id = initial_tab_id;
@@ -4100,6 +4100,14 @@ async fn run_with_args(
                         crate::plugin_panel::draw(panel, frame);
                         rows.images.clear();
                         rows.caret = None;
+                    }
+                    rows.feedback =
+                        crate::feedback::draw(frame, app, active.id, rows.side_question.is_some());
+                    if app.feedback_focused {
+                        rows.caret = None;
+                    }
+                    if rows.feedback.is_some() {
+                        paint_flash(frame, app);
                     }
                     rows
                 },

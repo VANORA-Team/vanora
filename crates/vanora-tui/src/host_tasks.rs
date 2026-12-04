@@ -257,6 +257,13 @@ pub(crate) struct TaskRow {
 }
 
 impl TaskRow {
+    fn diagnostics(&self) -> impl Iterator<Item = &str> {
+        self.record
+            .as_ref()
+            .and_then(|record| record.error.as_deref())
+            .into_iter()
+            .chain(self.error.as_deref())
+    }
     fn id(&self) -> &str {
         self.record
             .as_ref()
@@ -2216,6 +2223,25 @@ pub(crate) fn clipboard_directory(app: &App) -> Option<(&str, bool)> {
     }
 }
 
+pub(crate) fn diagnostics(app: &App) -> impl Iterator<Item = &str> {
+    let messages: Vec<_> = match &app.host_tasks.panel {
+        Some(Panel::Detail { key, .. }) => app
+            .host_tasks
+            .records
+            .get(key)
+            .into_iter()
+            .flat_map(TaskRow::diagnostics)
+            .collect(),
+        Some(Panel::Capacity { hosts, .. }) => hosts
+            .iter()
+            .filter(|candidate| candidate.capacity.is_none())
+            .filter_map(|candidate| candidate.error.as_deref())
+            .collect(),
+        _ => Vec::new(),
+    };
+    messages.into_iter()
+}
+
 fn edit_text(text: &mut String, key: &KeyEvent) {
     match key.code {
         KeyCode::Backspace => {
@@ -2437,13 +2463,8 @@ pub(crate) fn render(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static
                     if let Some(result) = &record.result {
                         detail.extend(result.lines().map(str::to_owned));
                     }
-                    if let Some(error) = &record.error {
-                        detail.extend(error.lines().map(str::to_owned));
-                    }
                 }
-                if let Some(error) = &task.error {
-                    detail.extend(error.lines().map(str::to_owned));
-                }
+                detail.extend(task.diagnostics().flat_map(str::lines).map(str::to_owned));
             }
             scroll = Some(*first_row);
             if waiting.is_some() {

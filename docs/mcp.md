@@ -19,6 +19,11 @@ cursor. The terminal's own paste shortcut also works, including
 `Ctrl+Shift+V` or `Shift+Insert` in Konsole. You can paste formatted JSON
 into **Args (JSON)** or **More (JSON)**.
 
+To copy an error from the editor, click **focus message** or press
+`Alt+C`, then press `Ctrl+X`. Vanora copies the full error even if the
+panel only has room to show its first few lines. Press `Esc` to return to
+the form.
+
 The picker shows each entry's configured enablement. An override marked
 **Inherited** gets its enablement from the underlying server. Open a new local
 session with `/new` to load saved changes. Project entries go through

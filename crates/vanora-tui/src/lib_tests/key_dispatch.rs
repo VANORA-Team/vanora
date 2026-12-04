@@ -1002,6 +1002,50 @@ fn clipboard_completion_expires_when_the_original_tab_loses_focus() {
 }
 
 #[test]
+fn focused_feedback_is_a_read_only_clipboard_target() {
+    let mut tab = test_tab(1);
+    let (events, _receiver) = mpsc::unbounded_channel();
+    tab.app.clipboard_paste_focus = Some(ClipboardPasteTarget::Prompt);
+    let rows = DrawnRows {
+        feedback: Some(crate::feedback::FeedbackHit {
+            tab_id: tab.id,
+            area: ratatui::layout::Rect::new(1, 1, 20, 1),
+            text: "Could not save".to_owned(),
+        }),
+        ..Default::default()
+    };
+    let focus = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+    let mut other = test_tab(2);
+    assert_eq!(
+        handle_clipboard_event(&mut other, &focus, &rows, &events),
+        None
+    );
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &focus, &rows, &events),
+        Some(false)
+    );
+    assert!(tab.app.feedback_focused);
+    assert!(tab.app.clipboard_paste_focus.is_none());
+    let paste = Event::Paste("do not insert".to_owned());
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &paste, &rows, &events),
+        Some(false)
+    );
+    assert!(tab.app.prompt.is_empty());
+    let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &escape, &rows, &events),
+        Some(false)
+    );
+    assert!(!tab.app.feedback_focused);
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &paste, &rows, &events),
+        Some(true)
+    );
+    assert_eq!(tab.app.prompt, "do not insert");
+}
+
+#[test]
 fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
     let selection = TranscriptSelection {
         anchor: TranscriptCell {

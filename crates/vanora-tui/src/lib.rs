@@ -11,6 +11,7 @@ mod commands;
 mod conversation;
 mod draw;
 mod events;
+mod feedback;
 mod history_search;
 mod host_tasks;
 mod hosts;

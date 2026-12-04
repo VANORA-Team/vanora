@@ -65,6 +65,10 @@ enum Step {
 }
 
 impl Page {
+    fn diagnostic(&self) -> Option<&str> {
+        (!self.searching() && !self.status.is_empty()).then_some(&self.status)
+    }
+
     /// An edit schedules a search of the new query once typing rests. The results on screen stay
     /// until the new ones arrive, so the list does not blank out on every key.
     fn query_changed(&mut self) {
@@ -231,7 +235,7 @@ impl Page {
             }
             Err(error) => {
                 self.requested = None;
-                self.status = sanitize_single_line(&format!("{error:#}"));
+                self.status = sanitize_terminal_text(&format!("{error:#}"));
             }
         }
     }
@@ -251,6 +255,9 @@ pub(crate) enum BrowserAction {
 }
 
 impl Browser {
+    pub(crate) fn diagnostic(&self) -> Option<&str> {
+        self.page.diagnostic()
+    }
     pub(crate) fn query(&self) -> &str {
         &self.page.query
     }
@@ -768,8 +775,11 @@ fn status_row(page: &Page) -> Line<'static> {
     let busy = theme::fg("dim").add_modifier(Modifier::ITALIC);
     let spans = if page.searching() {
         vec![Span::styled("Searching saved sessions…", busy)]
-    } else if !page.status.is_empty() {
-        vec![Span::styled(page.status.clone(), theme::fg("error"))]
+    } else if let Some(error) = page.diagnostic() {
+        vec![Span::styled(
+            sanitize_single_line(error),
+            theme::fg("error"),
+        )]
     } else if !page.hits.is_empty() {
         let sessions = page
             .hits

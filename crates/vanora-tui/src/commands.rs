@@ -2380,6 +2380,7 @@ pub(crate) enum ClipboardCopySource {
     SessionShare,
     BugReport,
     Editor(&'static str),
+    Feedback,
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
 }
@@ -2884,6 +2885,9 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
 pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
     use BracketedPasteTarget as Target;
 
+    if app.feedback_focused {
+        return None;
+    }
     let target = bracketed_paste_target(app);
     match target {
         Target::Ignored => None,
@@ -3095,6 +3099,7 @@ pub(crate) fn sync_clipboard_tab(tabs: &mut [Tab], active: usize, previous: &mut
     if active != *previous {
         if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == *previous) {
             invalidate_clipboard_focus(&mut tab.app);
+            tab.app.feedback_focused = false;
         }
         *previous = active;
     }
@@ -3113,13 +3118,31 @@ pub(crate) fn handle_clipboard_event(
     match event {
         Event::Paste(text) => {
             app.prompt_selection = None;
-            return Some(route_bracketed_paste(app, text));
+            return Some(!app.feedback_focused && route_bracketed_paste(app, text));
         }
-        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Right) => {
-            if !app.transcript_overlay_blocks_selection()
-                && app.history_search.is_none()
-                && app.plugin_panel.is_none()
-                && !tui_plugins::is_open(app)
+        Event::Mouse(mouse)
+            if matches!(
+                mouse.kind,
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+            ) =>
+        {
+            if let Some(feedback) = rows.feedback.as_ref().filter(|feedback| {
+                feedback.tab_id == tab_id
+                    && feedback
+                        .area
+                        .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+            }) {
+                focus_feedback(app);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                    copy_feedback(feedback, tab_id, event_tx);
+                }
+                return Some(false);
+            }
+            app.feedback_focused = false;
+            if mouse.kind != MouseEventKind::Down(MouseButton::Right) {
+                return None;
+            }
+            if clipboard_selection_available(app)
                 && let Some((text, status)) = conversation::take_selection_copy(app, rows)
             {
                 app.status = status.to_owned();
@@ -3164,6 +3187,38 @@ fn handle_clipboard_key(
     let tab_id = tab.id;
     let app = &mut tab.app;
     let keymap = app.keymap.current();
+    if [keymap::TAB_NEW, keymap::TAB_CLOSE]
+        .iter()
+        .any(|action| keymap.matches(key, action))
+    {
+        return false;
+    }
+    let copy_input = keymap.matches(key, keymap::INPUT_COPY);
+    let copy_message = keymap.matches(key, keymap::MESSAGE_COPY);
+    let feedback = rows.feedback.as_ref().filter(|hit| hit.tab_id == tab_id);
+    if keymap.matches(key, keymap::FOCUS_FEEDBACK) && feedback.is_some() {
+        if app.feedback_focused {
+            app.feedback_focused = false;
+        } else {
+            focus_feedback(app);
+        }
+        return true;
+    }
+    if app.feedback_focused {
+        if (copy_input || copy_message)
+            && let Some(feedback) = feedback
+        {
+            copy_feedback(feedback, tab_id, event_tx);
+            return true;
+        }
+        if keymap.matches(key, keymap::CLIPBOARD_PASTE_IMAGE) {
+            return true;
+        }
+        app.feedback_focused = false;
+        if key.code == KeyCode::Esc {
+            return true;
+        }
+    }
     if app.scoped_models_editor.is_some() && keymap.matches(key, keymap::MODELS_CLEAR_ALL) {
         return false;
     }
@@ -3172,12 +3227,10 @@ fn handle_clipboard_key(
         request_clipboard_paste(app, tab_id, event_tx);
         return true;
     }
-    let copy_input = keymap.matches(key, keymap::INPUT_COPY);
-    let copy_message = keymap.matches(key, keymap::MESSAGE_COPY);
     if !(copy_input || copy_message) {
         return false;
     }
-    if !app.transcript_overlay_blocks_selection()
+    if clipboard_selection_available(app)
         && let Some((text, status)) = conversation::take_selection_copy(app, rows)
     {
         app.status = status.to_owned();
@@ -3202,6 +3255,39 @@ fn handle_clipboard_key(
         return true;
     }
     false
+}
+
+fn clipboard_selection_available(app: &App) -> bool {
+    !app.transcript_overlay_blocks_selection()
+        && !trust_prompt::workspace_dialog_open(app)
+        && app.history_search.is_none()
+        && app.plugin_panel.is_none()
+        && !tui_plugins::is_open(app)
+}
+
+fn focus_feedback(app: &mut App) {
+    app.feedback_focused = true;
+    invalidate_clipboard_focus(app);
+    app.pending_selection_copy = None;
+    app.prompt_selection = None;
+    app.transcript_selection = None;
+    app.transcript_autoscroll = None;
+    app.card_selection = None;
+    app.band_path_selection = None;
+}
+
+fn copy_feedback(
+    feedback: &feedback::FeedbackHit,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    spawn_clipboard_copy(
+        event_tx,
+        tab_id,
+        feedback.text.clone(),
+        false,
+        ClipboardCopySource::Feedback,
+    );
 }
 
 fn copy_focused_input(

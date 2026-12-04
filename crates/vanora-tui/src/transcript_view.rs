@@ -24,6 +24,7 @@ pub(crate) struct DrawnRows {
     pub(crate) picker: PickerMouseHits,
     /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
     pub(crate) editor_input: Option<EditorInputHit>,
+    pub(crate) feedback: Option<crate::feedback::FeedbackHit>,
     /// The screen cell (column, row) of the editor's caret, the cell its block cursor covers, while
     /// the editor takes typing. The frame loop parks the terminal's own hidden cursor there, where
     /// an input method opens its composition window.

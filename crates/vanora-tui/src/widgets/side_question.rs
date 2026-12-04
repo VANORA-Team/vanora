@@ -191,7 +191,7 @@ fn answer_rows(question: &SideQuestion, width: usize) -> Vec<Line<'static>> {
             for row in text::wrap_lines(
                 &[text::line(vec![text::span(
                     theme::fg("error"),
-                    format!("Could not answer: {error}"),
+                    format!("Could not answer: {}", crate::sanitize_single_line(error)),
                 )])],
                 width,
             ) {

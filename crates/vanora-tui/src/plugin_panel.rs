@@ -124,6 +124,9 @@ pub(crate) fn open(
 }
 
 impl Panel {
+    pub(crate) fn diagnostic(&self) -> Option<&str> {
+        (!self.status.is_empty()).then_some(&self.status)
+    }
     pub(crate) fn package_input(&self) -> Option<&str> {
         match &self.input {
             PanelInput::Add(input) if self.request.is_none() => Some(input),
@@ -296,7 +299,7 @@ pub(crate) fn deliver(tab: &mut Tab, request: u64, result: std::result::Result<S
                 .list
                 .errors
                 .first()
-                .map_or_else(String::new, |error| sanitize_single_line(error));
+                .map_or_else(String::new, |error| sanitize_terminal_text(error));
             if let Some(commands) = snapshot.commands
                 && let Some(resources) = &mut tab.local_resources
             {
@@ -305,7 +308,7 @@ pub(crate) fn deliver(tab: &mut Tab, request: u64, result: std::result::Result<S
                     resources.autocomplete_items(tab.app.enable_skill_commands);
             }
         }
-        Err(error) => panel.status = sanitize_single_line(&error),
+        Err(error) => panel.status = sanitize_terminal_text(&error),
     }
 }
 
@@ -423,7 +426,11 @@ pub(crate) fn draw(panel: &Panel, frame: &mut Frame<'_>) {
     if panel.rows.is_empty() && panel.request.is_none() {
         lines.push(Line::from("No plugins"));
     }
-    lines.push(Line::from(panel.status.as_str()));
+    lines.push(Line::from(
+        panel
+            .diagnostic()
+            .map_or_else(String::new, sanitize_single_line),
+    ));
     let hint = match &panel.input {
         PanelInput::Add(path) => format!("Project package path or URL · {path}▏"),
         PanelInput::Remove(row) => format!(

@@ -271,6 +271,9 @@ pub(super) fn open(tab: &mut Tab, prompt: &str, argument: &str) -> bool {
 }
 
 impl McpPicker {
+    pub(super) fn diagnostic(&self) -> Option<&str> {
+        self.feedback.as_deref().filter(|message| *message != SAVED)
+    }
     fn new(workspace: Option<PathBuf>, scope: Scope) -> Self {
         let mut picker = Self {
             scope,
@@ -330,7 +333,7 @@ impl McpPicker {
     }
 
     fn show_error(&mut self, error: anyhow::Error) {
-        self.feedback = Some(sanitize_single_line(&format!("{error:#}")));
+        self.feedback = Some(sanitize_terminal_text(&format!("{error:#}")));
     }
 
     fn update(
@@ -581,6 +584,40 @@ mod tests {
         paste(&mut app, name, "stale form");
         assert_eq!(focused_clipboard_text(&app), Some(("Name", "".into())));
         assert_eq!(app.prompt, "background draft");
+    }
+
+    #[test]
+    fn rendered_error_remains_complete_and_copy_feedback_keeps_it_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        widgets::init_test_theme();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = App::new("test", None, "test", String::new(), None);
+        app.status = "MCP configuration".to_owned();
+        let mut picker = McpPicker::new(Some(workspace.path().to_path_buf()), Scope::Project);
+        let error = "validation failed\n".to_owned() + &"extended details ".repeat(40);
+        picker.show_error(anyhow::anyhow!("{error}"));
+        app.mcp_picker = Some(picker);
+        let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
+        let mut feedback = None;
+        terminal
+            .draw(|frame| feedback = crate::feedback::draw(frame, &app, 0, false))
+            .unwrap();
+        let feedback = feedback.unwrap();
+        assert_eq!(feedback.text, error);
+        assert!(usize::from(feedback.area.width) <= 28);
+        app.handle_worker_event(UiEvent::ClipboardCopyFinished {
+            text: feedback.text,
+            truncated: false,
+            attempt: ClipboardCopyAttempt::SystemWritten,
+            source: ClipboardCopySource::Feedback,
+        });
+        assert_eq!(app.status, "MCP configuration");
+        assert_eq!(
+            app.mcp_picker.as_ref().unwrap().diagnostic(),
+            Some(error.as_str())
+        );
+        assert!(app.flash.is_some());
     }
 
     #[test]

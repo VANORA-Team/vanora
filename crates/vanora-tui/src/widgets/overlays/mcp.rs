@@ -1,7 +1,7 @@
 //! The MCP configuration picker uses the same dock, rows and cursor as other pickers.
 
 use crate::mcp_picker::{
-    Field, Page, SAVED, Scope, TextField, Transport, clipboard_field, enabled_setting,
+    Field, Page, Scope, TextField, Transport, clipboard_field, enabled_setting,
 };
 
 use super::*;
@@ -179,12 +179,17 @@ pub(super) fn picker_block(app: &App, width: u16) -> PickerBlock {
     };
     let width = usize::from(width.max(1));
     if let Some(message) = &picker.feedback {
-        let feedback = if message == SAVED {
-            muted_row(message.clone())
-        } else {
-            error_row(message.clone())
-        };
-        rows.extend(text::wrap_lines(&[feedback], width).into_iter().take(3));
+        let feedback = message
+            .lines()
+            .map(|line| {
+                if picker.diagnostic().is_some() {
+                    error_row(line.to_owned())
+                } else {
+                    muted_row(line.to_owned())
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.extend(text::wrap_lines(&feedback, width).into_iter().take(3));
     }
     rows.extend(text::wrap_lines(&[dim_row(footer)], width));
     rows

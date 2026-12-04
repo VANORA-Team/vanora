@@ -1088,6 +1088,19 @@ pub(super) fn clipboard_query(app: &App) -> Option<&str> {
     }
 }
 
+pub(super) fn diagnostics(app: &App) -> impl Iterator<Item = &str> {
+    app.login
+        .as_ref()
+        .and_then(|login| match &login.phase {
+            Phase::Running { notices, .. } => Some(notices.as_slice()),
+            _ => None,
+        })
+        .into_iter()
+        .flatten()
+        .filter(|notice| matches!(notice.token, "warning" | "error"))
+        .map(|notice| notice.text.as_str())
+}
+
 /// Cancel and close `/login` cleanly without clearing the background prompt draft.
 pub(super) fn cancel(app: &mut App) -> bool {
     let Some(login) = app.login.take() else {

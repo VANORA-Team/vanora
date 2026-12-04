@@ -176,7 +176,7 @@ impl App {
             }
             // Only closing the card or asking another question stops one, and both drop it.
             Ok(None) => return,
-            Err(error) => SideQuestionStatus::Failed(sanitize_single_line(&error)),
+            Err(error) => SideQuestionStatus::Failed(sanitize_terminal_text(&error)),
         };
     }
 

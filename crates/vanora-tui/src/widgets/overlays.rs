@@ -3271,6 +3271,20 @@ enum ModelPickerRefreshStatus<'a> {
     Failed(&'a str),
 }
 
+pub(crate) fn model_picker_diagnostics(app: &App) -> impl Iterator<Item = &str> {
+    let shows_models = app
+        .model_picker
+        .as_ref()
+        .is_some_and(|picker| picker.speed.is_none());
+    let warning =
+        (shows_models && app.scoped_models.is_empty()).then_some(MODEL_PICKER_NO_SCOPE_WARNING);
+    let failure = match model_picker_refresh_status(app) {
+        Some(ModelPickerRefreshStatus::Failed(message)) if shows_models => Some(message),
+        _ => None,
+    };
+    warning.into_iter().chain(failure)
+}
+
 fn model_picker_refresh_status(app: &App) -> Option<ModelPickerRefreshStatus<'_>> {
     if app.model_catalog_refresh.is_some() {
         return Some(ModelPickerRefreshStatus::Refreshing);
