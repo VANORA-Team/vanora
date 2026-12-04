@@ -38,8 +38,14 @@ pub mod durable;
 pub mod host_capacity;
 pub mod host_task;
 pub mod lan;
+pub mod participants;
 
 pub use ask::{AskAnswer, AskOption, AskQuestion};
+pub use participants::{
+    ANY_PARTICIPANT_ID, InteractionTarget, MAX_PARTICIPANT_NAME_CHARS, MessageAuthor,
+    MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,
+    validate_participant_name,
+};
 pub mod provider_auth;
 pub mod session_search;
 pub mod workspace;
