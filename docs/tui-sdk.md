@@ -40,20 +40,6 @@ panels keep their application state and Ratatui layout through the frame callbac
 The theme picker mounts a shared list and displays its selection in the dock.
 The plugin host renders frontend views with SDK popups.
 
-Vanora routes clipboard input by focus. `Ctrl+V` pastes into the focused
-field, including search boxes and inputs in SDK popups. `Ctrl+X` or
-`Ctrl+Shift+C` copies the focused field. In the model scope editor,
-`Ctrl+X` clears the scope and `Ctrl+Shift+C` copies the search text.
-Masked credentials accept paste.
-In `/resume`, clipboard shortcuts follow the search or rename field while
-editing. The delete confirmation keeps its keyboard and mouse focus until
-you confirm or cancel.
-
-Click **focus message** or press `Alt+C` to focus a displayed status or
-diagnostic. Use the same copy shortcut to copy its full text. Press
-`Esc` to return to the previous control. The host uses the SDK's
-`Panel::focused_input` to read a plugin input and identify its mount.
-
-On Konsole, Vanora paints the active tab with a rectangular background so its
-edges align with the title cells. Powerline symbols can still be used elsewhere
-in the status line.
+`Panel::focused_input` exposes the focused widget's text and mount address.
+The application uses that address to match asynchronous input to the same
+mounted widget and handles its own clipboard shortcuts and copy policy.

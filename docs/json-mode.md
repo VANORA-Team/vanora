@@ -55,6 +55,10 @@ review or change the saved decision. Reopen the session to apply a change.
 
 ## Saved sessions
 
+In the TUI, `/resume` lets you paste into the session search or rename field.
+While a delete confirmation is open, confirm or cancel to return to the list
+before editing the search again.
+
 ```sh
 vanora --list-sessions --tool-dir /path/to/project
 vanora search --tool-dir /path/to/project
