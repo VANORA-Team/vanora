@@ -249,10 +249,19 @@ struct Harness {
     forward: JoinHandle<()>,
     model_task: JoinHandle<()>,
     server_task: JoinHandle<()>,
+    server_stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Harness {
     async fn start(model_routes: Router, permission_mode: PermissionMode) -> Self {
+        Self::start_with_groups(model_routes, permission_mode, Vec::new()).await
+    }
+
+    async fn start_with_groups(
+        model_routes: Router,
+        permission_mode: PermissionMode,
+        groups: Vec<Value>,
+    ) -> Self {
         let directory = tempfile::tempdir().expect("test directory").keep();
         let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -269,20 +278,43 @@ impl Harness {
             .await
             .expect("bind server");
         let server_url = format!("http://{}", server_listener.local_addr().unwrap());
-        let server_task = tokio::spawn({
+        // Mirror `vanora serve`'s 8 MiB stack so debug-build nested subagents
+        // never overflow tokio's default 2 MiB worker thread stack.
+        let (server_stop_tx, server_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = {
             let directory = directory.clone();
             let sessions = sessions.clone();
-            async move {
-                let _ = serve(
-                    server_listener,
-                    sessions,
-                    DurableManager::open(directory.join("durable.sqlite")).expect("open Durable"),
-                    OWNER_TOKEN.to_owned(),
-                    directory.join("grants.sqlite"),
-                )
-                .await;
-            }
-        });
+            let std_listener = server_listener.into_std().expect("convert server listener");
+            tokio::spawn(async move {
+                let handle = std::thread::Builder::new()
+                    .name("vanora-im-test-server".to_owned())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("test server runtime");
+                        rt.block_on(async move {
+                            let listener =
+                                TcpListener::from_std(std_listener).expect("re-wrap listener");
+                            let serve_future = serve(
+                                listener,
+                                sessions,
+                                DurableManager::open(directory.join("durable.sqlite"))
+                                    .expect("open Durable"),
+                                OWNER_TOKEN.to_owned(),
+                                directory.join("grants.sqlite"),
+                            );
+                            tokio::select! {
+                                _ = serve_future => {}
+                                _ = server_stop_rx => {}
+                            }
+                        });
+                    })
+                    .expect("spawn server thread");
+                let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+            })
+        };
 
         let log = directory.join("echo-actions.jsonl");
         let spool_root = directory.join("spool");
@@ -296,6 +328,7 @@ impl Harness {
                 "command": [env!("CARGO_BIN_EXE_vanora-channel-echo")],
                 "env": {"ECHO_LOG": log.to_string_lossy()},
             }],
+            "groups": groups,
         }))
         .expect("bridge configuration");
         config.validate().expect("valid bridge configuration");
@@ -318,6 +351,7 @@ impl Harness {
             forward,
             model_task,
             server_task,
+            server_stop: Some(server_stop_tx),
         }
     }
 
@@ -374,7 +408,72 @@ impl Harness {
             .expect("ingest");
     }
 
+    async fn ingest_in_chat(
+        &self,
+        chat_id: &str,
+        kind: vanora_im::channel::ChatKind,
+        sender: &str,
+        event_id: &str,
+        text: &str,
+        mention: bool,
+    ) {
+        let channel = self
+            .bridge
+            .channels()
+            .into_iter()
+            .next()
+            .expect("a channel");
+        self.bridge
+            .ingest(vanora_im::InboundRecord {
+                channel: channel.name.clone(),
+                record: vanora_im::channel::AdapterRecord::Message(Box::new(
+                    vanora_im::channel::MessageEvent {
+                        event_id: event_id.to_owned(),
+                        chat: vanora_im::channel::ChatRef {
+                            id: chat_id.to_owned(),
+                            thread_id: None,
+                            kind,
+                            title: None,
+                        },
+                        sender: vanora_im::channel::Sender {
+                            id: sender.to_owned(),
+                            name: Some(sender.to_owned()),
+                            is_bot: false,
+                            dm_chat: None,
+                        },
+                        message_id: None,
+                        text: text.to_owned(),
+                        attachments: Vec::new(),
+                        reply_to: None,
+                        mention,
+                        timestamp_ms: 0,
+                        chat_capabilities: None,
+                    },
+                )),
+            })
+            .await
+            .expect("ingest in chat");
+    }
+
     async fn press(&self, event_id: &str, token: &str) {
+        self.press_in_chat(
+            "echo-chat",
+            vanora_im::channel::ChatKind::Dm,
+            "owner",
+            event_id,
+            token,
+        )
+        .await;
+    }
+
+    async fn press_in_chat(
+        &self,
+        chat_id: &str,
+        kind: vanora_im::channel::ChatKind,
+        sender: &str,
+        event_id: &str,
+        token: &str,
+    ) {
         let channel = self
             .bridge
             .channels()
@@ -387,16 +486,16 @@ impl Harness {
                 record: vanora_im::channel::AdapterRecord::Action(
                     vanora_im::channel::ActionEvent {
                         event_id: event_id.to_owned(),
-                        action_id: token.to_owned(),
+                        action_id: format!("act-{event_id}"),
                         chat: vanora_im::channel::ChatRef {
-                            id: "echo-chat".to_owned(),
+                            id: chat_id.to_owned(),
                             thread_id: None,
-                            kind: vanora_im::channel::ChatKind::Dm,
+                            kind,
                             title: None,
                         },
                         sender: vanora_im::channel::Sender {
-                            id: "owner".to_owned(),
-                            name: Some("Owner".to_owned()),
+                            id: sender.to_owned(),
+                            name: Some(sender.to_owned()),
                             is_bot: false,
                             dm_chat: None,
                         },
@@ -450,11 +549,13 @@ impl Harness {
         }
     }
 
-    async fn stop(self) {
+    async fn stop(mut self) {
         let _ = self.shutdown.send(true);
         self.forward.abort();
         let _ = self.forward.await;
-        self.server_task.abort();
+        if let Some(stop) = self.server_stop.take() {
+            let _ = stop.send(());
+        }
         let _ = self.server_task.await;
         let _ = self.sessions.shutdown_workers().await;
         self.model_task.abort();
@@ -644,5 +745,481 @@ async fn image_paths_outside_the_spool_are_not_read() {
             "the rejected attachment is reported: {user}"
         );
     }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(slow_text_reply))
+        .with_state(requests.clone());
+    let mut harness = Harness::start_with_groups(
+        routes,
+        PermissionMode::Ask,
+        vec![json!({
+            "channel": "echo",
+            "chatId": "team-group",
+            "members": [
+                { "senderId": "alice", "name": "Alice" },
+                { "senderId": "bob", "name": "Bob" },
+                { "senderId": "viewer", "name": "Viewer", "role": "view" }
+            ],
+            "allowAnyMember": false,
+            "defaultMemberRole": "message"
+        })],
+    )
+    .await;
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+
+    // 1. Unlisted stranger and view-only member cannot trigger work or replies.
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "stranger",
+            "g-stranger",
+            "hello from stranger",
+            false,
+        )
+        .await;
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "viewer",
+            "g-viewer",
+            "hello from viewer",
+            false,
+        )
+        .await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(requests.lock().expect("requests").is_empty());
+    assert!(harness.actions().is_empty());
+
+    // 2. Alice sends `/chat` without @mention: lazily mints Alice's `message`
+    //    grant, persists chitchat, and settles silently with ZERO IM messages
+    //    and ZERO LLM calls.
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "alice",
+            "g-chat-1",
+            "/chat Bob grabbing lunch?",
+            false,
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if client
+            .list_session_summaries()
+            .await
+            .is_ok_and(|sessions| sessions.len() == 1 && sessions[0].entry_count > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for alice session persisted"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        requests.lock().expect("requests").is_empty(),
+        "chitchat must consume zero LLM turns"
+    );
+    assert!(
+        harness.actions().is_empty(),
+        "silent chitchat must emit zero outbound IM actions (no typing, no placeholder, no reply): {:?}",
+        harness.actions()
+    );
+
+    let sessions = client.list_session_summaries().await.expect("sessions");
+    let session_id = sessions[0].session_id.clone();
+    let grants = client
+        .list_session_grants(&session_id)
+        .await
+        .expect("grants");
+    assert!(
+        grants.iter().any(|grant| {
+            grant.permission == vanora_client::RemoteGrantPermission::Message
+                && grant.participant_name.as_deref() == Some("Alice")
+        }),
+        "Alice must authenticate via a server-minted `message` grant: {grants:?}"
+    );
+
+    // 3. Non-owner member cannot run host-control commands like `/new` or `/abort`.
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "alice",
+            "g-new-blocked",
+            "/new",
+            false,
+        )
+        .await;
+    harness
+        .wait_for("owner-only command denial", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "post"
+                    && action["document"]["markdown"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Only the Host Owner"))
+            })
+        })
+        .await;
+    let sessions_after = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(
+        sessions_after.len(),
+        1,
+        "member /new must not create a session"
+    );
+
+    harness.stop().await;
+}
+
+#[derive(Clone)]
+struct ScriptedModelState {
+    requests: ModelRequests,
+    replies: Arc<Mutex<VecDeque<String>>>,
+}
+
+async fn scripted_sse_reply(
+    State(state): State<ScriptedModelState>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    state.requests.lock().expect("requests").push(request);
+    let body = state
+        .replies
+        .lock()
+        .expect("replies")
+        .pop_front()
+        .expect("scripted reply available");
+    ([(header::CONTENT_TYPE, "text/event-stream")], body)
+}
+
+fn sse_text_body(text: &str) -> String {
+    format!(
+        "{}{}data: [DONE]\n\n",
+        sse_chunk(json!({"role": "assistant", "content": text}), Value::Null),
+        sse_chunk(json!({}), json!("stop")),
+    )
+}
+
+fn sse_tool_body(id: &str, name: &str, args: Value) -> String {
+    format!(
+        "{}{}data: [DONE]\n\n",
+        sse_chunk(tool_call(id, name, args), Value::Null),
+        sse_chunk(json!({}), json!("tool_calls")),
+    )
+}
+
+#[tokio::test]
+async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
+    let requests = ModelRequests::default();
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        // 1. `@vanora` bypasses the classifier and enters Super Agent Command
+        //    mode directly; Super Agent asks Bob (targeted ask) which region.
+        sse_tool_body(
+            "call_ask_bob",
+            "ask",
+            json!({
+                "target": "Bob",
+                "blocking": true,
+                "questions": [{
+                    "question": "Which region?",
+                    "options": [
+                        { "label": "us-east" },
+                        { "label": "eu-west" }
+                    ]
+                }]
+            }),
+        ),
+        // 2. Super Agent delegates file read to an isolated explorer worker.
+        sse_tool_body(
+            "call_delegate_explorer",
+            "agent",
+            json!({
+                "agent": "explorer",
+                "task": "Read notes.txt and report its content.",
+                "background": false
+            }),
+        ),
+        // 3. Isolated explorer worker reads notes.txt (triggers owner-only Permission!).
+        sse_tool_body("call_read_notes", "read", json!({ "path": "notes.txt" })),
+        // 4. Explorer worker summarizes notes.txt.
+        sse_text_body("notes.txt contains deploy-ready."),
+        // 5. Super Agent delivers the final room reply.
+        sse_text_body("Bob chose eu-west and Owner approved reading notes.txt."),
+    ])));
+    let state = ScriptedModelState {
+        requests: requests.clone(),
+        replies,
+    };
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(scripted_sse_reply))
+        .with_state(state);
+    let mut harness = Harness::start_with_groups(
+        routes,
+        PermissionMode::Ask,
+        vec![json!({
+            "channel": "echo",
+            "chatId": "team-group",
+            "members": [
+                { "senderId": "alice", "name": "Alice" },
+                { "senderId": "bob", "name": "Bob" }
+            ],
+            "allowAnyMember": false,
+            "defaultMemberRole": "message",
+            "ownerDmChatId": "owner-dm"
+        })],
+    )
+    .await;
+
+    // Expose `ask` and `agent` directly and require permission on `Read(notes.txt)`.
+    std::fs::create_dir_all(harness.directory.join(".vanora")).expect("vanora dir");
+    std::fs::write(
+        harness.directory.join(".vanora").join("settings.json"),
+        json!({ "toolDiscovery": "all" }).to_string(),
+    )
+    .expect("write settings");
+    std::fs::write(
+        harness.directory.join(".vanora").join("permissions.json"),
+        r#"{"ask": ["Read(notes.txt)"]}"#,
+    )
+    .expect("write ask rule");
+    std::fs::write(harness.directory.join("notes.txt"), "deploy-ready\n").expect("write notes");
+
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+
+    // Step 1: Bob sends a silent `/chat` message so Bob's `message` grant is
+    // minted and Bob is registered in the room roster.
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "bob",
+            "bob-checkin",
+            "/chat checking in for deploy",
+            false,
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let ready = if let Ok(sessions) = client.list_session_summaries().await
+            && let Some(session) = sessions.first()
+        {
+            client
+                .list_session_grants(&session.session_id)
+                .await
+                .is_ok_and(|grants| {
+                    grants
+                        .iter()
+                        .any(|grant| grant.participant_name.as_deref() == Some("Bob"))
+                })
+        } else {
+            false
+        };
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bob grant minted"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    // Step 2: Alice triggers the workflow; Super Agent asks Bob.
+    harness
+        .ingest_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "alice",
+            "alice-cmd",
+            "@vanora ask Bob which region to deploy to and read notes.txt.",
+            true,
+        )
+        .await;
+    harness
+        .wait_for("targeted question for Bob", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "post"
+                    && action["chat"]["id"] == "team-group"
+                    && action["document"]["markdown"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("**Question (for Bob)**"))
+                    && !action["document"]["buttons"].is_null()
+            })
+        })
+        .await;
+
+    let question_post = harness
+        .actions()
+        .into_iter()
+        .find(|action| {
+            action["type"] == "post"
+                && action["document"]["markdown"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("**Question (for Bob)**"))
+        })
+        .expect("targeted question post");
+    let question_buttons = question_post["document"]["buttons"]
+        .as_array()
+        .expect("question button rows");
+    let us_east_token = question_buttons[0][0]["value"]
+        .as_str()
+        .expect("us-east token")
+        .to_owned();
+    let eu_west_token = question_buttons[1][0]["value"]
+        .as_str()
+        .expect("eu-west token")
+        .to_owned();
+
+    // Alice cannot answer Bob's targeted question.
+    harness
+        .press_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "alice",
+            "alice-wrong-answer",
+            &us_east_token,
+        )
+        .await;
+    harness
+        .wait_for("alice rejected alert", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "answer_action"
+                    && action["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("addressed to Bob"))
+            })
+        })
+        .await;
+
+    // Bob answers his targeted question via his own `message` grant.
+    harness
+        .press_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "bob",
+            "bob-right-answer",
+            &eu_west_token,
+        )
+        .await;
+
+    // Step 3: Isolated explorer worker triggers an owner-only Permission that
+    // is routed privately to `owner-dm`, with a read-only notice in `team-group`.
+    harness
+        .wait_for("permission card routed to owner DM", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "post"
+                    && action["chat"]["id"] == "owner-dm"
+                    && action["document"]["markdown"].as_str().is_some_and(|text| {
+                        text.contains("Permission required: read")
+                            && text.contains("Host Owner approval required")
+                    })
+                    && !action["document"]["buttons"].is_null()
+            })
+        })
+        .await;
+    harness
+        .wait_for("group waiting notice", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "post"
+                    && action["chat"]["id"] == "team-group"
+                    && action["document"]["markdown"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Waiting for Host Owner approval"))
+            })
+        })
+        .await;
+
+    let perm_post = harness
+        .actions()
+        .into_iter()
+        .find(|action| {
+            action["type"] == "post"
+                && action["chat"]["id"] == "owner-dm"
+                && action["document"]["markdown"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Permission required: read"))
+        })
+        .expect("permission post in owner DM");
+    let allow_once_token = perm_post["document"]["buttons"][0][0]["value"]
+        .as_str()
+        .expect("allow once token")
+        .to_owned();
+
+    // Non-owner Alice cannot approve the permission even if she knows the token.
+    harness
+        .press_in_chat(
+            "team-group",
+            vanora_im::channel::ChatKind::Group,
+            "alice",
+            "alice-approve-blocked",
+            &allow_once_token,
+        )
+        .await;
+    harness
+        .wait_for("alice approval rejected", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "answer_action"
+                    && action["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Only the Host Owner may approve"))
+            })
+        })
+        .await;
+
+    // Host Owner approves from `owner-dm`; bridge routes the button press back
+    // to the `team-group` binding actor and completes the run in `team-group`.
+    harness
+        .press_in_chat(
+            "owner-dm",
+            vanora_im::channel::ChatKind::Dm,
+            "owner",
+            "owner-approve-dm",
+            &allow_once_token,
+        )
+        .await;
+    harness
+        .wait_for("final assistant reply in team-group", |actions| {
+            actions.iter().any(|action| {
+                (action["type"] == "post" || action["type"] == "edit")
+                    && action["chat"]["id"] == "team-group"
+                    && action["document"]["markdown"].as_str().is_some_and(|text| {
+                        text.contains("Bob chose eu-west and Owner approved reading notes.txt.")
+                    })
+            })
+        })
+        .await;
+
+    // Verify Bob's chitchat was excluded from the Super Agent prompt context and
+    // Bob's answer carried responder attribution.
+    let recorded = requests.lock().expect("requests").clone();
+    assert_eq!(
+        recorded.len(),
+        5,
+        "expected 5 Super Agent + explorer worker calls"
+    );
+    let super_agent_initial = serde_json::to_string(&recorded[0]).unwrap();
+    assert!(
+        super_agent_initial.contains("[Alice (message)]:"),
+        "Alice's speaker prefix must appear in Super Agent context: {super_agent_initial}"
+    );
+    assert!(
+        !super_agent_initial.contains("checking in for deploy"),
+        "Bob's chitchat must stay out of Super Agent context: {super_agent_initial}"
+    );
+    let after_ask = serde_json::to_string(&recorded[1]).unwrap();
+    assert!(
+        after_ask.contains("Bob (message) answered:") && after_ask.contains("eu-west"),
+        "Bob's targeted answer must carry responder attribution: {after_ask}"
+    );
+
     harness.stop().await;
 }

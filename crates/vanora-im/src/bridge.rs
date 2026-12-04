@@ -21,7 +21,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::{
     binding::{self, ActorContext, ActorMessage, BindingKey},
-    config::ImConfig,
+    config::{GroupConfig, ImConfig, group_for},
     state::State,
     supervisor::{Channel, InboundRecord},
 };
@@ -36,6 +36,10 @@ struct BridgeInner {
     client: RemoteServerClient,
     state: Arc<State>,
     owners: Arc<Vec<String>>,
+    groups: Arc<Vec<GroupConfig>>,
+    /// Maps button callback tokens posted to a group's configured
+    /// `ownerDmChatId` back to the owning group's [`BindingKey`].
+    owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     channels: HashMap<String, Arc<Channel>>,
     actors: Mutex<Actors>,
 }
@@ -69,6 +73,8 @@ impl Bridge {
                 client,
                 state,
                 owners: Arc::new(config.owners),
+                groups: Arc::new(config.groups),
+                owner_dm_tokens: Arc::new(Mutex::default()),
                 channels: registry,
                 actors: Mutex::default(),
             }),
@@ -128,28 +134,52 @@ impl Bridge {
             );
             return Ok(());
         }
-        // Drop records from bots and non-owners before they reach an actor, so
-        // strangers cannot create actors or queue work.
-        if let Some(sender) = record_sender(&record.record)
-            && (sender.is_bot || !self.is_owner(&channel.instance, &sender.id))
-        {
-            if !sender.is_bot && matches!(record.record, AdapterRecord::Message(_)) {
-                eprintln!(
-                    "vanora im: ignoring message from {} on {}: not an owner",
-                    sender.id, channel.instance
-                );
-            }
-            match &record.record {
-                AdapterRecord::Message(message) => channel.complete_inbound(&message.event_id),
-                AdapterRecord::Action(action) => channel.complete_inbound(&action.event_id),
-                _ => {}
-            }
-            return Ok(());
-        }
         let Some(chat) = record_chat(&record.record) else {
             return Ok(());
         };
-        let key = BindingKey::new(&channel.instance, chat);
+        let group = group_for(
+            &self.inner.groups,
+            &channel.instance,
+            &chat.id,
+            chat.thread_id.as_deref().unwrap_or_default(),
+        );
+        // Drop records from bots and unauthorized senders before they reach an
+        // actor, so strangers cannot create actors or queue work.
+        if let Some(sender) = record_sender(&record.record) {
+            let authorized = !sender.is_bot
+                && (self.is_owner(&channel.instance, &sender.id)
+                    || group.is_some_and(|group| group.resolve_member(sender).is_some()));
+            if !authorized {
+                if !sender.is_bot && matches!(record.record, AdapterRecord::Message(_)) {
+                    eprintln!(
+                        "vanora im: ignoring message from {} on {}: not an owner or group member",
+                        sender.id, channel.instance
+                    );
+                }
+                match &record.record {
+                    AdapterRecord::Message(message) => channel.complete_inbound(&message.event_id),
+                    AdapterRecord::Action(action) => channel.complete_inbound(&action.event_id),
+                    _ => {}
+                }
+                return Ok(());
+            }
+        }
+        // Route Owner DM button replies for group approvals back to the owning
+        // group's actor so its token registry and session handle the approval.
+        let key = if let AdapterRecord::Action(action) = &record.record
+            && self.is_owner(&channel.instance, &action.sender.id)
+            && let Some(routed) = self
+                .inner
+                .owner_dm_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&action.value)
+                .cloned()
+        {
+            routed
+        } else {
+            BindingKey::new(&channel.instance, chat)
+        };
         self.send(&key, &channel, ActorMessage::Inbound(Box::new(record)))
     }
 
@@ -235,10 +265,19 @@ impl Bridge {
             let worker = actors.workers.entry(key.clone()).or_insert_with(|| {
                 let bridge = Arc::downgrade(&self.inner);
                 let key = key.clone();
+                let group = group_for(
+                    &self.inner.groups,
+                    &key.instance,
+                    &key.chat_id,
+                    key.thread(),
+                )
+                .cloned();
                 let (sender, task) = binding::spawn_worker(
                     ActorContext {
                         key: key.clone(),
                         owners: self.inner.owners.clone(),
+                        group,
+                        owner_dm_tokens: self.inner.owner_dm_tokens.clone(),
                         state: self.inner.state.clone(),
                         client: self.inner.client.clone(),
                         channel: channel.clone(),

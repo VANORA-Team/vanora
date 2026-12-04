@@ -3,14 +3,14 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use crate::channel::{
     ActionEvent, ActionOptions, ActionReply, AnswerAction, Attachment, AttachmentKind,
     BridgeRecord, Capabilities, ChatKind, ChatRef, DeleteAction, Document, EditAction,
-    MessageEvent, PostAction, TypingAction,
+    MessageEvent, PostAction, Sender, TypingAction,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -21,7 +21,10 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 use uuid::Uuid;
-use vanora_client::{RemoteServerClient, RemoteSessionCoordinator, RemoteSessionUpdate};
+use vanora_client::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionCoordinator, RemoteSessionUpdate, RemoteSessionWriter,
+};
 use vanora_protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
     ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcResponse, SessionListItem,
@@ -30,10 +33,11 @@ use vanora_protocol::{
 
 use crate::{
     commands::{self, ChatCommand},
+    config::{GroupConfig, GroupMemberRole, ResolvedGroupMember},
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
     pacing::{ChatPacer, PaceKind},
     render::{self, Renderer, chunk_document},
-    state::{InboundRequest, OutboxEntry, State},
+    state::{InboundMember, InboundRequest, OutboxEntry, State},
     supervisor::{Channel, InboundRecord, OutcomeUnknown},
 };
 
@@ -109,6 +113,8 @@ pub fn sha256_hex(input: &str) -> String {
 pub struct ActorContext {
     pub key: BindingKey,
     pub owners: Arc<Vec<String>>,
+    pub group: Option<GroupConfig>,
+    pub owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     pub state: Arc<State>,
     pub client: RemoteServerClient,
     pub channel: Arc<Channel>,
@@ -134,6 +140,8 @@ pub enum SendOutcome {
 pub enum ActorMessage {
     Inbound(Box<InboundRecord>),
     Update(Box<RemoteSessionUpdate>),
+    /// RPC response received on a group member's scoped `message`-grant socket.
+    MemberResponse(RpcResponse),
     Sent {
         action_id: String,
         outcome: SendOutcome,
@@ -237,7 +245,7 @@ pub(crate) fn spawn_worker(
     let channel = context.channel.clone();
     let state = context.state.clone();
     let report = sender.downgrade();
-    let actor = BindingActor::new(context, receiver, outbound);
+    let actor = BindingActor::new(context, receiver, outbound, report.clone());
     let task = tokio::spawn(async move {
         let mut outbound_worker =
             std::pin::pin!(run_outbound(channel, state, report, outbound_receiver));
@@ -526,7 +534,7 @@ enum RequestKind {
 
 #[derive(Clone, Debug)]
 enum SessionPoll {
-    Update(RemoteSessionUpdate),
+    Update(Box<RemoteSessionUpdate>),
     Timeout,
     Closed,
 }
@@ -570,12 +578,41 @@ struct InteractionMessage {
     generation: u64,
     kind: InteractionKind,
     last_chunk_markdown: String,
+    target_chat: ChatRef,
+    dm_tokens: Vec<String>,
     messages: Vec<Option<String>>,
     /// Resolution note recorded once the interaction is answered or gone,
     /// kept so an in-flight post is still rewritten once its message ID arrives.
     resolved_note: Option<String>,
     /// Set once a numbered fallback was posted after a failed post.
     fallback_posted: bool,
+}
+
+/// Authorized sender of one inbound IM message or action.
+enum InboundSender {
+    Owner,
+    Member(ResolvedGroupMember),
+}
+
+/// Cached per-member `message` grant minted for the bound session.
+struct MemberGrant {
+    session_id: String,
+    participant_id: String,
+    client: RemoteServerClient,
+}
+
+/// Live WebSocket held open for one active group member so presence and
+/// targeted `ask` resolution stay accurate.
+struct MemberConnection {
+    session_id: String,
+    writer: RemoteSessionWriter,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for MemberConnection {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl RunState {
@@ -604,9 +641,12 @@ struct BindingActor {
     chat: ChatRef,
     capabilities: Capabilities,
     owners: Arc<Vec<String>>,
+    group: Option<GroupConfig>,
+    owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     state: Arc<State>,
     client: RemoteServerClient,
     channel: Arc<Channel>,
+    self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
     receiver: mpsc::UnboundedReceiver<ActorMessage>,
     outbound: mpsc::UnboundedSender<OutboundRequest>,
     coordinator: Option<RemoteSessionCoordinator>,
@@ -629,6 +669,10 @@ struct BindingActor {
     requests: HashMap<String, RequestKind>,
     responses: HashMap<String, RpcResponse>,
     actions: HashMap<String, PendingAction>,
+    /// Cached per-member grants keyed by platform `sender.id` for the active session.
+    member_grants: HashMap<String, MemberGrant>,
+    /// Active scoped WebSocket connections keyed by platform `sender.id`.
+    members: HashMap<String, MemberConnection>,
 }
 
 impl BindingActor {
@@ -636,6 +680,7 @@ impl BindingActor {
         context: ActorContext,
         receiver: mpsc::UnboundedReceiver<ActorMessage>,
         outbound: mpsc::UnboundedSender<OutboundRequest>,
+        self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
     ) -> Self {
         let chat = context.key.chat();
         Self {
@@ -643,9 +688,12 @@ impl BindingActor {
             chat,
             capabilities: context.channel.current_capabilities(),
             owners: context.owners,
+            group: context.group,
+            owner_dm_tokens: context.owner_dm_tokens,
             state: context.state,
             client: context.client,
             channel: context.channel,
+            self_sender,
             receiver,
             outbound,
             coordinator: None,
@@ -664,6 +712,8 @@ impl BindingActor {
             requests: HashMap::new(),
             responses: HashMap::new(),
             actions: HashMap::new(),
+            member_grants: HashMap::new(),
+            members: HashMap::new(),
         }
     }
 
@@ -733,6 +783,10 @@ impl BindingActor {
                     idle_since = Instant::now();
                 }
                 Polled::Message(ActorMessage::Update(update)) => self.apply_update(*update).await,
+                Polled::Message(ActorMessage::MemberResponse(response)) => {
+                    self.on_response(response).await;
+                    idle_since = Instant::now();
+                }
                 Polled::Message(ActorMessage::Sent { action_id, outcome }) => {
                     self.on_sent(&action_id, outcome).await;
                     idle_since = Instant::now();
@@ -768,26 +822,96 @@ impl BindingActor {
         }
     }
 
+    fn authorize_sender(&self, sender: &Sender) -> Option<InboundSender> {
+        if sender.is_bot {
+            return None;
+        }
+        if self.is_owner(&sender.id) {
+            return Some(InboundSender::Owner);
+        }
+        self.group
+            .as_ref()
+            .and_then(|group| group.resolve_member(sender))
+            .map(InboundSender::Member)
+    }
+
+    fn member_participant_id(&self, sender_id: &str) -> Option<&str> {
+        let session_id = self.session_id.as_deref()?;
+        self.member_grants
+            .get(sender_id)
+            .filter(|grant| grant.session_id == session_id)
+            .map(|grant| grant.participant_id.as_str())
+    }
+
+    fn authorize_interaction_reply(
+        &self,
+        interaction_id: u64,
+        sender: &InboundSender,
+    ) -> std::result::Result<Option<InboundMember>, String> {
+        match sender {
+            InboundSender::Owner => Ok(None),
+            InboundSender::Member(member) => {
+                if member.role == GroupMemberRole::View {
+                    return Err("View-only members cannot answer requests.".to_owned());
+                }
+                let Some(entry) = self.interactions.get(&interaction_id) else {
+                    return Err("This request is no longer active.".to_owned());
+                };
+                match &entry.kind {
+                    InteractionKind::Permission { .. }
+                    | InteractionKind::PlanApproval { .. }
+                    | InteractionKind::HostCoordination { .. } => {
+                        Err("Only the Host Owner may approve this request.".to_owned())
+                    }
+                    InteractionKind::Question { target, .. } => {
+                        let allowed = match target.as_ref() {
+                            None => true,
+                            Some(target) if target.is_any() => true,
+                            Some(target) => {
+                                self.member_participant_id(&member.sender_id)
+                                    == Some(target.participant_id.as_str())
+                            }
+                        };
+                        if allowed {
+                            Ok(Some(InboundMember {
+                                sender_id: member.sender_id.clone(),
+                                name: member.name.clone(),
+                            }))
+                        } else {
+                            let target_name = target
+                                .as_ref()
+                                .map(|target| target.participant_name.as_str())
+                                .unwrap_or("the targeted participant");
+                            Err(format!("This question is addressed to {target_name}."))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn on_message(&mut self, message: MessageEvent) {
-        if message.sender.is_bot {
+        let Some(sender_auth) = self.authorize_sender(&message.sender) else {
+            if !message.sender.is_bot {
+                eprintln!(
+                    "vanora im: ignoring message from {} in {}: not an owner or group member",
+                    message.sender.id, message.chat.id
+                );
+            }
             self.channel.complete_inbound_async(&message.event_id).await;
             return;
-        }
-        if !self.is_owner(&message.sender.id) {
-            eprintln!(
-                "vanora im: ignoring message from {} in {}: not an owner",
-                message.sender.id, message.chat.id
-            );
-            self.channel.complete_inbound_async(&message.event_id).await;
-            return;
-        }
+        };
         self.chat = message.chat.clone();
         // A restarted adapter may declare new limits; a chat may narrow them.
         self.capabilities = message
             .chat_capabilities
             .clone()
             .unwrap_or_else(|| self.channel.current_capabilities());
-        if requires_mention(message.chat.kind)
+        // Configured multi-user groups pass all non-bot member messages to the
+        // server's 3-way room router (`chitchat` / `advise` / `command`) without
+        // requiring an explicit @mention on every message.
+        if self.group.is_none()
+            && requires_mention(message.chat.kind)
             && !message.mention
             && !message.text.trim_start().starts_with('/')
         {
@@ -812,11 +936,41 @@ impl BindingActor {
         }
 
         if let Some(command) = commands::parse(&message.text) {
-            if let Err(error) = self.on_command(command, &message.event_id).await {
+            if matches!(&sender_auth, InboundSender::Member(_)) && command.requires_owner() {
+                self.post_text("Only the Host Owner may use that command.");
+                let _ = self.complete_inbound(&message.event_id).await;
+                return;
+            }
+            if matches!(
+                &sender_auth,
+                InboundSender::Member(member) if member.role == GroupMemberRole::View
+            ) && matches!(command, ChatCommand::Interaction(_))
+            {
+                let _ = self.complete_inbound(&message.event_id).await;
+                return;
+            }
+            if let Err(error) = self
+                .on_command(command, &message.event_id, &sender_auth)
+                .await
+            {
                 self.post_text(&format!("Command failed: {error:#}"));
             }
             return;
         }
+
+        let member = match sender_auth {
+            InboundSender::Owner => None,
+            InboundSender::Member(member) => {
+                if member.role == GroupMemberRole::View {
+                    self.channel.complete_inbound_async(&message.event_id).await;
+                    return;
+                }
+                Some(InboundMember {
+                    sender_id: member.sender_id,
+                    name: member.name,
+                })
+            }
+        };
 
         let (images, notes) = self.attachment_content(&message).await;
         let mut prompt = message.text.trim().to_owned();
@@ -833,7 +987,10 @@ impl BindingActor {
             self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
-        if let Err(error) = self.send_prompt(prompt, images, &message.event_id).await {
+        if let Err(error) = self
+            .send_prompt(prompt, images, &message.event_id, member)
+            .await
+        {
             if error.downcast_ref::<UnrecoverableInbound>().is_some()
                 && let Err(settle_error) = self.complete_inbound(&message.event_id).await
             {
@@ -847,11 +1004,15 @@ impl BindingActor {
     }
 
     async fn on_action(&mut self, action: ActionEvent) {
-        if action.sender.is_bot || !self.is_owner(&action.sender.id) {
+        let Some(sender_auth) = self.authorize_sender(&action.sender) else {
             self.channel.complete_inbound_async(&action.event_id).await;
             return;
+        };
+        if action.chat.id == self.key.chat_id
+            && action.chat.thread_id.as_deref().unwrap_or_default() == self.key.thread()
+        {
+            self.chat = action.chat.clone();
         }
-        self.chat = action.chat.clone();
         match self.replay_inbound(&action.event_id, Some(&action)).await {
             Ok(true) => return,
             Ok(false) => {}
@@ -871,9 +1032,23 @@ impl BindingActor {
         let reply = self.tokens.resolve(&action.value).cloned();
         match reply {
             Some(reply) => {
+                let member =
+                    match self.authorize_interaction_reply(reply.interaction_id, &sender_auth) {
+                        Ok(member) => member,
+                        Err(reason) => {
+                            self.acknowledge(&action, Some(&reason));
+                            self.channel.complete_inbound_async(&action.event_id).await;
+                            return;
+                        }
+                    };
                 self.acknowledge(&action, None);
                 if let Err(error) = self
-                    .reply_interaction(reply.interaction_id, reply.response, &action.event_id)
+                    .reply_interaction(
+                        reply.interaction_id,
+                        reply.response,
+                        &action.event_id,
+                        member,
+                    )
                     .await
                 {
                     if error.downcast_ref::<UnrecoverableInbound>().is_some()
@@ -1043,11 +1218,28 @@ impl BindingActor {
             if let Some(run) = self.run.as_mut() {
                 run.settled = true;
             }
-        } else if event.get("type").and_then(Value::as_str) == Some("tool_execution_start") {
-            // Tools can run for a while without new text.
-            self.send_typing();
+        } else {
+            let is_tool_start =
+                event.get("type").and_then(Value::as_str) == Some("tool_execution_start");
+            let is_assistant_delta = event.get("type").and_then(Value::as_str)
+                == Some("message_update")
+                && matches!(
+                    event
+                        .get("assistantMessageEvent")
+                        .and_then(|inner| inner.get("type"))
+                        .and_then(Value::as_str),
+                    Some("text_delta" | "thinking_delta")
+                );
+            if is_tool_start || (self.group.is_some() && is_assistant_delta) {
+                // Tools can run for a while without new text; in multi-user
+                // groups typing is deferred until real assistant output begins.
+                self.send_typing();
+            }
         }
         self.flush(finished && !settled).await;
+        if finished {
+            self.settle_run().await;
+        }
     }
 
     /// Show a typing indicator for the active run, at most every few seconds.
@@ -1088,6 +1280,15 @@ impl BindingActor {
             return;
         }
         let body = run.renderer.body();
+        if final_pass && run.renderer.is_silent() && body.trim().is_empty() {
+            // Multi-user chitchat or `[[NO_REPLY]]` runs intentionally produce
+            // zero outbound IM messages.
+            if let Some(run) = self.run.as_mut() {
+                run.finalized = true;
+                run.next_flush_at = None;
+            }
+            return;
+        }
         if !final_pass && body.trim().is_empty() {
             return;
         }
@@ -1257,6 +1458,7 @@ impl BindingActor {
             return;
         }
         if self.interactions.contains_key(&request.id) {
+            self.clear_dm_tokens(request.id);
             self.tokens.forget_interaction(request.id);
             self.pending.remove(request.id);
         }
@@ -1271,30 +1473,73 @@ impl BindingActor {
             .last()
             .map(|document| document.markdown.clone())
             .unwrap_or_default();
+        let owner_dm_chat = self.group.as_ref().and_then(|group| {
+            let is_owner_approval = matches!(
+                request.kind,
+                InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. }
+            );
+            let has_buttons = documents.iter().any(|doc| !doc.buttons.is_empty());
+            (is_owner_approval && has_buttons)
+                .then_some(group.owner_dm_chat_id.as_deref())
+                .flatten()
+                .map(|id| ChatRef {
+                    id: id.to_owned(),
+                    thread_id: None,
+                    kind: ChatKind::Dm,
+                    title: None,
+                })
+        });
+        let (target_chat, dm_tokens) = if let Some(dm_chat) = owner_dm_chat {
+            let mut tokens_registered = Vec::new();
+            for document in &documents {
+                for row in &document.buttons {
+                    for button in row {
+                        tokens_registered.push(button.value.clone());
+                    }
+                }
+            }
+            if !tokens_registered.is_empty() {
+                let mut routing = self
+                    .owner_dm_tokens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for token in &tokens_registered {
+                    routing.insert(token.clone(), self.key.clone());
+                }
+            }
+            (dm_chat, tokens_registered)
+        } else {
+            (self.chat.clone(), Vec::new())
+        };
         if self.interactions.len() >= MAX_TRACKED_INTERACTIONS {
             // Reclaim already-resolved entries first so active prompts keep
             // their message IDs and resolution rewrite tracking.
             self.interactions
                 .retain(|_, message| message.resolved_note.is_none());
             if self.interactions.len() >= MAX_TRACKED_INTERACTIONS {
+                self.clear_all_dm_tokens();
                 self.interactions.clear();
             }
         }
         self.next_interaction_generation = self.next_interaction_generation.wrapping_add(1);
         let generation = self.next_interaction_generation;
+        let notify_group_waiting = !dm_tokens.is_empty();
         self.interactions.insert(
             request.id,
             InteractionMessage {
                 generation,
                 kind: request.kind.clone(),
                 last_chunk_markdown,
+                target_chat: target_chat.clone(),
+                dm_tokens,
                 messages: vec![None; documents.len()],
                 resolved_note: None,
                 fallback_posted: false,
             },
         );
         for (chunk, document) in documents.into_iter().enumerate() {
-            self.post_document(
+            self.post_document_to(
+                &target_chat,
                 document,
                 PostPurpose::InteractionChunk {
                     interaction_id: request.id,
@@ -1303,11 +1548,43 @@ impl BindingActor {
                 },
             );
         }
+        if notify_group_waiting {
+            self.post_text("_Waiting for Host Owner approval…_");
+        }
+    }
+
+    fn clear_dm_tokens(&mut self, interaction_id: u64) {
+        let Some(message) = self.interactions.get_mut(&interaction_id) else {
+            return;
+        };
+        if message.dm_tokens.is_empty() {
+            return;
+        }
+        let mut routing = self
+            .owner_dm_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for token in message.dm_tokens.drain(..) {
+            routing.remove(&token);
+        }
+    }
+
+    fn clear_all_dm_tokens(&mut self) {
+        let mut routing = self
+            .owner_dm_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for message in self.interactions.values_mut() {
+            for token in message.dm_tokens.drain(..) {
+                routing.remove(&token);
+            }
+        }
     }
 
     async fn on_interaction_resolved(&mut self, interaction_id: u64) {
         self.tokens.forget_interaction(interaction_id);
         self.pending.remove(interaction_id);
+        self.clear_dm_tokens(interaction_id);
         self.rewrite_interaction(interaction_id, "resolved");
     }
 
@@ -1332,6 +1609,7 @@ impl BindingActor {
             if let Some(interaction_id) = interaction_id {
                 self.tokens.forget_interaction(interaction_id);
                 self.pending.remove(interaction_id);
+                self.clear_dm_tokens(interaction_id);
                 let note = if response.success { "done" } else { "expired" };
                 self.rewrite_interaction(interaction_id, note);
             }
@@ -1365,6 +1643,7 @@ impl BindingActor {
         if !self.capabilities.edit.supported {
             return;
         }
+        let target_chat = message.target_chat.clone();
         let Some(message_id) = message.messages.last().and_then(Option::clone) else {
             return;
         };
@@ -1383,9 +1662,8 @@ impl BindingActor {
         let Some(document) = document else {
             return;
         };
-        let chat = self.chat.clone();
         self.dispatch_edit(
-            &chat,
+            &target_chat,
             &message_id,
             document,
             EditPurpose::Interaction { interaction_id },
@@ -1560,6 +1838,7 @@ impl BindingActor {
         }
         message.fallback_posted = true;
         let kind = message.kind.clone();
+        let target_chat = message.target_chat.clone();
         let documents = interactions::fallback_documents(
             interaction_id,
             &kind,
@@ -1574,10 +1853,13 @@ impl BindingActor {
                 .last()
                 .map(|document| document.markdown.clone())
                 .unwrap_or_default();
+            message.target_chat = target_chat.clone();
             message.messages = vec![None; documents.len()];
         }
+        self.clear_dm_tokens(interaction_id);
         for (chunk, document) in documents.into_iter().enumerate() {
-            self.post_document(
+            self.post_document_to(
+                &target_chat,
                 document,
                 PostPurpose::InteractionChunk {
                     interaction_id,
@@ -1611,7 +1893,12 @@ impl BindingActor {
         }
     }
 
-    async fn on_command(&mut self, command: ChatCommand, event_id: &str) -> Result<()> {
+    async fn on_command(
+        &mut self,
+        command: ChatCommand,
+        event_id: &str,
+        sender: &InboundSender,
+    ) -> Result<()> {
         match command {
             ChatCommand::Help => self.post_text(commands::HELP),
             ChatCommand::New => self.new_session(event_id).await?,
@@ -1625,7 +1912,7 @@ impl BindingActor {
             ChatCommand::Abort => self.abort(event_id).await?,
             ChatCommand::Model(argument) => self.model(argument.as_deref()).await?,
             ChatCommand::Interaction(command) => {
-                return self.reply_command(command, event_id).await;
+                return self.reply_command(command, event_id, sender).await;
             }
             ChatCommand::Invalid(usage) => self.post_text(&format!("Usage: {usage}")),
             ChatCommand::Unknown(name) => {
@@ -1698,6 +1985,7 @@ impl BindingActor {
             });
         }
         self.forget_coordinator();
+        self.member_grants.clear();
         self.session_id = Some(session_id.to_owned());
         self.coordinator = Some(
             RemoteSessionCoordinator::spawn_recent(
@@ -1722,8 +2010,10 @@ impl BindingActor {
         self.accepted_prompt = None;
         self.tokens = TokenRegistry::new();
         self.pending.clear();
+        self.clear_all_dm_tokens();
         self.interactions.clear();
         self.reconciling_interactions = None;
+        self.members.clear();
     }
 
     async fn show_status(&mut self) -> Result<()> {
@@ -1838,7 +2128,12 @@ impl BindingActor {
         }
     }
 
-    async fn reply_command(&mut self, command: InteractionCommand, event_id: &str) -> Result<()> {
+    async fn reply_command(
+        &mut self,
+        command: InteractionCommand,
+        event_id: &str,
+        sender: &InboundSender,
+    ) -> Result<()> {
         let (interaction_id, response) =
             match interactions::resolve_command(&self.pending, &command) {
                 Ok(reply) => reply,
@@ -1847,7 +2142,15 @@ impl BindingActor {
                     return Err(anyhow::Error::msg(error));
                 }
             };
-        self.reply_interaction(interaction_id, response, event_id)
+        let member = match self.authorize_interaction_reply(interaction_id, sender) {
+            Ok(member) => member,
+            Err(reason) => {
+                self.complete_inbound(event_id).await?;
+                self.post_text(&reason);
+                return Ok(());
+            }
+        };
+        self.reply_interaction(interaction_id, response, event_id, member)
             .await
     }
 
@@ -1856,6 +2159,7 @@ impl BindingActor {
         interaction_id: u64,
         response: InteractionResponse,
         event_id: &str,
+        member: Option<InboundMember>,
     ) -> Result<()> {
         self.submit_inbound(
             event_id,
@@ -1864,6 +2168,7 @@ impl BindingActor {
                 interaction_id,
                 response,
             },
+            member,
         )
         .await
     }
@@ -1921,9 +2226,14 @@ impl BindingActor {
         Ok(true)
     }
 
-    async fn submit_inbound(&mut self, event_id: &str, command: RpcCommand) -> Result<()> {
+    async fn submit_inbound(
+        &mut self,
+        event_id: &str,
+        command: RpcCommand,
+        member: Option<InboundMember>,
+    ) -> Result<()> {
         let session_id = self.ensure_session().await?;
-        let request = InboundRequest::new(session_id, command);
+        let request = InboundRequest::new_for_member(session_id, command, member);
         self.state
             .stage_inbound_async(
                 self.key.instance.clone(),
@@ -1978,11 +2288,160 @@ impl BindingActor {
                 run_observed: false,
             },
         );
-        if let Err(error) = self.send_session_request(request_id, request.command).await {
+        let send_result = match request.member {
+            Some(member) => {
+                self.send_member_session_request(&session_id, &member, request_id, request.command)
+                    .await
+            }
+            None => self.send_session_request(request_id, request.command).await,
+        };
+        if let Err(error) = send_result {
             self.requests.remove(&command_id);
             return Err(error).context("send the recorded delivery");
         }
         Ok(())
+    }
+
+    async fn ensure_member_connection(
+        &mut self,
+        session_id: &str,
+        member: &InboundMember,
+    ) -> Result<&mut MemberConnection> {
+        let reuse_existing = self
+            .members
+            .get(&member.sender_id)
+            .is_some_and(|conn| conn.session_id == session_id && !conn.reader_task.is_finished());
+        if reuse_existing {
+            return Ok(self
+                .members
+                .get_mut(&member.sender_id)
+                .expect("checked member connection"));
+        }
+        self.members.remove(&member.sender_id);
+
+        let mut mint_needed = self
+            .member_grants
+            .get(&member.sender_id)
+            .is_none_or(|grant| grant.session_id != session_id);
+        let connection = loop {
+            if mint_needed {
+                let created = match self
+                    .client
+                    .create_session_grant_with_options(
+                        session_id,
+                        RemoteGrantPermission::Message,
+                        None,
+                        Some(&member.name),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(error) => {
+                        if error
+                            .downcast_ref::<RemoteServerHttpError>()
+                            .and_then(RemoteServerHttpError::code)
+                            == Some(
+                                RemoteServerHttpErrorCode::PersonalDesktopHistoryConfirmationRequired,
+                            )
+                        {
+                            return Err(unrecoverable_inbound(
+                                "this session contains personal desktop history; start a fresh `/new` session for group collaboration",
+                            ));
+                        }
+                        return Err(error).context("mint a member message grant");
+                    }
+                };
+                let participant_id = format!("grant:{}", created.grant.grant_id);
+                let client = self
+                    .client
+                    .with_bearer_token(created.bearer_token)
+                    .context("create scoped member client")?
+                    .with_participant_name(&member.name)
+                    .context("set member participant name")?;
+                self.member_grants.insert(
+                    member.sender_id.clone(),
+                    MemberGrant {
+                        session_id: session_id.to_owned(),
+                        participant_id,
+                        client,
+                    },
+                );
+            }
+            let client = self
+                .member_grants
+                .get(&member.sender_id)
+                .expect("member grant cached")
+                .client
+                .clone();
+            match client.connect_session(session_id).await {
+                Ok(connection) => break connection,
+                Err(error) => {
+                    let unauthorized = error
+                        .downcast_ref::<RemoteServerHttpError>()
+                        .is_some_and(|http| matches!(http.status(), 401 | 403));
+                    if unauthorized && !mint_needed {
+                        self.member_grants.remove(&member.sender_id);
+                        mint_needed = true;
+                        continue;
+                    }
+                    return Err(error).context("connect the member session stream");
+                }
+            }
+        };
+
+        let (writer, mut reader) = connection.into_parts();
+        let mailbox = self.self_sender.clone();
+        let reader_task = tokio::spawn(async move {
+            while let Ok(Some(record)) = reader.receive_record().await {
+                if let RpcOutputRecord::Response(response) = record {
+                    let Some(mailbox) = mailbox.upgrade() else {
+                        break;
+                    };
+                    if mailbox
+                        .send(ActorMessage::MemberResponse(response))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+        self.members.insert(
+            member.sender_id.clone(),
+            MemberConnection {
+                session_id: session_id.to_owned(),
+                writer,
+                reader_task,
+            },
+        );
+        Ok(self
+            .members
+            .get_mut(&member.sender_id)
+            .expect("inserted member connection"))
+    }
+
+    async fn send_member_session_request(
+        &mut self,
+        session_id: &str,
+        member: &InboundMember,
+        request_id: String,
+        command: RpcCommand,
+    ) -> Result<()> {
+        let first_attempt = {
+            let connection = self.ensure_member_connection(session_id, member).await?;
+            connection
+                .writer
+                .send_request(request_id.clone(), command.clone())
+                .await
+        };
+        if first_attempt.is_ok() {
+            return Ok(());
+        }
+        // Retry once over a fresh socket if the member connection had gone stale.
+        self.members.remove(&member.sender_id);
+        let connection = self.ensure_member_connection(session_id, member).await?;
+        connection.writer.send_request(request_id, command).await
     }
 
     /// A full update queue can pause the coordinator before it handles a
@@ -2088,14 +2547,14 @@ impl BindingActor {
                 };
                 tokio::select! {
                     update = session.next_update() => match update {
-                        Some(update) => SessionPoll::Update(update),
+                        Some(update) => SessionPoll::Update(Box::new(update)),
                         None => SessionPoll::Closed,
                     },
                     _ = sleep_until(deadline) => SessionPoll::Timeout,
                 }
             };
             match polled {
-                SessionPoll::Update(update) => self.apply_update(update).await,
+                SessionPoll::Update(update) => self.apply_update(*update).await,
                 SessionPoll::Timeout => bail!("the session did not connect in time"),
                 SessionPoll::Closed => {
                     self.forget_coordinator();
@@ -2111,16 +2570,23 @@ impl BindingActor {
         message: String,
         images: Vec<Value>,
         event_id: &str,
+        member: Option<InboundMember>,
     ) -> Result<()> {
+        let streaming_behavior = if self.group.is_some() {
+            Some(StreamingBehavior::FollowUp)
+        } else {
+            Some(StreamingBehavior::Steer)
+        };
         self.submit_inbound(
             event_id,
             RpcCommand::Prompt {
                 id: Some(format!("im-{}", Uuid::new_v4())),
                 message,
                 images,
-                streaming_behavior: Some(StreamingBehavior::Steer),
+                streaming_behavior,
                 intent: None,
             },
+            member,
         )
         .await
     }
@@ -2147,9 +2613,13 @@ impl BindingActor {
             interim_body: None,
             last_typing: None,
         });
-        self.send_typing();
-        if edit_broken {
-            self.post_text(render::PLACEHOLDER);
+        // Multi-user group turns may settle silently (chitchat / `[[NO_REPLY]]`),
+        // so defer typing and placeholders until real assistant activity starts.
+        if self.group.is_none() {
+            self.send_typing();
+            if edit_broken {
+                self.post_text(render::PLACEHOLDER);
+            }
         }
     }
 
@@ -2181,14 +2651,14 @@ impl BindingActor {
                 };
                 tokio::select! {
                     update = session.next_update() => match update {
-                        Some(update) => SessionPoll::Update(update),
+                        Some(update) => SessionPoll::Update(Box::new(update)),
                         None => SessionPoll::Closed,
                     },
                     _ = sleep_until(deadline) => SessionPoll::Timeout,
                 }
             };
             match polled {
-                SessionPoll::Update(update) => self.apply_update(update).await,
+                SessionPoll::Update(update) => self.apply_update(*update).await,
                 SessionPoll::Timeout => {
                     self.requests.remove(&id);
                     self.responses.remove(&id);
@@ -2294,10 +2764,15 @@ impl BindingActor {
     }
 
     fn post_document(&mut self, document: Document, purpose: PostPurpose) {
+        let chat = self.chat.clone();
+        self.post_document_to(&chat, document, purpose);
+    }
+
+    fn post_document_to(&mut self, chat: &ChatRef, document: Document, purpose: PostPurpose) {
         let action_id = format!("im-{}", Uuid::new_v4());
         let record = BridgeRecord::Post(Box::new(PostAction {
             id: action_id.clone(),
-            chat: self.chat.clone(),
+            chat: chat.clone(),
             document,
             reply_to: None,
             options: ActionOptions::default(),
@@ -2715,6 +3190,8 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state: state.clone(),
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
@@ -2739,7 +3216,7 @@ mod tests {
         let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
         let journal = crate::channel::sdk::InboundJournal::open(directory.path(), "test")
             .expect("open adapter journal");
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -2749,12 +3226,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state: state.clone(),
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
         let command_id = "rpc-a".to_owned();
         let event_id = "event-a";
@@ -2904,12 +3384,15 @@ mod tests {
             ActorContext {
                 key,
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel,
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
         let event = |mut value: Value| {
             value["promptId"] = Value::from("prompt-1");
@@ -2966,7 +3449,7 @@ mod tests {
         let (directory, state) = test_state();
         let (channel, _records) =
             Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, _outbound_rx) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -2976,12 +3459,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state: state.clone(),
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
         // Enqueue without running the outbound worker (simulating rate-limit backlog).
         actor.post_text("queued while rate limited");
@@ -3008,6 +3494,8 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(vec!["test:owner".to_owned()]),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state: state.clone(),
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
@@ -3078,7 +3566,7 @@ mod tests {
         let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
         let journal = crate::channel::sdk::InboundJournal::open(directory.path(), "test")
             .expect("open adapter journal");
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3088,12 +3576,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(vec!["test:owner".to_owned()]),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state: state.clone(),
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
 
         let make_msg = |event_id: &str| MessageEvent {
@@ -3183,7 +3674,7 @@ mod tests {
             callback_data_max_bytes: 64,
         };
         let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, _outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3193,12 +3684,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
         assert!(actor.can_retire());
         let buttons = actor.tokens.register(
@@ -3233,7 +3727,7 @@ mod tests {
             callback_data_max_bytes: 64,
         };
         let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3243,12 +3737,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
 
         let kind_a = InteractionKind::Permission {
@@ -3342,7 +3839,7 @@ mod tests {
         let (directory, state) = test_state();
         let (channel, _) =
             Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3352,12 +3849,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
 
         let request = InteractionRequestMessage {
@@ -3405,7 +3905,7 @@ mod tests {
         let mut caps = editable_capabilities();
         caps.inbound.attachments.kinds = vec![crate::channel::AttachmentKind::Image];
         let (channel, _) = Channel::accepting(caps, directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3415,12 +3915,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(vec!["test:owner".to_owned()]),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
         let image_path = directory.path().join("photo.png");
         std::fs::write(
@@ -3484,7 +3987,7 @@ mod tests {
         let mut caps = editable_capabilities();
         caps.text.max_len = 120;
         let (channel, _) = Channel::accepting(caps, directory.path().to_path_buf());
-        let (_sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let (outbound, mut outgoing) = mpsc::unbounded_channel();
         let mut actor = BindingActor::new(
             ActorContext {
@@ -3494,12 +3997,15 @@ mod tests {
                     thread_id: String::new(),
                 },
                 owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
                 state,
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
             receiver,
             outbound,
+            sender.downgrade(),
         );
 
         let request = InteractionRequestMessage {
@@ -3579,6 +4085,8 @@ mod tests {
                     target: None,
                 },
                 last_chunk_markdown: "still open".to_owned(),
+                target_chat: actor.chat.clone(),
+                dm_tokens: Vec::new(),
                 messages: vec![Some("msg-active".to_owned())],
                 resolved_note: None,
                 fallback_posted: false,
@@ -3596,6 +4104,8 @@ mod tests {
                         target: None,
                     },
                     last_chunk_markdown: "done".to_owned(),
+                    target_chat: actor.chat.clone(),
+                    dm_tokens: Vec::new(),
                     messages: vec![Some(format!("msg-{id}"))],
                     resolved_note: Some("resolved".to_owned()),
                     fallback_posted: false,

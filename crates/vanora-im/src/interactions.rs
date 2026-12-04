@@ -437,12 +437,17 @@ pub fn fallback_documents(
 /// The message body that describes one interaction, without reply hints.
 pub fn describe(kind: &InteractionKind) -> String {
     match kind {
-        InteractionKind::Question { .. } => {
+        InteractionKind::Question { target, .. } => {
             let questions = kind.questions().unwrap_or_default();
+            let target_suffix = target
+                .as_ref()
+                .filter(|target| !target.is_any())
+                .map(|target| format!(" (for {})", target.participant_name))
+                .unwrap_or_default();
             let mut body = if questions.len() > 1 {
-                format!("**Questions ({})**", questions.len())
+                format!("**Questions ({}){target_suffix}**", questions.len())
             } else {
-                "**Question**".to_owned()
+                format!("**Question{target_suffix}**")
             };
             for (index, question) in questions.iter().enumerate() {
                 body.push_str("\n\n");
@@ -470,13 +475,23 @@ pub fn describe(kind: &InteractionKind) -> String {
             input,
             reason,
             prefix_rule,
-            ..
+            requested_by,
+            owner_only,
         } => {
             let mut heading = if let Some(reason) = reason {
                 format!("**Permission required: {tool_name}**\n\n{reason}")
             } else {
                 format!("**Permission required: {tool_name}**")
             };
+            if let Some(author) = requested_by {
+                heading.push_str(&format!(
+                    "\n\nRequested by: {} ({})",
+                    author.name, author.role
+                ));
+            }
+            if *owner_only {
+                heading.push_str("\n\n_Host Owner approval required._");
+            }
             if let Some(prefix) = prefix_rule {
                 let joined = prefix.join(" ");
                 heading.push_str(&format!(
@@ -714,6 +729,49 @@ mod tests {
         let body = describe(&quad);
         assert!(body.contains("\n`````json\n"), "{body}");
         assert!(body.ends_with("\n`````"), "{body}");
+    }
+
+    #[test]
+    fn multi_user_interactions_surface_target_requester_and_owner_gate() {
+        let targeted = InteractionKind::ask_targeted(
+            vec![AskQuestion {
+                question: "Pick a region?".to_owned(),
+                header: None,
+                options: Vec::new(),
+                multi_select: false,
+            }],
+            Some(vanora_protocol::InteractionTarget {
+                participant_id: "grant:g1".to_owned(),
+                participant_name: "Bob".to_owned(),
+            }),
+        );
+        let question_body = describe(&targeted);
+        assert!(
+            question_body.starts_with("**Question (for Bob)**"),
+            "{question_body}"
+        );
+
+        let owner_gated = InteractionKind::Permission {
+            reason: Some("Write workspace file".to_owned()),
+            prefix_rule: None,
+            tool_name: "write".to_owned(),
+            input: serde_json::json!({"path": "out.txt"}),
+            requested_by: Some(vanora_protocol::MessageAuthor::new(
+                "grant:g2",
+                "Alice",
+                vanora_protocol::ParticipantRole::Message,
+            )),
+            owner_only: true,
+        };
+        let permission_body = describe(&owner_gated);
+        assert!(
+            permission_body.contains("Requested by: Alice (message)"),
+            "{permission_body}"
+        );
+        assert!(
+            permission_body.contains("_Host Owner approval required._"),
+            "{permission_body}"
+        );
     }
 
     #[test]

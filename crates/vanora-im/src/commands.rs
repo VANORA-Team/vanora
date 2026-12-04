@@ -20,6 +20,8 @@ pub const HELP: &str = "\
 - `/allow <request> [once|session|prefix]` — approve a permission or run a plan
 - `/deny <request>` — refuse a permission or keep planning
 - `/answer <request> <text>` — answer a question
+- `/chat <message>` — human-only side chat in multi-user groups (silent)
+- `/advise <message>` — request brief read-only advice in multi-user groups
 
 Send any other text to prompt the bound session.";
 
@@ -40,6 +42,17 @@ pub enum ChatCommand {
     Unknown(String),
 }
 
+impl ChatCommand {
+    /// Whether this command changes host session lifecycle or model settings
+    /// and must stay restricted to configured `owners`.
+    pub fn requires_owner(&self) -> bool {
+        matches!(
+            self,
+            Self::New | Self::Use(_) | Self::Sessions | Self::Abort | Self::Model(_)
+        )
+    }
+}
+
 /// Parse a chat message as a command. Returns `None` for ordinary prompts.
 pub fn parse(text: &str) -> Option<ChatCommand> {
     let text = text.trim();
@@ -51,6 +64,10 @@ pub fn parse(text: &str) -> Option<ChatCommand> {
     // Group chats address a bot as `/command@BotName`.
     let name = name.split_once('@').map_or(name, |(name, _)| name);
     let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), "chat" | "advise") {
+        // Forward multi-user room shortcuts directly to the server prompt parser.
+        return None;
+    }
     Some(match name.as_str() {
         "help" | "start" => ChatCommand::Help,
         "new" => ChatCommand::New,
@@ -385,5 +402,19 @@ mod tests {
         );
         assert_eq!(parse_model_argument("gpt-5"), None);
         assert_eq!(parse_model_argument("/gpt-5"), None);
+    }
+
+    #[test]
+    fn room_shortcuts_pass_through_and_control_commands_require_owner() {
+        assert_eq!(parse("/chat Bob lunch?"), None);
+        assert_eq!(parse("/advise Should we use Postgres?"), None);
+        assert_eq!(parse("/chat@VanoraBot hi"), None);
+        assert!(ChatCommand::New.requires_owner());
+        assert!(ChatCommand::Abort.requires_owner());
+        assert!(ChatCommand::Sessions.requires_owner());
+        assert!(ChatCommand::Use("abc".into()).requires_owner());
+        assert!(ChatCommand::Model(None).requires_owner());
+        assert!(!ChatCommand::Help.requires_owner());
+        assert!(!ChatCommand::Status.requires_owner());
     }
 }

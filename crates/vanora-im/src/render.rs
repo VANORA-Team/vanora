@@ -402,6 +402,7 @@ pub struct Renderer {
     tools: Vec<ToolStatus>,
     notice: Option<String>,
     finished: bool,
+    silent: bool,
 }
 
 impl Renderer {
@@ -415,12 +416,19 @@ impl Renderer {
             tools: Vec::new(),
             notice: None,
             finished: false,
+            silent: false,
         }
     }
 
     /// Whether the run's terminal event has been rendered.
     pub fn finished(&self) -> bool {
         self.finished
+    }
+
+    /// Whether the run settled silently (for example multi-user chitchat or
+    /// `[[NO_REPLY]]`) and should produce no outbound IM message when empty.
+    pub fn is_silent(&self) -> bool {
+        self.silent
     }
 
     /// Apply one runtime event record.
@@ -549,6 +557,10 @@ impl Renderer {
             }
             Some("session_settled") => {
                 self.finished = true;
+                self.silent = event
+                    .get("silent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let outcome = event
                     .get("outcome")
                     .and_then(Value::as_str)
@@ -892,5 +904,18 @@ mod tests {
         assert_eq!(edit_interval(&capabilities), Duration::from_millis(800));
         capabilities.edit.min_interval_ms = 1200;
         assert_eq!(edit_interval(&capabilities), Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn silent_session_settled_marks_renderer_silent_without_content() {
+        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
+        renderer.apply(&serde_json::json!({
+            "type": "session_settled",
+            "outcome": "completed",
+            "silent": true,
+        }));
+        assert!(renderer.finished());
+        assert!(renderer.is_silent());
+        assert!(renderer.body().trim().is_empty());
     }
 }

@@ -33,7 +33,9 @@ pub mod supervisor;
 #[cfg(feature = "bridge")]
 pub use bridge::{Bridge, forward_inbound};
 #[cfg(feature = "bridge")]
-pub use config::{ChannelConfig, ImConfig, ServerConfig};
+pub use config::{
+    ChannelConfig, GroupConfig, GroupMemberConfig, GroupMemberRole, ImConfig, ServerConfig,
+};
 #[cfg(feature = "bridge")]
 pub use runtime::{RunningBridge, run, start};
 #[cfg(feature = "bridge")]

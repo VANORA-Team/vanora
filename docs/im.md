@@ -127,6 +127,7 @@ A complete example lives in [`examples/im/im.json`](../examples/im/im.json).
 | `state` | Bridge database, default `~/.vanora/im/state.sqlite`. Downloaded attachments go to `spool/` next to it. |
 | `locale` | Locale tag forwarded to adapters in the `hello_ok` handshake, default `en`. Bridge-generated commands and prompts remain in English and the bundled adapters currently ignore this field; custom adapters may use it for localization. |
 | `spoolRetentionDays` | Days downloaded attachments are kept, default `7`; `0` keeps them forever. |
+| `groups` | Optional list of multi-user group policies (see [Multi-user group chats](#multi-user-group-chats)). |
 
 Each channel entry:
 
@@ -177,9 +178,11 @@ bot reacts only when it is mentioned, replied to, or sent a command.
 | `/status` | Show the bound session's state. |
 | `/abort` | Cancel the active run. |
 | `/model` | List models; `/model <provider>/<model>` switches. |
-| `/allow <n> [once\|session]` | Approve a permission request or run a plan. |
-| `/deny <n>` | Refuse a permission request or keep planning. |
+| `/allow <n> [once\|session]` | Approve a permission request or run a plan (Host Owner only in multi-user groups). |
+| `/deny <n>` | Refuse a permission request or keep planning (Host Owner only in multi-user groups). |
 | `/answer <n> <text>` | Answer a question: an option number, several comma-separated numbers where any may be picked, an option's label, or your own words. For several questions, put one answer per line after `/answer <n>`. |
+| `/chat <message>` | Record human-only side chat in a multi-user group without triggering a reply. |
+| `/advise <message>` | Ask for brief read-only advice during a multi-user group discussion. |
 
 Group chats can also address the bot as `/command@BotName`. Permission
 requests and single-choice questions show buttons where the platform supports
@@ -197,6 +200,60 @@ events reach the bridge in order, even if downloads from other chats finish
 first. The adapter replays unsettled events after a restart, subject to the
 server's idempotency window for commands that were already attempted. Pending
 events are kept in the channel spool's journal, outside attachment retention.
+
+## Multi-user group chats
+
+Add entries to `groups` in `~/.vanora/im.json` to let team members collaborate
+in a shared group chat while keeping Host Owner control and multi-user privacy
+enforced by the server:
+
+```json
+{
+  "owners": ["telegram:123456789"],
+  "channels": [{ "name": "telegram", "adapter": "telegram" }],
+  "groups": [
+    {
+      "channel": "telegram",
+      "chatId": "-1001234567890",
+      "members": [
+        { "senderId": "111", "name": "Alice" },
+        { "senderId": "222", "name": "Bob" }
+      ],
+      "allowAnyMember": false,
+      "defaultMemberRole": "message",
+      "ownerDmChatId": "123456789"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `channel` | Required. Channel instance name matching an entry in `channels`. |
+| `chatId` | Required. Platform chat ID of the group. |
+| `threadId` | Optional. Scope the policy to a single topic/thread inside `chatId`. |
+| `members` | Allowlisted members (`senderId`, validated `name`, optional `role`: `"message"` or `"view"`). |
+| `allowAnyMember` | Default `false`. When `true`, any non-bot sender in the group participates using `defaultMemberRole`. |
+| `defaultMemberRole` | `"message"` (default) or `"view"`. `"full"` and `"owner"` are rejected. |
+| `ownerDmChatId` | Optional Host Owner DM chat ID on the same channel; when set and the platform supports buttons, `Permission` and `PlanApproval` cards are sent privately to the Host Owner DM while the group sees a waiting notice. |
+
+How multi-user group chats work:
+
+- **Per-member `message` grants**: Non-owner members never share the Host
+  Owner's WebSocket. When a member sends a message or answers an `ask`
+  question, the bridge lazily mints a per-session `message` grant bound to that
+  member's `name` via the server's standard HTTP grant API and sends the
+  member's RPCs over their own scoped WebSocket.
+- **Natural group conversation and silent chitchat**: Configured groups do not
+  require an `@mention` on every message. Non-bot messages reach the server's
+  3-way room router (`chitchat` / `advise` / `command`). Silent `chitchat`
+  turns (including `/chat …`) produce zero typing indicators, placeholders, or
+  replies in the group.
+- **Strict boundaries**: Non-owners cannot run `/new`, `/use`, `/sessions`,
+  `/abort`, or `/model`, and `view` members cannot prompt or answer requests.
+  Targeted `ask` questions display `**Question (for <Name>)**` and reject
+  replies from other non-owner members. Tool `Permission` and `PlanApproval`
+  requests always require a configured owner to approve.
 
 ## Adapters
 
@@ -284,7 +341,9 @@ not publish it twice), answers records it cannot decode with
 `invalid_request`, and writes the adapter's inbound records as they arrive.
 
 The bridge's `hello_ok` lists `allowed_senders`, the sender IDs of the
-instance's owners. `sdk::InboundFilter` uses it to drop messages the bridge
+instance's owners (omitted when that channel has any configured `groups` so
+member and non-mentioned group messages reach the bridge's per-group router).
+`sdk::InboundFilter` uses it to drop messages the bridge
 would ignore (from other senders, and group messages that neither mention the
 bot nor start with `/`) before anything is downloaded; `sdk::ChatLanes` keeps
 each chat's records in order while downloads for different chats run side by

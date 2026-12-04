@@ -32,6 +32,7 @@ fn config(program: &str) -> ImConfig {
             enabled: true,
             inherit_env: true,
         }],
+        groups: Vec::new(),
     }
 }
 

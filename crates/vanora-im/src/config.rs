@@ -37,6 +37,69 @@ pub struct ImConfig {
     #[serde(default = "default_spool_retention_days")]
     pub spool_retention_days: u64,
     pub channels: Vec<ChannelConfig>,
+    /// Multi-user group chats where listed (or any, when opted in) members
+    /// collaborate in a shared session using per-member `message` or `view`
+    /// grants.
+    #[serde(default)]
+    pub groups: Vec<GroupConfig>,
+}
+
+/// Permission assigned to non-owner members of a configured IM group.
+///
+/// Deliberately excludes `full` and `owner`: IM group configuration can never
+/// grant host-control privileges to non-owner members.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMemberRole {
+    #[default]
+    Message,
+    View,
+}
+
+/// One allowlisted member inside a multi-user IM group chat.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupMemberConfig {
+    pub sender_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<GroupMemberRole>,
+}
+
+/// Multi-user collaboration policy for one group chat (or topic thread).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupConfig {
+    /// Channel instance name matching a configured entry in `channels`.
+    pub channel: String,
+    /// Platform chat ID of the group.
+    pub chat_id: String,
+    /// Optional thread/topic ID scoping this policy to one thread inside `chat_id`.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Explicitly allowlisted members and their server-bound participant names.
+    #[serde(default)]
+    pub members: Vec<GroupMemberConfig>,
+    /// When `true`, any non-bot user in this group may participate with
+    /// `default_member_role` (defaults to `false`).
+    #[serde(default)]
+    pub allow_any_member: bool,
+    /// Role used for unlisted members (when `allow_any_member` is `true`) and
+    /// listed members whose `role` is omitted. Defaults to `message`.
+    #[serde(default)]
+    pub default_member_role: GroupMemberRole,
+    /// Optional Host Owner DM chat ID on the same channel where `Permission`
+    /// and `PlanApproval` button cards are routed privately.
+    #[serde(default)]
+    pub owner_dm_chat_id: Option<String>,
+}
+
+/// Resolved identity and scoped role for a non-owner sender in a configured group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedGroupMember {
+    pub sender_id: String,
+    pub name: String,
+    pub role: GroupMemberRole,
 }
 
 /// The Vanora server the bridge drives.
@@ -130,7 +193,35 @@ impl ImConfig {
             }
             channel.validate()?;
         }
+        let mut group_keys = std::collections::HashSet::new();
+        for group in &self.groups {
+            group.validate()?;
+            let key = (
+                group.channel.as_str(),
+                group.chat_id.as_str(),
+                group.thread_id.as_deref(),
+            );
+            if !group_keys.insert(key) {
+                bail!(
+                    "duplicate group configuration for channel {:?} chat {:?}",
+                    group.channel,
+                    group.chat_id
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// Find the multi-user group policy matching `(instance, chat_id, thread_id)`.
+    /// Prefers an exact `thread_id` entry before falling back to a group-wide
+    /// entry (`thread_id: None`).
+    pub fn group_for(
+        &self,
+        instance: &str,
+        chat_id: &str,
+        thread_id: &str,
+    ) -> Option<&GroupConfig> {
+        group_for(&self.groups, instance, chat_id, thread_id)
     }
 
     /// The configured server, which `vanora im` requires.
@@ -238,6 +329,145 @@ impl ChannelConfig {
             arguments.iter().map(OsString::from).collect(),
         ))
     }
+}
+
+impl GroupConfig {
+    fn validate(&self) -> Result<()> {
+        if self.channel.trim().is_empty() {
+            bail!("group channel must not be empty");
+        }
+        if self.chat_id.trim().is_empty() {
+            bail!("group chatId must not be empty");
+        }
+        if let Some(thread_id) = &self.thread_id
+            && thread_id.trim().is_empty()
+        {
+            bail!(
+                "group {:?}:{} has a blank threadId",
+                self.channel,
+                self.chat_id
+            );
+        }
+        if let Some(owner_dm) = &self.owner_dm_chat_id
+            && owner_dm.trim().is_empty()
+        {
+            bail!(
+                "group {:?}:{} has a blank ownerDmChatId",
+                self.channel,
+                self.chat_id
+            );
+        }
+        let mut seen_senders = std::collections::HashSet::new();
+        for member in &self.members {
+            if member.sender_id.trim().is_empty() {
+                bail!(
+                    "group {:?}:{} member senderId must not be empty",
+                    self.channel,
+                    self.chat_id
+                );
+            }
+            if !seen_senders.insert(member.sender_id.as_str()) {
+                bail!(
+                    "group {:?}:{} lists duplicate member senderId {:?}",
+                    self.channel,
+                    self.chat_id,
+                    member.sender_id
+                );
+            }
+            vanora_protocol::validate_participant_name(&member.name).map_err(|error| {
+                anyhow::anyhow!(
+                    "group {:?}:{} member {:?} has invalid participant name: {error}",
+                    self.channel,
+                    self.chat_id,
+                    member.sender_id
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a non-bot platform sender against this group's member policy.
+    pub fn resolve_member(&self, sender: &crate::channel::Sender) -> Option<ResolvedGroupMember> {
+        if sender.is_bot {
+            return None;
+        }
+        if let Some(member) = self
+            .members
+            .iter()
+            .find(|member| member.sender_id == sender.id)
+        {
+            let name = vanora_protocol::validate_participant_name(&member.name)
+                .unwrap_or_else(|_| member.name.trim().to_owned());
+            return Some(ResolvedGroupMember {
+                sender_id: member.sender_id.clone(),
+                name,
+                role: member.role.unwrap_or(self.default_member_role),
+            });
+        }
+        if !self.allow_any_member {
+            return None;
+        }
+        let name = sender
+            .name
+            .as_deref()
+            .and_then(sanitize_member_name)
+            .unwrap_or_else(|| fallback_member_name(&sender.id));
+        Some(ResolvedGroupMember {
+            sender_id: sender.id.clone(),
+            name,
+            role: self.default_member_role,
+        })
+    }
+}
+
+/// Find the multi-user group policy matching `(instance, chat_id, thread_id)`.
+pub(crate) fn group_for<'a>(
+    groups: &'a [GroupConfig],
+    instance: &str,
+    chat_id: &str,
+    thread_id: &str,
+) -> Option<&'a GroupConfig> {
+    if !thread_id.is_empty()
+        && let Some(exact) = groups.iter().find(|group| {
+            group.channel == instance
+                && group.chat_id == chat_id
+                && group.thread_id.as_deref() == Some(thread_id)
+        })
+    {
+        return Some(exact);
+    }
+    groups.iter().find(|group| {
+        group.channel == instance && group.chat_id == chat_id && group.thread_id.is_none()
+    })
+}
+
+fn sanitize_member_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let truncated: String = cleaned
+        .chars()
+        .take(vanora_protocol::MAX_PARTICIPANT_NAME_CHARS)
+        .collect();
+    vanora_protocol::validate_participant_name(&truncated).ok()
+}
+
+fn fallback_member_name(sender_id: &str) -> String {
+    let suffix: String = sender_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let suffix = if suffix.is_empty() {
+        "user".to_owned()
+    } else {
+        suffix
+    };
+    format!("Member-{suffix}")
 }
 
 fn validate_adapter_id(adapter: &str) -> Result<()> {
@@ -529,5 +759,95 @@ mod tests {
             expand_home(Path::new("/absolute")),
             PathBuf::from("/absolute")
         );
+    }
+
+    #[test]
+    fn group_configuration_validates_members_and_forbids_privileged_roles() {
+        let mut value = minimal();
+        value["groups"] = serde_json::json!([{
+            "channel": "echo",
+            "chatId": "team-room",
+            "members": [
+                { "senderId": "u1", "name": "Alice" },
+                { "senderId": "u2", "name": "Bob", "role": "view" }
+            ],
+            "allowAnyMember": false,
+            "defaultMemberRole": "message",
+            "ownerDmChatId": "owner-dm"
+        }]);
+        let parsed = config(value).expect("valid group config");
+        let group = parsed
+            .group_for("echo", "team-room", "")
+            .expect("matching group");
+        let alice = group
+            .resolve_member(&crate::channel::Sender {
+                id: "u1".into(),
+                name: Some("Spoofed".into()),
+                is_bot: false,
+                dm_chat: None,
+            })
+            .expect("alice resolved");
+        assert_eq!(alice.name, "Alice");
+        assert_eq!(alice.role, GroupMemberRole::Message);
+        let bob = group
+            .resolve_member(&crate::channel::Sender {
+                id: "u2".into(),
+                name: None,
+                is_bot: false,
+                dm_chat: None,
+            })
+            .expect("bob resolved");
+        assert_eq!(bob.role, GroupMemberRole::View);
+        assert!(
+            group
+                .resolve_member(&crate::channel::Sender {
+                    id: "stranger".into(),
+                    name: Some("Stranger".into()),
+                    is_bot: false,
+                    dm_chat: None,
+                })
+                .is_none()
+        );
+
+        // `full` and `owner` must never be accepted in `defaultMemberRole`.
+        for forbidden in ["full", "owner"] {
+            let mut bad = minimal();
+            bad["groups"] = serde_json::json!([{
+                "channel": "echo",
+                "chatId": "team-room",
+                "defaultMemberRole": forbidden
+            }]);
+            assert!(
+                config(bad).is_err(),
+                "role {forbidden} must be rejected in group config"
+            );
+        }
+
+        // Duplicate groups, duplicate members, and invalid participant names are rejected.
+        let mut dup_group = minimal();
+        dup_group["groups"] = serde_json::json!([
+            { "channel": "echo", "chatId": "team-room" },
+            { "channel": "echo", "chatId": "team-room" }
+        ]);
+        assert!(config(dup_group).is_err());
+
+        let mut dup_member = minimal();
+        dup_member["groups"] = serde_json::json!([{
+            "channel": "echo",
+            "chatId": "team-room",
+            "members": [
+                { "senderId": "u1", "name": "Alice" },
+                { "senderId": "u1", "name": "Alice2" }
+            ]
+        }]);
+        assert!(config(dup_member).is_err());
+
+        let mut bad_name = minimal();
+        bad_name["groups"] = serde_json::json!([{
+            "channel": "echo",
+            "chatId": "team-room",
+            "members": [{ "senderId": "u1", "name": "Bad\nName" }]
+        }]);
+        assert!(config(bad_name).is_err());
     }
 }

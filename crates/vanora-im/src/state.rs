@@ -57,20 +57,41 @@ pub struct OutboxEntry {
     pub created_ms: i64,
 }
 
+/// Scoped member identity recorded alongside a staged inbound delivery so
+/// crash-recovery replays never escalate a group member's command onto the
+/// owner session socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InboundMember {
+    pub(crate) sender_id: String,
+    pub(crate) name: String,
+}
+
 /// The original wire command and session for an unacknowledged inbound event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct InboundRequest {
     pub(crate) session_id: String,
     pub(crate) command: RpcCommand,
     pub(crate) first_attempt_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) member: Option<InboundMember>,
 }
 
 impl InboundRequest {
+    #[cfg(test)]
     pub(crate) fn new(session_id: String, command: RpcCommand) -> Self {
+        Self::new_for_member(session_id, command, None)
+    }
+
+    pub(crate) fn new_for_member(
+        session_id: String,
+        command: RpcCommand,
+        member: Option<InboundMember>,
+    ) -> Self {
         Self {
             session_id,
             command,
             first_attempt_ms: now_ms(),
+            member,
         }
     }
 

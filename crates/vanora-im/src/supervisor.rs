@@ -23,7 +23,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-use crate::config::{ChannelConfig, ImConfig};
+use crate::config::{ChannelConfig, GroupConfig, ImConfig};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -102,6 +102,10 @@ struct ChannelRuntime {
     /// The bridge's `instance:sender_id` owner entries, so the handshake can
     /// tell the adapter whose messages to forward.
     owners: Vec<String>,
+    /// Multi-user group configurations; when any group targets this channel,
+    /// adapter-side `allowed_senders` filtering is disabled so the bridge can
+    /// apply per-group member and chitchat routing rules.
+    groups: Vec<GroupConfig>,
     /// Bridge-owned variables that must not reach the adapter, such as the
     /// one `server.tokenEnv` names.
     secret_env: Vec<String>,
@@ -243,6 +247,7 @@ pub(crate) async fn spawn_channels_with_extra_secrets(
             spool_dir: spool_dir.clone(),
             locale: config.locale.clone(),
             owners: config.owners.clone(),
+            groups: config.groups.clone(),
             secret_env: secret_env.clone(),
         };
         tokio::spawn(channel_task(
@@ -524,9 +529,15 @@ async fn connect_once(
             bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
             spool_dir: runtime.spool_dir.clone(),
             locale: runtime.locale.clone(),
-            // The adapter can then drop strangers' messages before it
-            // downloads their attachments; the bridge still checks owners.
-            allowed_senders: Some(allowed_senders(&runtime.owners, &hello.instance)),
+            // The adapter can drop strangers' messages before downloading
+            // attachments unless multi-user groups are configured on this
+            // channel, in which case the bridge enforces owner/member policies.
+            allowed_senders: handshake_allowed_senders(
+                &runtime.owners,
+                &runtime.groups,
+                &hello.instance,
+                &runtime.config.name,
+            ),
         }),
     )
     .await
@@ -735,6 +746,21 @@ fn allowed_senders(owners: &[String], instance: &str) -> Vec<String> {
         .collect()
 }
 
+fn handshake_allowed_senders(
+    owners: &[String],
+    groups: &[GroupConfig],
+    instance: &str,
+    channel_name: &str,
+) -> Option<Vec<String>> {
+    if groups
+        .iter()
+        .any(|group| group.channel == instance || group.channel == channel_name)
+    {
+        return None;
+    }
+    Some(allowed_senders(owners, instance))
+}
+
 #[cfg(test)]
 pub(crate) struct GatedChannel {
     pub(crate) channel: Channel,
@@ -887,6 +913,29 @@ mod tests {
         assert_eq!(allowed_senders(&owners, "telegram"), ["1", "a:b"]);
         assert_eq!(allowed_senders(&owners, "telegram-work"), ["3"]);
         assert!(allowed_senders(&owners, "tele").is_empty());
+
+        let group = GroupConfig {
+            channel: "telegram".to_owned(),
+            chat_id: "-1001".to_owned(),
+            thread_id: None,
+            members: Vec::new(),
+            allow_any_member: false,
+            default_member_role: crate::config::GroupMemberRole::Message,
+            owner_dm_chat_id: None,
+        };
+        assert_eq!(
+            handshake_allowed_senders(
+                &owners,
+                std::slice::from_ref(&group),
+                "telegram",
+                "telegram"
+            ),
+            None
+        );
+        assert_eq!(
+            handshake_allowed_senders(&owners, std::slice::from_ref(&group), "discord", "discord"),
+            Some(vec!["2".to_owned()])
+        );
     }
 
     #[cfg(unix)]
@@ -911,6 +960,7 @@ mod tests {
             spool_dir: PathBuf::from("."),
             locale: "en".into(),
             owners: Vec::new(),
+            groups: Vec::new(),
             secret_env: Vec::new(),
             shared: Default::default(),
         };
@@ -940,6 +990,7 @@ mod tests {
             spool_dir: PathBuf::from("."),
             locale: "en".into(),
             owners: Vec::new(),
+            groups: Vec::new(),
             secret_env: vec!["AGENT_TOKEN".into()],
             shared: Default::default(),
         };
@@ -1052,6 +1103,7 @@ mod tests {
             spool_dir: dir.path().to_path_buf(),
             locale: "en".into(),
             owners: Vec::new(),
+            groups: Vec::new(),
             secret_env: Vec::new(),
             shared: Default::default(),
         };
