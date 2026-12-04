@@ -7,12 +7,16 @@ use std::{
     fs::{self, File, Metadata},
     io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
-use vanora_protocol::host_task::{HostTaskFile, HostTaskFileChange, HostTaskVersion};
+use vanora_protocol::host_task::{
+    HOST_TASK_CODE_PROBE_PROFILE, HostTaskCodeFingerprint, HostTaskCodePresence, HostTaskCodeProbe,
+    HostTaskFile, HostTaskFileChange, HostTaskVersion,
+};
 
 pub const MAX_REVIEW_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REVIEW_FILES: usize = 10_000;
@@ -51,6 +55,208 @@ pub fn inspect(root: &Path) -> Result<HostTaskVersion> {
         version.record(&path, file.as_ref().map(|(identity, _)| identity))
     })?;
     Ok(version.finish())
+}
+
+#[derive(Clone, Copy)]
+struct CodeProbeLimits {
+    entries: usize,
+    bytes: u64,
+    depth: usize,
+    duration: Duration,
+}
+
+const CODE_PROBE_LIMITS: CodeProbeLimits = CodeProbeLimits {
+    entries: 8_192,
+    bytes: 64 * 1024 * 1024,
+    depth: 32,
+    duration: Duration::from_secs(2),
+};
+
+/// Look for local code or project markers and compare complete, bounded code trees.
+///
+/// Presence is based on recognized regular filenames, not VCS metadata. The
+/// comparison covers ordinary relative paths (including empty directories) and
+/// file bytes under this probe's exclusion profile, not the legacy task copy.
+/// It is a diagnostic, not a snapshot or proof of an approved task version.
+pub fn probe_code(root: &Path) -> HostTaskCodeProbe {
+    probe_code_with_limits(root, CODE_PROBE_LIMITS)
+}
+
+fn probe_code_with_limits(root: &Path, limits: CodeProbeLimits) -> HostTaskCodeProbe {
+    let started = Instant::now();
+    // Check between operations; an individual OS filesystem call cannot be preempted.
+    let check_time = || {
+        ensure!(
+            started.elapsed() < limits.duration,
+            "code probe exceeded its time limit"
+        );
+        Ok(())
+    };
+    let mut probe = CodeProbe {
+        limits,
+        entries_left: limits.entries,
+        present: false,
+        version: TreeVersion::with_domain(b"vanora-host-task-code-probe-v1\0"),
+    };
+    let result = Directory::open_for_code_probe(root, &check_time)
+        .and_then(|root| probe.walk(&root, "", 0, &check_time))
+        .and_then(|()| check_time());
+    // A partial walk can establish presence but never absence or equivalence.
+    match (result, probe.present) {
+        (Ok(()), false) => HostTaskCodeProbe::empty(),
+        (Ok(()), true) => HostTaskCodeProbe {
+            presence: HostTaskCodePresence::Present,
+            fingerprint: Some(HostTaskCodeFingerprint {
+                profile: HOST_TASK_CODE_PROBE_PROFILE.to_owned(),
+                version: probe.version.finish(),
+            }),
+            detail: None,
+        },
+        (Err(error), present) => {
+            let mut incomplete = HostTaskCodeProbe::unknown(error.to_string());
+            if present {
+                incomplete.presence = HostTaskCodePresence::Present;
+            }
+            incomplete
+        }
+    }
+}
+
+struct CodeProbe {
+    limits: CodeProbeLimits,
+    entries_left: usize,
+    present: bool,
+    version: TreeVersion,
+}
+
+impl CodeProbe {
+    fn walk(
+        &mut self,
+        directory: &Directory,
+        prefix: &str,
+        depth: usize,
+        check_time: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_time()?;
+        ensure!(
+            depth <= self.limits.depth,
+            "code probe exceeded its depth limit"
+        );
+        let modified = directory
+            .modified()
+            .context("could not inspect code probe directory")?;
+        let mut names = Vec::new();
+        directory.visit_names(check_time, |name| {
+            // Count every enumerated entry, including those we will not open.
+            ensure!(self.entries_left > 0, "code probe exceeded its entry limit");
+            self.entries_left -= 1;
+            let name = name
+                .to_str()
+                .context("code probe found a non-Unicode path")?;
+            if !excluded_from_code_probe(name) {
+                ensure!(
+                    !name.contains('\\'),
+                    "code probe found a path with a backslash"
+                );
+                names.push(name.to_owned());
+            }
+            Ok(())
+        })?;
+        names.sort_unstable();
+        for name in names {
+            check_time()?;
+            let path = directory.path.join(&name);
+            let (mut file, metadata) = directory
+                .open_child(OsStr::new(&name), &path)
+                .context("code probe found an unreadable or unsupported entry")?;
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if metadata.is_dir() {
+                self.version.record(&relative, None)?;
+                self.walk(
+                    &directory.probe_child(path, file),
+                    &relative,
+                    depth + 1,
+                    check_time,
+                )?;
+            } else {
+                self.present |= is_code_marker(&name);
+                let remaining = self.limits.bytes - self.version.bytes;
+                ensure!(
+                    metadata.len() <= remaining,
+                    "code probe exceeded its byte limit"
+                );
+                // The reader can consume one extra byte to verify EOF. Finding
+                // it invalidates the entire probe, even at the byte limit.
+                let identity = scan_file_checked(&mut file, &metadata, None, check_time)
+                    .context("code probe could not read a complete file")?;
+                self.version.record(&relative, Some(&identity))?;
+            }
+        }
+        check_time()?;
+        ensure!(
+            modified
+                == directory
+                    .modified()
+                    .context("could not recheck code probe directory")?,
+            "code probe directory changed during enumeration"
+        );
+        Ok(())
+    }
+}
+
+// These ASCII-case-insensitive basename rules apply at every level below the
+// root, regardless of entry type. Do not consult ignore files or project tools:
+// the profile must work the same in plain directories and VCS checkouts.
+fn excluded_from_code_probe(name: &str) -> bool {
+    // VCS, local administration, and common build/dependency/cache output.
+    const ADMIN_AND_OUTPUT: &str = "\
+        .git .hg .svn .bzr .ds_store thumbs.db target build dist out obj coverage node_modules \
+        .cache .cargo-home .gradle .next .nuxt .svelte-kit .turbo .venv venv .tox .nox \
+        __pycache__ .pytest_cache .mypy_cache .ruff_cache cmakefiles cmakecache.txt";
+    // Common credential stores and sensitive filename conventions, not a secret detector.
+    const CREDENTIALS: &str = "\
+        .env .envrc .direnv .git-credentials .gitconfig .ssh .gnupg .aws .azure .kube .docker \
+        .netrc _netrc .npmrc .pypirc .yarnrc .yarnrc.yml .credentials credentials \
+        credentials.json credentials.toml auth.json .secrets secrets secrets.json secrets.toml \
+        secrets.yaml secrets.yml id_rsa id_dsa id_ecdsa id_ed25519";
+    let name = name.to_ascii_lowercase();
+    name == VANORA_DIRECTORY
+        || ADMIN_AND_OUTPUT
+            .split_ascii_whitespace()
+            .any(|excluded| name == excluded)
+        || CREDENTIALS
+            .split_ascii_whitespace()
+            .any(|excluded| name == excluded)
+        || name.starts_with(".env.")
+        || [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+fn is_code_marker(name: &str) -> bool {
+    const PROJECT_FILES: &str = "\
+        cargo.toml package.json pyproject.toml requirements.txt pipfile go.mod pom.xml \
+        makefile gnumakefile cmakelists.txt dockerfile containerfile meson.build gemfile \
+        rakefile composer.json pubspec.yaml";
+    const CODE_EXTENSIONS: &str = "\
+        rs c h cc cpp cxx hpp m mm go py pyi js mjs cjs jsx ts tsx mts cts vue svelte html css \
+        java kt kts scala cs csproj fs swift rb php lua sh bash ps1 dart zig ex exs erl hs clj ml \
+        nix sql gradle";
+    PROJECT_FILES
+        .split_ascii_whitespace()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
+        || Path::new(name)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| {
+                CODE_EXTENSIONS
+                    .split_ascii_whitespace()
+                    .any(|marker| extension.eq_ignore_ascii_case(marker))
+            })
 }
 
 /// Copy a Host's own files to an empty task directory and verify the copy.
@@ -220,8 +426,12 @@ struct TreeVersion {
 
 impl TreeVersion {
     fn new() -> Self {
+        Self::with_domain(b"vanora-host-task-files-v1\0")
+    }
+
+    fn with_domain(domain: &[u8]) -> Self {
         Self {
-            hash: Sha256::new_with_prefix(b"vanora-host-task-files-v1\0"),
+            hash: Sha256::new_with_prefix(domain),
             files: 0,
             bytes: 0,
         }
@@ -409,15 +619,24 @@ fn excluded(name: &OsStr) -> bool {
 fn scan_file(
     file: &mut File,
     metadata: &Metadata,
-    mut output: Option<File>,
+    output: Option<File>,
     is_cancelled: &dyn Fn() -> bool,
+) -> Result<HostTaskFile> {
+    scan_file_checked(file, metadata, output, &|| check_cancelled(is_cancelled))
+}
+
+fn scan_file_checked(
+    file: &mut File,
+    metadata: &Metadata,
+    mut output: Option<File>,
+    check: &impl Fn() -> Result<()>,
 ) -> Result<HostTaskFile> {
     let mut hash = Sha256::new();
     let mut bytes = 0_u64;
     let mut buffer = [0; 64 * 1024];
     let mut reader = file.take(metadata.len().saturating_add(1));
     loop {
-        check_cancelled(is_cancelled)?;
+        check()?;
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -465,9 +684,78 @@ pub(crate) struct Directory {
     pub(crate) path: PathBuf,
     #[cfg(unix)]
     pub(crate) handle: File,
+    #[cfg(windows)]
+    probe_guard: Option<std::sync::Arc<ProbeDirectoryGuard>>,
+}
+
+#[cfg(windows)]
+struct ProbeDirectoryGuard {
+    _file: File,
+    _parent: Option<std::sync::Arc<Self>>,
 }
 
 impl Directory {
+    fn probe_child(&self, path: PathBuf, handle: File) -> Self {
+        #[cfg(unix)]
+        {
+            Self::from_opened(path, handle)
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                path,
+                probe_guard: Some(std::sync::Arc::new(ProbeDirectoryGuard {
+                    _file: handle,
+                    _parent: self.probe_guard.clone(),
+                })),
+            }
+        }
+    }
+
+    fn open_for_code_probe(path: &Path, check: &impl Fn() -> Result<()>) -> Result<Self> {
+        check()?;
+        // Reject links even in the supplied root's ancestors. Canonicalizing
+        // the whole path up front would hide those links.
+        let path = std::path::absolute(path).context("could not resolve code probe root")?;
+        let mut components = path.components().peekable();
+        let mut anchor = PathBuf::new();
+        while matches!(
+            components.peek(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        ) {
+            anchor.push(components.next().expect("peeked component").as_os_str());
+        }
+        let mut current = Self::open(&anchor).context("could not open code probe root")?;
+        #[cfg(windows)]
+        {
+            let (handle, metadata) = Self::open_windows_path(&current.path, true)?;
+            ensure!(metadata.is_dir(), "code probe root must be a directory");
+            current = current.probe_child(current.path.clone(), handle);
+        }
+        for component in components {
+            check()?;
+            let name = component.as_os_str();
+            let child = current.path.join(name);
+            let (file, metadata) = current
+                .open_child(name, &child)
+                .context("could not open code probe root without following links")?;
+            ensure!(metadata.is_dir(), "code probe root must be a directory");
+            current = current.probe_child(child, file);
+        }
+        Ok(current)
+    }
+
+    fn modified(&self) -> Result<SystemTime> {
+        #[cfg(unix)]
+        let metadata = self.handle.metadata()?;
+        #[cfg(not(unix))]
+        let metadata = {
+            self.ensure_current_path()?;
+            fs::symlink_metadata(&self.path)?
+        };
+        Ok(metadata.modified()?)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let metadata = fs::symlink_metadata(path)?;
         ensure!(
@@ -490,9 +778,12 @@ impl Directory {
             );
             Ok(Self { path, handle })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Ok(Self { path })
+            Ok(Self {
+                path,
+                probe_guard: None,
+            })
         }
     }
 
@@ -501,19 +792,31 @@ impl Directory {
         Self { path, handle }
     }
 
-    #[cfg(unix)]
     fn names(&self, is_cancelled: &dyn Fn() -> bool) -> Result<Vec<OsString>> {
-        use std::os::unix::ffi::OsStrExt;
         let mut names = Vec::new();
+        self.visit_names(&|| check_cancelled(is_cancelled), |name| {
+            names.push(name.to_owned());
+            Ok(())
+        })?;
+        Ok(names)
+    }
+
+    #[cfg(unix)]
+    fn visit_names(
+        &self,
+        check: &impl Fn() -> Result<()>,
+        mut visit: impl FnMut(&OsStr) -> Result<()>,
+    ) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
         for entry in rustix::fs::Dir::read_from(&self.handle)? {
-            check_cancelled(is_cancelled)?;
+            check()?;
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
-                names.push(OsStr::from_bytes(name).to_owned());
+                visit(OsStr::from_bytes(name))?;
             }
         }
-        Ok(names)
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -565,20 +868,26 @@ impl Directory {
         )?))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     pub(crate) fn from_opened(path: PathBuf, _handle: File) -> Self {
-        Self { path }
+        Self {
+            path,
+            probe_guard: None,
+        }
     }
 
     #[cfg(not(unix))]
-    fn names(&self, is_cancelled: &dyn Fn() -> bool) -> Result<Vec<OsString>> {
+    fn visit_names(
+        &self,
+        check: &impl Fn() -> Result<()>,
+        mut visit: impl FnMut(&OsStr) -> Result<()>,
+    ) -> Result<()> {
         self.ensure_current_path()?;
-        let mut names = Vec::new();
         for entry in fs::read_dir(&self.path)? {
-            check_cancelled(is_cancelled)?;
-            names.push(entry?.file_name());
+            check()?;
+            visit(&entry?.file_name())?;
         }
-        Ok(names)
+        Ok(())
     }
 
     #[cfg(not(unix))]
@@ -593,12 +902,16 @@ impl Directory {
 
     #[cfg(not(unix))]
     pub(crate) fn open_child(&self, _name: &OsStr, path: &Path) -> Result<(File, Metadata)> {
-        use std::os::windows::fs::OpenOptionsExt;
+        Self::open_windows_path(path, self.probe_guard.is_some())
+    }
 
-        // BACKUP_SEMANTICS allows opening directories. OPEN_REPARSE_POINT
-        // prevents opening a file through a newly substituted reparse point.
-        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    #[cfg(windows)]
+    fn open_windows_path(path: &Path, probe: bool) -> Result<(File, Metadata)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+
         let metadata = fs::symlink_metadata(path)?;
         if is_redirect(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
             return Err(UnsupportedEntry.into());
@@ -607,10 +920,19 @@ impl Directory {
             dunce::canonicalize(path)? == path,
             "task path was redirected"
         );
-        let file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        options
             .read(true)
-            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-            .open(path)?;
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        if probe {
+            // Keep the opened ancestor chain alive for the probe. Do not share
+            // rights that would allow renaming or redirecting these directories.
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let file = options.open(path)?;
+        if probe {
+            verify_windows_probe_handle(&file, path)?;
+        }
         let opened = file.metadata()?;
         ensure!(
             !is_redirect(&opened)
@@ -637,6 +959,41 @@ impl Directory {
     }
 }
 
+#[cfg(windows)]
+fn verify_windows_probe_handle(file: &File, expected: &Path) -> Result<()> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+
+    let mut path = vec![0_u16; 260];
+    loop {
+        // SAFETY: `file` holds the handle and `path` is writable for the supplied length.
+        let size = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        ensure!(
+            size > 0 && size <= 32_768,
+            "could not verify the opened code probe path"
+        );
+        if size >= path.len() {
+            path.resize(size + 1, 0);
+            continue;
+        }
+        let opened = PathBuf::from(OsString::from_wide(&path[..size]));
+        ensure!(
+            dunce::simplified(&opened).as_os_str() == dunce::simplified(expected).as_os_str(),
+            "an opened code probe path was redirected"
+        );
+        return Ok(());
+    }
+}
+
 fn is_redirect(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -651,6 +1008,160 @@ fn is_redirect(metadata: &Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_probe_reports_absence_for_empty_and_non_code_trees() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = dunce::canonicalize(workspace.path())?;
+        let empty = probe_code(&root);
+        assert_eq!(empty.presence, HostTaskCodePresence::Absent);
+        assert!(empty.fingerprint.is_none());
+
+        fs::write(root.join("README.md"), b"notes only")?;
+        fs::create_dir(root.join("directory.rs"))?;
+        fs::create_dir(root.join("dist"))?;
+        fs::write(root.join("dist/generated.js"), b"ignored code")?;
+        assert_eq!(probe_code(&root).presence, HostTaskCodePresence::Absent);
+        fs::write(root.join("Makefile"), b"all:")?;
+        assert_eq!(probe_code(&root).presence, HostTaskCodePresence::Present);
+        Ok(())
+    }
+
+    #[test]
+    fn code_probe_compares_relative_paths_and_contents_without_git() -> Result<()> {
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let a_root = dunce::canonicalize(a.path())?;
+        let b_root = dunce::canonicalize(b.path())?;
+        for (root, ignored) in [(&a_root, b"first"), (&b_root, b"other")] {
+            fs::create_dir_all(root.join("src/empty"))?;
+            fs::write(root.join("src/main.rs"), b"fn main() {}")?;
+            fs::write(root.join("README.md"), b"notes")?;
+            for dir in [".hg", ".vanora", "node_modules", ".aws"] {
+                fs::create_dir(root.join(dir))?;
+                fs::write(root.join(dir).join("ignored"), ignored)?;
+            }
+            fs::write(root.join("credentials.json"), ignored)?;
+        }
+        for name in [".git", ".ENV", ".env.local", "private.pem"] {
+            assert!(excluded_from_code_probe(name));
+        }
+        let left = probe_code(&a_root);
+        let right = probe_code(&b_root);
+        assert_eq!(left.presence, HostTaskCodePresence::Present);
+        assert_eq!(right.presence, HostTaskCodePresence::Present);
+        assert!(left.detail.is_none() && right.detail.is_none());
+        let equal = left.fingerprint.expect("complete code tree");
+        assert_eq!(equal.version.files, 2);
+        assert_eq!(right.fingerprint.as_ref(), Some(&equal));
+
+        fs::write(b_root.join("src/main.rs"), b"fn test() {}")?;
+        let changed = probe_code(&b_root).fingerprint.expect("complete code tree");
+        assert_eq!(changed.version.bytes, equal.version.bytes);
+        assert_ne!(changed, equal);
+        fs::write(b_root.join("src/main.rs"), b"fn main() {}")?;
+        fs::rename(b_root.join("src/empty"), b_root.join("src/renamed"))?;
+        let renamed = probe_code(&b_root).fingerprint.expect("complete code tree");
+        assert_ne!(renamed, equal);
+        Ok(())
+    }
+
+    #[test]
+    fn code_probe_does_not_report_partial_fingerprints_on_budget_exhaustion() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = dunce::canonicalize(workspace.path())?;
+        fs::create_dir(root.join("target"))?;
+        fs::create_dir(root.join("node_modules"))?;
+        fs::create_dir(root.join("nested"))?;
+        for limits in [
+            CodeProbeLimits {
+                entries: 1,
+                ..CODE_PROBE_LIMITS
+            },
+            CodeProbeLimits {
+                depth: 0,
+                ..CODE_PROBE_LIMITS
+            },
+            CodeProbeLimits {
+                duration: Duration::ZERO,
+                ..CODE_PROBE_LIMITS
+            },
+        ] {
+            let result = probe_code_with_limits(&root, limits);
+            assert_eq!(result.presence, HostTaskCodePresence::Unknown);
+            assert!(result.fingerprint.is_none());
+            assert!(result.detail.is_some());
+        }
+
+        fs::write(root.join("README.md"), b"text")?;
+        fs::write(root.join("app.rs"), b"code")?;
+        let short = probe_code_with_limits(
+            &root,
+            CodeProbeLimits {
+                bytes: 7,
+                ..CODE_PROBE_LIMITS
+            },
+        );
+        assert_eq!(short.presence, HostTaskCodePresence::Present);
+        assert!(short.fingerprint.is_none());
+        assert!(short.detail.is_some());
+        let exact = probe_code_with_limits(
+            &root,
+            CodeProbeLimits {
+                bytes: 8,
+                ..CODE_PROBE_LIMITS
+            },
+        );
+        assert_eq!(
+            exact.fingerprint.expect("at the byte limit").version.bytes,
+            8
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_probe_does_not_follow_included_links_or_linked_roots() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = dunce::canonicalize(workspace.path())?;
+        let outside = dunce::canonicalize(outside.path())?;
+        fs::create_dir(outside.join("nested"))?;
+        fs::write(outside.join("nested/app.rs"), b"not local code")?;
+        symlink(outside.join("nested/app.rs"), root.join("linked.rs"))?;
+        let unsupported = probe_code(&root);
+        assert_eq!(unsupported.presence, HostTaskCodePresence::Unknown);
+        assert!(unsupported.fingerprint.is_none());
+
+        fs::write(root.join("app.rs"), b"local code")?;
+        let present = probe_code(&root);
+        assert_eq!(present.presence, HostTaskCodePresence::Present);
+        assert!(present.fingerprint.is_none());
+        symlink(&outside, root.join("linked-dir"))?;
+        for linked in [root.join("linked-dir/"), root.join("linked-dir/nested")] {
+            let result = probe_code(&linked);
+            assert_eq!(result.presence, HostTaskCodePresence::Unknown);
+            assert!(result.fingerprint.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn code_probe_holds_its_windows_ancestor_directories() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = dunce::canonicalize(workspace.path())?;
+        let ancestor = root.join("ancestor");
+        let nested = ancestor.join("child");
+        fs::create_dir_all(&nested)?;
+        let guarded = Directory::open_for_code_probe(&nested, &|| Ok(()))?;
+        assert!(fs::rename(&ancestor, root.join("moved")).is_err());
+        drop(guarded);
+        fs::rename(&ancestor, root.join("moved"))?;
+        Ok(())
+    }
 
     fn files(root: &Path) -> Result<()> {
         fs::create_dir_all(root.join("submodule/empty"))?;
