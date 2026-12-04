@@ -266,19 +266,23 @@ pub(crate) fn save(mode: &mut SessionMode, tabs: &mut [Tab], active: usize, mode
 mod tests {
     use super::*;
 
-    #[test]
-    fn role_model_picker_accepts_navigation_typing_and_an_optional_role() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let resources = LocalTabResources {
-            directory: directory.path().to_path_buf(),
+    fn resources(directory: &Path) -> LocalTabResources {
+        LocalTabResources {
+            directory: directory.to_path_buf(),
             workspace_trusted: false,
-            agent_user_dir: directory.path().join("agents"),
+            agent_user_dir: directory.join("agents"),
             prompt_paths: Vec::new(),
             skill_paths: Vec::new(),
             templates: Arc::default(),
             skills: Arc::default(),
             plugin_commands: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn role_model_picker_accepts_navigation_typing_and_an_optional_role() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let resources = resources(directory.path());
         let mut app = App::new("OpenAI", None, "parent", String::new(), None);
         app.model_autocomplete_items =
             vec![prompt_model_autocomplete_item("openai", "child", None)];
@@ -338,6 +342,70 @@ mod tests {
             Some("worker")
         );
         assert!(open_picker(&mut app, &resources, Some("unknown")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn role_model_picker_aligns_long_and_saved_choices() -> Result<()> {
+        widgets::init_test_theme();
+        let directory = tempfile::tempdir()?;
+        let mut app = App::new("Vanora", None, "parent", String::new(), None);
+        let long_id = "deepseek/deepseek-v4.1-flash-1017";
+        let long_name = "DeepSeek V4.1 Flash 1017";
+        app.model_autocomplete_items = vec![
+            prompt_model_autocomplete_item("vanora", long_id, Some(long_name)),
+            prompt_model_autocomplete_item("vanora", "模型", Some("Short model")),
+        ];
+        open_picker(&mut app, &resources(directory.path()), Some("explorer"))?;
+        let choices = app
+            .role_model_picker
+            .as_mut()
+            .context("role picker")?
+            .choices_mut();
+        choices.selected = choices
+            .filtered_position(&format!("vanora/{long_id}"))
+            .context("DeepSeek model choice")?;
+
+        let render = |width| {
+            widgets::overlays::transcript_dock(&app, width, usize::from(width), usize::MAX)
+                .0
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let wide = render(100);
+        let description_column = wide
+            .iter()
+            .find_map(|row| row.split_once(long_name))
+            .map(|(prefix, _)| {
+                assert!(prefix.starts_with(&format!("│ →   {long_id} (vanora)")));
+                display_width(prefix)
+            })
+            .context("wide DeepSeek model row")?;
+        for (label, name) in [
+            ("│   ✓ Inherit", "Use the inherited model"),
+            ("│     模型 (vanora)", "Short model"),
+        ] {
+            let (prefix, _) = wide
+                .iter()
+                .find_map(|row| row.split_once(name))
+                .context("wide model row")?;
+            assert!(prefix.starts_with(label));
+            assert_eq!(display_width(prefix), description_column);
+        }
+
+        let narrow = render(32);
+        let selected = narrow
+            .iter()
+            .find(|row| row.starts_with("│ →   deepseek/"))
+            .context("narrow DeepSeek model row")?;
+        assert!(selected.ends_with("… │"));
+        assert_eq!(display_width(selected), 32);
         Ok(())
     }
 }

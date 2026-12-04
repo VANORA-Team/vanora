@@ -819,6 +819,10 @@ fn select_row_with_cursor(
     width: u16,
 ) -> Line<'static> {
     let content = select_row_content(cursor, label, description, selected, width);
+    select_item_line(content, selected, width)
+}
+
+fn select_item_line(content: String, selected: bool, width: u16) -> Line<'static> {
     let style = if selected {
         theme::style(Some("text"), Some("selectedBg"))
     } else {
@@ -3204,6 +3208,24 @@ fn role_model_picker_block(app: &App, width: u16) -> PickerBlock {
         )));
     }
     rows.push(runs_row(query_row_runs(&choices.query, width, true)));
+    let saved_model = role.map(|role| picker.saved_model(role));
+    let gutter_width = display_width(SELECT_CURSOR) + if saved_model.is_some() { 2 } else { 0 };
+    let content_width = usize::from(width).saturating_sub(gutter_width);
+    // Measure all matches so the second column stays in place as the list scrolls.
+    // On narrow terminals give the model label the entire row after the markers.
+    let show_description = usize::from(width) > SELECT_DESCRIPTION_MIN_WIDTH;
+    let label_width = if show_description {
+        let max_label_width = content_width - content_width / 3;
+        choices
+            .filtered
+            .iter()
+            .map(|index| display_width(&choices.items[*index].label))
+            .max()
+            .unwrap_or_default()
+            .min(max_label_width)
+    } else {
+        content_width
+    };
     let visible = crate::role_models::VISIBLE_ROWS;
     let start = choices
         .selected
@@ -3217,29 +3239,38 @@ fn role_model_picker_block(app: &App, width: u16) -> PickerBlock {
         .take(visible)
     {
         let item = &choices.items[*item];
-        let (label, description) = match role {
-            Some(role) => {
-                let label = if picker.saved_model(role) == item.value {
-                    format!("✓ {}", item.label)
-                } else {
-                    item.label.clone()
-                };
-                (label, item.description.clone())
-            }
-            None => (
-                item.label.clone(),
-                picker.role_model_label(&item.value, parent),
-            ),
+        let selected = choices.selected == index;
+        let cursor = if selected { SELECT_CURSOR } else { "  " };
+        let marker = match saved_model {
+            Some(saved) if saved == item.value => "✓ ",
+            Some(_) => "  ",
+            None => "",
         };
+        let label = super::status_line::truncate_right(&item.label, label_width);
+        let mut content = format!("{cursor}{marker}{label}");
+        if show_description {
+            let description = if role.is_some() {
+                sanitize_single_line(&item.description)
+            } else {
+                picker.role_model_label(&item.value, parent)
+            };
+            if !description.is_empty() {
+                let padding = label_width - display_width(&label) + 2;
+                let description_width = content_width.saturating_sub(label_width + 2);
+                let description =
+                    super::status_line::truncate_right(&description, description_width);
+                content.push_str(&" ".repeat(padding));
+                content.push_str(&description);
+            }
+        }
         rows.push_item(
-            [select_row(
-                &label,
-                &description,
-                choices.selected == index,
+            [select_item_line(
+                text::clip_text(&content, usize::from(width)),
+                selected,
                 width,
             )],
             index,
-            choices.selected == index,
+            selected,
         );
     }
     if choices.filtered.is_empty() {
