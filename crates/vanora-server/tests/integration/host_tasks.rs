@@ -25,7 +25,9 @@ use vanora_protocol::{
     AskQuestion, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, GranularApprovalPolicy,
     InteractionKind, InteractionRequestMessage, InteractionResponse, PermissionDecision,
     PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
-    host_task::{HostTaskRecord, HostTaskRequest, HostTaskStatus},
+    host_task::{
+        HostTaskCodePresence, HostTaskExecution, HostTaskRecord, HostTaskRequest, HostTaskStatus,
+    },
 };
 use vanora_server::{SessionManager, read_local_host_tasks, serve_without_durable};
 
@@ -106,6 +108,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
         workspace: b_workspace.to_str().unwrap().to_owned(),
         task: TASK.to_owned(),
         working_directory: WORKING_DIRECTORY.to_owned(),
+        execution: None,
         version: Some(version.clone()),
         trust_workspace: true,
         legacy_snapshot: None,
@@ -486,7 +489,7 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             client.host_task_submit(&id, &request).await.unwrap();
             let running = wait_started(&client, &id).await;
             let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
-            if cfg!(target_os = "macos") {
+            if cfg!(any(windows, target_os = "macos")) {
                 let finished = wait_terminal(&client, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
@@ -746,6 +749,443 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
     );
 }
 
+#[test]
+fn directory_task_runs_in_place_without_copy_or_review() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let target = files.path().join("selected directory");
+    let startup = files.path().join("startup");
+    let data = files.path().join("core-data");
+    fs::create_dir_all(target.join(".vanora")).unwrap();
+    fs::create_dir(&startup).unwrap();
+    fs::create_dir(&data).unwrap();
+    fs::write(target.join("input.txt"), INPUT).unwrap();
+    fs::write(
+        target.join(".vanora/permissions.json"),
+        r#"{"deny":["Write(result.txt)"]}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        // A legacy walk rejects links. An in-place task does not inspect or
+        // copy this tree just because it was selected for execution.
+        std::os::unix::fs::symlink(&startup, target.join("untouched-link")).unwrap();
+        assert!(host_task_files::inspect(&target).is_err());
+    }
+    let directory = canonical_directory_text(&target);
+    let request = execution_request(
+        HostTaskExecution::Directory {
+            path: directory.clone(),
+        },
+        TASK,
+    );
+    assert!(!request.trust_workspace);
+    let id = uuid::Uuid::new_v4().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Router::new()
+        .route("/v1/chat/completions", post(direct_model_reply))
+        .with_state(calls.clone());
+    let axes = PermissionAxes::new(SandboxMode::DangerFullAccess, ApprovalPolicy::Never);
+    let sessions = SessionStore::from_data_dir(&data);
+    let finished = run_on_core(
+        &startup,
+        &data,
+        sessions.clone(),
+        axes,
+        model.clone(),
+        async |client, _| {
+            // A stored trust preference is not an implicit grant to the task.
+            client
+                .set_host_workspace_trust(&directory, true)
+                .await
+                .unwrap();
+            let queued = client.host_task_submit(&id, &request).await.unwrap();
+            assert_eq!(queued.checkout, directory);
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            assert_eq!(finished.workspace, directory);
+            assert_eq!(
+                finished.working_directory.as_deref(),
+                Some(directory.as_str())
+            );
+            assert!(finished.observed_version.is_none());
+            assert!(finished.request.version.is_none());
+            assert!(!finished.changes_available);
+            assert!(!target.join(".vanora/host-tasks").exists());
+            assert!(!startup.join("result.txt").exists());
+            if cfg!(any(windows, target_os = "macos")) {
+                assert!(!target.join("result.txt").exists());
+            } else {
+                assert_eq!(
+                    fs::read_to_string(target.join("result.txt")).unwrap(),
+                    WRITTEN
+                );
+            }
+            assert_status(client.host_task_changes(&id).await.unwrap_err(), 404);
+            assert_status(
+                client
+                    .host_task_source_code(session_id(&finished))
+                    .await
+                    .unwrap_err(),
+                403,
+            );
+            let status = client
+                .session_workspace(session_id(&finished))
+                .await
+                .unwrap();
+            assert_eq!(status.path, directory);
+            assert_eq!(status.trusted, Some(false));
+            let expected_mode = if cfg!(any(windows, target_os = "macos")) {
+                SandboxMode::ReadOnly
+            } else {
+                SandboxMode::WorkspaceWrite
+            };
+            assert_eq!(
+                reported_permissions(&client, session_id(&finished)).await,
+                permission_settings(PermissionAxes::new(expected_mode, ApprovalPolicy::Never))
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            finished
+        },
+    );
+    let history = sessions
+        .load(session_id(&finished).parse().unwrap())
+        .unwrap();
+    assert_eq!(
+        history.cwd(),
+        Some(target.canonicalize().unwrap().as_path())
+    );
+    // A completed record can still be inspected after the approved location
+    // has moved, but reattaching must not open a new/replacement workspace.
+    let moved = files.path().join("moved-project");
+    fs::rename(&target, &moved).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&moved, &target).unwrap();
+    run_on_core(&startup, &data, sessions, axes, model, async |client, _| {
+        let retry = client.host_task_submit(&id, &request).await.unwrap();
+        assert_eq!(retry.session_id, finished.session_id);
+        assert_eq!(retry.status, HostTaskStatus::Completed);
+        assert_status(
+            client
+                .session_snapshot(session_id(&retry))
+                .await
+                .unwrap_err(),
+            503,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
+}
+
+async fn direct_model_reply(
+    State(calls): State<Arc<AtomicUsize>>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    let step = calls.fetch_add(1, Ordering::SeqCst);
+    let messages = request["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["role"] == "system"
+            && message["content"]
+                .to_string()
+                .contains("Changes here are made in place")
+    }));
+    if let Some(tool) = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "direct_write")
+    {
+        let content = tool["content"].to_string();
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                content.contains("read-only sandbox denies file writes"),
+                "{tool:?}"
+            );
+        } else {
+            assert!(content.contains("Successfully wrote"), "{tool:?}");
+        }
+        model_sse(
+            step,
+            json!({"role": "assistant", "content": RESULT}),
+            "stop",
+        )
+    } else {
+        model_sse(
+            step,
+            tool_call(
+                "direct_write",
+                "write",
+                json!({"path": "result.txt", "content": WRITTEN}),
+            ),
+            "tool_calls",
+        )
+    }
+}
+
+#[test]
+fn temporary_task_starts_empty_and_retains_one_directory_across_retry() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let startup = files.path().join("startup");
+    let data = files.path().join("core-data");
+    fs::create_dir(&startup).unwrap();
+    fs::write(startup.join("do-not-copy.txt"), INPUT).unwrap();
+    fs::create_dir(&data).unwrap();
+    let request = execution_request(
+        HostTaskExecution::Temporary,
+        "Check that the workspace is empty.",
+    );
+    let id = uuid::Uuid::new_v4().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Router::new()
+        .route("/v1/chat/completions", post(temporary_model_reply))
+        .with_state(calls.clone());
+    let axes = PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never);
+    let sessions = SessionStore::from_data_dir(&data);
+    let finished = run_on_core(
+        &startup,
+        &data,
+        sessions.clone(),
+        axes,
+        model.clone(),
+        async |client, _| {
+            let (first, duplicate) = tokio::join!(
+                client.host_task_submit(&id, &request),
+                client.host_task_submit(&id, &request),
+            );
+            assert_eq!(first.unwrap().id, duplicate.unwrap().id);
+            let finished = wait_terminal(&client, &id).await;
+            assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
+            assert_eq!(finished.result.as_deref(), Some(RESULT));
+            assert!(finished.workspace.is_empty());
+            assert!(finished.observed_version.is_none());
+            assert!(!finished.changes_available);
+            let cwd = Path::new(finished.working_directory.as_deref().unwrap());
+            assert_eq!(cwd, Path::new(&finished.checkout));
+            assert_eq!(canonical_directory_text(cwd), finished.checkout);
+            assert!(!cwd.starts_with(Path::new(&canonical_directory_text(&startup))));
+            assert!(!cwd.starts_with(Path::new(&canonical_directory_text(&data))));
+            assert!(cwd.file_name().unwrap().to_string_lossy().contains(&id));
+            assert!(!cwd.join("do-not-copy.txt").exists());
+            let mut changed = request.clone();
+            changed.execution = Some(HostTaskExecution::Directory {
+                path: canonical_directory_text(&startup),
+            });
+            assert_status(
+                client.host_task_submit(&id, &changed).await.unwrap_err(),
+                409,
+            );
+            finished
+        },
+    );
+    let cwd = Path::new(&finished.checkout);
+    assert!(cwd.is_dir());
+    run_on_core(&startup, &data, sessions, axes, model, async |client, _| {
+        let replay = client.host_task_submit(&id, &request).await.unwrap();
+        assert_eq!(replay.status, HostTaskStatus::Completed);
+        assert_eq!(replay.working_directory, finished.working_directory);
+        assert_eq!(replay.session_id, finished.session_id);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        client.session_snapshot(session_id(&replay)).await.unwrap();
+    });
+    // Clean up only this test's Core-owned scratch directory.
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+async fn temporary_model_reply(
+    State(calls): State<Arc<AtomicUsize>>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    let step = calls.fetch_add(1, Ordering::SeqCst);
+    let messages = request["messages"].as_array().unwrap();
+    if let Some(tool) = messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "empty_listing")
+    {
+        assert_eq!(tool["content"], "(empty directory)");
+        model_sse(
+            step,
+            json!({"role": "assistant", "content": RESULT}),
+            "stop",
+        )
+    } else {
+        model_sse(
+            step,
+            tool_call("empty_listing", "ls", json!({"path": "."})),
+            "tool_calls",
+        )
+    }
+}
+
+#[test]
+fn direct_task_rejects_invalid_and_stale_targets() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let startup = files.path().join("startup");
+    let target = files.path().join("selected");
+    let data = files.path().join("core-data");
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::create_dir_all(startup.join(".vanora")).unwrap();
+    fs::write(startup.join("a-file"), INPUT).unwrap();
+    let directory = canonical_directory_text(&target);
+    let startup_directory = canonical_directory_text(&startup);
+    let request = execution_request(
+        HostTaskExecution::Directory {
+            path: directory.clone(),
+        },
+        ASK_TASK,
+    );
+    let model = Router::new().route("/v1/chat/completions", post(ask_model_reply));
+    run_on_core(
+        &startup,
+        &data,
+        SessionStore::from_data_dir(&data),
+        PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
+        model,
+        async |client, _| {
+            let startup_path = Path::new(&startup_directory);
+            for invalid in [
+                "relative".to_owned(),
+                startup_path.join("missing").to_str().unwrap().to_owned(),
+                canonical_directory_text(&startup.join(".vanora")),
+                canonical_directory_text(&data),
+                startup_path.join("a-file").to_str().unwrap().to_owned(),
+                startup_path
+                    .ancestors()
+                    .last()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ] {
+                let mut invalid_request = request.clone();
+                invalid_request.execution = Some(HostTaskExecution::Directory { path: invalid });
+                assert_status(
+                    client
+                        .host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid_request)
+                        .await
+                        .unwrap_err(),
+                    400,
+                );
+            }
+            #[cfg(unix)]
+            {
+                let linked = files.path().join("linked-control-metadata");
+                fs::create_dir(&linked).unwrap();
+                std::os::unix::fs::symlink(startup.join(".vanora"), linked.join(".vanora"))
+                    .unwrap();
+                let invalid = execution_request(
+                    HostTaskExecution::Directory {
+                        path: canonical_directory_text(&linked),
+                    },
+                    TASK,
+                );
+                assert_status(
+                    client
+                        .host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid)
+                        .await
+                        .unwrap_err(),
+                    400,
+                );
+            }
+            let legacy = policy_task_request(&startup, TASK);
+            for mixed in [
+                HostTaskRequest {
+                    workspace: legacy.workspace,
+                    ..request.clone()
+                },
+                HostTaskRequest {
+                    working_directory: WORKING_DIRECTORY.to_owned(),
+                    ..request.clone()
+                },
+                HostTaskRequest {
+                    version: legacy.version,
+                    ..request.clone()
+                },
+                HostTaskRequest {
+                    legacy_snapshot: Some(json!({})),
+                    ..request.clone()
+                },
+            ] {
+                let error = client
+                    .host_task_submit(&uuid::Uuid::new_v4().to_string(), &mixed)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains("legacy workspace or version"));
+            }
+            let occupying = execution_request(
+                HostTaskExecution::Directory {
+                    path: startup_directory.clone(),
+                },
+                ASK_TASK,
+            );
+            let busy = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+            for id in &busy {
+                client.host_task_submit(id, &occupying).await.unwrap();
+                assert_eq!(
+                    wait_started(&client, id).await.status,
+                    HostTaskStatus::Running
+                );
+                wait_pending_task_interaction(&client, id).await;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            assert_eq!(
+                client.host_task_submit(&id, &request).await.unwrap().status,
+                HostTaskStatus::Queued
+            );
+            let moved = target.with_file_name("original-queued-directory");
+            fs::rename(&target, moved).unwrap();
+            fs::create_dir(&target).unwrap();
+            client.cancel_host_task(&busy[0]).await.unwrap();
+            let failed = wait_terminal(&client, &id).await;
+            assert_eq!(failed.status, HostTaskStatus::Failed, "{failed:?}");
+            assert!(failed.session_id.is_none());
+            assert!(failed.started_at_ms.is_none());
+            assert!(
+                failed
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("directory changed")
+            );
+            assert_eq!(
+                client.host_task_submit(&id, &request).await.unwrap().status,
+                HostTaskStatus::Failed
+            );
+            fs::remove_dir(&target).unwrap();
+            assert_status(
+                client
+                    .host_task_submit(&uuid::Uuid::new_v4().to_string(), &request)
+                    .await
+                    .unwrap_err(),
+                400,
+            );
+            client.cancel_host_task(&busy[1]).await.unwrap();
+            for id in busy {
+                assert_eq!(
+                    wait_terminal(&client, &id).await.status,
+                    HostTaskStatus::Cancelled
+                );
+            }
+        },
+    );
+}
+
+fn execution_request(execution: HostTaskExecution, task: &str) -> HostTaskRequest {
+    // A new client need not send otherwise unused legacy fields or trust.
+    serde_json::from_value(json!({
+        "sourceSessionId": SessionId::new().to_string(),
+        "sourceHost": "source-A",
+        "task": task,
+        "execution": execution,
+    }))
+    .unwrap()
+}
+
+fn canonical_directory_text(path: &Path) -> String {
+    vanora_core::workspace_trust::resolve_workspace(path)
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
 fn policy_task_request(target: &Path, task: &str) -> HostTaskRequest {
     let workspace = vanora_core::workspace_trust::resolve_workspace(target).unwrap();
     HostTaskRequest {
@@ -754,6 +1194,7 @@ fn policy_task_request(target: &Path, task: &str) -> HostTaskRequest {
         workspace: workspace.to_str().unwrap().to_owned(),
         task: task.to_owned(),
         working_directory: WORKING_DIRECTORY.to_owned(),
+        execution: None,
         version: Some(host_task_files::inspect(target).unwrap()),
         trust_workspace: false,
         legacy_snapshot: None,
@@ -1076,7 +1517,7 @@ async fn escalation_model_reply(
         .collect::<Vec<_>>();
     if let Some(first) = results.first() {
         let content = first["content"].to_string();
-        if cfg!(target_os = "macos") {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(content.contains(ESCALATION_OUTPUT), "{content}");
         } else if !sandbox_ready {
             assert!(
@@ -1193,6 +1634,103 @@ async fn read_only_model_reply(Json(request): Json<Value>) -> impl IntoResponse 
             "tool_calls",
         )
     }
+}
+
+#[test]
+fn code_discovery_is_host_authenticated_and_scoped_to_the_selected_directory() {
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let source = files.path().join("source code");
+    let startup = files.path().join("startup");
+    let data = files.path().join("core-data");
+    for path in [&source, &startup, &data] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(source.join("app.rs"), "fn main() {}\n").unwrap();
+    let work = canonical_directory_text(&source);
+    let sessions = SessionStore::from_data_dir(&data);
+    run_on_core(
+        &startup,
+        &data,
+        sessions.clone(),
+        PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
+        Router::new(),
+        async |client, url| {
+            let roots = client.host_task_directory_roots().await.unwrap();
+            let root = Path::new(&work).ancestors().last().unwrap();
+            assert!(roots.iter().any(|entry| Path::new(&entry.path) == root));
+            #[cfg(unix)]
+            assert_eq!(roots.len(), 1);
+            let listing = client
+                .host_task_directory(root.to_str().unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(Path::new(&listing.workspace.path), root);
+
+            let origin = client.create_workspace_session(&work).await.unwrap();
+            let startup_session = client.create_session().await.unwrap();
+            let probe = client.host_task_source_code(&origin).await.unwrap();
+            assert_eq!(probe.presence, HostTaskCodePresence::Present);
+            assert_eq!(
+                probe,
+                client.host_task_destination_code(&work).await.unwrap()
+            );
+            assert!(!sessions.session_path(origin.parse().unwrap()).exists());
+            let startup_probe = client
+                .host_task_source_code(&startup_session)
+                .await
+                .unwrap();
+            assert_eq!(startup_probe.presence, HostTaskCodePresence::Absent);
+            assert!(startup_probe.fingerprint.is_none());
+            assert_status(
+                client
+                    .host_task_destination_code("relative/path")
+                    .await
+                    .unwrap_err(),
+                400,
+            );
+
+            let grant = client
+                .create_session_grant(&origin, RemoteGrantPermission::Full)
+                .await
+                .unwrap();
+            for token in ["not-a-valid-host-token".to_owned(), grant.bearer_token] {
+                let guest = RemoteServerClient::new(&url, token).unwrap();
+                assert_status(guest.host_task_directory_roots().await.unwrap_err(), 401);
+                assert_status(
+                    guest.host_task_directory(&work, None).await.unwrap_err(),
+                    401,
+                );
+                assert_status(
+                    guest.host_task_destination_code(&work).await.unwrap_err(),
+                    401,
+                );
+                assert_status(guest.host_task_source_code(&origin).await.unwrap_err(), 401);
+                let request = execution_request(HostTaskExecution::Temporary, TASK);
+                assert_status(
+                    guest
+                        .host_task_submit(&uuid::Uuid::new_v4().to_string(), &request)
+                        .await
+                        .unwrap_err(),
+                    401,
+                );
+            }
+            #[cfg(unix)]
+            {
+                // The source probe must inspect its recorded directory, not
+                // follow a replacement link to another directory.
+                fs::rename(&source, files.path().join("moved-source")).unwrap();
+                std::os::unix::fs::symlink(&startup, &source).unwrap();
+                assert_eq!(
+                    client
+                        .host_task_source_code(&origin)
+                        .await
+                        .unwrap()
+                        .presence,
+                    HostTaskCodePresence::Unknown
+                );
+            }
+        },
+    );
 }
 
 #[test]

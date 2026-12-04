@@ -394,6 +394,35 @@ async fn owner_host_task_uses_only_the_registered_workspace_test_desktop() -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn in_place_host_task_only_offers_the_selected_directory_test_desktop() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = dunce::canonicalize(directory.path())?;
+    let selected = root.join("selected");
+    let alias = root.join("alias");
+    std::fs::create_dir(&selected)?;
+    std::os::unix::fs::symlink(&selected, &alias)?;
+    let mut tested = AgentSession::new(
+        run_config(&selected)
+            .with_session_defaults(crate::SessionDefaults::default())
+            .with_host_task_checkout(&selected),
+    )?;
+    tested.configure_host_task_tools();
+    let tool = crate::computer_use::TOOL_NAME;
+    for (coordinate, allowed) in [(&root, false), (&alias, false), (&selected, true)] {
+        tested.configure_in_place_host_task_computer_use(coordinate);
+        assert_eq!(
+            tested.host_task_desktop_workspace.as_ref(),
+            allowed.then_some(&selected),
+        );
+        assert_eq!(
+            tested.tool_allowlist.as_ref().unwrap().contains(tool),
+            allowed
+        );
+    }
+    Ok(())
+}
+
 fn screenshot_png() -> Result<String> {
     let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(11, 7, Rgba([12, 51, 203, 255])));
     let mut png = Cursor::new(Vec::new());

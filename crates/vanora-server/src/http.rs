@@ -1114,7 +1114,15 @@ pub(crate) async fn attach_http_session(
     let session_id = authorize_http_session_id(principal, raw_session_id)?;
     let session =
         if let Some(task) = authorized_task_session(state, principal, session_id).await? {
-            state.sessions.attach_task_session(session_id, &task).await
+            let identity = state
+                .host_tasks
+                .directory_identity(&task)
+                .await
+                .map_err(|error| SessionHttpError::Access(SessionAccessError::Failed(error)))?;
+            state
+                .sessions
+                .attach_task_session(session_id, &task, identity)
+                .await
         } else if matches!(principal, AuthenticatedPrincipal::Grant { .. }) {
             state.sessions.attach_session(session_id).await
         } else {

@@ -1,6 +1,6 @@
 //! Session workers, supervisors, event hubs, and client attachments.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::json;
@@ -14,15 +14,17 @@ use tokio::{
     sync::watch, time::Instant,
 };
 use uuid::Uuid;
+use vanora_core::permissions::SandboxMode;
 use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use vanora_core::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentQueueStatus, AgentSession, BashControlHandle,
     CancellationToken, ComputerUseControl, EntryId, ImageContent, InteractionRequest, ModelConfig,
-    ModelRecord, ModelSpeed, PromptTemplates, RunConfig, SessionDefaults, SessionError,
-    SessionForkPosition, SessionForkSelectionError, SessionForkTarget, SessionId, SessionImport,
-    SessionReadHandle, SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog,
-    ThinkingSelection, VanoraSettings, configured_chat_models_with_config,
+    ModelRecord, ModelSpeed, PermissionMode, PromptTemplates, RunConfig, SessionDefaults,
+    SessionError, SessionForkPosition, SessionForkSelectionError, SessionForkTarget, SessionId,
+    SessionImport, SessionReadHandle, SessionSnapshot, SessionStartConfig, SessionStore,
+    SkillCatalog, ThinkingSelection, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+    ToolCommandRequest, VanoraSettings, configured_chat_models_with_config,
     select_session_fork_target,
 };
 use vanora_protocol::{
@@ -30,11 +32,15 @@ use vanora_protocol::{
     SessionActiveBash, SessionActiveCompaction, SessionActiveRun, SessionBashSummary,
     SessionCompactionSummary, SessionListItem, SessionRunSummary, SessionSettingChange,
     SessionSnapshotResponse, SessionStateChange,
+    host_task::{HostTaskExecution, HostTaskRecord},
 };
 
 use crate::active_run::ActiveRun;
 use crate::compaction_activity::CompactionUpdate;
 use crate::grants::SessionGrantStore;
+use crate::host_tasks::{
+    DirectoryIdentity, OWNER_TASK_SUBMITTER, ensure_separate_directory, revalidate_task_directory,
+};
 use crate::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
 use crate::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
 use crate::session_worker::{capture_session_snapshot, session_is_busy};
@@ -1193,6 +1199,65 @@ fn user_data_directory() -> PathBuf {
         .join(".vanora")
 }
 
+fn host_task_sandbox_ceiling(mode: SandboxMode) -> SandboxMode {
+    // The Windows broker can reuse a parent's writable grant, and macOS does
+    // not confine workspace-write shell commands. Do not widen this approval.
+    if cfg!(any(windows, target_os = "macos")) || mode == SandboxMode::ReadOnly {
+        SandboxMode::ReadOnly
+    } else {
+        SandboxMode::WorkspaceWrite
+    }
+}
+
+fn configure_task_agent(
+    agent: &mut AgentSession,
+    task: &HostTaskRecord,
+    identity: Option<DirectoryIdentity>,
+) -> Result<()> {
+    if task.request.execution.is_some() {
+        revalidate_task_directory(task, identity)?;
+        let reader = agent
+            .session_read_handle()
+            .context("missing task session reader")?;
+        ensure!(
+            resolve_workspace(reader.working_directory())? == Path::new(&task.checkout),
+            "the Host task directory changed while the session was opening"
+        );
+        let axes = agent.permission_axes();
+        let sandbox_mode = host_task_sandbox_ceiling(axes.sandbox_mode);
+        if sandbox_mode != axes.sandbox_mode {
+            agent.set_permission_axes(vanora_core::permissions::PermissionAxes {
+                sandbox_mode,
+                ..axes
+            })?;
+        }
+        if !agent.sandbox_active() {
+            // The ordinary Core may intentionally fall back to a local
+            // executor with the sandbox disabled. Do not do this for a task.
+            agent.set_tool_command_executor(Arc::new(HostTaskShellUnavailable));
+        }
+    }
+    agent.configure_host_task_tools();
+    Ok(())
+}
+
+struct HostTaskShellUnavailable;
+
+impl ToolCommandExecutor for HostTaskShellUnavailable {
+    fn sandbox_refusal(&self) -> Option<&str> {
+        Some("Host task shell commands require a working sandbox; refusing unconfined commands.")
+    }
+
+    fn awaits_sandbox(&self) -> bool {
+        // Shell availability can recover without ever adopting a local executor.
+        !cfg!(target_os = "macos")
+    }
+
+    fn execute(&self, _request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+        Box::pin(async move { bail!("{}", self.sandbox_refusal().unwrap_or_default()) })
+    }
+}
+
 impl SessionManager {
     /// Create a manager over one persistent session store and runtime config.
     pub fn new(store: SessionStore, config: RunConfig) -> Self {
@@ -1613,45 +1678,86 @@ impl SessionManager {
     pub(crate) async fn create_task_session(
         &self,
         session_id: SessionId,
-        checkout: &Path,
-        working_directory: &Path,
-        trusted: bool,
-        desktop_workspace: Option<&Path>,
+        task: &HostTaskRecord,
+        identity: Option<DirectoryIdentity>,
     ) -> Result<SessionHandle> {
-        let (config, resources) = self
-            .host_task_config(checkout, working_directory, trusted)
-            .await?;
+        let (config, resources) = self.host_task_config(task, identity).await?;
         self.supervisor.ensure_rpc_request_store()?;
         let mut agent =
             AgentSession::create_with_parent_and_id(config, self.store.clone(), None, session_id)?;
-        agent.configure_host_task_tools();
-        if let Some(workspace) = desktop_workspace {
-            agent.configure_host_task_computer_use(workspace);
-        } else {
-            agent.computer_use_control().disable_for_shared_session();
+        configure_task_agent(&mut agent, task, identity)?;
+        match (&task.request.execution, task.submitted_by.as_str()) {
+            (None, OWNER_TASK_SUBMITTER) => {
+                agent.configure_host_task_computer_use(Path::new(&task.workspace));
+            }
+            (Some(HostTaskExecution::Directory { path }), OWNER_TASK_SUBMITTER) => {
+                agent.configure_in_place_host_task_computer_use(Path::new(path));
+            }
+            _ => agent.computer_use_control().disable_for_shared_session(),
         }
         self.register_worker(agent, false, Some(resources))
     }
 
     async fn host_task_config(
         &self,
-        checkout: &Path,
-        workspace: &Path,
-        trusted: bool,
+        task: &HostTaskRecord,
+        identity: Option<DirectoryIdentity>,
     ) -> Result<(SessionStartConfig, WorkspaceSessionResources)> {
-        let mut runtime = self.workspace_run_config(workspace);
-        runtime.append_system_prompt.push(
-            "Use the verified private checkout for this Host task. Tools that search parent directories can select another project. Check the directory they resolve before running project commands or relying on their results, and keep project changes in the private checkout."
-                .to_owned(),
+        revalidate_task_directory(task, identity)?;
+        let workspace = Path::new(
+            task.working_directory
+                .as_deref()
+                .context("missing task directory")?,
         );
+        let mut runtime = self.workspace_run_config(workspace);
+        if task.request.execution.is_some() {
+            for control_dir in [
+                self.store.sessions_dir(),
+                &self.workspace_resource_options.user_config_dir,
+            ] {
+                let control_dir =
+                    resolve_workspace(control_dir).or_else(|_| std::path::absolute(control_dir))?;
+                ensure_separate_directory(workspace, &control_dir)?;
+            }
+            let mode = runtime
+                .sandbox_mode
+                .or_else(|| {
+                    runtime
+                        .permission_preset
+                        .map(|preset| preset.sandbox_mode())
+                })
+                .unwrap_or(match runtime.permission_mode {
+                    PermissionMode::ReadOnly => SandboxMode::ReadOnly,
+                    PermissionMode::Ask => SandboxMode::WorkspaceWrite,
+                    PermissionMode::Allow => SandboxMode::DangerFullAccess,
+                });
+            runtime.sandbox_mode = Some(host_task_sandbox_ceiling(mode));
+            // Subagents are not available in a Host task; do not discover their project files.
+            runtime.agent_project_dir.clear();
+        }
+        let instruction = match &task.request.execution {
+            Some(HostTaskExecution::Directory { .. }) => {
+                "Work in the approved Host directory. Changes here are made in place. Check what commands that search parent directories resolve before using them, and keep project changes in the approved directory."
+            }
+            Some(HostTaskExecution::Temporary) => {
+                "Use this task's initially empty Host directory. It is not a copy of another project. Keep task outputs in this directory and identify relevant files in your result."
+            }
+            None => {
+                "Use the verified private checkout for this Host task. Tools that search parent directories can select another project. Check the directory they resolve before running project commands or relying on their results, and keep project changes in the private checkout."
+            }
+        };
+        runtime.append_system_prompt.push(instruction.to_owned());
         let resources = self
             .workspace_resource_options
-            .load_for_host_task(workspace, trusted)
+            .load_for_host_task(workspace, task.request.trust_workspace)
             .await?;
         let config = self
             .start_config(runtime, Some(&resources))
             .await?
-            .with_host_task_checkout(checkout);
+            .with_host_task_checkout(Path::new(&task.checkout));
+        // Resource and provider setup may wait; do not launch using a directory
+        // that disappeared or was redirected while those operations ran.
+        revalidate_task_directory(task, identity)?;
         Ok((config, resources))
     }
 
@@ -1664,7 +1770,8 @@ impl SessionManager {
     pub(crate) async fn attach_task_session(
         &self,
         session_id: SessionId,
-        task: &vanora_protocol::host_task::HostTaskRecord,
+        task: &HostTaskRecord,
+        identity: Option<DirectoryIdentity>,
     ) -> std::result::Result<SessionHandle, SessionAccessError> {
         let gate = self.supervisor.attach_gate(session_id);
         let _attach = gate.lock().await;
@@ -1676,26 +1783,21 @@ impl SessionManager {
             return Err(SessionAccessError::Archived(session_id));
         }
         if let Some(session) = self.supervisor.get(session_id) {
+            if task.status.is_terminal() {
+                revalidate_task_directory(task, identity).map_err(SessionAccessError::Failed)?;
+            }
             return Ok(session);
         }
-        let Some(workspace) = task
-            .working_directory
-            .as_deref()
-            .filter(|_| task.status.is_terminal())
-        else {
+        if !task.status.is_terminal() || task.working_directory.is_none() {
             return Err(SessionAccessError::NotFound(session_id));
-        };
+        }
         let (config, resources) = self
-            .host_task_config(
-                Path::new(&task.checkout),
-                Path::new(workspace),
-                task.request.trust_workspace,
-            )
+            .host_task_config(task, identity)
             .await
             .map_err(SessionAccessError::Failed)?;
         let mut agent = AgentSession::resume_host_task(config, self.store.clone(), session_id)
             .map_err(SessionAccessError::Failed)?;
-        agent.configure_host_task_tools();
+        configure_task_agent(&mut agent, task, identity).map_err(SessionAccessError::Failed)?;
         agent.computer_use_control().disable_for_shared_session();
         self.register_worker(agent, true, Some(resources))
             .map_err(SessionAccessError::Failed)
@@ -2002,6 +2104,20 @@ impl SessionManager {
     }
 
     pub(crate) fn session_workspace(&self, session_id: SessionId) -> Result<PathBuf> {
+        self.read_session_workspace(session_id, true)
+    }
+
+    pub(crate) fn session_probe_workspace(&self, session_id: SessionId) -> Result<PathBuf> {
+        // The bounded probe opens each path component without following links.
+        // Resolving here would conceal a redirected saved working directory.
+        self.read_session_workspace(session_id, false)
+    }
+
+    fn read_session_workspace(
+        &self,
+        session_id: SessionId,
+        resolve_saved: bool,
+    ) -> Result<PathBuf> {
         if self.archived_at(session_id)?.is_some() {
             return Err(SessionAccessError::Archived(session_id).into());
         }
@@ -2013,7 +2129,11 @@ impl SessionManager {
             .cwd
             .as_deref()
             .map_or(self.default_workspace(), Path::new);
-        resolve_workspace(path)
+        if resolve_saved {
+            resolve_workspace(path)
+        } else {
+            Ok(path.to_path_buf())
+        }
     }
 
     pub(crate) fn host_session_workspace(

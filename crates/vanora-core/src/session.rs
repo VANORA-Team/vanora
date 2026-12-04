@@ -1876,9 +1876,17 @@ impl AgentSession {
         );
     }
 
-    /// Allow configured test desktops for the original workspace of a fresh owner Host task.
-    /// Call after configuring the standard Host task tools with the registered workspace path.
+    /// Allow configured test desktops for the original workspace of a legacy copy-based task.
     pub fn configure_host_task_computer_use(&mut self, workspace: &Path) {
+        self.configure_host_task_desktop(workspace, false);
+    }
+
+    /// Allow configured test desktops only for the exact directory of an owner in-place task.
+    pub fn configure_in_place_host_task_computer_use(&mut self, directory: &Path) {
+        self.configure_host_task_desktop(directory, true);
+    }
+
+    fn configure_host_task_desktop(&mut self, directory: &Path, in_place: bool) {
         let Some(checkout) = &self.host_task_checkout else {
             return;
         };
@@ -1886,11 +1894,14 @@ impl AgentSession {
             return;
         };
         let checkout = dunce::simplified(checkout);
-        let registered = dunce::simplified(workspace);
+        let registered = dunce::simplified(directory);
         let workspace = dunce::canonicalize(registered).ok().filter(|original| {
             original.as_path() == registered
-                && registered != checkout
-                && checkout.starts_with(registered)
+                && if in_place {
+                    registered == checkout && registered == dunce::simplified(&self.tool_dir)
+                } else {
+                    registered != checkout && checkout.starts_with(registered)
+                }
         });
         self.host_task_desktop_workspace = workspace;
         if self.host_task_desktop_workspace.is_some() {

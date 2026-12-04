@@ -1,14 +1,85 @@
 //! APIs for submitting, monitoring, and returning delegated work.
 
-use anyhow::{Context, Result};
-use vanora_protocol::host_task::{
-    HostTaskCompletion, HostTaskFileChange, HostTaskObservation, HostTaskRecord, HostTaskRequest,
-    HostTaskVersion,
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use vanora_protocol::{
+    host_task::{
+        HostTaskCodeProbe, HostTaskCompletion, HostTaskFileChange, HostTaskObservation,
+        HostTaskRecord, HostTaskRequest, HostTaskVersion,
+    },
+    workspace::{HostTaskDirectoryPage, HostWorkspaceDirectory},
 };
 
 use crate::{RemoteServerClient, RemoteServerHttpError};
 
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_PROBE_RESPONSE_BYTES: usize = 32 * 1024;
+const MAX_DIRECTORY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 impl RemoteServerClient {
+    /// Bind an approval receipt to this endpoint and its authorization, not a mutable Host alias.
+    pub fn host_task_destination_binding(&self) -> String {
+        use ring::digest::{Context, SHA256};
+
+        let mut digest = Context::new(&SHA256);
+        digest.update(b"vanora-host-dispatch-receipt-v1\0");
+        digest.update(self.base_url.as_str().as_bytes());
+        digest.update(b"\0");
+        digest.update(self.bearer_token.as_bytes());
+        data_encoding::HEXLOWER.encode(digest.finish().as_ref())
+    }
+
+    pub async fn host_task_directory_roots(&self) -> Result<Vec<HostWorkspaceDirectory>> {
+        let url = self.endpoint(&["v2", "host-task-directories", "roots"])?;
+        self.host_task_bounded_json(
+            self.http.get(url).timeout(DISCOVERY_TIMEOUT),
+            MAX_DIRECTORY_RESPONSE_BYTES,
+        )
+        .await
+        .context("list Host task directory roots")
+    }
+
+    /// Browse directories without opening a Vanora session.
+    pub async fn host_task_directory(
+        &self,
+        path: &str,
+        after: Option<&str>,
+    ) -> Result<HostTaskDirectoryPage> {
+        let mut url = self.endpoint(&["v2", "host-task-directories"])?;
+        url.query_pairs_mut().append_pair("path", path);
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        self.host_task_bounded_json(
+            self.http.get(url).timeout(DISCOVERY_TIMEOUT),
+            MAX_DIRECTORY_RESPONSE_BYTES,
+        )
+        .await
+        .context("browse directories for the Host task")
+    }
+
+    pub async fn host_task_destination_code(&self, path: &str) -> Result<HostTaskCodeProbe> {
+        let mut url = self.endpoint(&["v2", "host-task-code"])?;
+        url.query_pairs_mut().append_pair("path", path);
+        self.host_task_bounded_json(
+            self.http.get(url).timeout(DISCOVERY_TIMEOUT),
+            MAX_PROBE_RESPONSE_BYTES,
+        )
+        .await
+        .context("inspect code in the selected Host directory")
+    }
+
+    pub async fn host_task_source_code(&self, session: &str) -> Result<HostTaskCodeProbe> {
+        let url = self.endpoint(&["v2", "sessions", session, "host-task-code"])?;
+        self.host_task_bounded_json(
+            self.http.get(url).timeout(DISCOVERY_TIMEOUT),
+            MAX_PROBE_RESPONSE_BYTES,
+        )
+        .await
+        .context("inspect code in the source session directory")
+    }
+
     pub async fn host_tasks(&self, source_session_id: Option<&str>) -> Result<Vec<HostTaskRecord>> {
         let mut url = self.endpoint(&["v2", "host-tasks"])?;
         if let Some(id) = source_session_id {
@@ -36,6 +107,10 @@ impl RemoteServerClient {
         id: &str,
         request: &HostTaskRequest,
     ) -> Result<HostTaskRecord> {
+        ensure!(
+            request.execution.is_none() || !request.has_legacy_inputs(),
+            "a Host task execution choice cannot carry legacy workspace or version fields"
+        );
         let url = self.endpoint(&["v2", "host-tasks", id])?;
         self.host_task_json(self.http.put(url).json(request))
             .await
@@ -88,6 +163,33 @@ impl RemoteServerClient {
         self.send_host_task_request(self.http.post(url).json(completion))
             .await?;
         Ok(())
+    }
+
+    async fn host_task_bounded_json<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        limit: usize,
+    ) -> Result<T> {
+        let mut response = self.send_host_task_request(request).await?;
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|length| length <= limit as u64),
+            "Host discovery response exceeds its size limit"
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("read Host discovery response")?
+        {
+            ensure!(
+                chunk.len() <= limit - body.len(),
+                "Host discovery response exceeds its size limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).context("decode Host discovery response")
     }
 
     async fn host_task_json<T: serde::de::DeserializeOwned>(

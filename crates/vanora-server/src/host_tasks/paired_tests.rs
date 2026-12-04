@@ -1,7 +1,10 @@
 use super::*;
 use axum::http::HeaderValue;
 use vanora_core::{SessionStore, ThinkingSelection};
-use vanora_protocol::workspace::{WorkspacePathRequest, WorkspaceTrustUpdate};
+use vanora_protocol::{
+    host_task::{HostTaskCodePresence, HostTaskVersion},
+    workspace::WorkspaceTrustUpdate,
+};
 
 fn bearer(token: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
@@ -88,6 +91,41 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         target
     );
 
+    let roots = directory_roots(State(state.clone()), header.clone())
+        .await
+        .map_err(status_error)?;
+    assert_eq!(roots.headers()[header::CACHE_CONTROL], "no-store");
+    let root = target.ancestors().last().context("workspace root")?;
+    let roots: Vec<HostWorkspaceDirectory> =
+        serde_json::from_slice(&axum::body::to_bytes(roots.into_body(), 65_536).await?)?;
+    assert!(roots.iter().any(|entry| Path::new(&entry.path) == root));
+    let probe = source_code(
+        State(state.clone()),
+        header.clone(),
+        AxumPath(session_text.to_owned()),
+    )
+    .await
+    .map_err(status_error)?;
+    assert_eq!(probe.headers()[header::CACHE_CONTROL], "no-store");
+    let probe: HostTaskCodeProbe =
+        serde_json::from_slice(&axum::body::to_bytes(probe.into_body(), 65_536).await?)?;
+    assert_eq!(probe.presence, HostTaskCodePresence::Absent);
+    {
+        let _inspections = state
+            .host_tasks
+            .inspections
+            .try_acquire_many(MAX_PARALLEL_INSPECTIONS as u32)?;
+        assert!(matches!(
+            destination_code(
+                State(state.clone()),
+                header.clone(),
+                Query(workspace(&target)?)
+            )
+            .await,
+            Err(TaskError::Status(StatusCode::SERVICE_UNAVAILABLE))
+        ));
+    }
+
     let sample =
         || serde_json::from_value(serde_json::json!({"workspace": opened.path})).map(Query);
     let Json(capacity) =
@@ -104,6 +142,7 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         workspace: opened.path.clone(),
         task: "Summarize the project".to_owned(),
         working_directory: String::new(),
+        execution: None,
         version: Some(HostTaskVersion {
             sha256: "a".repeat(64),
             files: 0,
@@ -139,6 +178,28 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         .grants
         .create(session, crate::grants::SessionGrantPermission::Full, None)?;
     let guest = bearer(&grant.bearer_token)?;
+    assert!(matches!(
+        directory_roots(State(state.clone()), guest.clone()).await,
+        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
+    ));
+    assert!(matches!(
+        destination_code(
+            State(state.clone()),
+            guest.clone(),
+            Query(workspace(&target)?)
+        )
+        .await,
+        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
+    ));
+    assert!(matches!(
+        source_code(
+            State(state.clone()),
+            guest.clone(),
+            AxumPath(session_text.to_owned())
+        )
+        .await,
+        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
+    ));
     let blocked = target.join("grant-cannot-create");
     assert_eq!(
         crate::workspace::create(
@@ -263,6 +324,7 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
             workspace: path.clone(),
             task: "Produce a private review".to_owned(),
             working_directory: String::new(),
+            execution: None,
             version: Some(version.clone()),
             trust_workspace: false,
             legacy_snapshot: None,
@@ -289,7 +351,7 @@ async fn task_session_history_and_lifecycle_are_private_to_the_submitting_device
         .host_tasks
         .db(move |store| {
             assert!(matches!(
-                store.reserve(record, &[1; 32])?,
+                store.reserve(record, &[1; 32], None)?,
                 Reservation::Inserted(_)
             ));
             store.update(&saved_task_id, move |record| {
@@ -418,6 +480,7 @@ async fn paired_source_result_restricts_desktop_access_on_source_session() -> Re
         Json(HostTaskCompletion {
             id: uuid::Uuid::new_v4().to_string(),
             host: "remote-peer".to_owned(),
+            working_directory: None,
             status: HostTaskStatus::Completed,
             result: Some("done".to_owned()),
             error: None,

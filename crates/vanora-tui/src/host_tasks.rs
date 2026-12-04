@@ -1670,6 +1670,7 @@ pub(crate) fn receive(
                             workspace: target.workspace.clone(),
                             working_directory,
                             task,
+                            execution: None,
                             version: Some(version),
                             trust_workspace: false,
                             legacy_snapshot: None,
@@ -2021,6 +2022,7 @@ fn deliver_completion(
     let completion = HostTaskCompletion {
         host: row.host.clone(),
         id: record.id.clone(),
+        working_directory: record.working_directory.clone(),
         status: record.status,
         result: record.result.clone(),
         error: record.error.clone(),

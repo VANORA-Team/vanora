@@ -11,6 +11,15 @@ pub struct HostWorkspace {
     pub trusted: Option<bool>,
 }
 
+/// One page of the directory-only Host dispatch browser.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HostTaskDirectoryPage {
+    #[serde(flatten)]
+    pub workspace: HostWorkspace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct HostWorkspaceDirectory {
     pub name: String,

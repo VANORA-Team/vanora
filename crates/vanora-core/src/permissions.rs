@@ -467,7 +467,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         },
         crate::tools::host_coordination::TOOL_NAME => {
             match input.get("operation").and_then(Value::as_str) {
-                Some("discover" | "inspect" | "status") => ToolCapability::ReadOnly,
+                Some("discover" | "select" | "status") => ToolCapability::ReadOnly,
                 _ => ToolCapability::Subagent,
             }
         }
@@ -3523,9 +3523,7 @@ mod tests {
         assert!(
             decide_for("host_tasks", &json!({"operation": "discover"}), &read_only).is_allowed()
         );
-        assert!(
-            decide_for("host_tasks", &json!({"operation": "inspect"}), &read_only).is_allowed()
-        );
+        assert!(decide_for("host_tasks", &json!({"operation": "select"}), &read_only).is_allowed());
         assert!(decide_for("host_tasks", &json!({"operation": "status"}), &read_only).is_allowed());
         assert_eq!(
             decide_for("host_tasks", &json!({"operation": "delegate"}), &read_only).action,
@@ -3539,6 +3537,7 @@ mod tests {
         )
         .with_plan_active(true);
         assert!(decide_for("host_tasks", &json!({"operation": "discover"}), &plan).is_allowed());
+        assert!(decide_for("host_tasks", &json!({"operation": "select"}), &plan).is_allowed());
         assert_eq!(
             decide_for("host_tasks", &json!({"operation": "delegate"}), &plan).action,
             DecisionAction::Deny

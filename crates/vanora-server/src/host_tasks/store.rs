@@ -12,10 +12,12 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use vanora_protocol::{
     host_capacity::{HostTaskLoad, HostTaskTiming},
-    host_task::{HostTaskRecord, HostTaskStatus},
+    host_task::{HostTaskExecution, HostTaskRecord, HostTaskStatus},
 };
 
 use crate::sync::{DatabaseLock, mutex_lock};
+
+use super::DirectoryIdentity;
 
 pub(super) const DATABASE_NAME: &str = "host-tasks.sqlite";
 
@@ -31,6 +33,10 @@ CREATE TABLE IF NOT EXISTS host_tasks (
     record TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS host_tasks_by_workspace ON host_tasks(workspace, updated_at_ms DESC);
+CREATE TABLE IF NOT EXISTS host_task_directory_identities (
+    task_id TEXT PRIMARY KEY REFERENCES host_tasks(id),
+    identity TEXT NOT NULL
+);
 ";
 
 pub(super) struct Store {
@@ -80,7 +86,18 @@ impl Store {
         let records = decode_records(statement.query_map([], |row| row.get(0))?)?;
         for mut record in records {
             record.status = HostTaskStatus::Interrupted;
-            record.error = Some("Core stopped before the task finished. The checkout and session are kept for inspection.".into());
+            let notice = match record.request.execution {
+                Some(HostTaskExecution::Directory { .. }) => {
+                    "Core stopped before the task finished. The selected directory was left in place."
+                }
+                Some(HostTaskExecution::Temporary) => {
+                    "Core stopped before the task finished. Any prepared directory and session are kept for inspection."
+                }
+                None => {
+                    "Core stopped before the task finished. The checkout and session are kept for inspection."
+                }
+            };
+            record.error = Some(notice.into());
             record.updated_at_ms = now_ms();
             record.finished_at_ms = Some(record.updated_at_ms);
             save(&connection, &record)?;
@@ -101,14 +118,16 @@ impl Store {
         &self,
         record: HostTaskRecord,
         fingerprint: &[u8],
+        identity: Option<DirectoryIdentity>,
     ) -> Result<Reservation> {
-        let connection = mutex_lock(&self.connection);
+        let mut connection = mutex_lock(&self.connection);
+        let transaction = connection.transaction()?;
         if let Some(existing) =
-            existing(&connection, &record.id, &record.submitted_by, fingerprint)?
+            existing(&transaction, &record.id, &record.submitted_by, fingerprint)?
         {
             return Ok(existing);
         }
-        connection.execute(
+        transaction.execute(
             "INSERT INTO host_tasks
                 (id, fingerprint, submitted_by, status, workspace, updated_at_ms, record)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -122,7 +141,23 @@ impl Store {
                 serde_json::to_string(&record)?
             ],
         )?;
+        if let Some(identity) = identity {
+            save_directory_identity(&transaction, &record.id, identity)?;
+        }
+        transaction.commit()?;
         Ok(Reservation::Inserted(Box::new(record)))
+    }
+
+    pub(super) fn directory_identity(&self, id: &str) -> Result<Option<DirectoryIdentity>> {
+        mutex_lock(&self.connection)
+            .query_row(
+                "SELECT identity FROM host_task_directory_identities WHERE task_id=?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|identity| Ok(serde_json::from_str(&identity)?))
+            .transpose()
     }
 
     pub(super) fn get(&self, id: &str) -> Result<Option<HostTaskRecord>> {
@@ -134,17 +169,27 @@ impl Store {
         id: &str,
         update: impl FnOnce(&mut HostTaskRecord) -> bool,
     ) -> Result<(HostTaskRecord, bool)> {
-        let connection = mutex_lock(&self.connection);
-        let mut record = read(&connection, id)?.context("Host task disappeared")?;
-        let changed = update(&mut record);
-        if changed {
-            record.updated_at_ms = now_ms();
-            if record.status.is_terminal() {
-                record.finished_at_ms = Some(record.updated_at_ms);
-            }
-            save(&connection, &record)?;
+        update_record(&mutex_lock(&self.connection), id, update)
+    }
+
+    pub(super) fn update_prepared(
+        &self,
+        id: &str,
+        temporary_identity: Option<DirectoryIdentity>,
+        update: impl FnOnce(&mut HostTaskRecord) -> bool,
+    ) -> Result<(HostTaskRecord, bool)> {
+        let Some(identity) = temporary_identity else {
+            return self.update(id, update);
+        };
+        // Publish a newly allocated directory and the session link only with its identity.
+        let mut connection = mutex_lock(&self.connection);
+        let transaction = connection.transaction()?;
+        let result = update_record(&transaction, id, update)?;
+        if result.1 {
+            save_directory_identity(&transaction, id, identity)?;
         }
-        Ok((record, changed))
+        transaction.commit()?;
+        Ok(result)
     }
 
     pub(super) fn for_session(&self, session_id: &str) -> Result<Option<HostTaskRecord>> {
@@ -260,6 +305,35 @@ fn existing(
         }
     })
     .transpose()
+}
+
+fn save_directory_identity(
+    connection: &Connection,
+    id: &str,
+    identity: DirectoryIdentity,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO host_task_directory_identities (task_id, identity) VALUES (?1, ?2)",
+        params![id, serde_json::to_string(&identity)?],
+    )?;
+    Ok(())
+}
+
+fn update_record(
+    connection: &Connection,
+    id: &str,
+    update: impl FnOnce(&mut HostTaskRecord) -> bool,
+) -> Result<(HostTaskRecord, bool)> {
+    let mut record = read(connection, id)?.context("Host task disappeared")?;
+    let changed = update(&mut record);
+    if changed {
+        record.updated_at_ms = now_ms();
+        if record.status.is_terminal() {
+            record.finished_at_ms = Some(record.updated_at_ms);
+        }
+        save(connection, &record)?;
+    }
+    Ok((record, changed))
 }
 
 fn save(connection: &Connection, record: &HostTaskRecord) -> Result<()> {

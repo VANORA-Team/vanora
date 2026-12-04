@@ -140,6 +140,7 @@ fn approved_version_is_durable_and_proposal_replay_is_exact() -> Result<()> {
             workspace: "/projects/demo".to_owned(),
             task: draft.task.clone(),
             working_directory: draft.working_directory.clone(),
+            execution: None,
             version: Some(version.clone()),
             trust_workspace: false,
             legacy_snapshot: None,
@@ -432,6 +433,7 @@ fn recovered_row() -> TaskRow {
             workspace: "/workspace".to_owned(),
             working_directory: ".".to_owned(),
             task: "build".to_owned(),
+            execution: None,
             version: Some(HostTaskVersion {
                 sha256: host_task_files::digest(b"code"),
                 files: 1,
