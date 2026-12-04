@@ -30,9 +30,11 @@ use crate::access::{
 };
 use crate::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
 use crate::host_tasks::OWNER_TASK_SUBMITTER;
+use crate::participants::{ParticipantLease, resolve_connection_author};
 use crate::sessions::{
     HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager,
-    SessionSubscription, SharedEvent, fork_rpc_response, fork_session_error_text,
+    SessionSubscription, SharedEvent, WorkerRequestAuth, fork_rpc_response,
+    fork_session_error_text,
 };
 use crate::{ServerState, SessionHttpError, authenticate};
 
@@ -64,6 +66,8 @@ struct SocketDispatchAccess {
     grants: Arc<SessionGrantStore>,
     paired_input_store: Option<Arc<SessionGrantStore>>,
     desktop_connection: Option<CancellationToken>,
+    auth: WorkerRequestAuth,
+    participant_lease: ParticipantLease,
 }
 
 struct DesktopConnection(CancellationToken);
@@ -88,6 +92,8 @@ pub(crate) struct SessionWebSocketQuery {
     computer_use: bool,
     #[serde(default, rename = "computerUsePreview")]
     computer_use_preview: bool,
+    #[serde(default, rename = "participantName")]
+    participant_name: Option<String>,
 }
 
 struct HostCoordinationLease(HostCoordinationTicket);
@@ -106,6 +112,7 @@ pub(crate) async fn session_websocket(
     websocket: WebSocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
+    let author = resolve_connection_author(&principal, options.participant_name.as_deref())?;
     let revocations = state.grant_revocations.subscribe();
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN.into());
@@ -157,6 +164,7 @@ pub(crate) async fn session_websocket(
                 (sessions, host_tasks),
                 grants,
                 principal,
+                author,
                 revocations,
                 options,
             )
@@ -218,6 +226,7 @@ pub(crate) enum SocketOutput {
 }
 
 /// One record from a session subscription on its way to the socket writer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionOutput {
     Record(RpcOutputRecord),
     /// A runtime event that was serialized once when it was published. The
@@ -530,18 +539,20 @@ fn bounded_subagent_runs(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn websocket_connection(
     socket: WebSocket,
     session: SessionHandle,
     (sessions, host_tasks): (SessionManager, crate::host_tasks::HostTasks),
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
+    author: vanora_protocol::MessageAuthor,
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
 ) {
     let computer_use = session.computer_use.clone();
-    let desktop_connection = matches!(principal, AuthenticatedPrincipal::Owner)
-        .then(|| DesktopConnection(CancellationToken::new()));
+    let is_owner = matches!(principal, AuthenticatedPrincipal::Owner);
+    let desktop_connection = is_owner.then(|| DesktopConnection(CancellationToken::new()));
     let desktop_opt_in = options.computer_use;
     let mut desktop_preview = options.computer_use_preview.then(|| {
         let mut subscription = computer_use.subscribe();
@@ -549,6 +560,9 @@ async fn websocket_connection(
         subscription
     });
     let resume_after = options.after;
+    // Register presence before subscribing so peers see the join and snapshots
+    // include this connection immediately.
+    let participant_lease = session.participants.attach(author.clone());
     // Install the new owner before subscribing so its initial snapshot
     // includes interactions left pending on the previous connection.
     let lease = options
@@ -559,7 +573,10 @@ async fn websocket_connection(
         && !matches!(
             &principal,
             AuthenticatedPrincipal::Grant { grant, .. }
-                if grant.permission == SessionGrantPermission::View
+                if matches!(
+                    grant.permission,
+                    SessionGrantPermission::View | SessionGrantPermission::Message
+                )
         );
     let attached_session_id = session.session_id();
     let grant_id = match &principal {
@@ -795,6 +812,11 @@ async fn websocket_connection(
             desktop_connection: desktop_connection
                 .as_ref()
                 .map(|connection| connection.0.clone()),
+            auth: WorkerRequestAuth {
+                author: Some(author),
+                is_owner,
+            },
+            participant_lease,
         },
     ));
     let grant_recheck_at = tokio::time::Instant::now() + grant_recheck_delay(&principal);
@@ -1162,6 +1184,8 @@ async fn dispatch_requests(
         grants,
         paired_input_store,
         desktop_connection,
+        auth,
+        mut participant_lease,
     } = access;
     let mut replies = FuturesUnordered::new();
     loop {
@@ -1298,6 +1322,10 @@ async fn dispatch_requests(
             .await
             {
                 break;
+            }
+            if let Some(author) = auth.author.clone() {
+                drop(participant_lease);
+                participant_lease = session.participants.attach(author);
             }
             let response = RpcOutputRecord::Response(RpcResponse::success(
                 id.clone(),
@@ -1460,6 +1488,10 @@ async fn dispatch_requests(
                     {
                         break;
                     }
+                    if let Some(author) = auth.author.clone() {
+                        drop(participant_lease);
+                        participant_lease = session.participants.attach(author);
+                    }
                     if outbound.send(SocketOutput::Record(response)).await.is_err() {
                         break;
                     }
@@ -1483,6 +1515,7 @@ async fn dispatch_requests(
             record,
             host_coordination.clone(),
             desktop_connection.clone(),
+            auth.clone(),
         )
         .await;
         replies.push(resolve_socket_reply(reply, id, command));

@@ -3240,6 +3240,7 @@ mod tests {
             session_id: "session".to_owned(),
             permission: vanora_client::RemoteGrantPermission::Full,
             expires_at_ms: None,
+            participant_name: None,
         });
         guest.update_model_info(&placeholder);
         assert!(guest.needs_login && guest.login.is_none());

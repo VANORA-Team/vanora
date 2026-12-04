@@ -941,6 +941,7 @@ async fn draft_insert_sanitizes_on_user_actions_and_blocks_background_or_view_on
         session_id: session_id.to_string(),
         permission: RemoteGrantPermission::View,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert!(tab.app.is_view_only());
     tab.app.set_prompt("/quick-quote now".to_owned());

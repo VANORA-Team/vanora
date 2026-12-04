@@ -598,7 +598,7 @@ async fn list_models(
         principal,
         AuthenticatedPrincipal::Grant {
             grant: SessionGrant {
-                permission: SessionGrantPermission::View,
+                permission: SessionGrantPermission::View | SessionGrantPermission::Message,
                 ..
             },
             ..
@@ -1050,7 +1050,7 @@ async fn get_path_completions(
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
     if matches!(&principal, AuthenticatedPrincipal::Grant { grant, .. }
-        if grant.permission == SessionGrantPermission::View)
+        if matches!(grant.permission, SessionGrantPermission::View | SessionGrantPermission::Message))
     {
         return Err(StatusCode::FORBIDDEN.into());
     }
@@ -1133,12 +1133,26 @@ pub(crate) async fn attach_http_session(
         }
         .map_err(SessionHttpError::Access)?;
     recheck_session_grant(principal, session_id, &state.grants)?;
+    session.redactor.register_secret(&state.owner_token);
+    if let AuthenticatedPrincipal::Grant { bearer_token, .. } = principal {
+        session.redactor.register_secret(bearer_token);
+    }
     if state
         .grants
         .desktop_access_restricted(session_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     {
         session.computer_use.disable_for_shared_session();
+    }
+    let has_collaborators = state
+        .grants
+        .has_active_collaborator_grants(session_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    session
+        .multi_user
+        .set_has_collaborator_grants(has_collaborators);
+    if has_collaborators {
+        session.participants.refresh();
     }
     Ok(session)
 }

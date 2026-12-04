@@ -3541,6 +3541,7 @@ fn remote_shell_submissions_preserve_context_mode_and_require_write_access() {
         session_id: SessionId::new().to_string(),
         permission: RemoteGrantPermission::View,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert!(matches!(handle_key(&mut app, enter, 80), Action::None));
     assert_eq!(app.status, "View-only guest · prompts are disabled");

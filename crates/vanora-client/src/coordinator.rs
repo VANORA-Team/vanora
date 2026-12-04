@@ -915,6 +915,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                 let RemoteSessionFrame::Record(record) = frame else {
                     continue;
                 };
+                let record = *record;
                 let event_cursor = match &record {
                     RpcOutputRecord::SessionEvent(event) if event.session_id != session_id => {
                         return ActorExit::Disconnected {

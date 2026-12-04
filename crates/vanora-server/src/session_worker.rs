@@ -25,19 +25,19 @@ use vanora_core::{
     parse_image_contents, pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
-    CompactResult, GetEntriesResult, InteractionReplyStatus, InteractionRequestMessage,
-    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
-    InteractionResponse, PROTOCOL_VERSION, RpcCommand, RpcCycleDirection, RpcInputRecord,
-    RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState, RpcThinkingLevel,
-    SessionBashSummary, SessionRecentHistory, SessionRunOutcome, SessionRunSummary,
-    SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
+    CompactResult, GetEntriesResult, InteractionKind, InteractionReplyStatus,
+    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
+    InteractionResolvedType, InteractionResponse, MessageAuthor, MessageIntent, PROTOCOL_VERSION,
+    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcSessionState, RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
+    SessionRunSummary, SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
 use crate::sessions::{
     AbortResponses, ActivityUpdate, HostCoordinationTicket, PendingInteraction,
     PendingInteractionRouter, PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub,
-    SessionWorkerRetirement, WorkerRequest, WorkerRpcRequest,
+    SessionWorkerRetirement, WorkerRequest, WorkerRequestAuth, WorkerRpcRequest,
 };
 use crate::sync::{mutex_lock, read_lock};
 
@@ -314,17 +314,54 @@ fn emit_interaction(
 fn resolve_interaction(
     interaction_id: u64,
     response: InteractionResponse,
+    auth: &WorkerRequestAuth,
+    multi_user_privacy: bool,
     pending: &PendingInteractions,
     events: &SessionEventHub,
-) -> InteractionReplyStatus {
+) -> std::result::Result<InteractionReplyStatus, String> {
     let mut pending = mutex_lock(pending);
     let Entry::Occupied(entry) = pending.requests.entry(interaction_id) else {
-        return InteractionReplyStatus::NotPending;
+        return Ok(InteractionReplyStatus::NotPending);
     };
-    if entry.get().request.validate_response(&response).is_err() {
-        return InteractionReplyStatus::WrongKind;
+    match entry.get().request.kind() {
+        InteractionKind::Permission {
+            owner_only: true, ..
+        } if !auth.is_owner => {
+            return Err(
+                "permission denied: only the Host Owner may approve high-risk actions in a multi-user session"
+                    .to_owned(),
+            );
+        }
+        InteractionKind::PlanApproval { .. } if multi_user_privacy && !auth.is_owner => {
+            return Err(
+                "permission denied: only the Host Owner may approve plans in a multi-user session"
+                    .to_owned(),
+            );
+        }
+        InteractionKind::Question {
+            target: Some(target),
+            ..
+        } if !target.is_any()
+            && !auth.is_owner
+            && auth.author.as_ref().map(|a| a.id.as_str())
+                != Some(target.participant_id.as_str()) =>
+        {
+            return Err(format!(
+                "permission denied: this question is addressed to {}",
+                target.participant_name
+            ));
+        }
+        _ => {}
     }
-    let status = if entry.remove().request.respond(response).is_ok() {
+    if entry.get().request.validate_response(&response).is_err() {
+        return Ok(InteractionReplyStatus::WrongKind);
+    }
+    let status = if entry
+        .remove()
+        .request
+        .respond_authored(response, auth.author.clone())
+        .is_ok()
+    {
         InteractionReplyStatus::Accepted
     } else {
         InteractionReplyStatus::NotPending
@@ -335,7 +372,18 @@ fn resolve_interaction(
             id: interaction_id,
         },
     ));
-    status
+    Ok(status)
+}
+
+fn interaction_reply_response(
+    id: Option<String>,
+    interaction_id: u64,
+    result: std::result::Result<InteractionReplyStatus, String>,
+) -> RpcResponse {
+    match result {
+        Ok(status) => RpcResponse::interaction_reply(id, interaction_id, status),
+        Err(error) => RpcResponse::failure(id, "reply_interaction", error),
+    }
 }
 
 pub(crate) fn is_host_coordination_reply(record: &RpcInputRecord) -> bool {
@@ -355,23 +403,31 @@ fn handle_host_coordination_reply(
     if !is_host_coordination_reply(&request.record) {
         return Some(request);
     }
+    let auth = request.auth.clone();
     // The websocket may have queued this response before a reconnect took
     // ownership. Keep the owner locked through resolution to order handoff
     // against acceptance by the waiting tool.
     let answer = request.host_coordination.as_ref().and_then(|ticket| {
         ticket.while_active(|| match request.record {
             RpcInputRecord::InteractionResponse(message) => {
-                resolve_interaction(message.id, message.response, pending, events);
+                let _ = resolve_interaction(
+                    message.id,
+                    message.response,
+                    &auth,
+                    false,
+                    pending,
+                    events,
+                );
                 None
             }
             RpcInputRecord::Command(RpcCommand::ReplyInteraction {
                 id,
                 interaction_id,
                 response,
-            }) => Some(RpcOutputRecord::Response(RpcResponse::interaction_reply(
+            }) => Some(RpcOutputRecord::Response(interaction_reply_response(
                 id,
                 interaction_id,
-                resolve_interaction(interaction_id, response, pending, events),
+                resolve_interaction(interaction_id, response, &auth, false, pending, events),
             ))),
             _ => unreachable!("matched a Host coordination response"),
         })
@@ -623,9 +679,18 @@ pub(crate) async fn run_worker(
             else {
                 continue 'worker;
             };
+            let multi_user_privacy = agent.multi_user_context().is_privacy_enforced();
+            let caller_auth = request.auth;
             match request.record {
                 RpcInputRecord::InteractionResponse(message) => {
-                    resolve_interaction(message.id, message.response, &pending, &events);
+                    let _ = resolve_interaction(
+                        message.id,
+                        message.response,
+                        &caller_auth,
+                        multi_user_privacy,
+                        &pending,
+                        &events,
+                    );
                     let _ = request.response.send(Ok(None));
                     continue 'worker;
                 }
@@ -634,10 +699,17 @@ pub(crate) async fn run_worker(
                     interaction_id,
                     response,
                 }) => {
-                    let status = resolve_interaction(interaction_id, response, &pending, &events);
+                    let result = resolve_interaction(
+                        interaction_id,
+                        response,
+                        &caller_auth,
+                        multi_user_privacy,
+                        &pending,
+                        &events,
+                    );
                     send_response(
                         request.response,
-                        RpcResponse::interaction_reply(id, interaction_id, status),
+                        interaction_reply_response(id, interaction_id, result),
                     );
                     continue 'worker;
                 }
@@ -671,6 +743,7 @@ pub(crate) async fn run_worker(
                     id,
                     message,
                     images,
+                    intent,
                     ..
                 }) => {
                     let images = match parse_image_contents(&images) {
@@ -683,6 +756,8 @@ pub(crate) async fn run_worker(
                     RunInput::Prompt {
                         message,
                         images,
+                        author: caller_auth.author,
+                        intent,
                         id,
                         response: request.response,
                         coordinate_hosts: request
@@ -724,6 +799,7 @@ pub(crate) async fn run_worker(
                     if vanora_core::goal_action_starts_run(input));
                     let response = handle_idle_command(
                         command,
+                        caller_auth.author,
                         &mut agent,
                         &queue,
                         session_reader.as_ref(),
@@ -891,6 +967,7 @@ async fn run_bash(params: RunBashParams<'_>) {
         model_snapshot,
     } = params;
     let subagent_control = agent.subagent_control();
+    let multi_user = agent.multi_user_context();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -958,9 +1035,18 @@ async fn run_bash(params: RunBashParams<'_>) {
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                         continue;
                     };
+                    let multi_user_privacy = multi_user.is_privacy_enforced();
+                    let caller_auth = request.auth;
                     match request.record {
                         RpcInputRecord::InteractionResponse(message) => {
-                            resolve_interaction(message.id, message.response, pending, events);
+                            let _ = resolve_interaction(
+                                message.id,
+                                message.response,
+                                &caller_auth,
+                                multi_user_privacy,
+                                pending,
+                                events,
+                            );
                             let _ = request.response.send(Ok(None));
                         }
                         RpcInputRecord::Command(RpcCommand::AbortBash { id }) => {
@@ -969,7 +1055,18 @@ async fn run_bash(params: RunBashParams<'_>) {
                         }
                         RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
                             request.response,
-                            RpcResponse::interaction_reply(id, interaction_id, resolve_interaction(interaction_id, response, pending, events)),
+                            interaction_reply_response(
+                                id,
+                                interaction_id,
+                                resolve_interaction(
+                                    interaction_id,
+                                    response,
+                                    &caller_auth,
+                                    multi_user_privacy,
+                                    pending,
+                                    events,
+                                ),
+                            ),
                         ),
                         RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                             match session_name.set(&name) {
@@ -1106,6 +1203,7 @@ async fn run_compact(params: RunCompactParams<'_>) {
         model_snapshot,
     } = params;
     let subagent_control = agent.subagent_control();
+    let multi_user = agent.multi_user_context();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -1154,9 +1252,18 @@ async fn run_compact(params: RunCompactParams<'_>) {
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                     continue;
                 };
+                let multi_user_privacy = multi_user.is_privacy_enforced();
+                let caller_auth = request.auth;
                 match request.record {
                     RpcInputRecord::InteractionResponse(message) => {
-                        resolve_interaction(message.id, message.response, pending, events);
+                        let _ = resolve_interaction(
+                            message.id,
+                            message.response,
+                            &caller_auth,
+                            multi_user_privacy,
+                            pending,
+                            events,
+                        );
                         let _ = request.response.send(Ok(None));
                     }
                     RpcInputRecord::Command(RpcCommand::Compact { id, .. }) => send_failure(
@@ -1179,7 +1286,18 @@ async fn run_compact(params: RunCompactParams<'_>) {
                     ),
                     RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
                         request.response,
-                        RpcResponse::interaction_reply(id, interaction_id, resolve_interaction(interaction_id, response, pending, events)),
+                        interaction_reply_response(
+                            id,
+                            interaction_id,
+                            resolve_interaction(
+                                interaction_id,
+                                response,
+                                &caller_auth,
+                                multi_user_privacy,
+                                pending,
+                                events,
+                            ),
+                        ),
                     ),
                     RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
                         match session_name.set(&name) {
@@ -1619,6 +1737,7 @@ fn rpc_thinking_level_name(level: RpcThinkingLevel) -> &'static str {
 
 async fn handle_idle_command(
     command: RpcCommand,
+    caller_author: Option<MessageAuthor>,
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     session_reader: Option<&SessionReadHandle>,
@@ -1637,7 +1756,10 @@ async fn handle_idle_command(
                     return Ok(Some(failure(id, "steer", format!("{error:#}"))));
                 }
             };
-            let disposition = match queue.steer_with_raw_images(message, images).await {
+            let disposition = match queue
+                .steer_with_raw_images_authored(message, images, caller_author)
+                .await
+            {
                 Ok(disposition) => disposition,
                 Err(error) => return Ok(Some(failure(id, "steer", format!("{error:#}")))),
             };
@@ -1651,7 +1773,7 @@ async fn handle_idle_command(
             id,
             message,
             images,
-            ..
+            intent,
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -1659,7 +1781,15 @@ async fn handle_idle_command(
                     return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
                 }
             };
-            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+            let disposition = match queue
+                .follow_up_with_raw_images_authored(
+                    message,
+                    images,
+                    caller_author,
+                    intent.unwrap_or_default(),
+                )
+                .await
+            {
                 Ok(disposition) => disposition,
                 Err(error) => {
                     return Ok(Some(failure(id, "follow_up", format!("{error:#}"))));
@@ -2018,7 +2148,10 @@ async fn handle_idle_command(
                     .map_err(|error| format!("serialize plan state: {error}"))?,
                 permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
                 permission: Some(rpc_permission_settings(agent.permission_axes())),
-                participants: None,
+                participants: {
+                    let participants = events.participants();
+                    (!participants.is_empty()).then_some(participants)
+                },
             };
             let data = serde_json::to_value(state)
                 .map_err(|error| format!("serialize session state: {error}"))?;
@@ -2062,6 +2195,8 @@ enum RunInput {
     Prompt {
         message: String,
         images: Vec<RawImageContent>,
+        author: Option<MessageAuthor>,
+        intent: Option<MessageIntent>,
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
         coordinate_hosts: bool,
@@ -2075,7 +2210,12 @@ enum RunInput {
 }
 
 enum SessionPrompt {
-    User(String, Vec<RawImageContent>),
+    User(
+        String,
+        Vec<RawImageContent>,
+        Option<MessageAuthor>,
+        Option<MessageIntent>,
+    ),
     Goal,
     Background(vanora_core::BackgroundInput),
 }
@@ -2119,6 +2259,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         model_snapshot,
     } = params;
     let subagent_control = agent.subagent_control();
+    let multi_user = agent.multi_user_context();
     let _operation_guard = operation_gate
         .acquire()
         .await
@@ -2127,10 +2268,16 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         RunInput::Prompt {
             message,
             images,
+            author,
+            intent,
             id,
             response,
             ..
-        } => (SessionPrompt::User(message, images), id, Some(response)),
+        } => (
+            SessionPrompt::User(message, images, author, intent),
+            id,
+            Some(response),
+        ),
         RunInput::GoalContinuation { .. } => (SessionPrompt::Goal, None, None),
         RunInput::Background(text) => (SessionPrompt::Background(text), None, None),
     };
@@ -2198,25 +2345,26 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         let prompt_cancellation = CancellationToken::new();
         let run_future = async {
             match prompt {
-                SessionPrompt::User(message, images) => {
+                SessionPrompt::User(message, images, author, intent) => {
                     agent
-                        .prompt_with_raw_images_with_cancel(
+                        .prompt_with_raw_images_authored(
                             message,
                             images,
+                            author,
+                            intent,
                             &prompt_cancellation,
                             &mut sink,
                         )
                         .await
                 }
-                SessionPrompt::Background(text) => {
-                    agent
-                        .prompt_from_background(text, &prompt_cancellation, &mut sink)
-                        .await
-                }
+                SessionPrompt::Background(text) => agent
+                    .prompt_from_background(text, &prompt_cancellation, &mut sink)
+                    .await
+                    .map(|()| vanora_core::PromptRunResult::default()),
                 SessionPrompt::Goal => agent
                     .continue_goal(&prompt_cancellation, &mut sink)
                     .await
-                    .map(|_| ()),
+                    .map(|_| vanora_core::PromptRunResult::default()),
             }
         };
         tokio::pin!(run_future);
@@ -2259,10 +2407,23 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         }
                         continue;
                     }
-                    let WorkerRpcRequest { record, response, .. } = request;
+                    let WorkerRpcRequest {
+                        record,
+                        response,
+                        auth,
+                        ..
+                    } = request;
+                    let multi_user_privacy = multi_user.is_privacy_enforced();
                     match record {
                         RpcInputRecord::InteractionResponse(message) => {
-                            resolve_interaction(message.id, message.response, pending, events);
+                            let _ = resolve_interaction(
+                                message.id,
+                                message.response,
+                                &auth,
+                                multi_user_privacy,
+                                pending,
+                                events,
+                            );
                             let _ = response.send(Ok(None));
                         }
                         RpcInputRecord::Command(command) => {
@@ -2270,6 +2431,8 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                                 goal_control: &goal_control,
                                 response,
                                 command,
+                                auth,
+                                multi_user_privacy,
                                 queue,
                                 prompt_cancellation: &prompt_cancellation,
                                 pending,
@@ -2295,6 +2458,10 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     agent.finish_live_permissions();
     sync_agent_state(agent, events);
     let mut prompt_succeeded = result.is_ok();
+    let silent = result
+        .as_ref()
+        .map(|run_result| run_result.silent)
+        .unwrap_or(false);
     let mut settled_error = result.as_ref().err().map(|error| format!("{error:#}"));
     let settled_prompt_id = id.clone();
     drop(sink);
@@ -2305,7 +2472,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
 
     if let Some(response) = response.take() {
         match result {
-            Ok(()) => send_response(
+            Ok(_) => send_response(
                 response,
                 RpcResponse::success(
                     id,
@@ -2335,7 +2502,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             SessionRunSummary {
                 run_id,
                 outcome,
-                silent: false,
+                silent,
             },
             settled_prompt_id,
             prompt_succeeded,
@@ -2353,6 +2520,8 @@ struct HandleRunningCommandParams<'a> {
     goal_control: &'a vanora_core::SessionGoalControl,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     command: RpcCommand,
+    auth: WorkerRequestAuth,
+    multi_user_privacy: bool,
     queue: &'a AgentQueueHandle,
     prompt_cancellation: &'a CancellationToken,
     pending: &'a PendingInteractions,
@@ -2372,6 +2541,8 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         goal_control,
         response,
         command,
+        auth,
+        multi_user_privacy,
         queue,
         prompt_cancellation,
         pending,
@@ -2391,7 +2562,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             message,
             images,
             streaming_behavior,
-            ..
+            intent,
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -2405,7 +2576,13 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
             });
             match queue
-                .prompt_with_raw_images(message, images, behavior)
+                .prompt_with_raw_images_authored(
+                    message,
+                    images,
+                    behavior,
+                    auth.author,
+                    intent.unwrap_or_default(),
+                )
                 .await
             {
                 Ok(disposition) => send_response(
@@ -2434,7 +2611,10 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                     return;
                 }
             };
-            let disposition = match queue.steer_with_raw_images(message, images).await {
+            let disposition = match queue
+                .steer_with_raw_images_authored(message, images, auth.author)
+                .await
+            {
                 Ok(disposition) => disposition,
                 Err(error) => {
                     send_failure(response, id, "steer", format!("{error:#}"));
@@ -2454,7 +2634,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             message,
             images,
-            ..
+            intent,
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -2463,7 +2643,15 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                     return;
                 }
             };
-            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+            let disposition = match queue
+                .follow_up_with_raw_images_authored(
+                    message,
+                    images,
+                    auth.author,
+                    intent.unwrap_or_default(),
+                )
+                .await
+            {
                 Ok(disposition) => disposition,
                 Err(error) => {
                     send_failure(response, id, "follow_up", format!("{error:#}"));
@@ -2496,10 +2684,17 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             interaction_id,
             response: decision,
         } => {
-            let status = resolve_interaction(interaction_id, decision, pending, events);
+            let result = resolve_interaction(
+                interaction_id,
+                decision,
+                &auth,
+                multi_user_privacy,
+                pending,
+                events,
+            );
             send_response(
                 response,
-                RpcResponse::interaction_reply(id, interaction_id, status),
+                interaction_reply_response(id, interaction_id, result),
             );
         }
         RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
@@ -2759,6 +2954,7 @@ pub(crate) fn capture_session_snapshot(
         activity.model_speed,
         reader.image_auto_resize().enabled(),
         (activity.permission_preset, activity.permission),
+        events.participants(),
     );
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -2845,6 +3041,7 @@ fn image_auto_resize_response(id: Option<String>, result: Result<()>) -> RpcResp
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session_state_from_snapshot(
     snapshot: &SessionReadSnapshot,
     queue: Option<&AgentQueueSnapshot>,
@@ -2856,6 +3053,7 @@ fn session_state_from_snapshot(
         Option<vanora_protocol::PermissionPreset>,
         Option<vanora_protocol::PermissionSettings>,
     ),
+    participants: Vec<vanora_protocol::SessionParticipant>,
 ) -> RpcSessionState {
     let (permission_preset, permission) = permissions;
     let queue_status = queue.map(queue_status_from_snapshot);
@@ -2890,7 +3088,7 @@ fn session_state_from_snapshot(
         plan: snapshot.plan.clone(),
         permission_preset,
         permission,
-        participants: None,
+        participants: (!participants.is_empty()).then_some(participants),
     }
 }
 
@@ -2935,6 +3133,7 @@ fn session_read_response(
                     events.model_speed(),
                     reader.image_auto_resize().enabled(),
                     permissions,
+                    events.participants(),
                 ))?)
             }),
         ),
@@ -2989,6 +3188,7 @@ mod permission_preset_tests {
                 response,
                 host_coordination: None,
                 desktop_connection: None,
+                auth: WorkerRequestAuth::default(),
             };
             assert!(defer_runtime_request(request, &mut deferred).is_some());
         }

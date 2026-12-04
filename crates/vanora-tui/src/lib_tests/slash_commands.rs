@@ -204,6 +204,7 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
         session_id: session,
         permission: RemoteGrantPermission::Full,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert_eq!(
         dispatch(&mut tabs, "/share --confirm"),
@@ -402,6 +403,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         session_id: "session".to_owned(),
         permission: RemoteGrantPermission::View,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert_eq!(
         dispatch(&mut tabs, "/team message worker denied"),
@@ -1626,6 +1628,7 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
         session_id: "granted session".to_owned(),
         permission: RemoteGrantPermission::Full,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert_eq!(dispatch(&mut tabs), SubmissionOutcome::Blocked);
     assert!(
@@ -2336,6 +2339,7 @@ async fn search_opens_the_history_page_with_its_query() {
         session_id: SessionId::new().to_string(),
         permission: vanora_client::RemoteGrantPermission::Full,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Blocked);
     assert!(tabs[0].app.history_search.is_none());

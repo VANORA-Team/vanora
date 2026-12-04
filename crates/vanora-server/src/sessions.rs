@@ -153,6 +153,9 @@ pub(crate) struct SessionWorker {
     bash_control: BashControlHandle,
     computer_use: ComputerUseControl,
     team: vanora_core::TeamMembership,
+    multi_user: Arc<vanora_core::MultiUserContext>,
+    redactor: Arc<vanora_core::SecretRedactor>,
+    participants: Arc<crate::participants::SessionParticipants>,
     subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -217,6 +220,7 @@ pub(crate) struct SessionEventHub {
     pub(crate) events: broadcast::Sender<PublishedSessionEvent>,
     pub(crate) journal: Arc<Mutex<EventJournal>>,
     pub(crate) persistence: Option<SessionRuntimeStore>,
+    pub(crate) participants: Arc<Mutex<Vec<vanora_protocol::SessionParticipant>>>,
 }
 
 /// One session event with an optional replay cursor.
@@ -232,6 +236,7 @@ pub(crate) struct PublishedSessionEvent {
 
 /// The record of a [`PublishedSessionEvent`].
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PublishedRecord {
     /// A runtime event shared by the journal, the active run, and every
     /// subscriber without being copied.
@@ -341,6 +346,7 @@ pub(crate) struct EventJournalSnapshot {
     gap: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkerRequest {
     Rpc(WorkerRpcRequest),
     Snapshot {
@@ -349,11 +355,28 @@ pub(crate) enum WorkerRequest {
     },
 }
 
+/// Verified caller identity attached to one RPC request entering a worker.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerRequestAuth {
+    pub(crate) author: Option<vanora_protocol::MessageAuthor>,
+    pub(crate) is_owner: bool,
+}
+
+impl Default for WorkerRequestAuth {
+    fn default() -> Self {
+        Self {
+            author: None,
+            is_owner: true,
+        }
+    }
+}
+
 pub(crate) struct WorkerRpcRequest {
     pub(crate) record: RpcInputRecord,
     pub(crate) response: oneshot::Sender<WorkerReply>,
     pub(crate) host_coordination: Option<HostCoordinationTicket>,
     pub(crate) desktop_connection: Option<CancellationToken>,
+    pub(crate) auth: WorkerRequestAuth,
 }
 
 impl WorkerRequest {
@@ -392,6 +415,7 @@ pub(crate) fn enqueue_worker_request(
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
     desktop_connection: Option<CancellationToken>,
+    auth: WorkerRequestAuth,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
@@ -399,6 +423,7 @@ pub(crate) fn enqueue_worker_request(
         response,
         host_coordination,
         desktop_connection,
+        auth,
     }));
     reply
 }
@@ -410,6 +435,7 @@ pub(crate) fn enqueue_owned_worker_request(
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
     desktop_connection: Option<CancellationToken>,
+    auth: WorkerRequestAuth,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
@@ -417,6 +443,7 @@ pub(crate) fn enqueue_owned_worker_request(
         response,
         host_coordination,
         desktop_connection,
+        auth,
     }));
     reply
 }
@@ -597,6 +624,12 @@ impl SessionSupervisor {
         let subagent_runs = agent.subscribe_subagent_runs();
         let computer_use = agent.computer_use_control();
         let team = agent.team_membership();
+        let multi_user = agent.multi_user_context();
+        let redactor = agent.secret_redactor();
+        let participants = Arc::new(crate::participants::SessionParticipants::new(
+            Arc::clone(&multi_user),
+            event_tx.clone(),
+        ));
         let host_coordination = Arc::new(HostCoordinator::default());
         let handle = SessionHandle {
             session_id,
@@ -610,6 +643,9 @@ impl SessionSupervisor {
             subagent_runs: subagent_runs.clone(),
             computer_use: computer_use.clone(),
             team: team.clone(),
+            multi_user: Arc::clone(&multi_user),
+            redactor: Arc::clone(&redactor),
+            participants: Arc::clone(&participants),
             shutdown: shutdown_receiver.clone(),
         };
         let bash_control = agent.bash_control_handle();
@@ -639,6 +675,9 @@ impl SessionSupervisor {
                 bash_control,
                 computer_use,
                 team,
+                multi_user,
+                redactor,
+                participants,
                 subagent_runs,
                 shutdown,
                 task,
@@ -669,6 +708,9 @@ impl SessionSupervisor {
             subagent_runs: worker.subagent_runs.clone(),
             computer_use: worker.computer_use.clone(),
             team: worker.team.clone(),
+            multi_user: Arc::clone(&worker.multi_user),
+            redactor: Arc::clone(&worker.redactor),
+            participants: Arc::clone(&worker.participants),
             shutdown: worker.shutdown.subscribe(),
         })
     }
@@ -799,7 +841,7 @@ impl SessionSupervisor {
 }
 
 impl SessionEventHub {
-    fn new(
+    pub(crate) fn new(
         persistence: Option<SessionRuntimeStore>,
         initial_model_speed: ModelSpeed,
         initial_permission_preset: Option<vanora_protocol::PermissionPreset>,
@@ -823,11 +865,31 @@ impl SessionEventHub {
                 ..EventJournal::default()
             })),
             persistence,
+            participants: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    pub(crate) fn participants(&self) -> Vec<vanora_protocol::SessionParticipant> {
+        mutex_lock(&self.participants).clone()
+    }
+
+    pub(crate) fn set_participants(&self, participants: Vec<vanora_protocol::SessionParticipant>) {
+        *mutex_lock(&self.participants) = participants;
     }
 
     pub(crate) fn publish(&self, record: RpcOutputRecord) -> Result<()> {
         self.publish_with_activity(record, ActivityUpdate::Unchanged)
+    }
+
+    /// Broadcast an ephemeral live event (such as presence roster changes)
+    /// without advancing the replayable cursor or storing stale snapshots in
+    /// the reconnect journal.
+    pub(crate) fn publish_ephemeral(&self, event: serde_json::Value) {
+        let _ = self.events.send(PublishedSessionEvent {
+            cursor: None,
+            replayed: false,
+            record: PublishedRecord::Record(RpcOutputRecord::Event(event)),
+        });
     }
 
     pub(crate) fn publish_with_activity(
@@ -992,6 +1054,9 @@ impl SessionEventHub {
         });
         if automatic {
             event["automatic"] = json!(true);
+        }
+        if summary.silent {
+            event["silent"] = json!(true);
         }
         self.publish_with_activity(
             RpcOutputRecord::Event(event),
@@ -2726,6 +2791,9 @@ pub struct SessionHandle {
     pub(crate) subagent_runs: watch::Receiver<Vec<vanora_core::BackgroundSubagentSnapshot>>,
     pub(crate) computer_use: ComputerUseControl,
     pub(crate) team: vanora_core::TeamMembership,
+    pub(crate) multi_user: Arc<vanora_core::MultiUserContext>,
+    pub(crate) redactor: Arc<vanora_core::SecretRedactor>,
+    pub(crate) participants: Arc<crate::participants::SessionParticipants>,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 
@@ -2958,9 +3026,15 @@ impl SessionHandle {
             .reserve()
             .await
             .context("session worker is no longer available")?;
-        receive_worker_reply(enqueue_worker_request(permit, record, None, None))
-            .await
-            .map_err(anyhow::Error::msg)
+        receive_worker_reply(enqueue_worker_request(
+            permit,
+            record,
+            None,
+            None,
+            WorkerRequestAuth::default(),
+        ))
+        .await
+        .map_err(anyhow::Error::msg)
     }
 
     /// Capture state, history, and the event cursor at one point in the worker.

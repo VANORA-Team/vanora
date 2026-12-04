@@ -15,8 +15,8 @@ use vanora_protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
 
 use crate::ServerState;
 use crate::grants::{
-    CreatedSessionGrant, InvalidGrantExpiry, SessionGrant, SessionGrantId, SessionGrantPermission,
-    SessionGrantStore,
+    CreatedSessionGrant, InvalidGrantExpiry, InvalidParticipantName, SessionGrant, SessionGrantId,
+    SessionGrantPermission, SessionGrantStore,
 };
 use crate::http::{ensure_session_exists, parse_session_id, session_http_error_response};
 
@@ -41,13 +41,19 @@ pub(crate) async fn access_info(
         AuthenticatedPrincipal::Paired(device_id) => {
             json!({ "kind": "paired", "deviceId": device_id })
         }
-        AuthenticatedPrincipal::Grant { grant, .. } => json!({
-            "kind": "grant",
-            "grantId": grant.id.to_string(),
-            "sessionId": grant.session_id.to_string(),
-            "permission": grant.permission,
-            "expiresAtMs": grant.expires_at_ms,
-        }),
+        AuthenticatedPrincipal::Grant { grant, .. } => {
+            let mut value = json!({
+                "kind": "grant",
+                "grantId": grant.id.to_string(),
+                "sessionId": grant.session_id.to_string(),
+                "permission": grant.permission,
+                "expiresAtMs": grant.expires_at_ms,
+            });
+            if let Some(name) = &grant.participant_name {
+                value["participantName"] = json!(name);
+            }
+            value
+        }
     };
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -63,6 +69,8 @@ pub(crate) struct CreateSessionGrantRequest {
     expires_in_ms: Option<u64>,
     #[serde(default)]
     confirm_personal_desktop_history: bool,
+    #[serde(default)]
+    participant_name: Option<String>,
 }
 
 pub(crate) async fn list_session_grants(
@@ -103,10 +111,17 @@ pub(crate) async fn create_session_grant(
             return Ok(None);
         }
         grants
-            .create(session_id, request.permission, request.expires_in_ms)
+            .create_with_participant(
+                session_id,
+                request.permission,
+                request.expires_in_ms,
+                request.participant_name.as_deref(),
+            )
             .map(Some)
             .map_err(|error| {
-                if error.downcast_ref::<InvalidGrantExpiry>().is_some() {
+                if error.downcast_ref::<InvalidGrantExpiry>().is_some()
+                    || error.downcast_ref::<InvalidParticipantName>().is_some()
+                {
                     StatusCode::BAD_REQUEST
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -127,10 +142,15 @@ pub(crate) async fn create_session_grant(
             false,
         ));
     };
-    if grant.permission == SessionGrantPermission::Full
-        && let Some(session) = state.sessions.supervisor.get(session_id)
-    {
-        session.computer_use.disable_for_shared_session();
+    if let Some(session) = state.sessions.supervisor.get(session_id) {
+        session.redactor.register_secret(&bearer_token);
+        if grant.permission.disables_personal_desktop() {
+            session.computer_use.disable_for_shared_session();
+        }
+        if grant.permission.is_collaborator() {
+            session.multi_user.set_has_collaborator_grants(true);
+            session.participants.refresh();
+        }
     }
     let mut response = grant_metadata(&grant);
     response["protocolVersion"] = json!(PROTOCOL_VERSION);
@@ -179,12 +199,24 @@ pub(crate) async fn revoke_session_grant(
     authorize(&headers, &state.owner_token)?;
     let grant_id = SessionGrantId::from_str(&raw_grant_id).map_err(|_| StatusCode::NOT_FOUND)?;
     let grants = Arc::clone(&state.grants);
-    let revoked = tokio::task::spawn_blocking(move || grants.revoke(grant_id))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if !revoked {
+    let revoked_session = tokio::task::spawn_blocking(move || -> Result<_> {
+        let Some(session_id) = grants.revoke_returning_session(grant_id)? else {
+            return Ok(None);
+        };
+        let remaining = grants.has_active_collaborator_grants(session_id)?;
+        Ok(Some((session_id, remaining)))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((session_id, remaining_collaborators)) = revoked_session else {
         return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some(session) = state.sessions.supervisor.get(session_id) {
+        session
+            .multi_user
+            .set_has_collaborator_grants(remaining_collaborators);
+        session.participants.refresh();
     }
     let _ = state.grant_revocations.send(grant_id);
     Ok(Json(json!({
@@ -195,14 +227,18 @@ pub(crate) async fn revoke_session_grant(
 }
 
 fn grant_metadata(grant: &SessionGrant) -> serde_json::Value {
-    json!({
+    let mut value = json!({
         "grantId": grant.id.to_string(),
         "sessionId": grant.session_id.to_string(),
         "permission": grant.permission,
         "createdAtMs": grant.created_at_ms,
         "revokedAtMs": grant.revoked_at_ms,
         "expiresAtMs": grant.expires_at_ms,
-    })
+    });
+    if let Some(name) = &grant.participant_name {
+        value["participantName"] = json!(name);
+    }
+    value
 }
 
 pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
@@ -321,6 +357,18 @@ pub(crate) fn authorize_rpc_input(
     let RpcInputRecord::Command(command) = record else {
         return Ok(match current_grant.permission {
             SessionGrantPermission::View => RpcAccess::Forbidden,
+            SessionGrantPermission::Message => match record {
+                RpcInputRecord::InteractionResponse(message)
+                    if matches!(
+                        message.response,
+                        vanora_protocol::InteractionResponse::Answer(_)
+                            | vanora_protocol::InteractionResponse::Answers(_)
+                    ) =>
+                {
+                    RpcAccess::Allowed
+                }
+                _ => RpcAccess::Forbidden,
+            },
             SessionGrantPermission::Full => RpcAccess::Allowed,
         });
     };
@@ -353,6 +401,26 @@ pub(crate) fn authorize_rpc_input(
 
     Ok(match current_grant.permission {
         SessionGrantPermission::Full => RpcAccess::Allowed,
+        SessionGrantPermission::Message => match command {
+            RpcCommand::GetState { .. }
+            | RpcCommand::GetMessages { .. }
+            | RpcCommand::GetForkMessages { .. }
+            | RpcCommand::GetEntries { .. }
+            | RpcCommand::GetTree { .. }
+            | RpcCommand::GetLastAssistantText { .. }
+            | RpcCommand::GetSessionStats { .. }
+            | RpcCommand::GetCommands { .. }
+            | RpcCommand::Prompt { .. }
+            | RpcCommand::Steer { .. }
+            | RpcCommand::FollowUp { .. } => RpcAccess::Allowed,
+            RpcCommand::ReplyInteraction {
+                response:
+                    vanora_protocol::InteractionResponse::Answer(_)
+                    | vanora_protocol::InteractionResponse::Answers(_),
+                ..
+            } => RpcAccess::Allowed,
+            _ => RpcAccess::Forbidden,
+        },
         SessionGrantPermission::View => match command {
             RpcCommand::GetState { .. }
             | RpcCommand::GetMessages { .. }
@@ -656,7 +724,11 @@ mod tests {
             RpcAccess::Revoked
         );
 
-        for permission in [SessionGrantPermission::View, SessionGrantPermission::Full] {
+        for permission in [
+            SessionGrantPermission::View,
+            SessionGrantPermission::Message,
+            SessionGrantPermission::Full,
+        ] {
             let created = grants.create(session, permission, None).unwrap();
             let principal = AuthenticatedPrincipal::Grant {
                 grant: created.grant.clone(),
@@ -670,6 +742,87 @@ mod tests {
             assert_eq!(
                 authorize_rpc_input(&principal, &export, session, &grants).unwrap(),
                 RpcAccess::Revoked
+            );
+        }
+    }
+
+    #[test]
+    fn message_grant_allows_messages_and_answers_but_forbids_controls_and_approvals() {
+        let directory = tempfile::tempdir().unwrap();
+        let grants = SessionGrantStore::open(directory.path().join("grants.sqlite")).unwrap();
+        let session = SessionId::new();
+        let created = grants
+            .create_with_participant(
+                session,
+                SessionGrantPermission::Message,
+                None,
+                Some("Alice"),
+            )
+            .unwrap();
+        let principal = AuthenticatedPrincipal::Grant {
+            grant: created.grant.clone(),
+            bearer_token: created.bearer_token,
+        };
+
+        let allowed = [
+            RpcInputRecord::Command(RpcCommand::GetState { id: None }),
+            RpcInputRecord::Command(RpcCommand::Prompt {
+                id: None,
+                message: "hello".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            }),
+            RpcInputRecord::Command(RpcCommand::FollowUp {
+                id: None,
+                message: "follow".to_owned(),
+                images: Vec::new(),
+                intent: Some(vanora_protocol::MessageIntent::ChatOnly),
+            }),
+            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: None,
+                interaction_id: 1,
+                response: vanora_protocol::InteractionResponse::Answer("yes".to_owned()),
+            }),
+        ];
+        for record in allowed {
+            assert_eq!(
+                authorize_rpc_input(&principal, &record, session, &grants).unwrap(),
+                RpcAccess::Allowed
+            );
+        }
+
+        let forbidden = [
+            RpcInputRecord::Command(RpcCommand::Abort { id: None }),
+            RpcInputRecord::Command(RpcCommand::Bash {
+                id: None,
+                command: "ls".to_owned(),
+                exclude_from_context: false,
+            }),
+            RpcInputRecord::Command(RpcCommand::GetAvailableModels { id: None }),
+            RpcInputRecord::Command(RpcCommand::Compact {
+                id: None,
+                custom_instructions: None,
+            }),
+            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: None,
+                interaction_id: 2,
+                response: vanora_protocol::InteractionResponse::Permission(
+                    vanora_protocol::PermissionDecision::AllowOnce,
+                ),
+            }),
+            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id: None,
+                interaction_id: 3,
+                response: vanora_protocol::InteractionResponse::Plan(
+                    vanora_protocol::PlanDecision::Execute,
+                ),
+            }),
+        ];
+        for record in forbidden {
+            assert_eq!(
+                authorize_rpc_input(&principal, &record, session, &grants).unwrap(),
+                RpcAccess::Forbidden
             );
         }
     }

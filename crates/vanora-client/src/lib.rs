@@ -289,6 +289,7 @@ pub struct RemoteServerClient {
     host_coordination: bool,
     computer_use: bool,
     computer_use_preview: bool,
+    participant_name: Option<String>,
 }
 
 impl RemoteServerClient {
@@ -331,12 +332,36 @@ impl RemoteServerClient {
             host_coordination: false,
             computer_use: false,
             computer_use_preview: false,
+            participant_name: None,
         })
     }
 
     /// Display the server host and optional port without the reverse-proxy path.
     pub fn server_authority(&self) -> &str {
         self.base_url.authority()
+    }
+
+    /// Derive a scoped client targeting the same server and TLS roots with a
+    /// different bearer token (for example a per-member `message` grant).
+    /// Host-only flags (`host_coordination`, `computer_use`, `participant_name`)
+    /// are cleared on the derived client.
+    pub fn with_bearer_token(&self, bearer_token: impl Into<String>) -> Result<Self> {
+        let bearer_token = bearer_token.into();
+        if bearer_token.trim().is_empty() {
+            bail!("Vanora server bearer token must not be empty");
+        }
+        HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+            .context("Vanora server bearer token is not valid for an HTTP header")?;
+        Ok(Self {
+            base_url: self.base_url.clone(),
+            bearer_token,
+            http: self.http.clone(),
+            websocket_tls: self.websocket_tls.clone(),
+            host_coordination: false,
+            computer_use: false,
+            computer_use_preview: false,
+            participant_name: None,
+        })
     }
 
     /// Create a client that additionally trusts one or more PEM-encoded CA
@@ -575,7 +600,7 @@ impl RemoteServerClient {
         permission: RemoteGrantPermission,
         expires_in_ms: Option<u64>,
     ) -> Result<RemoteCreatedGrant> {
-        self.post_session_grant(session_id, permission, expires_in_ms, false)
+        self.post_session_grant(session_id, permission, expires_in_ms, None, false)
             .await
     }
 
@@ -586,8 +611,28 @@ impl RemoteServerClient {
         permission: RemoteGrantPermission,
         expires_in_ms: Option<u64>,
     ) -> Result<RemoteCreatedGrant> {
-        self.post_session_grant(session_id, permission, expires_in_ms, true)
+        self.post_session_grant(session_id, permission, expires_in_ms, None, true)
             .await
+    }
+
+    /// Create a one-time session grant with full options including an optional
+    /// server-bound `participant_name`.
+    pub async fn create_session_grant_with_options(
+        &self,
+        session_id: &str,
+        permission: RemoteGrantPermission,
+        expires_in_ms: Option<u64>,
+        participant_name: Option<&str>,
+        confirm_personal_desktop_history: bool,
+    ) -> Result<RemoteCreatedGrant> {
+        self.post_session_grant(
+            session_id,
+            permission,
+            expires_in_ms,
+            participant_name,
+            confirm_personal_desktop_history,
+        )
+        .await
     }
 
     async fn post_session_grant(
@@ -595,14 +640,20 @@ impl RemoteServerClient {
         session_id: &str,
         permission: RemoteGrantPermission,
         expires_in_ms: Option<u64>,
+        participant_name: Option<&str>,
         confirm_personal_desktop_history: bool,
     ) -> Result<RemoteCreatedGrant> {
+        let participant_name = participant_name
+            .map(vanora_protocol::validate_participant_name)
+            .transpose()
+            .map_err(|error| anyhow::anyhow!(error))?;
         let url = self.endpoint(&["v2", "sessions", session_id, "grants"])?;
         let response: CreatedSessionGrantResponse = self
             .get_json(self.http.post(url).json(&CreateSessionGrantRequest {
                 permission,
                 expires_in_ms,
                 confirm_personal_desktop_history,
+                participant_name,
             }))
             .await
             .context("create Vanora session grant")?;
@@ -621,6 +672,7 @@ impl RemoteServerClient {
                 created_at_ms: response.created_at_ms,
                 revoked_at_ms: response.revoked_at_ms,
                 expires_at_ms: response.expires_at_ms,
+                participant_name: response.participant_name,
             },
             bearer_token: response.bearer_token,
         })
@@ -852,6 +904,20 @@ impl RemoteServerClient {
         self
     }
 
+    /// Supply a participant display name for multi-user WebSocket connections.
+    /// Grants with a server-bound participant name take precedence on the server.
+    pub fn with_participant_name(mut self, name: impl AsRef<str>) -> Result<Self> {
+        let validated = vanora_protocol::validate_participant_name(name.as_ref())
+            .map_err(|error| anyhow::anyhow!(error))?;
+        self.participant_name = Some(validated);
+        Ok(self)
+    }
+
+    /// Return the configured participant display name, if any.
+    pub fn participant_name(&self) -> Option<&str> {
+        self.participant_name.as_deref()
+    }
+
     /// Attach live desktop controls without taking over Host coordination.
     pub async fn connect_computer_use(
         &self,
@@ -924,6 +990,11 @@ impl RemoteServerClient {
             websocket_url
                 .query_pairs_mut()
                 .append_pair("computerUsePreview", "true");
+        }
+        if let Some(participant_name) = &self.participant_name {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("participantName", participant_name);
         }
 
         let socket = self
@@ -1223,6 +1294,8 @@ pub enum RemoteAccess {
         permission: RemoteGrantPermission,
         #[serde(rename = "expiresAtMs", default)]
         expires_at_ms: Option<u64>,
+        #[serde(rename = "participantName", default)]
+        participant_name: Option<String>,
     },
 }
 
@@ -1242,6 +1315,29 @@ impl RemoteAccess {
         }
     }
 
+    /// Return the server-bound participant name for a grant principal, if any.
+    pub fn participant_name(&self) -> Option<&str> {
+        match self {
+            Self::Owner | Self::Paired { .. } => None,
+            Self::Grant {
+                participant_name, ..
+            } => participant_name.as_deref(),
+        }
+    }
+
+    /// Return this principal's stable session participant ID.
+    pub fn participant_id(&self) -> String {
+        match self {
+            Self::Owner => "owner".to_owned(),
+            Self::Paired { device_id } => format!("paired:{device_id}"),
+            Self::Grant { grant_id, .. } => format!("grant:{grant_id}"),
+        }
+    }
+
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Self::Owner)
+    }
+
     pub fn is_view_only(&self) -> bool {
         matches!(
             self,
@@ -1251,12 +1347,29 @@ impl RemoteAccess {
             }
         )
     }
+
+    pub fn is_message_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Grant {
+                permission: RemoteGrantPermission::Message,
+                ..
+            }
+        )
+    }
+
+    /// Whether this principal may control session lifecycle, settings, model
+    /// selection, `!bash`, or aborts.
+    pub fn can_control_session(&self) -> bool {
+        !self.is_view_only() && !self.is_message_only()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteGrantPermission {
     View,
+    Message,
     Full,
 }
 
@@ -1264,6 +1377,7 @@ impl std::fmt::Display for RemoteGrantPermission {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::View => "view",
+            Self::Message => "message",
             Self::Full => "full",
         })
     }
@@ -1278,6 +1392,8 @@ pub struct RemoteSessionGrant {
     pub created_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
     pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub participant_name: Option<String>,
 }
 
 pub struct RemoteCreatedGrant {
@@ -1367,6 +1483,8 @@ struct CreateSessionGrantRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_in_ms: Option<u64>,
     confirm_personal_desktop_history: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participant_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1379,6 +1497,8 @@ struct CreatedSessionGrantResponse {
     created_at_ms: u64,
     revoked_at_ms: Option<u64>,
     expires_at_ms: Option<u64>,
+    #[serde(default)]
+    participant_name: Option<String>,
     bearer_token: String,
 }
 
@@ -1613,7 +1733,7 @@ impl RemoteSessionWriter {
 }
 
 pub(crate) enum RemoteSessionFrame {
-    Record(RpcOutputRecord),
+    Record(Box<RpcOutputRecord>),
     Control,
 }
 
@@ -1639,7 +1759,7 @@ impl RemoteSessionReader {
     pub async fn receive_record(&mut self) -> Result<Option<RpcOutputRecord>> {
         loop {
             match self.receive_frame().await? {
-                Some(RemoteSessionFrame::Record(record)) => return Ok(Some(record)),
+                Some(RemoteSessionFrame::Record(record)) => return Ok(Some(*record)),
                 Some(RemoteSessionFrame::Control) => {}
                 None => return Ok(None),
             }
@@ -1657,7 +1777,7 @@ impl RemoteSessionReader {
                     if let RpcOutputRecord::SessionEvent(event) = &record {
                         self.last_event_cursor = Some(event.cursor);
                     }
-                    return Ok(Some(RemoteSessionFrame::Record(record)));
+                    return Ok(Some(RemoteSessionFrame::Record(Box::new(record))));
                 }
                 Some(Ok(Message::Binary(_))) => {
                     bail!("Vanora server sent a binary WebSocket record; expected JSON text");
@@ -1831,5 +1951,44 @@ mod tests {
             "unexpected error: {error:#}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn participant_name_and_message_grant_access_helpers_work() {
+        let client = RemoteServerClient::new("http://127.0.0.1:7717", "tok")
+            .unwrap()
+            .with_participant_name("  Alice  ")
+            .unwrap();
+        assert_eq!(client.participant_name(), Some("Alice"));
+        assert!(
+            RemoteServerClient::new("http://127.0.0.1:7717", "tok")
+                .unwrap()
+                .with_participant_name("   ")
+                .is_err()
+        );
+        assert!(
+            RemoteServerClient::new("http://127.0.0.1:7717", "tok")
+                .unwrap()
+                .with_participant_name("bad\nname")
+                .is_err()
+        );
+
+        let message_access = RemoteAccess::Grant {
+            grant_id: "grant-123".to_owned(),
+            session_id: "sess-1".to_owned(),
+            permission: RemoteGrantPermission::Message,
+            expires_at_ms: None,
+            participant_name: Some("Alice".to_owned()),
+        };
+        assert!(!message_access.is_owner());
+        assert!(!message_access.is_view_only());
+        assert!(message_access.is_message_only());
+        assert!(!message_access.can_control_session());
+        assert_eq!(message_access.participant_name(), Some("Alice"));
+        assert_eq!(message_access.participant_id(), "grant:grant-123");
+
+        assert!(RemoteAccess::Owner.is_owner());
+        assert!(RemoteAccess::Owner.can_control_session());
+        assert_eq!(RemoteAccess::Owner.participant_id(), "owner");
     }
 }

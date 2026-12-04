@@ -12,8 +12,8 @@ use crate::rpc_request_store::{
     RpcRequestStore,
 };
 use crate::sessions::{
-    HostCoordinationTicket, SessionHandle, WorkerReply, enqueue_owned_worker_request,
-    enqueue_worker_request,
+    HostCoordinationTicket, SessionHandle, WorkerReply, WorkerRequestAuth,
+    enqueue_owned_worker_request, enqueue_worker_request,
 };
 use crate::sync::mutex_lock;
 
@@ -353,6 +353,7 @@ pub(crate) async fn enqueue_socket_request(
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
     desktop_connection: Option<CancellationToken>,
+    auth: WorkerRequestAuth,
 ) -> Result<PendingSocketReply, String> {
     let Some(request_id) = request_id else {
         let permit = session
@@ -365,6 +366,7 @@ pub(crate) async fn enqueue_socket_request(
             record,
             host_coordination,
             desktop_connection,
+            auth,
         )));
     };
     let fingerprint = rpc_request_fingerprint(&record)?;
@@ -390,6 +392,7 @@ pub(crate) async fn enqueue_socket_request(
                     record,
                     host_coordination,
                     desktop_connection,
+                    auth,
                 );
                 let (response, reply) = oneshot::channel();
                 let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));

@@ -1301,6 +1301,11 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
             ..
         } => " View-only guest · prompts and cancellation disabled · Esc close ".to_owned(),
         RemoteAccess::Grant {
+            permission: RemoteGrantPermission::Message,
+            ..
+        } => " Message-only guest · send messages & answer targeted questions · Esc close "
+            .to_owned(),
+        RemoteAccess::Grant {
             permission: RemoteGrantPermission::Full,
             ..
         } => " Full-access guest · sharing controls require the owner · Esc close ".to_owned(),
@@ -1712,6 +1717,7 @@ mod tests {
                 created_at_ms: 0,
                 revoked_at_ms: None,
                 expires_at_ms: None,
+                participant_name: None,
             },
             bearer_token: "token".to_owned(),
         };
@@ -1720,12 +1726,14 @@ mod tests {
             session_id: "session".to_owned(),
             permission: RemoteGrantPermission::View,
             expires_at_ms: None,
+            participant_name: None,
         };
         let full_grant = RemoteAccess::Grant {
             grant_id: "grant".to_owned(),
             session_id: "session".to_owned(),
             permission: RemoteGrantPermission::Full,
             expires_at_ms: None,
+            participant_name: None,
         };
 
         let mut scoped = test_app();
@@ -1995,6 +2003,11 @@ mod tests {
                 permission: RemoteGrantPermission::View,
                 ..
             } => " View-only guest · prompts and cancellation disabled · Esc close ".to_owned(),
+            RemoteAccess::Grant {
+                permission: RemoteGrantPermission::Message,
+                ..
+            } => " Message-only guest · send messages & answer targeted questions · Esc close "
+                .to_owned(),
             RemoteAccess::Grant {
                 permission: RemoteGrantPermission::Full,
                 ..

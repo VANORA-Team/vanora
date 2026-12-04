@@ -5455,6 +5455,7 @@ mod authorization_key_tests {
                     created_at_ms: 0,
                     expires_at_ms: None,
                     revoked_at_ms: None,
+                    participant_name: None,
                 },
                 bearer_token: "secret".to_owned(),
             });

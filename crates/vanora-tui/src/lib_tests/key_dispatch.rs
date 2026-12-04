@@ -651,6 +651,7 @@ fn access_panel_for_test() -> AccessPanel {
             session_id: "session".to_owned(),
             permission: RemoteGrantPermission::View,
             expires_at_ms: None,
+            participant_name: None,
         },
         session_id: "session".to_owned(),
         grants: Vec::new(),

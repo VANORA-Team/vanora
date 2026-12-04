@@ -419,6 +419,7 @@ fn legacy_render_access_panel(panel: &AccessPanel) -> String {
             session_id,
             permission,
             expires_at_ms,
+            ..
         } => {
             text.push_str(&format!(
                 "{}\n",
@@ -581,6 +582,7 @@ fn session_grant(
         created_at_ms: 1_700_000_000_000,
         revoked_at_ms: None,
         expires_at_ms,
+        participant_name: None,
     }
 }
 
@@ -590,6 +592,7 @@ fn guest_access(expires_at_ms: Option<u64>) -> RemoteAccess {
         session_id: "session-1".to_owned(),
         permission: RemoteGrantPermission::View,
         expires_at_ms,
+        participant_name: None,
     }
 }
 

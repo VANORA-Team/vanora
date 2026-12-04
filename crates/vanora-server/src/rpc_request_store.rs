@@ -434,7 +434,11 @@ impl RpcRequestStore {
                         "interrupted" => SessionRunOutcome::Interrupted,
                         _ => return Err(rusqlite::Error::InvalidQuery),
                     };
-                    Ok(SessionRunSummary { run_id, outcome, silent: false })
+                    Ok(SessionRunSummary {
+                        run_id,
+                        outcome,
+                        silent: false,
+                    })
                 },
             )
             .optional()?;

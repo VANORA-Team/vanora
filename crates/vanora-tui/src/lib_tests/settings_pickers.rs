@@ -443,6 +443,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
         session_id: "session".to_owned(),
         permission: RemoteGrantPermission::View,
         expires_at_ms: None,
+        participant_name: None,
     });
     assert_eq!(available_settings_rows(&app), vec![SettingsRow::Theme]);
 }

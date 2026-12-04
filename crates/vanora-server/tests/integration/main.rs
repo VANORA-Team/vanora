@@ -16,6 +16,7 @@ mod host_tasks;
 mod interaction;
 mod live_model_switch;
 mod live_snapshot;
+mod multi_user;
 mod plugins_http;
 mod prompt_templates;
 mod run_settlement;

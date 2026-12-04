@@ -20,18 +20,19 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use vanora_core::SessionId;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const BEARER_TOKEN_PREFIX: &str = "vgr_";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS session_grants (
     grant_id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
-    permission TEXT NOT NULL CHECK (permission IN ('view', 'full')),
+    permission TEXT NOT NULL CHECK (permission IN ('view', 'message', 'full')),
     token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
-    expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0)
+    expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0),
+    participant_name TEXT
 );
 CREATE INDEX IF NOT EXISTS session_grants_by_active_session
     ON session_grants(session_id, created_at_ms, grant_id)
@@ -68,6 +69,7 @@ impl FromStr for SessionGrantId {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SessionGrantPermission {
     View,
+    Message,
     Full,
 }
 
@@ -75,8 +77,22 @@ impl SessionGrantPermission {
     const fn as_db_value(self) -> &'static str {
         match self {
             Self::View => "view",
+            Self::Message => "message",
             Self::Full => "full",
         }
+    }
+
+    /// Whether creating this grant permanently disables personal desktop
+    /// automation (`computer_use`) on the shared session.
+    pub(crate) const fn disables_personal_desktop(self) -> bool {
+        matches!(self, Self::Message | Self::Full)
+    }
+
+    /// Whether this grant represents a scoped multi-user collaborator that
+    /// activates multi-user routing, 4-layer privacy enforcement, and
+    /// host-owner-only high-risk approvals.
+    pub(crate) const fn is_collaborator(self) -> bool {
+        matches!(self, Self::Message)
     }
 }
 
@@ -86,6 +102,7 @@ impl FromStr for SessionGrantPermission {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "view" => Ok(Self::View),
+            "message" => Ok(Self::Message),
             "full" => Ok(Self::Full),
             _ => bail!("unknown session grant permission {value:?}"),
         }
@@ -101,6 +118,8 @@ pub(crate) struct SessionGrant {
     pub(crate) created_at_ms: u64,
     pub(crate) revoked_at_ms: Option<u64>,
     pub(crate) expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) participant_name: Option<String>,
 }
 
 /// Grant metadata and the one-time bearer token returned at creation.
@@ -163,7 +182,9 @@ impl SessionGrantStore {
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS desktop_shared_sessions (session_id TEXT PRIMARY KEY NOT NULL); \
              CREATE INDEX IF NOT EXISTS session_grants_by_full_session \
-             ON session_grants(session_id) WHERE permission = 'full';",
+             ON session_grants(session_id) WHERE permission = 'full'; \
+             CREATE INDEX IF NOT EXISTS session_grants_by_collaborator_session \
+             ON session_grants(session_id) WHERE permission IN ('message', 'full');",
         )?;
 
         Ok(Self {
@@ -175,12 +196,32 @@ impl SessionGrantStore {
     }
 
     /// Create an active grant and return its random bearer token once.
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         session_id: SessionId,
         permission: SessionGrantPermission,
         expires_in_ms: Option<u64>,
     ) -> Result<CreatedSessionGrant> {
+        self.create_with_participant(session_id, permission, expires_in_ms, None)
+    }
+
+    /// Create an active grant optionally bound to a server-authoritative
+    /// participant display name.
+    pub(crate) fn create_with_participant(
+        &self,
+        session_id: SessionId,
+        permission: SessionGrantPermission,
+        expires_in_ms: Option<u64>,
+        participant_name: Option<&str>,
+    ) -> Result<CreatedSessionGrant> {
+        let participant_name = match participant_name {
+            Some(raw) => Some(
+                vanora_protocol::validate_participant_name(raw)
+                    .map_err(|_| anyhow::Error::new(InvalidParticipantName))?,
+            ),
+            None => None,
+        };
         let id = SessionGrantId::new();
         let bearer_token = new_bearer_token();
         let digest = token_digest(&bearer_token);
@@ -194,8 +235,8 @@ impl SessionGrantStore {
         transaction
             .execute(
                 "INSERT INTO session_grants \
-                    (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                    (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, participant_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
                 params![
                     id.to_string(),
                     session_id.to_string(),
@@ -203,6 +244,7 @@ impl SessionGrantStore {
                     digest.as_slice(),
                     created_at_ms,
                     expires_at_ms,
+                    participant_name.as_deref(),
                 ],
             )
             .with_context(|| {
@@ -221,6 +263,7 @@ impl SessionGrantStore {
                 created_at_ms: created_at_ms as u64,
                 revoked_at_ms: None,
                 expires_at_ms: expires_at_ms.map(|timestamp| timestamp as u64),
+                participant_name,
             },
             bearer_token,
         })
@@ -235,7 +278,7 @@ impl SessionGrantStore {
         // its prepared statement is cached on the connection.
         let raw = connection
             .prepare_cached(
-                "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms \
+                "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms, participant_name \
                  FROM session_grants \
                  WHERE token_hash = ?1 AND revoked_at_ms IS NULL \
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
@@ -256,7 +299,7 @@ impl SessionGrantStore {
         let connection = self.connection()?;
         let now_ms = now_ms()?;
         let mut statement = connection.prepare(
-            "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms \
+            "SELECT grant_id, session_id, permission, created_at_ms, revoked_at_ms, expires_at_ms, participant_name \
              FROM session_grants \
              WHERE session_id = ?1 AND revoked_at_ms IS NULL \
                AND (expires_at_ms IS NULL OR expires_at_ms > ?2) \
@@ -271,9 +314,24 @@ impl SessionGrantStore {
             .connection()?
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM desktop_shared_sessions WHERE session_id = ?1) \
-             OR EXISTS(SELECT 1 FROM session_grants WHERE session_id = ?1 AND permission = 'full')",
+             OR EXISTS(SELECT 1 FROM session_grants WHERE session_id = ?1 AND permission IN ('message', 'full'))",
             )?
             .query_row(params![session_id.to_string()], |row| row.get(0))?)
+    }
+
+    /// Whether `session_id` currently has any active scoped collaborator
+    /// (`message`) grant.
+    pub(crate) fn has_active_collaborator_grants(&self, session_id: SessionId) -> Result<bool> {
+        let now_ms = now_ms()?;
+        Ok(self
+            .connection()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM session_grants \
+                 WHERE session_id = ?1 AND permission = 'message' \
+                   AND revoked_at_ms IS NULL \
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2))",
+            )?
+            .query_row(params![session_id.to_string(), now_ms], |row| row.get(0))?)
     }
 
     pub(crate) fn record_desktop_shared_session(&self, session_id: SessionId) -> Result<()> {
@@ -313,17 +371,41 @@ impl SessionGrantStore {
     }
 
     /// Revoke a grant. Returns `false` if it does not exist or was revoked.
+    #[cfg(test)]
     pub(crate) fn revoke(&self, id: SessionGrantId) -> Result<bool> {
+        Ok(self.revoke_returning_session(id)?.is_some())
+    }
+
+    /// Revoke a grant and return its session ID when a live grant was revoked.
+    pub(crate) fn revoke_returning_session(&self, id: SessionGrantId) -> Result<Option<SessionId>> {
         let revoked_at_ms = now_ms()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
+        let session_id: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM session_grants \
+                 WHERE grant_id = ?1 AND revoked_at_ms IS NULL",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw_session_id) = session_id else {
+            transaction.commit()?;
+            return Ok(None);
+        };
+        transaction.execute(
             "UPDATE session_grants SET revoked_at_ms = ?2 \
              WHERE grant_id = ?1 AND revoked_at_ms IS NULL",
             params![id.to_string(), revoked_at_ms],
         )?;
         transaction.commit()?;
-        Ok(changed != 0)
+        let session_id = SessionId::from_str(&raw_session_id).with_context(|| {
+            format!(
+                "decode session ID stored in {}",
+                self.database_path.display()
+            )
+        })?;
+        Ok(Some(session_id))
     }
 
     pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -343,6 +425,7 @@ struct RawSessionGrant {
     created_at_ms: i64,
     revoked_at_ms: Option<i64>,
     expires_at_ms: Option<i64>,
+    participant_name: Option<String>,
 }
 
 impl RawSessionGrant {
@@ -375,6 +458,7 @@ impl RawSessionGrant {
             created_at_ms,
             revoked_at_ms,
             expires_at_ms,
+            participant_name: self.participant_name,
         })
     }
 }
@@ -387,6 +471,7 @@ fn read_grant_row(row: &Row<'_>) -> rusqlite::Result<RawSessionGrant> {
         created_at_ms: row.get(3)?,
         revoked_at_ms: row.get(4)?,
         expires_at_ms: row.get(5)?,
+        participant_name: row.get(6)?,
     })
 }
 
@@ -399,6 +484,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute_batch(SCHEMA_SQL)?;
             migrate_expiry_column(&transaction)?;
+            migrate_v2_to_v3(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(())
@@ -407,6 +493,15 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             migrate_expiry_column(&transaction)?;
+            migrate_v2_to_v3(&transaction)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
+        }
+        2 => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            migrate_v2_to_v3(&transaction)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(())
@@ -416,6 +511,47 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         ),
         version => bail!("no migration is available for grants database schema version {version}"),
     }
+}
+
+fn migrate_v2_to_v3(connection: &Connection) -> Result<()> {
+    let has_participant_column = {
+        let mut statement = connection.prepare("PRAGMA table_info(session_grants)")?;
+        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+        columns
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|column| column == "participant_name")
+    };
+    if has_participant_column {
+        return Ok(());
+    }
+    // SQLite cannot widen a CHECK constraint in place, so rebuild the table
+    // inside the enclosing immediate transaction to add `'message'` and
+    // `participant_name`.
+    connection.execute_batch(
+        r#"
+        CREATE TABLE session_grants_v3 (
+            grant_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL,
+            permission TEXT NOT NULL CHECK (permission IN ('view', 'message', 'full')),
+            token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+            created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+            revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
+            expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0),
+            participant_name TEXT
+        );
+        INSERT INTO session_grants_v3
+            (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, participant_name)
+        SELECT grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, NULL
+        FROM session_grants;
+        DROP TABLE session_grants;
+        ALTER TABLE session_grants_v3 RENAME TO session_grants;
+        CREATE INDEX IF NOT EXISTS session_grants_by_active_session
+            ON session_grants(session_id, created_at_ms, grant_id)
+            WHERE revoked_at_ms IS NULL;
+        "#,
+    )?;
+    Ok(())
 }
 
 fn migrate_expiry_column(connection: &Connection) -> Result<()> {
@@ -446,6 +582,19 @@ fn checked_expiry_at_ms(created_at_ms: i64, expires_in_ms: u64) -> Result<i64> {
         .checked_add(duration)
         .ok_or_else(|| anyhow::Error::new(InvalidGrantExpiry))
 }
+
+#[derive(Debug)]
+pub(crate) struct InvalidParticipantName;
+
+impl std::fmt::Display for InvalidParticipantName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "participant name must be 1 to 64 visible characters without control characters",
+        )
+    }
+}
+
+impl std::error::Error for InvalidParticipantName {}
 
 #[derive(Debug)]
 pub(crate) struct InvalidGrantExpiry;
@@ -517,5 +666,85 @@ mod tests {
         assert!(!reopened.desktop_access_restricted(viewed).unwrap());
         assert!(reopened.desktop_access_restricted(fully_shared).unwrap());
         assert!(reopened.desktop_access_restricted(paired_input).unwrap());
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_and_supports_message_grants_with_participant_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("grants.sqlite");
+        let existing_session = SessionId::new();
+        let existing_grant_id = SessionGrantId::new();
+        let existing_token = new_bearer_token();
+        let existing_digest = token_digest(&existing_token);
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    r#"
+                    CREATE TABLE session_grants (
+                        grant_id TEXT PRIMARY KEY NOT NULL,
+                        session_id TEXT NOT NULL,
+                        permission TEXT NOT NULL CHECK (permission IN ('view', 'full')),
+                        token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+                        created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+                        revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
+                        expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0)
+                    );
+                    PRAGMA user_version = 2;
+                    "#,
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_grants \
+                        (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms) \
+                     VALUES (?1, ?2, 'view', ?3, 1000, NULL, NULL)",
+                    params![
+                        existing_grant_id.to_string(),
+                        existing_session.to_string(),
+                        existing_digest.as_slice(),
+                    ],
+                )
+                .unwrap();
+        }
+
+        let store = SessionGrantStore::open(&database).unwrap();
+        let migrated = store.lookup_token(&existing_token).unwrap().unwrap();
+        assert_eq!(migrated.id, existing_grant_id);
+        assert_eq!(migrated.permission, SessionGrantPermission::View);
+        assert_eq!(migrated.participant_name, None);
+
+        let message_session = SessionId::new();
+        let created = store
+            .create_with_participant(
+                message_session,
+                SessionGrantPermission::Message,
+                None,
+                Some("  Alice  "),
+            )
+            .unwrap();
+        assert_eq!(created.grant.permission, SessionGrantPermission::Message);
+        assert_eq!(created.grant.participant_name.as_deref(), Some("Alice"));
+        assert!(store.desktop_access_restricted(message_session).unwrap());
+        assert!(
+            store
+                .has_active_collaborator_grants(message_session)
+                .unwrap()
+        );
+
+        let looked_up = store.lookup_token(&created.bearer_token).unwrap().unwrap();
+        assert_eq!(looked_up.participant_name.as_deref(), Some("Alice"));
+
+        assert_eq!(
+            store.revoke_returning_session(created.grant.id).unwrap(),
+            Some(message_session)
+        );
+        assert!(
+            !store
+                .has_active_collaborator_grants(message_session)
+                .unwrap()
+        );
+        // Historical desktop restriction remains permanent even after revoke.
+        assert!(store.desktop_access_restricted(message_session).unwrap());
     }
 }

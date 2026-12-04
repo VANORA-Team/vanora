@@ -218,6 +218,7 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
             session_id,
             permission,
             expires_at_ms,
+            ..
         } => {
             lines.push(access_row("text", "Identity: guest bearer grant"));
             lines.push(access_row("text", format!("Permission: {permission}")));
@@ -312,6 +313,7 @@ mod tests {
                 created_at_ms: 1_700_000_000_000,
                 revoked_at_ms: None,
                 expires_at_ms: Some(1_700_003_600_000),
+                participant_name: None,
             }],
             selected: 0,
             created_token: None,
