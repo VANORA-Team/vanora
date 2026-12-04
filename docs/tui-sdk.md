@@ -39,3 +39,7 @@ composer, command completion, host and session management, login, and permission
 panels keep their application state and Ratatui layout through the frame callback.
 The theme picker mounts a shared list and displays its selection in the dock.
 The plugin host renders frontend views with SDK popups.
+
+On Konsole, Vanora paints the active tab with a rectangular background so its
+edges align with the title cells. Powerline symbols can still be used elsewhere
+in the status line.

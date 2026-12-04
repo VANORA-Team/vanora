@@ -100,22 +100,27 @@ const OH_MY_POSH_VARIABLES: [&str; 4] = ["POSH_THEME", "POSH_SHELL", "POSH_PID",
 /// The symbol set the environment asks for: `VANORA_SYMBOLS` when it names one, else powerline
 /// glyphs while Oh My Posh runs in the parent shell, else plain Unicode.
 pub(crate) fn symbols_from_env(lookup: impl Fn(&str) -> Option<String>) -> Symbols {
-    match lookup("VANORA_SYMBOLS")
+    let mut symbols = match lookup("VANORA_SYMBOLS")
         .map(|value| value.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some("powerline" | "nerd" | "nerdfont") => return POWERLINE_SYMBOLS,
-        Some("unicode" | "plain" | "ascii") => return UNICODE_SYMBOLS,
-        _ => {}
+        Some("powerline" | "nerd" | "nerdfont") => POWERLINE_SYMBOLS,
+        Some("unicode" | "plain" | "ascii") => UNICODE_SYMBOLS,
+        _ if OH_MY_POSH_VARIABLES
+            .iter()
+            .any(|name| lookup(name).is_some_and(|value| !value.is_empty())) =>
+        {
+            POWERLINE_SYMBOLS
+        }
+        _ => UNICODE_SYMBOLS,
+    };
+    // Konsole's rounded Powerline glyphs can leave seams where they meet the tab background.
+    // Fill those cells with the same background as the title so the highlight is continuous.
+    if lookup("KONSOLE_VERSION").is_some_and(|value| !value.trim().is_empty()) {
+        symbols.round_open = None;
+        symbols.round_close = None;
     }
-    if OH_MY_POSH_VARIABLES
-        .iter()
-        .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
-    {
-        POWERLINE_SYMBOLS
-    } else {
-        UNICODE_SYMBOLS
-    }
+    symbols
 }
 
 #[cfg(test)]
@@ -1642,6 +1647,18 @@ mod tests {
         assert_eq!(
             symbols_from_env(env(&[("VANORA_SYMBOLS", "Powerline")])),
             POWERLINE_SYMBOLS
+        );
+        assert_eq!(
+            symbols_from_env(env(&[
+                ("VANORA_SYMBOLS", "Powerline"),
+                ("KONSOLE_VERSION", "260801"),
+            ])),
+            Symbols {
+                round_open: None,
+                round_close: None,
+                ..POWERLINE_SYMBOLS
+            },
+            "Konsole fills the active tab through its end cells"
         );
         assert_eq!(
             symbols_from_env(env(&[("POSH_SHELL", "")])),
