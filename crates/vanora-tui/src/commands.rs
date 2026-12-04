@@ -2379,6 +2379,7 @@ pub(crate) enum ClipboardCopySource {
     LanPairingCode,
     SessionShare,
     BugReport,
+    Editor(&'static str),
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
 }
@@ -2404,7 +2405,7 @@ pub(crate) enum ClipboardCopyDelivery {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardPasteTarget {
     Prompt,
     GoalEditor(u64),
@@ -2412,10 +2413,10 @@ pub(crate) enum ClipboardPasteTarget {
         interaction: InteractionKey,
         index: usize,
     },
-    LanInvitation,
+    Editor(BracketedPasteTarget),
     SessionRename(SessionId),
-    Login,
-    ImSetup,
+    Login(u64),
+    ImSetup(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -2881,78 +2882,36 @@ pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
 }
 
 pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> {
-    if let Some(editor) = &app.goal_editor {
-        return app
-            .goal_edit_request
-            .is_none()
-            .then_some(ClipboardPasteTarget::GoalEditor(editor.goal_id));
-    }
-    if app.loading_goal_objective.is_some() || app.goal_creation_request.is_some() {
-        return None;
-    }
-    if let Some(picker) = &app.host_picker {
-        return matches!(
-            picker,
-            hosts::HostPicker::Invitation { .. } | hosts::HostPicker::WorkspacePath { .. }
-        )
-        .then_some(ClipboardPasteTarget::LanInvitation);
-    }
-    if app.is_view_only() {
-        return None;
-    }
-    if app.login.is_some() {
-        return login::accepts_paste(app).then_some(ClipboardPasteTarget::Login);
-    }
-    if app.im_setup.is_some() {
-        return im_setup::accepts_paste(app).then_some(ClipboardPasteTarget::ImSetup);
-    }
-    if let Some(rename) = app
-        .session_picker
-        .as_ref()
-        .and_then(|picker| picker.rename.as_ref())
-    {
-        return Some(ClipboardPasteTarget::SessionRename(rename.session_id));
-    }
-    if let Some(interaction) = current_question_key(app) {
-        return Some(ClipboardPasteTarget::Question {
-            interaction,
+    use BracketedPasteTarget as Target;
+
+    let target = bracketed_paste_target(app);
+    match target {
+        Target::Ignored => None,
+        Target::GoalEditor => Some(ClipboardPasteTarget::GoalEditor(
+            app.goal_editor.as_ref()?.goal_id,
+        )),
+        Target::HistorySearch | Target::Search | Target::HostPath | Target::LanInvitation => {
+            Some(ClipboardPasteTarget::Editor(target))
+        }
+        _ if app.is_view_only() => None,
+        Target::Login => login::paste_focus(app).map(ClipboardPasteTarget::Login),
+        Target::ImSetup => im_setup::paste_focus(app).map(ClipboardPasteTarget::ImSetup),
+        Target::Interaction => Some(ClipboardPasteTarget::Question {
+            interaction: current_question_key(app)?,
             index: app.ask_form.current,
-        });
+        }),
+        Target::SessionPicker => Some(
+            app.session_picker
+                .as_ref()?
+                .rename
+                .as_ref()
+                .map_or(ClipboardPasteTarget::Editor(target), |rename| {
+                    ClipboardPasteTarget::SessionRename(rename.session_id)
+                }),
+        ),
+        Target::Prompt => Some(ClipboardPasteTarget::Prompt),
+        _ => Some(ClipboardPasteTarget::Editor(target)),
     }
-    if app.access_panel.is_some()
-        || app.mcp_picker.is_some()
-        || app.model_picker.is_some()
-        || app.role_model_picker.is_some()
-        || app.theme_picker.is_some()
-        || app.permission_preset_picker.is_some()
-        || app.thinking_picker.is_some()
-        || app.model_thinking_picker.is_some()
-        || app.side_question_picker.is_some()
-        || app.goal_confirmation.is_some()
-        || app.compact_confirm.is_some()
-        || app.bug_report_prompt.is_some()
-        || app.undo_dialog.is_some()
-        || app.session_picker.is_some()
-        || app.settings_picker.is_some()
-        || app.warnings_picker.is_some()
-        || app.trust_picker.is_some()
-        || app.local_workspace_trust.is_some()
-        || app.scoped_models_editor.is_some()
-        || app.durable_panel.is_some()
-        || app.branch_picker.is_some()
-        || app.branch_summary_picker.is_some()
-        || app.branch_summary_editor.is_some()
-        || app.tree_label_edit.is_some()
-        || app.tool_detail_focus.is_some()
-        || app.host_tasks.is_open()
-        || tui_plugins::is_open(app)
-        || app.show_team
-        || app.show_todos
-        || app.show_info_page
-    {
-        return None;
-    }
-    prompt_paste_target_available(app).then_some(ClipboardPasteTarget::Prompt)
 }
 
 pub(crate) fn choose_clipboard_payload(
@@ -3007,6 +2966,10 @@ pub(crate) fn apply_clipboard_paste(
     target: ClipboardPasteTarget,
     payload: ClipboardPayload,
 ) -> bool {
+    if clipboard_paste_target(app).as_ref() != Some(&target) {
+        app.status = "The input changed before the clipboard paste completed".to_owned();
+        return false;
+    }
     match payload {
         ClipboardPayload::Image(png) => {
             if app.block_images {
@@ -3017,11 +2980,6 @@ pub(crate) fn apply_clipboard_paste(
                 app.status = "Clipboard images can only be attached to a prompt".to_owned();
                 return false;
             }
-            if !prompt_paste_target_available(app) {
-                app.status =
-                    "Clipboard paste is available while editing or answering a question".to_owned();
-                return false;
-            }
             attach_clipboard_image(app, png)
         }
         ClipboardPayload::Text(text) => {
@@ -3030,80 +2988,17 @@ pub(crate) fn apply_clipboard_paste(
                 app.status = "Clipboard is empty or contains no supported text or image".to_owned();
                 return false;
             }
-            match target {
-                ClipboardPasteTarget::GoalEditor(id) => {
-                    if let Some(editor) = app
-                        .goal_editor
-                        .as_mut()
-                        .filter(|editor| editor.goal_id == id)
-                        && app.goal_edit_request.is_none()
-                    {
-                        editor.text.insert(&text);
-                    }
-                    false
+            if target == ClipboardPasteTarget::Prompt {
+                if let Some(attached) = attach_pasted_image_path(app, &text) {
+                    return attached;
                 }
-                ClipboardPasteTarget::LanInvitation => {
-                    hosts::handle_picker_paste(app, &text);
-                    false
-                }
-                ClipboardPasteTarget::Login => {
-                    if login::handle_paste(app, &text) {
-                        app.status = "Pasted clipboard text".to_owned();
-                    } else {
-                        app.status =
-                            "The login prompt changed before the clipboard paste completed"
-                                .to_owned();
-                    }
-                    false
-                }
-                ClipboardPasteTarget::ImSetup => {
-                    if im_setup::handle_paste(app, &text) {
-                        app.status = "Pasted clipboard text".to_owned();
-                    } else {
-                        app.status =
-                            "The IM setup field changed before the clipboard paste completed"
-                                .to_owned();
-                    }
-                    false
-                }
-                ClipboardPasteTarget::SessionRename(session_id) => {
-                    if let Some(rename) = app
-                        .session_picker
-                        .as_mut()
-                        .and_then(|picker| picker.rename.as_mut())
-                        .filter(|rename| rename.session_id == session_id)
-                    {
-                        rename.name.insert(&text.replace('\n', " "));
-                        app.status = "Pasted clipboard text".to_owned();
-                    }
-                    false
-                }
-                ClipboardPasteTarget::Question { .. } => {
-                    if clipboard_paste_target(app) != Some(target) {
-                        app.status = "The interaction changed before the clipboard paste completed"
-                            .to_owned();
-                        return false;
-                    }
-                    app.paste_question_answer(&text);
-                    app.status = "Pasted clipboard text".to_owned();
-                    false
-                }
-                ClipboardPasteTarget::Prompt => {
-                    if !prompt_paste_target_available(app) {
-                        app.status =
-                            "Clipboard paste is available while editing or answering a question"
-                                .to_owned();
-                        return false;
-                    }
-                    if let Some(attached) = attach_pasted_image_path(app, &text) {
-                        return attached;
-                    }
-                    app.insert_prompt_paste(&text);
-                    app.pending_paste_autocomplete = true;
-                    app.status = "Pasted clipboard text".to_owned();
-                    true
-                }
+                app.insert_prompt_paste(&text);
+                app.pending_paste_autocomplete = true;
+                app.status = "Pasted clipboard text".to_owned();
+                return true;
             }
+            app.status = "Pasted clipboard text".to_owned();
+            route_bracketed_paste(app, &text)
         }
         ClipboardPayload::Empty => {
             app.status = "Clipboard is empty or contains no supported text or image".to_owned();
@@ -3120,17 +3015,24 @@ fn spawn_clipboard_paste(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     tab_id: usize,
     target: ClipboardPasteTarget,
+    focus_version: u64,
 ) {
     let event_tx = event_tx.clone();
+    let allow_image = target == ClipboardPasteTarget::Prompt;
     tokio::spawn(async move {
-        let payload = tokio::task::spawn_blocking(move || {
-            read_clipboard_payload(target == ClipboardPasteTarget::Prompt)
-        })
-        .await
-        .unwrap_or_else(|error| {
-            ClipboardPayload::Error(format!("Clipboard read task failed: {error}"))
-        });
-        let _ = event_tx.send((tab_id, UiEvent::ClipboardPasteFinished { target, payload }));
+        let payload = tokio::task::spawn_blocking(move || read_clipboard_payload(allow_image))
+            .await
+            .unwrap_or_else(|error| {
+                ClipboardPayload::Error(format!("Clipboard read task failed: {error}"))
+            });
+        let _ = event_tx.send((
+            tab_id,
+            UiEvent::ClipboardPasteFinished {
+                target,
+                focus_version,
+                payload,
+            },
+        ));
     });
 }
 
@@ -3142,6 +3044,9 @@ fn clipboard_paste_request(app: &mut App, mode: ClipboardMode) -> Option<Clipboa
     match clipboard_paste_target(app) {
         Some(_) if mode == ClipboardMode::Terminal => {
             app.status = TERMINAL_PASTE_HINT.to_owned();
+            if app.history_search.is_some() || app.plugin_panel.is_some() {
+                app.set_flash(TERMINAL_PASTE_HINT, Duration::from_secs(4));
+            }
             None
         }
         Some(target) => {
@@ -3163,8 +3068,162 @@ pub(crate) fn request_clipboard_paste(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     if let Some(target) = clipboard_paste_request(app, clipboard_mode(|name| env::var_os(name))) {
-        spawn_clipboard_paste(event_tx, tab_id, target);
+        sync_clipboard_focus(app);
+        app.clipboard_paste_focus = Some(target.clone());
+        spawn_clipboard_paste(event_tx, tab_id, target, app.clipboard_focus_version);
     }
+}
+
+pub(crate) fn invalidate_clipboard_focus(app: &mut App) {
+    if app.clipboard_paste_focus.take().is_some() {
+        app.clipboard_focus_version = app.clipboard_focus_version.wrapping_add(1);
+    }
+}
+
+pub(crate) fn sync_clipboard_focus(app: &mut App) {
+    if app.clipboard_paste_focus.is_some()
+        && app.clipboard_paste_focus != clipboard_paste_target(app)
+    {
+        invalidate_clipboard_focus(app);
+    }
+}
+
+pub(crate) fn sync_clipboard_tab(tabs: &mut [Tab], active: usize, previous: &mut usize) {
+    let Some(active) = tabs.get(active).map(|tab| tab.id) else {
+        return;
+    };
+    if active != *previous {
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == *previous) {
+            invalidate_clipboard_focus(&mut tab.app);
+        }
+        *previous = active;
+    }
+}
+
+/// Dispatches clipboard gestures before the foreground widget consumes the event.
+/// Returns whether it handled the event, and whether a paste edited the composer.
+pub(crate) fn handle_clipboard_event(
+    tab: &mut Tab,
+    event: &Event,
+    rows: &DrawnRows,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Option<bool> {
+    let tab_id = tab.id;
+    let app = &mut tab.app;
+    match event {
+        Event::Paste(text) => {
+            app.prompt_selection = None;
+            return Some(route_bracketed_paste(app, text));
+        }
+        Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Right) => {
+            if !app.transcript_overlay_blocks_selection()
+                && app.history_search.is_none()
+                && app.plugin_panel.is_none()
+                && !tui_plugins::is_open(app)
+                && let Some((text, status)) = conversation::take_selection_copy(app, rows)
+            {
+                app.status = status.to_owned();
+                spawn_clipboard_copy(
+                    event_tx,
+                    tab_id,
+                    text,
+                    false,
+                    ClipboardCopySource::TranscriptSelection,
+                );
+            } else if clipboard_paste_target(app).is_some() {
+                app.prompt_selection = None;
+                if std::env::var("TERM_PROGRAM")
+                    .is_ok_and(|value| value.eq_ignore_ascii_case("vscode"))
+                {
+                    app.status = TERMINAL_PASTE_HINT.to_owned();
+                } else {
+                    request_clipboard_paste(app, tab_id, event_tx);
+                }
+            } else {
+                return None;
+            }
+            return Some(false);
+        }
+        Event::Key(key)
+            if key.kind != KeyEventKind::Release
+                && handle_clipboard_key(tab, key, rows, event_tx) =>
+        {
+            return Some(false);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_clipboard_key(
+    tab: &mut Tab,
+    key: &KeyEvent,
+    rows: &DrawnRows,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> bool {
+    let tab_id = tab.id;
+    let app = &mut tab.app;
+    let keymap = app.keymap.current();
+    if app.scoped_models_editor.is_some() && keymap.matches(key, keymap::MODELS_CLEAR_ALL) {
+        return false;
+    }
+    if keymap.matches(key, keymap::CLIPBOARD_PASTE_IMAGE) && clipboard_paste_target(app).is_some() {
+        app.prompt_selection = None;
+        request_clipboard_paste(app, tab_id, event_tx);
+        return true;
+    }
+    let copy_input = keymap.matches(key, keymap::INPUT_COPY);
+    let copy_message = keymap.matches(key, keymap::MESSAGE_COPY);
+    if !(copy_input || copy_message) {
+        return false;
+    }
+    if !app.transcript_overlay_blocks_selection()
+        && let Some((text, status)) = conversation::take_selection_copy(app, rows)
+    {
+        app.status = status.to_owned();
+        spawn_clipboard_copy(
+            event_tx,
+            tab_id,
+            text,
+            false,
+            ClipboardCopySource::TranscriptSelection,
+        );
+        return true;
+    }
+    if copy_focused_input(app, tab_id, event_tx) {
+        return true;
+    }
+    if prompt_editor_active(app) {
+        if copy_input {
+            handle_prompt_input_copy(app, tab_id, event_tx);
+        } else {
+            copy_tab_last_assistant(tab, "/copy", event_tx);
+        }
+        return true;
+    }
+    false
+}
+
+fn copy_focused_input(
+    app: &mut App,
+    tab_id: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> bool {
+    if let Some((subject, value)) = focused_clipboard_text(app) {
+        if value.is_empty() {
+            app.status = "The field is empty · nothing to copy".to_owned();
+        } else {
+            spawn_clipboard_copy(
+                event_tx,
+                tab_id,
+                value.into_owned(),
+                false,
+                ClipboardCopySource::Editor(subject),
+            );
+        }
+        return true;
+    }
+    false
 }
 
 /// Applies the clipboard limit to one copy request. Every source — assistant

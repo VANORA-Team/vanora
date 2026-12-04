@@ -510,7 +510,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: INPUT_COPY,
-            description: "Copy the selection or the whole prompt input",
+            description: "Copy the selection or the focused text input",
             default_keys: vec!["ctrl+shift+c"],
         },
         KeyBindingDefinition {
@@ -610,7 +610,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: MESSAGE_COPY,
-            description: "Copy the selection or the last assistant message",
+            description: "Copy the selection, focused field or last assistant message",
             default_keys: vec!["ctrl+x"],
         },
         KeyBindingDefinition {
@@ -625,7 +625,7 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
         },
         KeyBindingDefinition {
             action: CLIPBOARD_PASTE_IMAGE,
-            description: "Paste an image from the clipboard",
+            description: "Paste clipboard text or attach an image to the prompt",
             default_keys: paste,
         },
         KeyBindingDefinition {

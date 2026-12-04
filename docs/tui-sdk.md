@@ -40,6 +40,11 @@ panels keep their application state and Ratatui layout through the frame callbac
 The theme picker mounts a shared list and displays its selection in the dock.
 The plugin host renders frontend views with SDK popups.
 
+Vanora's built-in text fields use the same clipboard shortcuts as the
+composer. `Ctrl+V` pastes into the focused field, including pickers and
+search boxes. `Ctrl+X` or `Ctrl+Shift+C` copies the focused field's text.
+Masked credentials can be pasted with the terminal's paste shortcut.
+
 On Konsole, Vanora paints the active tab with a rectangular background so its
 edges align with the title cells. Powerline symbols can still be used elsewhere
 in the status line.

@@ -384,7 +384,7 @@ fn pending_clipboard_answer_stays_with_its_original_question() {
     handle_key(&mut app, key(KeyCode::Tab), 80);
     apply_clipboard_paste(
         &mut app,
-        target,
+        target.clone(),
         ClipboardPayload::Text("first answer".to_owned()),
     );
     assert!(app.interaction_input.is_empty());

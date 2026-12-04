@@ -637,16 +637,15 @@ fn push_log(ui: &mut ImSetupUi, line: String) {
 
 /// Whether the open `/im` panel currently focuses a text field that accepts pasted text.
 pub(super) fn accepts_paste(app: &App) -> bool {
-    let Some(ui) = app.im_setup.as_ref() else {
-        return false;
-    };
+    paste_focus(app).is_some()
+}
+
+pub(super) fn paste_focus(app: &App) -> Option<usize> {
+    let ui = app.im_setup.as_ref()?;
     match &ui.step {
-        Step::Credentials => !ui.form.is_empty(),
-        Step::Pair => ui
-            .pairing
-            .as_ref()
-            .is_some_and(|pairing| pairing.manual.is_some()),
-        _ => false,
+        Step::Credentials => ui.form.get(ui.focus).map(|_| ui.focus),
+        Step::Pair => ui.pairing.as_ref()?.manual.as_ref().map(|_| usize::MAX),
+        _ => None,
     }
 }
 

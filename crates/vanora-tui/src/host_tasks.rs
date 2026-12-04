@@ -2208,6 +2208,14 @@ pub(crate) fn handle_paste(app: &mut App, pasted: &str) -> bool {
     true
 }
 
+pub(crate) fn clipboard_directory(app: &App) -> Option<(&str, bool)> {
+    match app.host_tasks.panel.as_ref()? {
+        Panel::Directory(draft) => Some((&draft.working_directory, false)),
+        Panel::Download { directory, .. } => Some((directory, true)),
+        _ => None,
+    }
+}
+
 fn edit_text(text: &mut String, key: &KeyEvent) {
     match key.code {
         KeyCode::Backspace => {

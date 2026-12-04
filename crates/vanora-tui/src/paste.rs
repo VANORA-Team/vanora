@@ -1,27 +1,67 @@
-//! Bracketed-paste routing and normalisation.
+//! Text input routing shared by terminal paste and the system clipboard.
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BracketedPasteTarget {
     Login,
     ImSetup,
-    TreeLabelEdit,
+    TreeLabelEdit(EntryId),
+    BranchSummary(EntryId),
     GoalEditor,
-    Mcp,
+    Mcp(u64, mcp_picker::TextField),
     ModelPicker,
     ScopedModels,
     SessionPicker,
     TreeSearch,
     Search,
+    HistorySearch,
+    PluginPackage,
+    PluginInput(vanora_tui_sdk::ComponentAddress),
+    HostPath,
+    LanInvitation,
+    HostTaskDirectory { download: bool },
     Prompt,
     Interaction,
     Ignored,
 }
 
 pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
-    if app.goal_editor.is_some() && app.goal_edit_request.is_none() {
-        return BracketedPasteTarget::GoalEditor;
+    use BracketedPasteTarget as Target;
+
+    if trust_prompt::workspace_dialog_open(app) {
+        return Target::Ignored;
+    }
+    if app.history_search.is_some() {
+        return Target::HistorySearch;
+    }
+    if let Some(panel) = &app.plugin_panel {
+        return panel
+            .package_input()
+            .map_or(Target::Ignored, |_| Target::PluginPackage);
+    }
+    if tui_plugins::is_open(app) {
+        return tui_plugins::with_clipboard_input(app, |address, _| Target::PluginInput(address))
+            .unwrap_or(Target::Ignored);
+    }
+    if app.host_tasks.is_open() {
+        return host_tasks::clipboard_directory(app).map_or(Target::Ignored, |(_, download)| {
+            Target::HostTaskDirectory { download }
+        });
+    }
+    if let Some(picker) = &app.host_picker {
+        return match picker {
+            hosts::HostPicker::WorkspacePath { .. } => Target::HostPath,
+            hosts::HostPicker::Invitation { .. } => Target::LanInvitation,
+            _ => Target::Ignored,
+        };
+    }
+    if app.goal_editor.is_some() {
+        return if app.goal_edit_request.is_none() {
+            Target::GoalEditor
+        } else {
+            Target::Ignored
+        };
     }
     if app.loading_goal_objective.is_some() || app.goal_creation_request.is_some() {
         return BracketedPasteTarget::Ignored;
@@ -34,14 +74,22 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.im_setup.is_some() {
         return BracketedPasteTarget::ImSetup;
     }
-    if app.tree_label_edit.is_some() {
-        return BracketedPasteTarget::TreeLabelEdit;
+    if let Some(editor) = &app.tree_label_edit {
+        return Target::TreeLabelEdit(editor.target);
+    }
+    if let Some(editor) = &app.branch_summary_editor {
+        return Target::BranchSummary(editor.target);
     }
     if app.mcp_picker.is_some() {
-        return BracketedPasteTarget::Mcp;
+        return mcp_picker::clipboard_field(app)
+            .map_or(Target::Ignored, |(id, field, _)| Target::Mcp(id, field));
     }
-    if app.model_picker.is_some() {
-        return BracketedPasteTarget::ModelPicker;
+    if let Some(picker) = &app.model_picker {
+        return if picker.speed.is_none() {
+            Target::ModelPicker
+        } else {
+            Target::Ignored
+        };
     }
     if app.scoped_models_editor.is_some() {
         return BracketedPasteTarget::ScopedModels;
@@ -53,9 +101,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         .branch_picker
         .as_ref()
         .is_some_and(|picker| matches!(picker.kind, BranchPickerKind::Tree))
-        && app.tree_label_edit.is_none()
         && app.branch_summary_picker.is_none()
-        && app.branch_summary_editor.is_none()
     {
         return BracketedPasteTarget::TreeSearch;
     }
@@ -77,12 +123,8 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.undo_dialog.is_some()
         || app.branch_picker.is_some()
         || app.branch_summary_picker.is_some()
-        || app.branch_summary_editor.is_some()
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()
-        || app.host_picker.is_some()
-        || app.host_tasks.is_open()
-        || tui_plugins::is_open(app)
     {
         return BracketedPasteTarget::Ignored;
     }
@@ -92,7 +134,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.state == RunState::AwaitingInteraction {
         return BracketedPasteTarget::Ignored;
     }
-    if app.search.is_some() {
+    if search_owns_input(app) {
         return BracketedPasteTarget::Search;
     }
     if app.show_team || app.show_todos || app.show_info_page {
@@ -122,14 +164,21 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             im_setup::handle_paste(app, text);
             false
         }
-        BracketedPasteTarget::TreeLabelEdit => {
+        BracketedPasteTarget::TreeLabelEdit(_) => {
             let pasted = single_line_paste(text);
             if let Some(editor) = app.tree_label_edit.as_mut() {
                 insert_grapheme_str(&mut editor.text, &mut editor.cursor, &pasted);
             }
             false
         }
-        BracketedPasteTarget::Mcp => {
+        BracketedPasteTarget::BranchSummary(_) => {
+            let pasted = single_line_paste(text);
+            if let Some(editor) = app.branch_summary_editor.as_mut() {
+                insert_grapheme_str(&mut editor.text, &mut editor.cursor, &pasted);
+            }
+            false
+        }
+        BracketedPasteTarget::Mcp(..) => {
             mcp_picker::paste(app, &single_line_paste(text));
             false
         }
@@ -183,6 +232,30 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             insert_transcript_search_paste(app, text);
             false
         }
+        BracketedPasteTarget::HistorySearch => {
+            if let Some(browser) = &mut app.history_search {
+                browser.paste(text);
+            }
+            false
+        }
+        BracketedPasteTarget::PluginPackage => {
+            if let Some(panel) = &mut app.plugin_panel {
+                panel.paste_package(text);
+            }
+            false
+        }
+        BracketedPasteTarget::PluginInput(_) => {
+            tui_plugins::dispatch(app, &Event::Paste(text.to_owned()));
+            false
+        }
+        BracketedPasteTarget::HostPath | BracketedPasteTarget::LanInvitation => {
+            hosts::handle_picker_paste(app, text);
+            false
+        }
+        BracketedPasteTarget::HostTaskDirectory { .. } => {
+            host_tasks::handle_paste(app, text);
+            false
+        }
         BracketedPasteTarget::Prompt => {
             if attach_pasted_image_path(app, text).is_some() {
                 return false;
@@ -196,6 +269,62 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::Ignored => false,
     }
+}
+
+/// Only visible, ordinary text fields offer a whole-field copy.
+pub(crate) fn focused_clipboard_text(
+    app: &App,
+) -> Option<(&'static str, std::borrow::Cow<'_, str>)> {
+    use BracketedPasteTarget as Target;
+
+    let (subject, text): (_, &str) = match bracketed_paste_target(app) {
+        Target::GoalEditor => ("goal objective", &app.goal_editor.as_ref()?.text),
+        Target::TreeLabelEdit(_) => ("tree label", &app.tree_label_edit.as_ref()?.text),
+        Target::BranchSummary(_) => (
+            "summary instructions",
+            &app.branch_summary_editor.as_ref()?.text,
+        ),
+        Target::Mcp(..) => {
+            let (_, field, value) = mcp_picker::clipboard_field(app)?;
+            (field.label(), value)
+        }
+        Target::ModelPicker => ("model search", &app.model_picker.as_ref()?.query),
+        Target::ScopedModels => ("model scope search", &app.scoped_models_query),
+        Target::SessionPicker => {
+            let picker = app.session_picker.as_ref()?;
+            if let Some(rename) = &picker.rename {
+                ("session name", &rename.name)
+            } else {
+                ("session search", &picker.query)
+            }
+        }
+        Target::TreeSearch => (
+            "tree search",
+            &app.branch_picker.as_ref()?.tree.as_ref()?.search_query,
+        ),
+        Target::Search => ("transcript search", &app.search.as_ref()?.editor),
+        Target::HistorySearch => ("history search", app.history_search.as_ref()?.query()),
+        Target::PluginPackage => (
+            "plugin package path or URL",
+            app.plugin_panel.as_ref()?.package_input()?,
+        ),
+        Target::PluginInput(_) => {
+            return tui_plugins::with_clipboard_input(app, |_, value| {
+                ("plugin input", value.to_owned().into())
+            });
+        }
+        Target::HostPath => {
+            let hosts::HostPicker::WorkspacePath { input, .. } = app.host_picker.as_ref()? else {
+                return None;
+            };
+            ("workspace path", input)
+        }
+        Target::HostTaskDirectory { .. } => ("directory", host_tasks::clipboard_directory(app)?.0),
+        Target::Interaction => ("answer text", &app.interaction_input),
+        Target::Login => ("provider search", login::clipboard_query(app)?),
+        Target::ImSetup | Target::LanInvitation | Target::Prompt | Target::Ignored => return None,
+    };
+    Some((subject, text.into()))
 }
 
 /// Keeps the scoped-models selection on a row after the search query changed.
@@ -295,14 +424,15 @@ mod tests {
 
         let mut app = test_app();
         app.search = Some(TranscriptSearch::new());
+        let target = EntryId::new();
         app.tree_label_edit = Some(TreeLabelEditor {
-            target: EntryId::new(),
+            target,
             text: "pre".to_owned(),
             cursor: 3,
         });
         assert_eq!(
             bracketed_paste_target(&app),
-            BracketedPasteTarget::TreeLabelEdit
+            BracketedPasteTarget::TreeLabelEdit(target)
         );
         assert!(!route_bracketed_paste(&mut app, "e\u{0301}\r\nsuf"));
         assert!(app.search.as_ref().expect("search").query.is_empty());
@@ -313,16 +443,6 @@ mod tests {
 
     #[test]
     fn modal_overlays_block_background_prompt_paste_bleedthrough() {
-        let mut app = test_app();
-        app.branch_summary_editor = Some(BranchSummaryEditor {
-            target: EntryId::new(),
-            text: String::new(),
-            cursor: 0,
-        });
-        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
-        assert!(!route_bracketed_paste(&mut app, "leaked"));
-        assert!(app.prompt.is_empty());
-
         let mut app = test_app();
         app.show_team = true;
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
@@ -339,5 +459,29 @@ mod tests {
         let mut app = test_app();
         app.compact_confirm = Some(0);
         assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+    }
+
+    #[test]
+    fn summary_editor_pastes_at_the_cursor_and_supplies_its_own_copy_text() {
+        let mut app = test_app();
+        app.set_prompt("background draft".to_owned());
+        app.search = Some(TranscriptSearch::new());
+        app.branch_summary_editor = Some(BranchSummaryEditor {
+            target: EntryId::new(),
+            text: "ab".to_owned(),
+            cursor: 1,
+        });
+        let target = clipboard_paste_target(&app).unwrap();
+        assert!(!apply_clipboard_paste(
+            &mut app,
+            target,
+            ClipboardPayload::Text("中\r\n文".to_owned()),
+        ));
+        assert_eq!(
+            focused_clipboard_text(&app),
+            Some(("summary instructions", "a中 文b".into()))
+        );
+        assert!(app.search.as_ref().unwrap().query.is_empty());
+        assert_eq!(app.prompt, "background draft");
     }
 }

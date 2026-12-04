@@ -309,6 +309,15 @@ pub(crate) fn is_open(app: &App) -> bool {
     app.tui_plugins.panel.is_some()
 }
 
+pub(crate) fn with_clipboard_input<T>(
+    app: &App,
+    read: impl FnOnce(ComponentAddress, &str) -> T,
+) -> Option<T> {
+    let panel = app.tui_plugins.panel.as_ref()?.panel.borrow();
+    let (address, value) = panel.focused_input()?;
+    Some(read(address, value))
+}
+
 /// Terminal program status when an open TUI plugin panel explicitly declares `blockedKind`.
 pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
     let panel = app.tui_plugins.panel.as_ref()?;

@@ -2,6 +2,7 @@
 
 use anyhow::ensure;
 use serde_json::Map;
+use std::sync::atomic::{AtomicU64, Ordering};
 use vanora_core::McpConfigFile;
 
 use super::*;
@@ -80,7 +81,7 @@ pub(super) enum Field {
     Text(TextField),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TextField {
     Name,
     Url,
@@ -102,6 +103,7 @@ impl TextField {
 }
 
 pub(super) struct ServerForm {
+    id: u64,
     pub(super) existing_name: Option<String>,
     pub(super) transport: Transport,
     pub(super) focus: usize,
@@ -113,7 +115,9 @@ const TRANSPORT_KEYS: &[&str] = &["type", "url", "command", "args"];
 
 impl ServerForm {
     fn new(entry: Option<(&str, &Value)>, scope: Scope) -> Self {
+        static NEXT_FORM: AtomicU64 = AtomicU64::new(0);
         let mut form = Self {
+            id: NEXT_FORM.fetch_add(1, Ordering::Relaxed),
             existing_name: None,
             transport: Transport::Http,
             focus: 0,
@@ -516,6 +520,16 @@ pub(super) fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
+pub(super) fn clipboard_field(app: &App) -> Option<(u64, TextField, &str)> {
+    let Page::Edit(form) = &app.mcp_picker.as_ref()?.page else {
+        return None;
+    };
+    let Field::Text(field) = form.focused() else {
+        return None;
+    };
+    Some((form.id, field, &form.fields[field as usize]))
+}
+
 pub(super) fn paste(app: &mut App, text: &str) {
     if let Some(picker) = app.mcp_picker.as_mut()
         && let Page::Edit(form) = &mut picker.page
@@ -528,6 +542,46 @@ pub(super) fn paste(app: &mut App, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_targets_the_focused_form_and_field() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut app = App::new("test", None, "test", String::new(), None);
+        app.mcp_picker = Some(McpPicker::new(
+            Some(workspace.path().to_path_buf()),
+            Scope::Project,
+        ));
+        app.set_prompt("background draft".to_owned());
+        let press = |app: &mut App, code| {
+            input::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+        };
+        assert_eq!(clipboard_paste_target(&app), None);
+        press(&mut app, KeyCode::Char('a'));
+        let name = clipboard_paste_target(&app).unwrap();
+        let paste = |app: &mut App, target, text: &str| {
+            apply_clipboard_paste(app, target, ClipboardPayload::Text(text.to_owned()));
+        };
+        paste(&mut app, name.clone(), "docs");
+        assert_eq!(focused_clipboard_text(&app), Some(("Name", "docs".into())));
+
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(clipboard_paste_target(&app), None);
+        press(&mut app, KeyCode::Tab);
+        let url = clipboard_paste_target(&app).unwrap();
+        paste(&mut app, name.clone(), "stale name");
+        assert_eq!(focused_clipboard_text(&app), Some(("URL", "".into())));
+        paste(&mut app, url, "https://example.test/mcp");
+        assert_eq!(
+            focused_clipboard_text(&app),
+            Some(("URL", "https://example.test/mcp".into()))
+        );
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('a'));
+        paste(&mut app, name, "stale form");
+        assert_eq!(focused_clipboard_text(&app), Some(("Name", "".into())));
+        assert_eq!(app.prompt, "background draft");
+    }
 
     #[test]
     fn adding_and_toggling_a_project_override_uses_the_picker_and_file() {

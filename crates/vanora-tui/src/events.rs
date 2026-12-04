@@ -377,6 +377,7 @@ pub(crate) enum UiEvent {
     },
     ClipboardPasteFinished {
         target: ClipboardPasteTarget,
+        focus_version: u64,
         payload: ClipboardPayload,
     },
     ClipboardCopyFinished {

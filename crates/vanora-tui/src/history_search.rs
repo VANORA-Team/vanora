@@ -145,15 +145,17 @@ impl Page {
             .min(self.hits.len().saturating_sub(1));
     }
 
+    fn paste(&mut self, text: &str) {
+        self.query.insert(&sanitize_single_line(text));
+        self.query_changed();
+    }
+
     fn handle_event(&mut self, event: Event, keymap: &keymap::Keymap) -> Step {
         match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 return self.handle_key(key, keymap);
             }
-            Event::Paste(text) => {
-                self.query.insert(&sanitize_single_line(&text));
-                self.query_changed();
-            }
+            Event::Paste(text) => self.paste(&text),
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll(-3),
                 MouseEventKind::ScrollDown => self.scroll(3),
@@ -249,6 +251,14 @@ pub(crate) enum BrowserAction {
 }
 
 impl Browser {
+    pub(crate) fn query(&self) -> &str {
+        &self.page.query
+    }
+
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.page.paste(text);
+    }
+
     fn new(
         store: SessionStore,
         working_directory: PathBuf,

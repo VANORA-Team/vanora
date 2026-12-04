@@ -236,6 +236,8 @@ pub(crate) struct App {
     pub(crate) transcript: Transcript,
     pub(crate) pending_transcript_notices: Vec<(&'static str, String)>,
     pub(crate) status: String,
+    pub(crate) clipboard_paste_focus: Option<ClipboardPasteTarget>,
+    pub(crate) clipboard_focus_version: u64,
     pub(crate) last_cache_hit_rate: Option<f64>,
     /// How fast the model wrote its last timed response.
     pub(crate) token_speed: TokenSpeed,
@@ -709,6 +711,8 @@ impl App {
             transcript,
             pending_transcript_notices: Vec::new(),
             status: String::new(),
+            clipboard_paste_focus: None,
+            clipboard_focus_version: 0,
             last_cache_hit_rate: None,
             token_speed: TokenSpeed::default(),
             plan_quota: None,

@@ -124,6 +124,21 @@ pub(crate) fn open(
 }
 
 impl Panel {
+    pub(crate) fn package_input(&self) -> Option<&str> {
+        match &self.input {
+            PanelInput::Add(input) if self.request.is_none() => Some(input),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn paste_package(&mut self, text: &str) {
+        if self.request.is_none()
+            && let PanelInput::Add(input) = &mut self.input
+        {
+            input.push_str(&sanitize_single_line(text));
+        }
+    }
+
     fn request(
         &mut self,
         operation: Operation,
@@ -303,10 +318,8 @@ pub(crate) fn dispatch(
         return false;
     };
     let Event::Key(key) = event else {
-        if let Event::Paste(text) = event
-            && let PanelInput::Add(input) = &mut panel.input
-        {
-            input.push_str(&sanitize_single_line(text));
+        if let Event::Paste(text) = event {
+            panel.paste_package(text);
         }
         return matches!(event, Event::Mouse(_) | Event::Paste(_));
     };

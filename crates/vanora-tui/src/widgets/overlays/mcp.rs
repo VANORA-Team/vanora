@@ -1,6 +1,8 @@
 //! The MCP configuration picker uses the same dock, rows and cursor as other pickers.
 
-use crate::mcp_picker::{Field, Page, SAVED, Scope, TextField, Transport, enabled_setting};
+use crate::mcp_picker::{
+    Field, Page, SAVED, Scope, TextField, Transport, clipboard_field, enabled_setting,
+};
 
 use super::*;
 
@@ -152,7 +154,17 @@ pub(super) fn picker_block(app: &App, width: u16) -> PickerBlock {
                     }),
                 });
             }
-            format!("{tab} field · left/right transport · ctrl+s save · {cancel} cancel")
+            let mut hints = vec![(tab, "field")];
+            if clipboard_field(app).is_some() {
+                hints.extend([
+                    (key(keymap::MESSAGE_COPY), "copy field"),
+                    (key(keymap::CLIPBOARD_PASTE_IMAGE), "paste"),
+                ]);
+            } else {
+                hints.push(("←/→".to_owned(), "transport"));
+            }
+            hints.extend([("Ctrl+S".to_owned(), "save"), (cancel, "cancel")]);
+            hint_steps_text(hints)
         }
         Page::Remove => {
             if let Some((name, _)) = picker.selected_entry() {

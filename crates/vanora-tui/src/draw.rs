@@ -1071,6 +1071,7 @@ fn draw_inner(
         let width = usize::from(frame.area().width.max(1));
         let strip = paint_tab_strip(frame, app, tabs, active_tab, width);
         browser.draw(frame, 1);
+        paint_flash(frame, app);
         return DrawnRows {
             tabs: strip.tabs,
             new_tab: strip.new_tab,

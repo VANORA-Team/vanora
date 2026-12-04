@@ -963,6 +963,45 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
 }
 
 #[test]
+fn clipboard_dispatch_keeps_the_scope_editors_clear_shortcut() {
+    let mut tab = test_tab(1);
+    tab.app.scoped_models_editor = Some(ScopedModelsEditor {
+        items: Vec::new(),
+        selected: 0,
+        enabled_ids: None,
+        dirty: false,
+    });
+    let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let (events, _receiver) = mpsc::unbounded_channel();
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &Event::Key(key), &DrawnRows::default(), &events),
+        None
+    );
+    assert!(matches!(
+        handle_key(&mut tab.app, key, 80),
+        Action::ApplyScopedModels(_)
+    ));
+}
+
+#[test]
+fn clipboard_completion_expires_when_the_original_tab_loses_focus() {
+    let mut tabs = [test_tab(1), test_tab(2)];
+    tabs[0].app.clipboard_paste_focus = Some(ClipboardPasteTarget::Prompt);
+    let old_version = tabs[0].app.clipboard_focus_version;
+    let mut focused = 1;
+    sync_clipboard_tab(&mut tabs, 1, &mut focused);
+    sync_clipboard_tab(&mut tabs, 0, &mut focused);
+    tabs[0]
+        .app
+        .handle_worker_event(UiEvent::ClipboardPasteFinished {
+            target: ClipboardPasteTarget::Prompt,
+            focus_version: old_version,
+            payload: ClipboardPayload::Text("late paste".to_owned()),
+        });
+    assert!(tabs[0].app.prompt.is_empty());
+}
+
+#[test]
 fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
     let selection = TranscriptSelection {
         anchor: TranscriptCell {

@@ -14,6 +14,11 @@ array of argument strings. Use **More (JSON)** for fields such as `headers`,
 Override option for setting `enabled`, `exposure`, and `toolExposure` on
 an inherited server. Press `Ctrl+S` to validate and save or `Esc` to cancel.
 
+Press `Ctrl+X` to copy the focused text field and `Ctrl+V` to paste at its
+cursor. The terminal's own paste shortcut also works, including
+`Ctrl+Shift+V` or `Shift+Insert` in Konsole. You can paste formatted JSON
+into **Args (JSON)** or **More (JSON)**.
+
 The picker shows each entry's configured enablement. An override marked
 **Inherited** gets its enablement from the underlying server. Open a new local
 session with `/new` to load saved changes. Project entries go through

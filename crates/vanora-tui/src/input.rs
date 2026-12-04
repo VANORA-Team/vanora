@@ -5635,11 +5635,11 @@ mod modal_ctrl_c_and_paste_tests {
         ));
         assert_eq!(
             clipboard_paste_target(&app),
-            Some(ClipboardPasteTarget::Login)
+            Some(ClipboardPasteTarget::Login(0))
         );
         assert!(!apply_clipboard_paste(
             &mut app,
-            ClipboardPasteTarget::Login,
+            ClipboardPasteTarget::Login(0),
             ClipboardPayload::Text("openai".to_owned()),
         ));
         assert_eq!(app.status, "Pasted clipboard text");
@@ -5659,11 +5659,11 @@ mod modal_ctrl_c_and_paste_tests {
         ));
         assert_eq!(
             clipboard_paste_target(&app),
-            Some(ClipboardPasteTarget::ImSetup)
+            Some(ClipboardPasteTarget::ImSetup(0))
         );
         assert!(!apply_clipboard_paste(
             &mut app,
-            ClipboardPasteTarget::ImSetup,
+            ClipboardPasteTarget::ImSetup(0),
             ClipboardPayload::Text("123456:secret".to_owned()),
         ));
         assert_eq!(app.status, "Pasted clipboard text");

@@ -1536,6 +1536,7 @@ async fn run_with_args(
             .set_flash(sanitize_single_line(warning), Duration::from_secs(8));
     }
     let mut active_tab = 0usize;
+    let mut clipboard_tab_id = initial_tab_id;
     let mut next_tab_id = initial_tab_id + 1;
     let mut next_agent_setting_sync_id = 1_u64;
     let mut deferred_events = VecDeque::new();
@@ -1576,6 +1577,7 @@ async fn run_with_args(
         let mut changed = false;
         let more_worker_events =
             drain_worker_events(&mut deferred_events, &mut event_rx, |tab_id, event| {
+                sync_clipboard_tab(&mut tabs, active_tab, &mut clipboard_tab_id);
                 if let UiEvent::TabResumed { result, .. } = event {
                     place_loaded_resume(
                         &mut tabs,
@@ -1818,7 +1820,9 @@ async fn run_with_args(
                     &tabs[active_tab].app,
                     &last_rows.transcript,
                 );
+            sync_clipboard_tab(&mut tabs, active_tab, &mut clipboard_tab_id);
             let app = &mut tabs[active_tab].app;
+            sync_clipboard_focus(app);
             let trust_dialog_open = trust_prompt::workspace_dialog_open(app);
             // The history search's tab keeps the tab strip: the tab keys and a press on the strip
             // switch tabs from it the way they do from any tab.
@@ -1834,6 +1838,28 @@ async fn run_with_args(
                 }
                 _ => false,
             };
+            if !switches_tab
+                && let Some(refresh_prompt) = handle_clipboard_event(
+                    &mut tabs[active_tab],
+                    &terminal_event,
+                    &last_rows,
+                    &event_tx,
+                )
+            {
+                if refresh_prompt {
+                    let tab = &mut tabs[active_tab];
+                    let path_source = prompt_path_source(tab, &hosts);
+                    schedule_prompt_autocomplete(
+                        &mut tab.app,
+                        tab.id,
+                        path_source,
+                        &event_tx,
+                        false,
+                    );
+                }
+                continue;
+            }
+            let app = &mut tabs[active_tab].app;
             if !trust_dialog_open
                 && !switches_tab
                 && matches!(
@@ -3883,38 +3909,6 @@ async fn run_with_args(
                             schedule_selection_copy(app, text, status, released_at);
                         }
                     }
-                    MouseEventKind::Down(MouseButton::Right) => {
-                        // With a mouse selection on screen the press copies it, the way a terminal
-                        // copies its own selection on a right click, and clears its highlight.
-                        // Without one it pastes, like Ctrl+V; the paste changes the prompt, so a
-                        // prompt screen selection cannot outlive it.
-                        let tab_id = tabs[active_tab].id;
-                        if let Some((text, status)) =
-                            conversation::take_selection_copy(&mut tabs[active_tab].app, &last_rows)
-                        {
-                            tabs[active_tab].app.status = status.to_owned();
-                            spawn_clipboard_copy(
-                                &event_tx,
-                                tab_id,
-                                text,
-                                false,
-                                ClipboardCopySource::TranscriptSelection,
-                            );
-                        } else {
-                            tabs[active_tab].app.prompt_selection = None;
-                            if std::env::var("TERM_PROGRAM")
-                                .is_ok_and(|value| value.eq_ignore_ascii_case("vscode"))
-                            {
-                                tabs[active_tab].app.status = TERMINAL_PASTE_HINT.to_owned();
-                            } else {
-                                request_clipboard_paste(
-                                    &mut tabs[active_tab].app,
-                                    tab_id,
-                                    &event_tx,
-                                );
-                            }
-                        }
-                    }
                     MouseEventKind::Moved => {
                         // A bare pointer move follows the hover cell only: it starts no selection
                         // or click and leaves the scroll offset alone. The scrollbar and the search
@@ -4011,26 +4005,6 @@ async fn run_with_args(
                     }
                     _ => {}
                 },
-                Event::Paste(text) => {
-                    if host_tasks::handle_paste(&mut tabs[active_tab].app, &text)
-                        || hosts::handle_picker_paste(&mut tabs[active_tab].app, &text)
-                    {
-                        continue;
-                    }
-                    tabs[active_tab].app.prompt_selection = None;
-                    let inserted_prompt = route_bracketed_paste(&mut tabs[active_tab].app, &text);
-                    if inserted_prompt {
-                        let tab_id = tabs[active_tab].id;
-                        let path_source = prompt_path_source(&tabs[active_tab], &hosts);
-                        schedule_prompt_autocomplete(
-                            &mut tabs[active_tab].app,
-                            tab_id,
-                            path_source,
-                            &event_tx,
-                            false,
-                        );
-                    }
-                }
                 _ => {}
             }
         }
@@ -4250,6 +4224,7 @@ async fn run_with_args(
             () = std::future::ready(()), if more_worker_events => {}
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
+                    sync_clipboard_tab(&mut tabs, active_tab, &mut clipboard_tab_id);
                     if let UiEvent::TabResumed { result, .. } = event {
                         place_loaded_resume(
                             &mut tabs,

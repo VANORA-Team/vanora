@@ -1066,16 +1066,25 @@ fn empty_input_cancels(prompt: &LoginPrompt) -> bool {
 
 /// Whether the open `/login` panel currently focuses a text field that accepts pasted text.
 pub(super) fn accepts_paste(app: &App) -> bool {
-    let Some(login) = app.login.as_ref() else {
-        return false;
-    };
+    paste_focus(app).is_some()
+}
+
+pub(super) fn paste_focus(app: &App) -> Option<u64> {
+    let login = app.login.as_ref()?;
     match &login.phase {
-        Phase::Providers { .. } => true,
+        Phase::Providers { .. } => Some(0),
         Phase::Running {
             prompt: Some(active),
             ..
-        } => !matches!(active.prompt, LoginPrompt::Select { .. }),
-        _ => false,
+        } if !matches!(active.prompt, LoginPrompt::Select { .. }) => Some(active.id),
+        _ => None,
+    }
+}
+
+pub(super) fn clipboard_query(app: &App) -> Option<&str> {
+    match &app.login.as_ref()?.phase {
+        Phase::Providers { query, .. } => Some(query),
+        _ => None,
     }
 }
 

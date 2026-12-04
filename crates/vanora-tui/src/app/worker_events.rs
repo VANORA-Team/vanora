@@ -1428,8 +1428,15 @@ impl App {
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
             UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
-            UiEvent::ClipboardPasteFinished { target, payload } => {
-                apply_clipboard_paste(self, target, payload);
+            UiEvent::ClipboardPasteFinished {
+                target,
+                focus_version,
+                payload,
+            } => {
+                sync_clipboard_focus(self);
+                if self.clipboard_focus_version == focus_version {
+                    apply_clipboard_paste(self, target, payload);
+                }
             }
             UiEvent::AssistantCopyUnavailable { error } => {
                 self.status = match error {
@@ -1453,7 +1460,9 @@ impl App {
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
-                    ClipboardCopySource::ImSetup(label) => label,
+                    ClipboardCopySource::ImSetup(label) | ClipboardCopySource::Editor(label) => {
+                        label
+                    }
                 };
                 let (status, delivery) = clipboard_copy_outcome(subject, &text, truncated, attempt);
                 self.report_clipboard_copy(status, delivery);
