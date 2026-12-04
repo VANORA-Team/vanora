@@ -188,7 +188,6 @@ impl LineEditor {
     }
 
     /// The query text.
-    #[cfg(test)]
     pub(crate) fn as_str(&self) -> &str {
         &self.query
     }
