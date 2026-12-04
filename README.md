@@ -47,12 +47,6 @@ vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 > [!TIP]
 > Skip AWS Bedrock and Google Vertex SDKs for a faster local build: `cargo build -p vanora-cli --no-default-features`.
 
-In the TUI, `Ctrl+V` pastes into the focused field, including masked credentials.
-`Ctrl+X` or `Ctrl+Shift+C` copies a focused ordinary field. In the model scope
-editor, `Ctrl+X` clears the scope and `Ctrl+Shift+C` copies the search text.
-Press `Alt+C` or click **focus message** to focus a status or diagnostic, then
-use the same copy shortcut to copy its full text. Press `Esc` to return.
-
 ## Built in Rust, _batteries included_.
 
 ### 01 · Keep working while the agent works
