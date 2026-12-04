@@ -902,8 +902,24 @@ impl AgentSession {
         self.permission
             .web_search
             .set_enabled(settings.web_search_enabled);
+        self.permission
+            .action_review
+            .configure(settings.action_review.clone());
         self.settings = Some(settings);
         self.invalidate_context_usage();
+    }
+
+    /// Change the advisory review mode for this session and its active workers.
+    pub fn set_action_review_mode(&mut self, mode: crate::ActionReviewMode) {
+        let mut settings = self.permission.action_review.settings();
+        settings.mode = mode;
+        self.permission.action_review.configure(settings);
+        self.invalidate_context_usage();
+    }
+
+    /// Return recent necessity reviews in reverse completion order.
+    pub fn recent_action_reviews(&self) -> Vec<crate::ActionReviewRecord> {
+        self.permission.action_review.recent()
     }
 
     /// Apply a saved user role model to subsequent subagent invocations.
@@ -934,6 +950,9 @@ impl AgentSession {
             self.compact_tool_catalog(),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
+        if !self.permission.action_review.enabled() {
+            catalog.remove(crate::action_review::TOOL_NAME);
+        }
         if !self.permission.web_search.enabled() {
             catalog.disable_web_search();
         }

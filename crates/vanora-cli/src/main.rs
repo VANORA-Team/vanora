@@ -16,9 +16,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use vanora_core::{
-    AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient, InteractionEvent,
-    InteractionKind, InteractionReceiver, InteractionResponse, McpConfig, ModelConfig,
-    PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
+    ActionReviewMode, AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient,
+    InteractionEvent, InteractionKind, InteractionReceiver, InteractionResponse, McpConfig,
+    ModelConfig, PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
     RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
     ToolExecutionMode, VanoraSettings, authenticated_provider_ids, login_providers,
@@ -74,6 +74,10 @@ impl ThinkingArg {
 
 #[derive(Clone, Debug, ClapArgs)]
 struct RuntimeArgs {
+    /// Enable or disable independent action review for this invocation.
+    #[arg(long, value_parser = ["off", "observe", "suggest"])]
+    action_review: Option<String>,
+
     /// Provider to use. Defaults to VANORA_PROVIDER or Vanora's automatic selection.
     #[arg(long)]
     provider: Option<String>,
@@ -209,6 +213,20 @@ struct RuntimeArgs {
 }
 
 impl RuntimeArgs {
+    fn action_review_override(&self) -> Option<ActionReviewMode> {
+        self.action_review.as_deref().map(|mode| match mode {
+            "observe" => ActionReviewMode::Observe,
+            "suggest" => ActionReviewMode::Suggest,
+            _ => ActionReviewMode::Off,
+        })
+    }
+
+    fn configure_action_review(&self, settings: &mut VanoraSettings) {
+        if let Some(mode) = self.action_review_override() {
+            settings.action_review.mode = mode;
+        }
+    }
+
     fn tool_dir(&self) -> PathBuf {
         self.tool_dir.clone().unwrap_or_else(|| PathBuf::from("."))
     }
@@ -1138,8 +1156,9 @@ async fn run_agent(
         restore_session_model_selection(&mut args.runtime, &session_store, id)?;
     }
     let user_config_dir = user_config_dir()?;
-    let (settings, workspace_trusted) =
+    let (mut settings, workspace_trusted) =
         load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
+    args.runtime.configure_action_review(&mut settings);
     let mut config = build_run_config(
         &args.runtime,
         &settings,
@@ -1203,6 +1222,7 @@ async fn run_agent(
         workspace_trusted,
     );
     let switch_context = rpc::SessionSwitchContext {
+        action_review_mode: args.runtime.action_review_override(),
         config: config.clone(),
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
@@ -1930,8 +1950,9 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     }
     fs::create_dir_all(&user_config_dir)
         .with_context(|| format!("create Vanora data directory {}", user_config_dir.display()))?;
-    let (settings, workspace_trusted) =
+    let (mut settings, workspace_trusted) =
         load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
+    args.runtime.configure_action_review(&mut settings);
     let mut plugin_manager = PluginManager::empty();
     if !args.runtime.no_plugins {
         let plugin_config = PluginLoadConfig {

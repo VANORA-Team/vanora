@@ -1,5 +1,6 @@
 //! Shared runtime for the Vanora command-line application.
 
+mod action_review;
 mod agent;
 mod auto_review;
 mod browser;
@@ -117,6 +118,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use action_review::{
+    ActionReviewDecision, ActionReviewMode, ActionReviewRecord, ActionReviewSettings,
+    RequiredAction,
+};
 pub use classifier::{
     ClassifierAnswer, ClassifierApi, ClassifierBoolCriteria, ClassifierChoiceQuestion,
     ClassifierCompat, ClassifierContext, ClassifierCost, ClassifierCostTier, ClassifierFuture,

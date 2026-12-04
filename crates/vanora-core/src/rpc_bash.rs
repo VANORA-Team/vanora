@@ -209,6 +209,12 @@ impl RpcBashExecutionTask {
         .await
         .map_err(|error| anyhow::anyhow!("direct bash is not permitted: {error:#}"))?;
 
+        permissions
+            .action_review
+            .with_origin(crate::action_review::Origin::User)
+            .preflight(&call, None, false, &self.cancellation)
+            .await;
+
         tokio::select! {
             biased;
             _ = permissions.approval_lifetime.cancelled() => {

@@ -478,6 +478,15 @@ impl ToolWorkspace {
         self.file_system.local_path(&self.root)
     }
 
+    pub(crate) fn action_review_root(&self) -> Option<PathBuf> {
+        // A native file snapshot cannot stand in for an editor buffer or remote file.
+        if self.workspace_trusted && self.editor_buffers.is_none() {
+            self.local_root()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn local_for_workflow_step(&self, root: &Path, trusted: bool) -> Result<Self> {
         // Share mutation locks with the session, but keep access settings per step.
         let mut workspace = Self::local_with_trust(root, trusted && self.workspace_trusted)?;

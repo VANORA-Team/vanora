@@ -221,7 +221,7 @@ impl PluginActions {
             .extend(allowed);
         let mut emit = |_event: crate::AgentEvent| Ok(());
         let result = tools::execute_parallel_tool(
-            authorized,
+            authorized.with_action_review_origin(crate::action_review::Origin::Plugin),
             &root,
             &self.workspace,
             &self.command_executor,

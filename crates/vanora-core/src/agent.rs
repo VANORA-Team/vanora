@@ -1564,6 +1564,9 @@ async fn run_prompt_body(
         compact_tool_catalog,
     )?;
     catalog.restrict_to_workspace(tool_workspace);
+    if !permissions.action_review.enabled() {
+        catalog.remove(crate::action_review::TOOL_NAME);
+    }
     if !permissions.web_search.enabled() {
         catalog.disable_web_search();
     }
@@ -3348,6 +3351,7 @@ async fn run_prompt_body(
                         };
                         match authorization {
                             Ok(authorized) => {
+                                authorized.observe_action(cancellation).await;
                                 match serde_json::from_value::<Request>(
                                     authorized.call().input.clone(),
                                 ) {
@@ -3456,6 +3460,7 @@ async fn run_prompt_body(
                             Ok(authorized)
                                 if desktop_export && call.input["action"] == "export" =>
                             {
+                                authorized.observe_action(cancellation).await;
                                 match desktop
                                     .export_frame(
                                         &authorized.call().input,
@@ -3478,6 +3483,7 @@ async fn run_prompt_body(
                                 }
                             }
                             Ok(authorized) => {
+                                authorized.observe_action(cancellation).await;
                                 let input = &authorized.call().input;
                                 let reply = desktop
                                     .execute(
@@ -4100,6 +4106,10 @@ pub(crate) struct ModelToolCatalog {
 
 // Short use cases tell the model when a deferred schema is worth loading.
 const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
+    (
+        crate::action_review::TOOL_NAME,
+        "independently assess a proposed action or inspect recent reviews",
+    ),
     ("lsp", "resolve symbol definitions, references, or types"),
     (
         "lsp_diagnostics",
@@ -4228,12 +4238,12 @@ impl ModelToolCatalog {
 
     pub(crate) fn disable_web_search(&mut self) {
         self.remove("web_search");
-        self.codemode_tools.retain(|tool| tool.name != "web_search");
     }
 
-    fn remove(&mut self, name: &str) {
+    pub(crate) fn remove(&mut self, name: &str) {
         self.direct.retain(|tool| tool.name != name);
         self.deferred.retain(|tool| tool.name != name);
+        self.codemode_tools.retain(|tool| tool.name != name);
     }
 
     /// Restrict the top-level Super Agent catalog to coordination tools so

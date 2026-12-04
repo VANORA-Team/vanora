@@ -29,6 +29,7 @@ use crate::{
     AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, ConstrainedSampling, GoalState,
     InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
     PlanDecision, PromptBehavior, StrictSampling, SubagentConfig, TodoState,
+    action_review::{ActionReview, Origin, PendingRead},
     html_preview::{self, PreviewPublisher},
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall, ToolSpec},
@@ -236,6 +237,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         "additionalProperties":false
     });
     vec![
+        ToolSpec {
+            name: crate::action_review::TOOL_NAME.to_owned(),
+            description: "Independently review a proposed tool action without executing it. Omit tool and arguments to list recent reviews.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},"additionalProperties":false}),
+            constrained_sampling: Some(ConstrainedSampling::JsonSchema { strict: StrictSampling::Prefer }),
+            execution_mode: None,
+        },
         ToolSpec {
             name: "read".to_owned(),
             description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths are subject to the current file access policy.".to_owned(),
@@ -1002,8 +1010,15 @@ where
         Ok(authorized) => authorized,
         Err(error) => return error_result(format!("tool permission error: {error:#}")),
     };
-    *execution_started_at = Some(Instant::now());
     let call = authorized.call();
+    let review = match authorized
+        .review_action(workspace, background_subagents, cancellation)
+        .await
+    {
+        Ok(review) => review,
+        Err(result) => return *result,
+    };
+    *execution_started_at = Some(Instant::now());
 
     if call.name == "bash"
         && let Ok(Some(desktop_session)) = bash_desktop_session_id(&call.input)
@@ -1051,6 +1066,9 @@ where
     )
     .await
     {
+        if let Some(read) = review.filter(|_| !result.is_error) {
+            read.complete().await;
+        }
         return result;
     }
 
@@ -1622,6 +1640,7 @@ pub(crate) fn is_stateless_tool(name: &str) -> bool {
                 | "lsp_diagnostics"
                 | "web_fetch"
                 | "web_search"
+                | crate::action_review::TOOL_NAME
         )
 }
 
@@ -1658,7 +1677,14 @@ pub(crate) async fn execute_parallel_tool(
     }
 
     let interaction = interaction.map(|client| client.for_tool_call(&call.id));
-    match dispatch_stateless(
+    let review = match authorized
+        .review_action(workspace, None, cancellation)
+        .await
+    {
+        Ok(review) => review,
+        Err(result) => return *result,
+    };
+    let result = dispatch_stateless(
         &authorized,
         root,
         workspace,
@@ -1671,13 +1697,16 @@ pub(crate) async fn execute_parallel_tool(
         emit_event,
     )
     .await
-    {
-        Some(result) => result,
-        None => error_result(format!(
+    .unwrap_or_else(|| {
+        error_result(format!(
             "tool error: unsupported parallel tool: {}",
             call.name
-        )),
+        ))
+    });
+    if let Some(read) = review.filter(|_| !result.is_error) {
+        read.complete().await;
     }
+    result
 }
 
 /// Stack for the dedicated thread of a CodeMode `agent` call. It runs the
@@ -1845,6 +1874,13 @@ async fn dispatch_stateless(
     }
 
     let result = match call.name.as_str() {
+        crate::action_review::TOOL_NAME => {
+            return Some(
+                authorized
+                    .explicit_action_review(workspace, cancellation)
+                    .await,
+            );
+        }
         "read" => {
             return Some(
                 match read_file(&call.input, workspace, model_image_resize, cancellation).await {
@@ -2046,6 +2082,8 @@ pub(crate) struct AuthorizedCall {
     /// sandbox, so starting one is decided where the server is chosen.
     language_server_permissions: Option<Box<SessionPermissions>>,
     web_search: Option<SearchSession>,
+    action_review: ActionReview,
+    proposal_permissions: Option<Box<SessionPermissions>>,
 }
 
 impl AuthorizedCall {
@@ -2064,7 +2102,136 @@ impl AuthorizedCall {
             language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
                 .then(|| Box::new(permissions.clone())),
             web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
+            action_review: permissions.action_review.clone(),
+            proposal_permissions: (call.name == crate::action_review::TOOL_NAME)
+                .then(|| Box::new(permissions.clone())),
         }
+    }
+
+    pub(crate) fn with_action_review_origin(mut self, origin: Origin) -> Self {
+        self.action_review = self.action_review.with_origin(origin);
+        self
+    }
+
+    pub(crate) async fn observe_action(&self, cancellation: &CancellationToken) {
+        self.action_review
+            .preflight(&self.call, None, false, cancellation)
+            .await;
+    }
+
+    async fn review_action(
+        &self,
+        workspace: &ToolWorkspace,
+        background_subagents: Option<&BackgroundSubagentManager>,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<PendingRead>, Box<ToolResult>> {
+        if !self.action_review.enabled() {
+            return Ok(None);
+        }
+        let root = workspace.action_review_root();
+        let overlapping_delegation = if self.call.name == "agent"
+            && let Ok(parsed) = parse_subagent_invocation(&self.call.input)
+            && invocation_tasks(&parsed.invocation)
+                .iter()
+                .any(|task| !task.owns.is_empty())
+        {
+            let runs = background_subagents
+                .map(BackgroundSubagentManager::runs)
+                .unwrap_or_default();
+            crate::subagent_request::invocation_owns_overlap_warning(
+                &parsed.invocation,
+                &runs,
+                None,
+            )
+            .is_some()
+        } else {
+            false
+        };
+        let review = self
+            .action_review
+            .preflight(
+                &self.call,
+                root.as_deref(),
+                overlapping_delegation,
+                cancellation,
+            )
+            .await;
+        if cancellation.is_cancelled() || self.approval_lifetime.is_cancelled() {
+            return Err(Box::new(error_result(
+                "Operation aborted before execution.".to_owned(),
+            )));
+        }
+        if let Some(suggestion) = review.suggestion {
+            let mut result = ToolResult::text(
+                format!(
+                    "Action review: {} The action was paused. Reissue the same call once to continue, or skip it.",
+                    suggestion.reason,
+                ),
+                true,
+            );
+            result.details = Some(json!({"actionReview": suggestion}));
+            return Err(Box::new(result));
+        }
+        Ok(review.read)
+    }
+
+    async fn explicit_action_review(
+        &self,
+        workspace: &ToolWorkspace,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        if !self.action_review.enabled() {
+            return error_result("Action review is disabled.".to_owned());
+        }
+        let input = &self.call.input;
+        let details = match input.get("tool") {
+            None if input.get("arguments").is_none() => json!(self.action_review.recent()),
+            Some(Value::String(name)) if valid_action_review_target(name) => {
+                let arguments = input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if !arguments.is_object() {
+                    return error_result("Action review arguments must be an object.".to_owned());
+                }
+                let proposal = ToolCall {
+                    id: self.call.id.clone(),
+                    name: name.clone(),
+                    input: arguments,
+                    arguments_error: None,
+                };
+                // Reviewing a proposal can identify a useful snapshot only if the
+                // proposed tool would already have access without another approval.
+                let root = workspace.action_review_root().filter(|root| {
+                    self.proposal_permissions
+                        .as_ref()
+                        .is_some_and(|permissions| {
+                            matches!(
+                                authorize_without_wait(
+                                    &proposal,
+                                    root,
+                                    permissions,
+                                    &HashSet::new()
+                                ),
+                                Ok(Some(_))
+                            )
+                        })
+                });
+                let Some(record) = self
+                    .action_review
+                    .explicit(&proposal, root.as_deref(), cancellation)
+                    .await
+                else {
+                    return error_result("Action review is busy or was cancelled.".to_owned());
+                };
+                json!(record)
+            }
+            _ => {
+                return error_result(
+                    "Supply a valid tool name and its proposed arguments.".to_owned(),
+                );
+            }
+        };
+        let mut result = ToolResult::text(details.to_string(), false);
+        result.details = Some(json!({"actionReview": details}));
+        finalize_tool_result(result)
     }
 
     fn record_bash_session(&self, result: &ToolResult) {
@@ -2093,6 +2260,15 @@ impl AuthorizedCall {
     pub(crate) fn into_call(self) -> ToolCall {
         self.call
     }
+}
+
+fn valid_action_review_target(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != crate::action_review::TOOL_NAME
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// Authorize calls that can proceed without a review or user decision.
@@ -2948,6 +3124,7 @@ pub(crate) struct ChildPermission {
     rules: PermissionRules,
     approval_lifetime: CancellationToken,
     web_search: SearchSession,
+    action_review: ActionReview,
     multi_user_privacy: bool,
     read_only_subagents_only: bool,
     pub(crate) workflow: Option<crate::subagent_runtime::WorkflowSubagents>,
@@ -2971,6 +3148,7 @@ impl ChildPermission {
             rules: permissions.rules.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
             web_search: permissions.web_search.clone(),
+            action_review: permissions.action_review.with_origin(Origin::Subagent),
             multi_user_privacy: permissions.multi_user_privacy,
             read_only_subagents_only: matches!(mode, crate::multi_user::SuperAgentTurnMode::Advise),
             workflow: None,
@@ -3092,6 +3270,7 @@ fn child_session_permissions(
     child.sandbox_refusal = command_executor.sandbox_refusal().map(str::to_owned);
     child.approval_lifetime = permission.approval_lifetime.clone();
     child.web_search = permission.web_search.child();
+    child.action_review = permission.action_review.clone();
     child.multi_user_privacy = permission.multi_user_privacy;
     child
 }
@@ -6721,6 +6900,7 @@ mod tool_alignment_tests {
                 .expect("permission rules"),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
             multi_user_privacy: false,
             read_only_subagents_only: false,
             workflow: None,
@@ -8376,6 +8556,7 @@ pub(crate) mod subagent_sync_tests {
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
+                action_review: ActionReview::default(),
                 multi_user_privacy: false,
                 read_only_subagents_only: false,
                 workflow: None,
@@ -8655,6 +8836,7 @@ pub(crate) mod subagent_sync_tests {
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
                 multi_user_privacy: false,
                 read_only_subagents_only: false,
                 workflow: None,
@@ -8755,6 +8937,7 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
             multi_user_privacy: false,
             read_only_subagents_only: false,
             workflow: None,
@@ -8966,6 +9149,7 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
             multi_user_privacy: false,
             read_only_subagents_only: false,
             workflow: None,
@@ -9143,6 +9327,7 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
             multi_user_privacy: false,
             read_only_subagents_only: false,
             workflow: None,
@@ -9215,6 +9400,7 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
             multi_user_privacy: false,
             read_only_subagents_only: false,
             workflow: None,

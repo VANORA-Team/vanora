@@ -157,6 +157,9 @@ impl SessionFactory {
             AgentSession::create(config.with_session_defaults(defaults), self.store.clone())?
         };
         resources.install(&mut agent);
+        if let Some(mode) = args.action_review_override() {
+            agent.set_action_review_mode(mode);
+        }
         agent.hold_session_writer()?;
         agent.set_additional_workspace_directories(additional_directories.clone())?;
         agent.set_workspace_resource_options(options);

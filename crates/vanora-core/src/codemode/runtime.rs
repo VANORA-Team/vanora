@@ -297,6 +297,9 @@ pub(crate) async fn execute(
     if !permissions.web_search.enabled() {
         definitions.retain(|tool| tool.name != "web_search");
     }
+    if !permissions.action_review.enabled() {
+        definitions.retain(|tool| tool.name != crate::action_review::TOOL_NAME);
+    }
     definitions.extend(
         mcp.definitions()
             .iter()
@@ -681,7 +684,7 @@ pub(crate) async fn execute(
                             })
                         };
                         let result = tools::execute_parallel_tool(
-                            authorized,
+                            authorized.with_action_review_origin(crate::action_review::Origin::CodeMode),
                             &root,
                             &workspace,
                             &command_executor,

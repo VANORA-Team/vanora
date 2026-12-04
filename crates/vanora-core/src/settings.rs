@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CodeModeMode, PreferredTransport, ProviderRequestOptions, QueueMode, SessionDefaults,
-    SessionStore, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    ActionReviewSettings, CodeModeMode, PreferredTransport, ProviderRequestOptions, QueueMode,
+    SessionDefaults, SessionStore, TaskCompletionNotificationMode, ThinkingLevel,
+    ThinkingSelection,
     subagents::{SubagentModelSource, SubagentModels, SubagentRoleModel},
 };
 
@@ -106,6 +107,8 @@ pub struct VanoraSettings {
     pub full_tool_catalog: bool,
     /// Whether the built-in search tool may submit queries to external services.
     pub web_search_enabled: bool,
+    /// User-controlled review of proposed tool actions.
+    pub action_review: ActionReviewSettings,
     /// HTTP header or body idle timeout in milliseconds from `httpIdleTimeoutMs`.
     /// Zero disables the timeout.
     pub http_idle_timeout_ms: u64,
@@ -152,6 +155,7 @@ impl Default for VanoraSettings {
             workflow_workers: None,
             full_tool_catalog: false,
             web_search_enabled: true,
+            action_review: ActionReviewSettings::default(),
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             preferred_transport: PreferredTransport::Auto,
             enable_install_telemetry: true,
@@ -624,6 +628,18 @@ impl VanoraSettings {
             // A project can disable external searches, but cannot override a
             // user-level opt-out.
             self.web_search_enabled &= enabled;
+        }
+        // Only the user settings can opt in to sending review evidence to a classifier.
+        if workspace.is_none()
+            && let Some(review) = read_setting(
+                path,
+                "actionReview",
+                fields.get("actionReview"),
+                "an action review settings object",
+                |value| serde_json::from_value(value.clone()).ok(),
+            )
+        {
+            self.action_review = review;
         }
         if let Some(enabled) = read_enabled(path, &fields, "retry") {
             self.session_defaults.auto_retry_enabled = enabled;

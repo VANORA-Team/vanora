@@ -418,6 +418,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "find"
         | "ls"
         | crate::tools::SESSION_SEARCH_TOOL_NAME
+        | crate::action_review::TOOL_NAME
         | "ask"
         | "lsp"
         | "lsp_diagnostics"
@@ -1360,6 +1361,8 @@ pub struct SessionPermissions {
     pub(crate) approval_lifetime: CancellationToken,
     /// Search routing is shared by this session's permission snapshots only.
     pub(crate) web_search: crate::tools::SearchSession,
+    /// Advisory review state shared with workers spawned by this session.
+    pub(crate) action_review: crate::action_review::ActionReview,
     /// Confinement metadata for persistent `bash` sessions started in this session.
     pub(crate) shell_sessions: ShellSessionTracker,
     /// Multi-user privacy guardrails: hard-deny host secret files and prevent
@@ -1393,6 +1396,7 @@ impl SessionPermissions {
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
+            action_review: Default::default(),
             shell_sessions: ShellSessionTracker::default(),
             multi_user_privacy: false,
         }
@@ -1412,6 +1416,7 @@ impl SessionPermissions {
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
+            action_review: Default::default(),
             shell_sessions: ShellSessionTracker::default(),
             multi_user_privacy: false,
         }

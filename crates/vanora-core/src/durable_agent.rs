@@ -105,6 +105,7 @@ struct Runtime {
     permission_axes: PermissionAxes,
     workspace_trusted: bool,
     web_search_enabled: bool,
+    action_review: crate::ActionReviewSettings,
     request_options: ProviderRequestOptions,
     subagent_config: SubagentConfig,
     mcp_config: mcp::McpConfig,
@@ -183,6 +184,7 @@ impl DurableAgentBackend {
                 permission_axes,
                 workspace_trusted: config.workspace_trusted,
                 web_search_enabled: settings.web_search_enabled,
+                action_review: settings.action_review.clone(),
                 request_options: config.request_options,
                 subagent_config,
                 mcp_config: config.mcp,
@@ -285,7 +287,7 @@ impl Runtime {
             CONVERSATION_IDLE_TTL,
         )
         .await;
-        let tool_runtime = SessionToolRuntime::new(
+        let mut tool_runtime = SessionToolRuntime::new(
             &self.tool_dir,
             None,
             self.permission_axes,
@@ -295,6 +297,14 @@ impl Runtime {
             .permissions
             .web_search
             .set_enabled(self.web_search_enabled);
+        tool_runtime
+            .permissions
+            .action_review
+            .configure(self.action_review.clone());
+        tool_runtime.permissions.action_review = tool_runtime
+            .permissions
+            .action_review
+            .with_origin(crate::action_review::Origin::Durable);
         let state = Arc::new(Mutex::new(ConversationState {
             provider: self.subagent_config.provider_client(None)?,
             mcp: mcp::McpClientManager::new(self.mcp_config.clone(), self.tool_dir.clone()),
@@ -351,6 +361,7 @@ impl Runtime {
             &messages,
             &state.mcp,
             state.tool_runtime.permissions.web_search.enabled(),
+            state.tool_runtime.permissions.action_review.enabled(),
         )?;
 
         let base = agent::model_system_prompt(&self.system_prompt, &tool_specs);
@@ -622,11 +633,15 @@ fn model_tool_specs(
     messages: &[model::Message],
     mcp: &mcp::McpClientManager,
     web_search_enabled: bool,
+    action_review_enabled: bool,
 ) -> Result<Vec<model::ToolSpec>> {
     let mut catalog =
         agent::ModelToolCatalog::new(mcp, None, None, crate::CodeModeMode::On, false, false)?;
     if !web_search_enabled {
         catalog.disable_web_search();
+    }
+    if !action_review_enabled {
+        catalog.remove(crate::action_review::TOOL_NAME);
     }
     Ok(catalog.visible(messages, mcp, None, false, false, |_| false))
 }
@@ -727,13 +742,18 @@ mod tests {
     fn durable_model_tools_respect_web_search_availability() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mcp = mcp::McpClientManager::empty(root.path().to_owned());
-        let defaults = model_tool_specs(&[], &mcp, VanoraSettings::default().web_search_enabled)?;
+        let defaults = model_tool_specs(
+            &[],
+            &mcp,
+            VanoraSettings::default().web_search_enabled,
+            false,
+        )?;
         assert_eq!(
             defaults.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
         );
 
-        let disabled = model_tool_specs(&[], &mcp, false)?;
+        let disabled = model_tool_specs(&[], &mcp, false, false)?;
         assert!(disabled.iter().any(|tool| tool.name == "web_fetch"));
         assert!(disabled.iter().any(|tool| tool.name == "codemode"));
         assert!(disabled.iter().all(|tool| {

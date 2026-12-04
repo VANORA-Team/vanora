@@ -127,6 +127,7 @@ struct PendingNewSession {
 /// Runtime inputs needed to rebuild an [`AgentSession`] from a session file.
 #[derive(Clone)]
 pub(crate) struct SessionSwitchContext {
+    pub action_review_mode: Option<vanora_core::ActionReviewMode>,
     pub config: RunConfig,
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
@@ -881,6 +882,9 @@ async fn prepare_switched_agent(
         agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
         agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
         agent.set_plugins(Arc::clone(&context.plugins));
+    }
+    if let Some(mode) = context.action_review_mode {
+        agent.set_action_review_mode(mode);
     }
     agent.set_workspace_resource_options(context.workspace_resources.clone());
     Ok(agent)
@@ -3736,6 +3740,7 @@ mod tests {
         let payload = Arc::new(Mutex::new(None));
         let captured = Arc::clone(&payload);
         let mut context = SessionSwitchContext {
+            action_review_mode: None,
             config: RunConfig {
                 provider: "anthropic".parse()?,
                 api: Some(ProviderApi::AnthropicMessages),

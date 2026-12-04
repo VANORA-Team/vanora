@@ -73,6 +73,8 @@ Split independent work across parallel `worker`, `explorer`, and `reviewer` suba
 
 _[Subagents, workflows & teams](docs/subagents.md)_
 
+_[Independent action review](docs/action-review.md)_ can assess the scope and necessity of proposed tool calls with an optional classifier.
+
 ### 04 · Embedded CodeMode for parallel tool scripts
 
 Reading ten files shouldn't take ten back-and-forth turns. With Vanora's built-in JavaScript sandbox (CodeMode), the model writes a single script to call built-in and MCP tools in parallel, search available tools, and keep intermediate state — returning only the distilled result to the conversation, with host filesystem and network access isolated by default.
