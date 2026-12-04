@@ -1,9 +1,8 @@
 //! Publish the active session branch as an unlisted Vanora link.
 
-use std::{borrow::Cow, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use reqwest::{StatusCode, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -157,31 +156,7 @@ fn message_text<'a>(payload: &'a Value, field: &str) -> Cow<'a, str> {
 }
 
 pub(crate) fn redact(text: &str, key: &str) -> String {
-    static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-        r#"(?i)(https?://)[^\s/@]+:[^\s/@]+@|"#,
-        r#"((?:bearer\s+|[\w.-]*(?:api[_-]?key|token|secret|password|credential)[\w.-]*["']?\s*[:=]\s*))(?:\"[^"\r\n]+\"|'[^'\r\n]+'|[^\s,}\]&#]+)|"#,
-        r#"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|"#,
-        r#"\b(?:sk-[\w-]{8,}|gh[pousr]_\w{12,}|github_pat_\w{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b"#
-    )).expect("valid share redaction pattern")
-    });
-    let text = if key.is_empty() {
-        Cow::Borrowed(text)
-    } else {
-        Cow::Owned(text.replace(key, "[redacted]"))
-    };
-    SECRETS
-        .replace_all(&text, |parts: &regex::Captures<'_>| {
-            if let Some(scheme) = parts.get(1) {
-                format!("{}[redacted]@", scheme.as_str())
-            } else {
-                format!(
-                    "{}[redacted]",
-                    parts.get(2).map_or("", |part| part.as_str())
-                )
-            }
-        })
-        .into_owned()
+    crate::privacy::redact_text_with_key(text, key)
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ mod persistence;
 pub mod pi_events;
 mod plan_quota;
 pub mod plugins;
+pub mod privacy;
 mod prompt_templates;
 mod provider;
 mod queue;
@@ -141,6 +142,7 @@ pub use mcp::{McpAuthConfig, McpConfig, McpConfigFile, McpServerConfig, McpToolE
 pub use plan_quota::{
     PlanQuota, PlanQuotaWindow, plan_quota_from_codex_usage, plan_quota_from_headers,
 };
+pub use privacy::SecretRedactor;
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use browser::{BrowserControl, BrowserStatus};
