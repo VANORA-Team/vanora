@@ -1,4 +1,4 @@
-//! Composer and command behavior in a real terminal while a loopback model holds its reply open.
+//! Composer and session behavior in a real terminal using a loopback model.
 
 use std::{
     fs,
@@ -39,7 +39,7 @@ struct Terminal {
 }
 
 impl Terminal {
-    fn open(workspace: &Path, home: &Path, models: &Path) -> Self {
+    fn open(workspace: &Path, home: &Path, models: &Path, model_args: &[&str]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 40,
@@ -49,10 +49,12 @@ impl Terminal {
             })
             .expect("open PTY");
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vanora"));
-        command.args(["--provider", PROVIDER, "--model", MODEL, "--no-plugins"]);
+        command.arg("--no-plugins");
+        command.args(model_args);
         command.cwd(workspace);
         command.env("HOME", home);
         command.env("USERPROFILE", home);
+        command.env("VANORA_AGENT_DIR", home.join(".vanora"));
         command.env("TERM", "xterm-256color");
         command.env("VANORA_MODELS_PATH", models);
         command.env("AWS_EC2_METADATA_DISABLED", "true");
@@ -265,9 +267,71 @@ fn fixture_terminal(directory: &Path, base: &str) -> Terminal {
     )
     .unwrap();
 
-    let mut terminal = Terminal::open(&workspace, &home, &models);
+    let mut terminal = Terminal::open(
+        &workspace,
+        &home,
+        &models,
+        &["--provider", PROVIDER, "--model", MODEL],
+    );
     terminal.wait_for(MODEL);
     terminal
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tabs_opened_after_login_can_send_to_the_authenticated_model() {
+    let (base, mut prompts) = model(Arc::new(Notify::new())).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let workspace = tmp.path().join("workspace");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let agent_dir = home.join(".vanora");
+    vanora_core::workspace_trust::WorkspaceTrustStore::new(&agent_dir)
+        .set(&workspace, false)
+        .unwrap();
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({"defaultModel": format!("groq/{MODEL}")}).to_string(),
+    )
+    .unwrap();
+    let models = tmp.path().join("models.json");
+    fs::write(
+        &models,
+        json!({"providers": {"groq": {
+            "api": "openai-completions",
+            "baseUrl": base,
+            "models": [{"id": MODEL}],
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut terminal = Terminal::open(&workspace, &home, &models, &[]);
+    terminal.wait_for("kind=login");
+    terminal.writer.write_all(b"\x1b[B").unwrap();
+    terminal.press_enter();
+    terminal.wait_for("kind=login");
+    terminal.type_text("groq");
+    terminal.press_enter();
+    terminal.wait_for("kind=login");
+    terminal.type_text("local-fixture");
+    terminal.press_enter();
+    terminal.wait_for("ready");
+
+    // Replace the first tab's status so the terminal diff writes the second tab's "ready".
+    terminal.type_text("/goal");
+    terminal.press_enter();
+    terminal.wait_for("currently");
+    terminal.type_text("/new");
+    terminal.press_enter();
+    terminal.wait_for("ready");
+    terminal.type_text("Send from the second tab.");
+    terminal.press_enter();
+    let prompt = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
+        .await
+        .expect("the second tab sent its prompt to the authenticated model")
+        .unwrap();
+    assert_eq!(prompt, "Send from the second tab.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

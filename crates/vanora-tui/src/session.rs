@@ -139,12 +139,8 @@ pub(crate) struct LocalSessionMode {
     pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
     pub(crate) scoped_model_options: Vec<ScopedModelOption>,
     pub(crate) keymap: keymap::KeymapCell,
-    /// Whether the TUI started with no signed-in provider, so `settings` holds the signed-out
-    /// placeholder model and every new tab starts signed out.
+    /// Whether `settings` holds the signed-out placeholder from startup.
     pub(crate) signed_out: bool,
-    /// The `provider/model` the first login in this TUI switched to; new signed-out tabs switch
-    /// to it instead of asking to sign in again.
-    pub(crate) login_model: Option<String>,
     pub(crate) cli_plugins: Option<Vec<PathBuf>>,
     pub(crate) closing_sessions: Arc<ClosingLocalSessions>,
     pub(crate) pending_sessions: Arc<PendingLocalSessions>,
@@ -706,7 +702,7 @@ impl SessionMode {
             Self::Local(local) => {
                 let workspace = local_workspace.unwrap_or(&local.settings.tool_dir);
                 let settings = local.settings_for_workspace(workspace).await?;
-                let mut tab = Tab::new(NewTabParams {
+                let mut params = NewTabParams {
                     id,
                     session: settings.create_session()?,
                     settings,
@@ -718,9 +714,47 @@ impl SessionMode {
                     scoped_model_options: local.scoped_model_options.clone(),
                     keymap: local.keymap.clone(),
                     event_tx,
-                });
-                if local.signed_out {
-                    tab.app.enter_signed_out(local.login_model.clone());
+                };
+                if !local.signed_out {
+                    return Ok(Tab::new(params));
+                }
+
+                // A login in another tab or process may have updated the credential store.
+                let (model_config, mut warnings) = ModelConfig::load_default_lenient();
+                let providers = vanora_core::configured_chat_models_with_diagnostics(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&model_config),
+                    |warning| warnings.push(warning),
+                )
+                .await?;
+                let default_model = preferences::default_model(&theme::settings_path());
+                let selected =
+                    select_configured_default_model(&providers, default_model.as_deref())
+                        .or_else(|| vanora_core::select_configured_chat_model(&providers))
+                        .map(|(provider, model)| {
+                            format!("{}/{}", provider.provider.id(), model.id)
+                        });
+                for record in providers.into_iter().flat_map(|provider| provider.models) {
+                    params
+                        .model_autocomplete_items
+                        .push(prompt_model_autocomplete_item(
+                            &record.provider,
+                            &record.id,
+                            Some(&record.name),
+                        ));
+                    params.scoped_model_options.push(ScopedModelOption {
+                        provider: record.provider,
+                        model_id: record.id,
+                        name: record.name,
+                    });
+                }
+                let mut tab = Tab::new(params);
+                tab.app.enter_signed_out(selected);
+                for warning in warnings {
+                    tab.app.append_transcript_notice("warning", warning);
                 }
                 Ok(tab)
             }

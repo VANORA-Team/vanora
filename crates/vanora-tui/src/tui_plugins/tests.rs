@@ -117,7 +117,6 @@ fn make_local_mode() -> SessionMode {
         scoped_model_options: Vec::new(),
         keymap: keymap::KeymapCell::new(None),
         signed_out: false,
-        login_model: None,
         cli_plugins: None,
         closing_sessions: Arc::new(ClosingLocalSessions::default()),
         pending_sessions: Arc::new(PendingLocalSessions::default()),

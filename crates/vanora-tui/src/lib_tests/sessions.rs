@@ -1647,7 +1647,6 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         scoped_model_options: Vec::new(),
         keymap: keymap::KeymapCell::new(None),
         signed_out: false,
-        login_model: None,
         cli_plugins: None,
         closing_sessions: Arc::default(),
         pending_sessions: Arc::default(),

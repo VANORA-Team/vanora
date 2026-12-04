@@ -960,8 +960,8 @@ impl App {
     }
 
     /// Put a tab whose session runs on the signed-out placeholder model into the signed-out
-    /// state. With a model an earlier login in this TUI selected, the main loop switches the tab
-    /// to it; otherwise the login panel opens so the first thing on screen is a way to sign in.
+    /// state. The main loop switches to an available model if one was found, or opens the
+    /// login panel to let the user configure a provider.
     pub(crate) fn enter_signed_out(&mut self, login_model: Option<String>) {
         self.needs_login = true;
         self.model_label = SIGNED_OUT_MODEL_LABEL.to_owned();

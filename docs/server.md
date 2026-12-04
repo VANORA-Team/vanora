@@ -302,7 +302,9 @@ offers that method. For Vanora API, run `/login vanora` and choose **Sign in wit
 Vanora**, then choose browser sign-in or **Sign in with a device code**. With a
 device code, open the displayed verification URL in any browser and enter the
 code. Vanora completes sign-in automatically after you approve the request.
-The same choices are available when signing in locally.
+The same choices are available when signing in locally. If a local TUI started
+without a usable model, new session tabs check the current credentials and
+automatically select a model once sign-in makes one available.
 
 Providers that use credentials from a file or a local tool, such as Google
 Application Default Credentials, resolve them on the Core machine. Prepare

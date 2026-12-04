@@ -1181,9 +1181,10 @@ async fn run_with_args(
             &model,
             model_record.as_ref().map(|record| record.name.as_str()),
         );
-        if !model_autocomplete_items
-            .iter()
-            .any(|candidate| candidate.value == current_model_item.value)
+        if !signed_out
+            && !model_autocomplete_items
+                .iter()
+                .any(|candidate| candidate.value == current_model_item.value)
         {
             model_autocomplete_items.push(current_model_item);
         }
@@ -1202,9 +1203,10 @@ async fn run_with_args(
                 .as_ref()
                 .map_or_else(|| model.clone(), |record| record.name.clone()),
         };
-        if !scoped_model_options
-            .iter()
-            .any(|option| option.key() == current_scope_option.key())
+        if !signed_out
+            && !scoped_model_options
+                .iter()
+                .any(|option| option.key() == current_scope_option.key())
         {
             scoped_model_options.push(current_scope_option);
         }
@@ -1444,7 +1446,6 @@ async fn run_with_args(
                 scoped_model_options,
                 keymap,
                 signed_out,
-                login_model: None,
                 cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
                 closing_sessions: Arc::default(),
                 pending_sessions: Arc::default(),
