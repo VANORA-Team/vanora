@@ -1300,6 +1300,8 @@ pub struct PermissionContext<'a> {
     pub sandbox_active: bool,
     pub(crate) sandbox_refusal: Option<&'a str>,
     pub plan_active: bool,
+    /// Whether multi-user privacy isolation hard-denies host secret paths.
+    pub(crate) multi_user_privacy: bool,
 }
 
 /// Confinement recorded when an interactive shell session starts.
@@ -1360,6 +1362,9 @@ pub struct SessionPermissions {
     pub(crate) web_search: crate::tools::SearchSession,
     /// Confinement metadata for persistent `bash` sessions started in this session.
     pub(crate) shell_sessions: ShellSessionTracker,
+    /// Multi-user privacy guardrails: hard-deny host secret files and prevent
+    /// silent full-access execution by collaborators.
+    pub(crate) multi_user_privacy: bool,
 }
 
 /// Filesystem reach derived from the effective sandbox mode and approval
@@ -1389,6 +1394,7 @@ impl SessionPermissions {
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
             shell_sessions: ShellSessionTracker::default(),
+            multi_user_privacy: false,
         }
     }
 
@@ -1407,7 +1413,25 @@ impl SessionPermissions {
             approval_lifetime: CancellationToken::new(),
             web_search: crate::tools::SearchSession::default(),
             shell_sessions: ShellSessionTracker::default(),
+            multi_user_privacy: false,
         }
+    }
+
+    /// Return a copy hardened for multi-user collaboration: host secret files
+    /// are hard-denied, and `danger-full-access` is tightened to workspace
+    /// confinement with host-owner approval required for escalations.
+    pub(crate) fn tightened_for_multi_user(&self, require_owner_approval: bool) -> Self {
+        let mut tightened = self.clone();
+        tightened.multi_user_privacy = true;
+        if require_owner_approval && tightened.axes.sandbox_mode == SandboxMode::DangerFullAccess {
+            let axes = PermissionAxes {
+                sandbox_mode: SandboxMode::WorkspaceWrite,
+                approval: ApprovalPolicy::OnRequest,
+                auto_review: false,
+            };
+            tightened.set_axes(axes);
+        }
+        tightened
     }
 
     #[cfg(test)]
@@ -1517,6 +1541,7 @@ impl SessionPermissions {
             .with_sandbox_active(self.sandbox_active)
             .with_plan_active(self.plan.is_active());
         context.sandbox_refusal = self.sandbox_refusal.as_deref();
+        context.multi_user_privacy = self.multi_user_privacy;
         context
     }
 }
@@ -1530,6 +1555,7 @@ impl<'a> PermissionContext<'a> {
             sandbox_active: false,
             sandbox_refusal: None,
             plan_active: false,
+            multi_user_privacy: false,
         }
     }
 
@@ -1737,6 +1763,15 @@ pub(crate) fn decide_with_approval_kind(
     {
         return Decision::deny(format!(
             "path {path:?} is protected by permission policy (.git or .env)"
+        ));
+    }
+    if context.multi_user_privacy
+        && let Some(path) = call
+            .path()
+            .filter(|path| crate::privacy::is_privacy_protected_path(Path::new(path)))
+    {
+        return Decision::deny(format!(
+            "path {path:?} is blocked by multi-user privacy policy (host credentials or private keys)"
         ));
     }
 

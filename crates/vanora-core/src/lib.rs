@@ -37,6 +37,7 @@ pub mod model_catalog;
 mod model_config;
 mod model_scope;
 mod model_selection;
+pub mod multi_user;
 pub mod notification;
 mod path_completion;
 pub mod permissions;
@@ -136,13 +137,17 @@ pub use html_preview::{HtmlPreviewInfo, session_html_preview, valid_html_preview
 pub use interaction::{
     AskAnswer, AskOption, AskQuestion, InteractionClient, InteractionEvent, InteractionIdAllocator,
     InteractionKind, InteractionReceiver, InteractionRequest, InteractionResponse,
-    PermissionDecision, PlanDecision,
+    InteractionTarget, PermissionDecision, PlanDecision,
 };
 pub use mcp::{McpAuthConfig, McpConfig, McpConfigFile, McpServerConfig, McpToolExposure};
+pub use multi_user::{MultiUserContext, SuperAgentTurnMode};
 pub use plan_quota::{
     PlanQuota, PlanQuotaWindow, plan_quota_from_codex_usage, plan_quota_from_headers,
 };
 pub use privacy::SecretRedactor;
+pub use vanora_protocol::{
+    MessageAuthor, MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,
+};
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use browser::{BrowserControl, BrowserStatus};

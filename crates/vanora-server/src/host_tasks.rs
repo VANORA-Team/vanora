@@ -360,6 +360,7 @@ impl HostTasks {
             message,
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         };
         let response = session.request(RpcInputRecord::Command(command)).await?;
         let Some(RpcOutputRecord::Response(response)) = response else {

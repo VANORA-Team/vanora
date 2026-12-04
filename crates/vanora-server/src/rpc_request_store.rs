@@ -434,7 +434,7 @@ impl RpcRequestStore {
                         "interrupted" => SessionRunOutcome::Interrupted,
                         _ => return Err(rusqlite::Error::InvalidQuery),
                     };
-                    Ok(SessionRunSummary { run_id, outcome })
+                    Ok(SessionRunSummary { run_id, outcome, silent: false })
                 },
             )
             .optional()?;
@@ -687,6 +687,7 @@ mod tests {
             Some(SessionRunSummary {
                 run_id: run_id.to_owned(),
                 outcome: SessionRunOutcome::Aborted,
+                silent: false,
             })
         );
     }
@@ -756,6 +757,7 @@ mod tests {
             Some(SessionRunSummary {
                 run_id: run_id.to_owned(),
                 outcome: SessionRunOutcome::Completed,
+                silent: false,
             })
         );
         assert_eq!(store.archived_at(session_id).unwrap(), Some(archived_at));
@@ -872,6 +874,7 @@ mod tests {
         let result = Some(SessionRunSummary {
             run_id: "unfinished".to_owned(),
             outcome: SessionRunOutcome::Interrupted,
+            silent: false,
         });
         assert_eq!(store.recover_session_run(interrupted).unwrap(), result);
         assert_eq!(store.recover_session_run(interrupted).unwrap(), result);
@@ -885,6 +888,7 @@ mod tests {
             Some(SessionRunSummary {
                 run_id: "failed".to_owned(),
                 outcome: SessionRunOutcome::Failed,
+                silent: false,
             })
         );
     }
@@ -989,6 +993,7 @@ mod tests {
             Some(SessionRunSummary {
                 run_id: "replacement".to_owned(),
                 outcome: SessionRunOutcome::Completed,
+                silent: false,
             })
         );
     }

@@ -247,6 +247,7 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
         Some(SessionRunSummary {
             run_id,
             outcome: SessionRunOutcome::Aborted,
+            silent: false,
         })
     );
     assert!(
@@ -341,6 +342,7 @@ async fn prompt(
             message: format!("Exercise the {id} scenario."),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await
         .expect("send prompt");

@@ -64,6 +64,7 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
             id: Some("follow-up".to_owned()),
             message: "Second turn".to_owned(),
             images: Vec::new(),
+            intent: None,
         },
     )
     .await;
@@ -200,6 +201,7 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
             id: Some("follow-up".to_owned()),
             message: "Second turn".to_owned(),
             images: Vec::new(),
+            intent: None,
         },
     )
     .await;
@@ -445,6 +447,7 @@ async fn prompt(
             message: message.to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         },
     )
     .await;

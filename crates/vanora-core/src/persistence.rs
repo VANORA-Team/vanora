@@ -545,6 +545,8 @@ pub(crate) fn decode_persisted_session(
                     messages.push(model::Message::UserAt {
                         text: agent::branch_summary::branch_summary_context_text(&summary.summary),
                         timestamp: entry.created_at_ms,
+                        author: None,
+                        room_class: None,
                     });
                     message_entry_ids.push(entry.id);
                 }

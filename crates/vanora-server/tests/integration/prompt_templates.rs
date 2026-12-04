@@ -115,6 +115,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
             message: r#"/review "storage layer""#.into(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         },
     )
     .await;
@@ -149,6 +150,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         message: "/review integration precise".into(),
         images: Vec::new(),
         streaming_behavior: Some(StreamingBehavior::Steer),
+        intent: None,
     };
     assert_eq!(
         command(&mut writer, &mut reader, queued_prompt).await,
@@ -162,6 +164,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
             id: Some(id.into()),
             message: message.into(),
             images: Vec::new(),
+            intent: None,
         };
         assert_eq!(
             command(&mut writer, &mut reader, follow_up).await,

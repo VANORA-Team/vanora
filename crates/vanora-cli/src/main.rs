@@ -2744,6 +2744,7 @@ fn print_interaction_prompt(kind: &InteractionKind, step: usize) -> bool {
             input,
             reason,
             prefix_rule,
+            ..
         } => {
             eprintln!(
                 "\nPermission request: {}",
@@ -3342,6 +3343,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({ "command": "ls" }),
+            requested_by: None,
+            owner_only: false,
         };
         assert_eq!(
             build_interaction_response(&permission, &["s".to_owned()]),

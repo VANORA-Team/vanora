@@ -1181,6 +1181,8 @@ pub(crate) mod branch_navigation_tests {
         model::Message::UserAt {
             text: text.to_owned(),
             timestamp,
+            author: None,
+            room_class: None,
         }
     }
 

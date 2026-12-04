@@ -150,6 +150,8 @@ async fn authorize_action(
             input,
             reason: Some(decision.reason),
             prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
         }) => response,
     }
     .context("permission request failed; refusing to run the action")?;

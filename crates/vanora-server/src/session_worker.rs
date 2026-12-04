@@ -1651,6 +1651,7 @@ async fn handle_idle_command(
             id,
             message,
             images,
+            ..
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -2017,6 +2018,7 @@ async fn handle_idle_command(
                     .map_err(|error| format!("serialize plan state: {error}"))?,
                 permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
                 permission: Some(rpc_permission_settings(agent.permission_axes())),
+                participants: None,
             };
             let data = serde_json::to_value(state)
                 .map_err(|error| format!("serialize session state: {error}"))?;
@@ -2330,7 +2332,11 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     events.publish_queue_state(queue.status());
     let _ = events
         .settle_run(
-            SessionRunSummary { run_id, outcome },
+            SessionRunSummary {
+                run_id,
+                outcome,
+                silent: false,
+            },
             settled_prompt_id,
             prompt_succeeded,
             settled_error,
@@ -2385,6 +2391,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             message,
             images,
             streaming_behavior,
+            ..
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -2447,6 +2454,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             message,
             images,
+            ..
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -2882,6 +2890,7 @@ fn session_state_from_snapshot(
         plan: snapshot.plan.clone(),
         permission_preset,
         permission,
+        participants: None,
     }
 }
 

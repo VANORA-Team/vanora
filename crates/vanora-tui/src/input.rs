@@ -5376,6 +5376,8 @@ mod authorization_key_tests {
                 input: serde_json::json!({"command": "echo hi"}),
                 reason: None,
                 prefix_rule: Some(vec!["echo".to_owned()]),
+                requested_by: None,
+                owner_only: false,
             },
             deferred: false,
         }));

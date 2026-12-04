@@ -202,7 +202,7 @@ h1{font-size:24px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}header
 .content{overflow-wrap:anywhere}.content p{white-space:pre-wrap;margin:8px 0}.content pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:60vh;margin:8px 0;padding:12px;border-radius:8px;background:var(--code-bg);color:var(--code-text);font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 .block{margin:10px 0;padding:10px 12px;border-left:3px solid var(--border-strong);background:var(--surface-subtle);border-radius:0 7px 7px 0}.block.thinking{border-color:var(--thinking-border);color:var(--thinking-text)}.block.tool{border-color:var(--tool-border)}.block.error{border-color:var(--error-border)}
 details{margin:8px 0}summary{cursor:pointer;color:var(--summary)}.images{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}.images img{max-width:min(100%,480px);max-height:420px;object-fit:contain;border-radius:8px;border:1px solid var(--border-strong);background:var(--img-bg)}
-.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:var(--badge-bg);color:var(--badge-text);font-size:11px}.badge.current{background:var(--badge-current-bg);color:var(--badge-current-text)}.badge.label{background:var(--badge-label-bg);color:var(--badge-label-text)}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;background:var(--badge-bg);color:var(--badge-text);font-size:11px}.badge.current{background:var(--badge-current-bg);color:var(--badge-current-text)}.badge.label{background:var(--badge-label-bg);color:var(--badge-label-text)}.message-author{font-size:12px;font-weight:600;color:var(--role-user);margin:0 0 4px}
 .empty{color:var(--text-subtle);font-style:italic}.metadata{margin-top:14px}
 .content h1,.content h2,.content h3,.content h4,.content h5,.content h6{margin:16px 0 8px;line-height:1.3;color:var(--text)}
 .content h1{font-size:22px}.content h2{font-size:19px}.content h3{font-size:17px}.content h4,.content h5,.content h6{font-size:15px}
@@ -564,6 +564,14 @@ fn render_message(html: &mut String, data: &Value) {
     let _ = write!(html, "<div class=\"role-{role}\">");
 
     if let Some(user) = user {
+        if let Some(author) = user.author {
+            html.push_str("<div class=\"message-author\">");
+            push_escaped(html, &author.name);
+            if user.room_class == Some(vanora_protocol::RoomMessageClass::Chitchat) {
+                html.push_str(" <span class=\"badge\">chat</span>");
+            }
+            html.push_str("</div>");
+        }
         if let Some(text) = user.text {
             render_text(html, text);
         }

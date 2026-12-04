@@ -4158,6 +4158,7 @@ mod tests {
                                 .to_owned(),
                             choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
                             questions: Vec::new(),
+                            target: None,
                         },
                     });
             }),
@@ -4174,6 +4175,7 @@ mod tests {
                             question: "What next?".to_owned(),
                             choices: Vec::new(),
                             questions: Vec::new(),
+                            target: None,
                         },
                     });
             }),
@@ -4195,6 +4197,8 @@ mod tests {
                                 "path": "src/main.rs",
                                 "content": "fn main() {}\n"
                             }),
+                            requested_by: None,
+                            owner_only: false,
                         },
                     });
             }),
@@ -4222,6 +4226,7 @@ mod tests {
                             question: "Continue?".to_owned(),
                             choices: vec!["yes".to_owned(), "no".to_owned()],
                             questions: Vec::new(),
+                            target: None,
                         },
                     });
                 app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
@@ -4282,6 +4287,8 @@ mod tests {
                             prefix_rule: None,
                             tool_name: "bash".to_owned(),
                             input: serde_json::json!({ "command": "cargo test" }),
+                            requested_by: None,
+                            owner_only: false,
                         },
                     });
                 app.settings_picker = Some(SettingsPicker {

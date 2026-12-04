@@ -118,6 +118,7 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
         Some(SessionRunSummary {
             run_id,
             outcome: SessionRunOutcome::Completed,
+            silent: false,
         })
     );
     let entries = &snapshot.entries.entries;
@@ -183,6 +184,7 @@ async fn compact_during_a_running_prompt_aborts_the_run_and_completes() {
         Some(SessionRunSummary {
             run_id,
             outcome: SessionRunOutcome::Aborted,
+            silent: false,
         })
     );
     assert_eq!(snapshot.state.is_compacting, Some(false));
@@ -588,6 +590,7 @@ async fn prompt(
             message: message.to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await
         .expect("send prompt");

@@ -247,6 +247,7 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
             question: "Which target?".to_owned(),
             choices: vec!["debug".to_owned(), "release".to_owned()],
             questions: Vec::new(),
+            target: None,
         },
         deferred: false,
     }];
@@ -306,6 +307,7 @@ async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it()
                 question: "Continue the delegated run?".to_owned(),
                 choices: Vec::new(),
                 questions: Vec::new(),
+                target: None,
             },
             deferred: false,
         }));

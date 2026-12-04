@@ -1098,6 +1098,7 @@ async fn snapshot_precedes_replayed_events_and_ready() {
         Some(SessionRunSummary {
             run_id: "previous-run".to_owned(),
             outcome: SessionRunOutcome::Aborted,
+            silent: false,
         })
     );
     let RemoteSessionUpdate::Record(RpcOutputRecord::SessionEvent(event)) =

@@ -266,6 +266,8 @@ pub const COMMAND_GET_COMMANDS: &str = "get_commands";
 pub const COMMAND_RELOAD_WORKSPACE_RESOURCES: &str = "reload_workspace_resources";
 /// Session workspace resources have been refreshed.
 pub const EVENT_WORKSPACE_RESOURCES_RELOADED: &str = "workspace_resources_reloaded";
+/// Connected session participants changed.
+pub const EVENT_SESSION_PARTICIPANTS_CHANGED: &str = "session_participants_changed";
 
 /// Permission bundles a client may apply to a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -340,6 +342,8 @@ pub enum RpcCommand {
             skip_serializing_if = "Option::is_none"
         )]
         streaming_behavior: Option<StreamingBehavior>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<MessageIntent>,
     },
     Steer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +358,8 @@ pub enum RpcCommand {
         message: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<MessageIntent>,
     },
     Abort {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1020,6 +1026,9 @@ pub struct RpcSessionState {
     /// The axes in force; present when the runtime reports them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PermissionSettings>,
+    /// Currently connected participants in a shared server session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participants: Option<Vec<SessionParticipant>>,
 }
 
 /// A path relative to the active session's workspace, with no file contents.
@@ -1321,6 +1330,10 @@ pub enum SessionRunOutcome {
 pub struct SessionRunSummary {
     pub run_id: String,
     pub outcome: SessionRunOutcome,
+    /// True when the multi-user router classified the message as human chitchat
+    /// and settled without generating an assistant turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 /// Live activity of a direct RPC Bash command at the session snapshot cursor.
@@ -1859,6 +1872,10 @@ pub enum InteractionKind {
         choices: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         questions: Vec<AskQuestion>,
+        /// Intended recipient in a multi-user session. Absent means any
+        /// authorized participant (single-user behavior).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<InteractionTarget>,
     },
     Permission {
         tool_name: String,
@@ -1870,6 +1887,12 @@ pub enum InteractionKind {
         /// A command prefix that a user may explicitly remember for this session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix_rule: Option<Vec<String>>,
+        /// Participant whose turn triggered this permission check, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<MessageAuthor>,
+        /// When true, only the host owner may approve or deny this request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        owner_only: bool,
     },
     PlanApproval {
         plan: String,
@@ -1896,6 +1919,11 @@ impl InteractionKind {
     /// A form of `ask` questions, with the first question repeated in the
     /// fields older clients read.
     pub fn ask(questions: Vec<AskQuestion>) -> Self {
+        Self::ask_targeted(questions, None)
+    }
+
+    /// A form of `ask` questions optionally targeted at one session participant.
+    pub fn ask_targeted(questions: Vec<AskQuestion>, target: Option<InteractionTarget>) -> Self {
         let (question, choices) = questions
             .first()
             .map(|first| (first.question.clone(), first.labels()))
@@ -1904,6 +1932,24 @@ impl InteractionKind {
             question,
             choices,
             questions,
+            target,
+        }
+    }
+
+    /// Intended recipient for a targeted `Question`, when specified.
+    pub fn target(&self) -> Option<&InteractionTarget> {
+        match self {
+            Self::Question { target, .. } => target.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this interaction is strictly restricted to the host owner.
+    pub fn is_owner_only(&self) -> bool {
+        match self {
+            Self::Permission { owner_only, .. } => *owner_only,
+            Self::HostCoordination { .. } => true,
+            _ => false,
         }
     }
 

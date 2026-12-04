@@ -543,6 +543,8 @@ pub struct SandboxCommandExecutor {
     local: Arc<dyn ToolCommandExecutor>,
     /// Sandboxes kept between commands, with their sessions.
     pool: Arc<SandboxPool>,
+    /// Whether multi-user privacy isolation strips sensitive host env vars.
+    strip_sensitive_env: AtomicBool,
 }
 
 impl SandboxCommandExecutor {
@@ -572,6 +574,7 @@ impl SandboxCommandExecutor {
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             pool,
+            strip_sensitive_env: AtomicBool::new(false),
         })
     }
 
@@ -634,6 +637,11 @@ impl Drop for SandboxCommandExecutor {
 }
 
 impl ToolCommandExecutor for SandboxCommandExecutor {
+    fn set_strip_sensitive_env(&self, strip: bool) {
+        self.strip_sensitive_env.store(strip, Ordering::Release);
+        self.local.set_strip_sensitive_env(strip);
+    }
+
     fn for_workflow_step(
         &self,
         root: &Path,
@@ -653,7 +661,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let folder = directory.strip_suffix("/*").unwrap_or(directory);
             windows::path_is_within(root, Path::new(folder))
         });
-        Ok(Arc::new(Self::build(config, false)?))
+        let child = Self::build(config, false)?;
+        child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
+        Ok(Arc::new(child))
     }
 
     fn isolated_for(
@@ -671,6 +681,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         // not own unless it is a safe directory.
         config.git_safe_directories = vec![git_safe_directory(git_checkout)];
         let child = Self::build(config, false)?;
+        child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
 
@@ -2789,6 +2800,7 @@ mod tests {
             next_session_id: AtomicU64::new(0),
             local: Arc::new(crate::tool_command::LocalToolCommandExecutor::default()),
             pool: SandboxPool::new(),
+            strip_sensitive_env: AtomicBool::new(false),
         };
 
         executor.cancel_sessions_more_permissive_than(SandboxMode::ReadOnly);

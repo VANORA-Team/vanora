@@ -13,8 +13,8 @@ use crate::queue::{AgentQueueHandle, BackgroundInputSender};
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
 pub use vanora_protocol::{
-    AskAnswer, AskOption, AskQuestion, InteractionKind, InteractionResponse, PermissionDecision,
-    PlanDecision,
+    AskAnswer, AskOption, AskQuestion, InteractionKind, InteractionResponse, InteractionTarget,
+    PermissionDecision, PlanDecision,
 };
 
 /// The agent-side handle for requesting decisions from a frontend.
@@ -29,6 +29,8 @@ pub struct InteractionClient {
     subagent_step: Option<crate::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
     background: bool,
+    multi_user: Option<Arc<crate::multi_user::MultiUserContext>>,
+    redactor: Option<Arc<crate::privacy::SecretRedactor>>,
 }
 
 impl std::fmt::Debug for InteractionClient {
@@ -129,7 +131,7 @@ struct PendingInteraction {
 }
 
 enum InteractionResponder {
-    Waiting(oneshot::Sender<InteractionResponse>),
+    Waiting(oneshot::Sender<(InteractionResponse, Option<vanora_protocol::MessageAuthor>)>),
     Deferred {
         target: BackgroundInputSender,
         _permit: OwnedSemaphorePermit,
@@ -159,12 +161,32 @@ impl InteractionClient {
                 subagent_step: None,
                 tool_call_id: None,
                 background: false,
+                multi_user: None,
+                redactor: None,
             },
             InteractionReceiver {
                 receiver,
                 withdrawn: withdrawn_receiver,
             },
         )
+    }
+
+    pub(crate) fn with_multi_user(
+        mut self,
+        multi_user: Arc<crate::multi_user::MultiUserContext>,
+        redactor: Arc<crate::privacy::SecretRedactor>,
+    ) -> Self {
+        self.multi_user = Some(multi_user);
+        self.redactor = Some(redactor);
+        self
+    }
+
+    pub(crate) fn multi_user(&self) -> Option<&crate::multi_user::MultiUserContext> {
+        self.multi_user.as_deref()
+    }
+
+    pub(crate) fn redactor(&self) -> Option<&crate::privacy::SecretRedactor> {
+        self.redactor.as_deref()
     }
 
     pub(crate) fn attach_queue(mut self, queue: AgentQueueHandle) -> Self {
@@ -217,8 +239,12 @@ impl InteractionClient {
     }
 
     /// Post questions and deliver their answers as a later input to the session.
-    pub(crate) fn defer_questions(&self, questions: Vec<AskQuestion>) -> Result<u64> {
-        let target = self.queue.as_ref()
+    pub(crate) fn defer_questions(
+        &self,
+        questions: Vec<AskQuestion>,
+        target: Option<InteractionTarget>,
+    ) -> Result<u64> {
+        let sender_target = self.queue.as_ref()
             .and_then(AgentQueueHandle::background_sender)
             .ok_or_else(|| anyhow!("this run has no asynchronous answer route; ask in your reply or use blocking: true with an interactive frontend"))?;
         let permit = Arc::clone(&self.deferred_capacity)
@@ -228,11 +254,11 @@ impl InteractionClient {
         self.sender
             .try_send(PendingInteraction {
                 id,
-                kind: InteractionKind::ask(questions),
+                kind: InteractionKind::ask_targeted(questions, target),
                 tool_call_id: self.tool_call_id.clone(),
                 background: self.background,
                 responder: InteractionResponder::Deferred {
-                    target,
+                    target: sender_target,
                     _permit: permit,
                 },
             })
@@ -242,6 +268,38 @@ impl InteractionClient {
 
     /// Send an interaction to the frontend and wait for its response.
     pub async fn request(&self, kind: InteractionKind) -> Result<InteractionResponse> {
+        let (response, _) = self.request_authored(kind).await?;
+        Ok(response)
+    }
+
+    /// Send an interaction to the frontend and wait for both its response and
+    /// optional server-authoritative responder identity (for multi-user `ask`).
+    pub(crate) async fn request_authored(
+        &self,
+        mut kind: InteractionKind,
+    ) -> Result<(InteractionResponse, Option<vanora_protocol::MessageAuthor>)> {
+        if let InteractionKind::Permission {
+            ref mut input,
+            ref mut requested_by,
+            ref mut owner_only,
+            ..
+        } = kind
+            && self
+                .multi_user
+                .as_ref()
+                .is_some_and(|ctx| ctx.is_privacy_enforced())
+        {
+            *owner_only = true;
+            if requested_by.is_none() {
+                *requested_by = self
+                    .multi_user
+                    .as_ref()
+                    .and_then(|ctx| ctx.active_trigger_author());
+            }
+            if let Some(redactor) = &self.redactor {
+                redactor.redact_json_value(input);
+            }
+        }
         let _progress = match (&kind, &self.subagent_step) {
             (InteractionKind::Permission { tool_name, .. }, Some(step)) => {
                 Some(step.awaiting_approval(tool_name))
@@ -273,13 +331,13 @@ impl InteractionClient {
             id,
             armed: true,
         };
-        let response = response
+        let (response, responder_author) = response
             .await
             .map_err(|_| anyhow!("interaction request {id} was dropped without a response"))?;
         withdraw.armed = false;
 
         ensure_response_matches(id, &expected_kind, &response)?;
-        Ok(response)
+        Ok((response, responder_author))
     }
 }
 
@@ -373,14 +431,26 @@ impl InteractionRequest {
     /// closes its response channel, which makes the waiting client return an
     /// error instead of treating the missing decision as permission.
     pub fn respond(self, response: InteractionResponse) -> Result<()> {
+        self.respond_authored(response, None)
+    }
+
+    /// Resolve this request while recording which participant supplied the
+    /// answer for asynchronous `ask` replies.
+    pub fn respond_authored(
+        self,
+        response: InteractionResponse,
+        author: Option<vanora_protocol::MessageAuthor>,
+    ) -> Result<()> {
         self.validate_response(&response)?;
         match self.responder {
-            InteractionResponder::Waiting(responder) => responder.send(response).map_err(|_| {
-                anyhow!(
-                    "interaction request {} no longer has a waiting client",
-                    self.id
-                )
-            }),
+            InteractionResponder::Waiting(responder) => {
+                responder.send((response, author)).map_err(|_| {
+                    anyhow!(
+                        "interaction request {} no longer has a waiting client",
+                        self.id
+                    )
+                })
+            }
             InteractionResponder::Deferred { target, .. } => {
                 let Some(questions) = self.kind.questions() else {
                     return Err(anyhow!("only questions can be answered asynchronously"));
@@ -388,9 +458,13 @@ impl InteractionRequest {
                 let answers = response
                     .answers_to(&questions)
                     .map_err(|error| anyhow!(error))?;
-                target.send(crate::BackgroundInput::Answer(
-                    vanora_protocol::ask::deferred_answer_message(self.id, &questions, &answers),
-                ))
+                let text =
+                    vanora_protocol::ask::deferred_answer_message(self.id, &questions, &answers);
+                if author.is_some() {
+                    target.send(crate::BackgroundInput::AuthoredAnswer { text, author })
+                } else {
+                    target.send(crate::BackgroundInput::Answer(text))
+                }
             }
         }
     }
@@ -487,6 +561,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::Value::Null,
+            requested_by: None,
+            owner_only: false,
         };
         assert!(
             ensure_response_matches(

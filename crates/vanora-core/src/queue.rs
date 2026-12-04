@@ -106,6 +106,11 @@ pub struct AgentQueueHandle(Arc<QueueController>);
 #[derive(Debug, PartialEq, Eq)]
 pub enum BackgroundInput {
     Answer(String),
+    /// Asynchronous `ask` reply carrying the server-verified participant who answered.
+    AuthoredAnswer {
+        text: String,
+        author: Option<vanora_protocol::MessageAuthor>,
+    },
     Notification(String),
 }
 
@@ -113,10 +118,19 @@ impl BackgroundInput {
     pub(crate) fn into_model_input(self) -> model::UserInput {
         match self {
             Self::Answer(text) => model::UserInput::text(text),
+            Self::AuthoredAnswer { text, author } => model::UserInput {
+                text,
+                images: Vec::new(),
+                kind: model::UserInputKind::User,
+                author,
+                intent: vanora_protocol::MessageIntent::Command,
+            },
             Self::Notification(text) => model::UserInput {
                 text,
                 images: Vec::new(),
                 kind: model::UserInputKind::Notification,
+                author: None,
+                intent: vanora_protocol::MessageIntent::Command,
             },
         }
     }
@@ -230,16 +244,34 @@ enum QueuedInput {
     Raw {
         text: String,
         images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: vanora_protocol::MessageIntent,
     },
     PluginCommand(String),
 }
 
 impl QueuedInput {
-    fn raw(text: String, images: Vec<RawImageContent>) -> Self {
+    fn raw_authored(
+        text: String,
+        images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: vanora_protocol::MessageIntent,
+    ) -> Self {
         if images.is_empty() {
-            Self::Prepared(model::UserInput::text(text))
+            Self::Prepared(model::UserInput {
+                text,
+                images: Vec::new(),
+                kind: model::UserInputKind::User,
+                author,
+                intent,
+            })
         } else {
-            Self::Raw { text, images }
+            Self::Raw {
+                text,
+                images,
+                author,
+                intent,
+            }
         }
     }
 
@@ -254,8 +286,16 @@ impl QueuedInput {
     fn prepare(&self, image_resize: Option<&ModelImageResizeOptions>) -> model::UserInput {
         match self {
             Self::Prepared(input) => input.clone(),
-            Self::Raw { text, images } => {
-                model::prepare_queued_input(text.clone(), images, image_resize)
+            Self::Raw {
+                text,
+                images,
+                author,
+                intent,
+            } => {
+                let mut prepared = model::prepare_queued_input(text.clone(), images, image_resize);
+                prepared.author = author.clone();
+                prepared.intent = *intent;
+                prepared
             }
             Self::PluginCommand(text) => model::UserInput::text(text.clone()),
         }
@@ -502,14 +542,38 @@ impl AgentQueueHandle {
             text,
             images,
             kind: model::UserInputKind::User,
+            author: None,
+            intent: vanora_protocol::MessageIntent::Auto,
         }))
     }
 
     fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {
-        if self.is_plugin_command(&text) {
+        self.queued_raw_authored(text, images, None, vanora_protocol::MessageIntent::Auto)
+    }
+
+    fn queued_raw_authored(
+        &self,
+        text: String,
+        images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        explicit_intent: vanora_protocol::MessageIntent,
+    ) -> Result<QueuedInput> {
+        let (text, intent) = crate::multi_user::parse_message_shortcut(&text, explicit_intent);
+        let allow_plugin_commands = author
+            .as_ref()
+            .is_none_or(|author| author.role.can_control_session());
+        if allow_plugin_commands
+            && intent == vanora_protocol::MessageIntent::Auto
+            && self.is_plugin_command(&text)
+        {
             return Ok(QueuedInput::PluginCommand(text));
         }
-        Ok(QueuedInput::raw(self.expand_prompt(text)?, images))
+        let text = if allow_plugin_commands && intent != vanora_protocol::MessageIntent::ChatOnly {
+            self.expand_prompt(text)?
+        } else {
+            text
+        };
+        Ok(QueuedInput::raw_authored(text, images, author, intent))
     }
 
     /// Describe templates, skills, and plugin commands available to a prompt.
@@ -643,6 +707,22 @@ impl AgentQueueHandle {
         self.enqueue_prompt(self.queued_raw(prompt.into(), images)?, streaming_behavior)
     }
 
+    /// Queue a prompt with server-authoritative participant attribution and
+    /// optional routing intent.
+    pub async fn prompt_with_raw_images_authored(
+        &self,
+        prompt: impl Into<String>,
+        images: Vec<RawImageContent>,
+        streaming_behavior: Option<PromptBehavior>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: vanora_protocol::MessageIntent,
+    ) -> Result<PromptDisposition> {
+        self.enqueue_prompt(
+            self.queued_raw_authored(prompt.into(), images, author, intent)?,
+            streaming_behavior,
+        )
+    }
+
     /// Queue steering input, delivered after the current assistant/tool turn
     /// and before the next model request.
     pub fn steer(&self, message: impl Into<String>) -> QueuedInputDisposition {
@@ -676,6 +756,24 @@ impl AgentQueueHandle {
         ))
     }
 
+    /// Queue steering input with server-authoritative participant attribution.
+    pub async fn steer_with_raw_images_authored(
+        &self,
+        message: impl Into<String>,
+        images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+    ) -> Result<QueuedInputDisposition> {
+        Ok(self.enqueue(
+            PromptBehavior::Steer,
+            self.queued_raw_authored(
+                message.into(),
+                images,
+                author,
+                vanora_protocol::MessageIntent::Command,
+            )?,
+        ))
+    }
+
     /// Queue input to run after the current work and any steering messages.
     pub fn follow_up(&self, message: impl Into<String>) -> QueuedInputDisposition {
         self.follow_up_with_images(message, Vec::new())
@@ -705,6 +803,21 @@ impl AgentQueueHandle {
         Ok(self.enqueue(
             PromptBehavior::FollowUp,
             self.queued_raw(message.into(), images)?,
+        ))
+    }
+
+    /// Queue follow-up input with server-authoritative participant attribution
+    /// and optional routing intent.
+    pub async fn follow_up_with_raw_images_authored(
+        &self,
+        message: impl Into<String>,
+        images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: vanora_protocol::MessageIntent,
+    ) -> Result<QueuedInputDisposition> {
+        Ok(self.enqueue(
+            PromptBehavior::FollowUp,
+            self.queued_raw_authored(message.into(), images, author, intent)?,
         ))
     }
 

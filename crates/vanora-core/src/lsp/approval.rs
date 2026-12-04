@@ -104,6 +104,8 @@ impl<'a> StartGate<'a> {
             input,
             reason: Some(start_reason(server, self.permissions.sandbox_active)),
             prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
         });
         let response = tokio::select! {
             biased;

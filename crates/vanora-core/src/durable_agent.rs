@@ -533,6 +533,7 @@ impl Runtime {
                 session_id: "",
                 session_search: None,
                 plugin_actions: None,
+                multi_user_mode: crate::multi_user::SuperAgentTurnMode::SingleUser,
             });
             tokio::pin!(execution);
             let mut aborted = false;

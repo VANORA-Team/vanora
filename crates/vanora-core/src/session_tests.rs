@@ -616,6 +616,8 @@ mod session_initialization_tests {
         session.messages.push(model::Message::UserAt {
             text: "a message after the cached estimate".to_owned(),
             timestamp: 1,
+            author: None,
+            room_class: None,
         });
         let updated = session.context_usage().expect("usage after the message");
         assert_eq!(session.context_usage_computation_count(), 1);
@@ -1184,6 +1186,8 @@ mod session_initialization_tests {
         let message = model::Message::UserAt {
             text: "first prompt".to_owned(),
             timestamp: 1,
+            author: None,
+            room_class: None,
         };
         let entry = append_session_entry_with_trigger(
             session.persistence.as_ref(),

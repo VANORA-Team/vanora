@@ -687,6 +687,8 @@ fn program_status_reports_a_waiting_dialog_and_returns_to_the_run() {
                 prefix_rule: None,
                 tool_name: "bash".to_owned(),
                 input: json!({ "command": "ls" }),
+                requested_by: None,
+                owner_only: false,
             },
         });
     assert_eq!(
@@ -710,6 +712,7 @@ fn deferred_questions_stay_answerable_without_reporting_a_blocked_run() {
             question: "Which label?".to_owned(),
             choices: vec![],
             questions: Vec::new(),
+            target: None,
         },
     }));
     assert_eq!(app.program_status(), ProgramStatus::working(None));
@@ -1031,6 +1034,8 @@ async fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
                 input: json!({"command": "cargo check"}),
                 reason: Some("background worker check".to_owned()),
                 prefix_rule: None,
+                requested_by: None,
+                owner_only: false,
             })
             .await
     });

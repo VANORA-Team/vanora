@@ -248,6 +248,10 @@ pub trait ToolCommandExecutor: Send + Sync {
         CommandConfinement::Unconfined
     }
 
+    /// Enable or disable stripping sensitive host environment variables from
+    /// spawned subprocesses during multi-user collaboration.
+    fn set_strip_sensitive_env(&self, _strip: bool) {}
+
     /// Why this executor refuses shell commands rather than running them unconfined.
     fn sandbox_refusal(&self) -> Option<&str> {
         None
@@ -673,9 +677,14 @@ pub struct LocalToolCommandExecutor {
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     tracker: BackgroundProcessTracker,
     next_session_id: AtomicU64,
+    strip_sensitive_env: AtomicBool,
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
+    fn set_strip_sensitive_env(&self, strip: bool) {
+        self.strip_sensitive_env.store(strip, Ordering::Release);
+    }
+
     fn for_workflow_step(
         &self,
         _root: &Path,
@@ -684,7 +693,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         if crate::sandbox::MACOS_SANDBOX_DISABLED && mode == crate::SandboxMode::ReadOnly {
             return Ok(crate::sandbox::refuse_read_only_shell_on_macos());
         }
-        Ok(Arc::new(Self::default()))
+        let child = Self::default();
+        child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
+        Ok(Arc::new(child))
     }
 
     fn isolated_for(
@@ -692,7 +703,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         _local_root: &Path,
         _git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        Ok(Arc::new(Self::default()))
+        let child = Self::default();
+        child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
+        Ok(Arc::new(child))
     }
 
     fn set_sandbox_mode(&self, mode: crate::SandboxMode) -> bool {
@@ -778,8 +791,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
+        let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output = execute_local_command(request, OutputCapture::Separate).await?;
+            let output = execute_local_command(request, OutputCapture::Separate, strip_env).await?;
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
                 stderr: output.stderr,
@@ -792,8 +806,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
+        let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output = execute_local_command(request, OutputCapture::Combined).await?;
+            let output = execute_local_command(request, OutputCapture::Combined, strip_env).await?;
             Ok((
                 output
                     .combined
@@ -808,10 +823,15 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         request: ToolCommandRequest,
         on_output: &'a mut ToolCommandOutputCallback<'a>,
     ) -> ToolCommandFuture<'a, Option<i32>> {
+        let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output =
-                execute_local_command_stream(request, OutputCapture::StreamOnly, Some(on_output))
-                    .await?;
+            let output = execute_local_command_stream(
+                request,
+                OutputCapture::StreamOnly,
+                Some(on_output),
+                strip_env,
+            )
+            .await?;
             Ok(exit_code_from_status(output.status))
         })
     }
@@ -847,6 +867,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                 let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                 let id = format!("cmd-{}-{sequence}", std::process::id());
                 let mut command = shell_command(&request.command);
+                if self.strip_sensitive_env.load(Ordering::Acquire) {
+                    crate::privacy::strip_sensitive_env(&mut command);
+                }
                 if let Some((
                     DesktopLaunch::X11 {
                         display,
@@ -1062,6 +1085,9 @@ impl LocalToolCommandExecutor {
                 .openpty(PtySize::default())
                 .context("open a pseudoterminal")?;
             let mut command = pty_command(&request.command);
+            if self.strip_sensitive_env.load(Ordering::Acquire) {
+                crate::privacy::strip_sensitive_pty_env(&mut command);
+            }
             if let Some((
                 DesktopLaunch::X11 {
                     display,
@@ -1857,16 +1883,21 @@ enum OutputCapture {
 async fn execute_local_command(
     request: ToolCommandRequest,
     capture: OutputCapture,
+    strip_sensitive_env: bool,
 ) -> Result<CollectedChildOutput> {
-    execute_local_command_stream(request, capture, None).await
+    execute_local_command_stream(request, capture, None, strip_sensitive_env).await
 }
 
 async fn execute_local_command_stream<'a>(
     request: ToolCommandRequest,
     capture: OutputCapture,
     on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
+    strip_sensitive_env: bool,
 ) -> Result<CollectedChildOutput> {
     let mut command = shell_command(&request.command);
+    if strip_sensitive_env {
+        crate::privacy::strip_sensitive_env(&mut command);
+    }
     command
         .current_dir(local_path(&request.working_directory))
         .stdin(Stdio::null())

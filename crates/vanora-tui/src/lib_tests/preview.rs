@@ -1172,6 +1172,8 @@ fn preview_gallery() {
                 prefix_rule: None,
                 tool_name: "bash".to_owned(),
                 input: json!({ "command": "rm -rf target/debug/incremental" }),
+                requested_by: None,
+                owner_only: false,
             },
         });
     sections.push(("Permission prompt · 110×30", render(&permission, 110, 30)));
@@ -1190,6 +1192,7 @@ fn preview_gallery() {
                 question: "Which entry point should the runner use?".to_owned(),
                 choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
                 questions: Vec::new(),
+                target: None,
             },
         });
     sections.push(("Question with choices · 110×30", render(&question, 110, 30)));

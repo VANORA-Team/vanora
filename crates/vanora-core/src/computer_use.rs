@@ -866,6 +866,8 @@ async fn confirm_desktop_permission(
         input,
         reason: Some(reason),
         prefix_rule: None,
+        requested_by: None,
+        owner_only: false,
     });
     tokio::select! {
         biased;
@@ -927,6 +929,7 @@ async fn select_local_desktop(
             .collect(),
         // A single question read as typed text, the way it was asked before forms.
         questions: Vec::new(),
+        target: None,
     });
     let answer = tokio::select! {
         biased;

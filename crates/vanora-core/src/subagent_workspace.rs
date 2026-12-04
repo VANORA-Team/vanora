@@ -548,6 +548,10 @@ impl GuardedToolCommandExecutor {
 }
 
 impl ToolCommandExecutor for GuardedToolCommandExecutor {
+    fn set_strip_sensitive_env(&self, strip: bool) {
+        self.inner.set_strip_sensitive_env(strip);
+    }
+
     fn confinement(&self) -> CommandConfinement {
         self.inner.confinement()
     }

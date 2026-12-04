@@ -1142,13 +1142,22 @@ fn replace_projected_message_text(message: &Message, replacement: &str) -> Messa
     let text = replacement.to_owned();
     match message {
         Message::User(_) => Message::User(text),
-        Message::UserAt { timestamp, .. } => Message::UserAt {
+        Message::UserAt {
+            timestamp,
+            author,
+            room_class,
+            ..
+        }
+        | Message::UserWithImages {
+            timestamp,
+            author,
+            room_class,
+            ..
+        } => Message::UserAt {
             text,
             timestamp: *timestamp,
-        },
-        Message::UserWithImages { timestamp, .. } => Message::UserAt {
-            text,
-            timestamp: *timestamp,
+            author: author.clone(),
+            room_class: *room_class,
         },
         Message::Developer { timestamp, .. } => Message::Developer {
             text,

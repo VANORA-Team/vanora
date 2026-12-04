@@ -76,6 +76,7 @@ fn question_interaction() -> UiInteractionRequest {
             question: "Continue?".to_owned(),
             choices: Vec::new(),
             questions: Vec::new(),
+            target: None,
         },
     }
 }

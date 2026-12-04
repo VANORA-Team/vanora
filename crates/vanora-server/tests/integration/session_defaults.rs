@@ -227,6 +227,7 @@ impl SessionSocket {
             message: "Save the current session settings with this first message.".into(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         })
         .await;
         timeout(WAIT, async {

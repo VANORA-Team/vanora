@@ -1170,6 +1170,8 @@ impl McpClientManager {
                 )),
                 prefix_rule: None,
                 input,
+                requested_by: None,
+                owner_only: false,
             })
             .await
             .with_context(|| {

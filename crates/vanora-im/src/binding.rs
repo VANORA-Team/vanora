@@ -2119,6 +2119,7 @@ impl BindingActor {
                 message,
                 images,
                 streaming_behavior: Some(StreamingBehavior::Steer),
+                intent: None,
             },
         )
         .await
@@ -2767,6 +2768,7 @@ mod tests {
                 message: "original text".to_owned(),
                 images: Vec::new(),
                 streaming_behavior: Some(StreamingBehavior::Steer),
+                intent: None,
             },
         );
         state
@@ -3128,6 +3130,7 @@ mod tests {
                 message: "hello".into(),
                 images: Vec::new(),
                 streaming_behavior: Some(StreamingBehavior::Steer),
+                intent: None,
             },
         );
         expired.first_attempt_ms -= 20 * 60 * 1000;
@@ -3156,6 +3159,7 @@ mod tests {
                 message: "hello".into(),
                 images: Vec::new(),
                 streaming_behavior: Some(StreamingBehavior::Steer),
+                intent: None,
             },
         );
         state
@@ -3252,12 +3256,16 @@ mod tests {
             input: serde_json::json!({ "command": "echo a" }),
             reason: Some("needs approval".to_owned()),
             prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
         };
         let kind_b = InteractionKind::Permission {
             tool_name: "bash".to_owned(),
             input: serde_json::json!({ "command": "echo b" }),
             reason: Some("needs approval".to_owned()),
             prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
         };
         let req_a = InteractionRequestMessage {
             message_type: vanora_protocol::InteractionRequestType::Request,
@@ -3360,6 +3368,8 @@ mod tests {
                 input: serde_json::json!({ "command": "ls" }),
                 reason: Some("needs approval".to_owned()),
                 prefix_rule: None,
+                requested_by: None,
+                owner_only: false,
             },
             deferred: false,
         };
@@ -3499,6 +3509,7 @@ mod tests {
                 question: "A".repeat(180),
                 choices: vec!["yes".to_owned(), "no".to_owned()],
                 questions: Vec::new(),
+                target: None,
             },
             deferred: false,
         };
@@ -3565,6 +3576,7 @@ mod tests {
                     question: "still open".to_owned(),
                     choices: Vec::new(),
                     questions: Vec::new(),
+                    target: None,
                 },
                 last_chunk_markdown: "still open".to_owned(),
                 messages: vec![Some("msg-active".to_owned())],
@@ -3581,6 +3593,7 @@ mod tests {
                         question: "done".to_owned(),
                         choices: Vec::new(),
                         questions: Vec::new(),
+                        target: None,
                     },
                     last_chunk_markdown: "done".to_owned(),
                     messages: vec![Some(format!("msg-{id}"))],
@@ -3597,6 +3610,7 @@ mod tests {
                     question: "new prompt".to_owned(),
                     choices: Vec::new(),
                     questions: Vec::new(),
+                    target: None,
                 },
                 deferred: false,
             })

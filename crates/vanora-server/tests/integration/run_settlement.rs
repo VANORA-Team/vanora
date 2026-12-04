@@ -251,6 +251,7 @@ async fn published_html_preview_updates_and_survives_restart() {
                 message: format!("Exercise the {prompt_id} scenario."),
                 images: Vec::new(),
                 streaming_behavior: None,
+                intent: None,
             }))
             .await
             .unwrap();
@@ -426,6 +427,7 @@ async fn prompt_events_use_pi_lifecycle_shapes() {
             message: "Read the note and finish.".to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await
         .expect("send prompt");
@@ -776,6 +778,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
             message: follow_up.into(),
             images: Vec::new(),
             streaming_behavior: Some(StreamingBehavior::FollowUp),
+            intent: None,
         },
     )
     .await;
@@ -877,6 +880,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
             id: Some("retain-follow-up".into()),
             message: retained.into(),
             images: Vec::new(),
+            intent: None,
         },
     )
     .await;
@@ -1042,6 +1046,7 @@ fn queued_images_do_not_block_controls_during_preflight() {
                 message: "Describe this pixel.".to_owned(),
                 images: vec![fixture_image()],
                 streaming_behavior: None,
+                intent: None,
             });
             let follow_up_text = "Keep the description brief.";
             let follow_up = RpcInputRecord::Command(RpcCommand::Prompt {
@@ -1049,6 +1054,7 @@ fn queued_images_do_not_block_controls_during_preflight() {
                 message: follow_up_text.to_owned(),
                 images: vec![fixture_image()],
                 streaming_behavior: Some(StreamingBehavior::FollowUp),
+                intent: None,
             });
             let get_state = RpcInputRecord::Command(RpcCommand::GetState {
                 id: Some("preflight-state".to_owned()),
@@ -1105,6 +1111,7 @@ fn queued_images_do_not_block_controls_during_preflight() {
                 Some(SessionRunSummary {
                     run_id: active.run_id,
                     outcome: SessionRunOutcome::Aborted,
+                    silent: false,
                 })
             );
             assert!(snapshot.active_run.is_none());
@@ -1133,6 +1140,7 @@ fn queued_images_do_not_block_controls_during_preflight() {
                 message: "This prompt has an incomplete image.".to_owned(),
                 images: vec![fixture_incomplete_jpeg()],
                 streaming_behavior: None,
+                intent: None,
             });
             let Some(RpcOutputRecord::Response(invalid)) = timeout(WAIT, session.request(invalid))
                 .await
@@ -1206,6 +1214,7 @@ async fn queued_images_are_normalized_for_their_follow_up_turns() {
                 message: message.to_owned(),
                 images: vec![image],
                 streaming_behavior: Some(StreamingBehavior::FollowUp),
+                intent: None,
             }))
             .await
             .expect("send follow-up");
@@ -1438,6 +1447,7 @@ async fn prompt(
             message: format!("Exercise the {id} scenario."),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await
         .expect("send prompt");
@@ -1537,6 +1547,7 @@ fn assert_settled(
         Some(SessionRunSummary {
             run_id: run_id.to_owned(),
             outcome,
+            silent: false,
         })
     );
 }

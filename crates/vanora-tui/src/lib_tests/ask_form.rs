@@ -172,6 +172,8 @@ fn a_blocking_prompt_does_not_lose_a_waiting_answer_draft() {
             input: serde_json::json!({"command": "cargo test"}),
             reason: None,
             prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
         },
         false,
     );
@@ -608,6 +610,7 @@ fn a_core_that_predates_forms_gets_a_typed_answer() {
             question: "Which file?".to_owned(),
             choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
             questions: Vec::new(),
+            target: None,
         },
         false,
     );

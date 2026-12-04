@@ -321,6 +321,7 @@ fn prompt(id: &str, message: &str) -> RpcCommand {
         message: message.to_owned(),
         images: Vec::new(),
         streaming_behavior: None,
+        intent: None,
     }
 }
 

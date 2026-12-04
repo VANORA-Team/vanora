@@ -470,6 +470,7 @@ pub fn describe(kind: &InteractionKind) -> String {
             input,
             reason,
             prefix_rule,
+            ..
         } => {
             let mut heading = if let Some(reason) = reason {
                 format!("**Permission required: {tool_name}**\n\n{reason}")
@@ -665,6 +666,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "write".to_owned(),
             input: serde_json::json!({"path": "a.txt"}),
+            requested_by: None,
+            owner_only: false,
         }
     }
 
@@ -678,6 +681,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: serde_json::json!({"command": "x".repeat(INPUT_PREVIEW_CHARS + 500)}),
+            requested_by: None,
+            owner_only: false,
         };
         let body = describe(&long);
         assert!(body.contains("The input is cut off"), "{body}");
@@ -691,6 +696,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "write".to_owned(),
             input: serde_json::json!({"content": "```rust\nfn main() {}\n```"}),
+            requested_by: None,
+            owner_only: false,
         };
         let body = describe(&triple);
         assert!(body.contains("\n````json\n"), "{body}");
@@ -701,6 +708,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "write".to_owned(),
             input: serde_json::json!({"content": "````md\n```sh\necho hi\n```\n````"}),
+            requested_by: None,
+            owner_only: false,
         };
         let body = describe(&quad);
         assert!(body.contains("\n`````json\n"), "{body}");
@@ -799,6 +808,7 @@ mod tests {
             question: "Which model?".to_owned(),
             choices: (0..5).map(|index| format!("choice {index}")).collect(),
             questions: Vec::new(),
+            target: None,
         };
         let capabilities = caps(Some((2, 2, 64)));
         let mut tokens = TokenRegistry::new();
@@ -817,6 +827,7 @@ mod tests {
             question: "Where?".to_owned(),
             choices: vec!["spring".to_owned(), "autumn".to_owned()],
             questions: Vec::new(),
+            target: None,
         };
         assert_eq!(pending.push(12, &question), Some(2));
 
@@ -891,6 +902,7 @@ mod tests {
             question: "Which?".to_owned(),
             choices: vec!["a".to_owned(), "b".to_owned()],
             questions: Vec::new(),
+            target: None,
         };
         let capabilities = caps(Some((3, 2, 64)));
         let mut tokens = TokenRegistry::new();

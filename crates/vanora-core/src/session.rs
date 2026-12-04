@@ -88,6 +88,12 @@ pub struct AgentSession {
     pub(crate) settings: Option<Arc<VanoraSettings>>,
     pub(crate) workspace_resource_options:
         Option<crate::workspace_resources::WorkspaceResourceOptions>,
+    /// Multi-user room coordination state shared with the interaction channel
+    /// and server worker.
+    pub(crate) multi_user: Arc<crate::multi_user::MultiUserContext>,
+    /// Output and payload redactor seeded with host environment secrets and
+    /// active credentials.
+    pub(crate) redactor: Arc<crate::privacy::SecretRedactor>,
 }
 
 /// Inputs that can change the estimated tool loadout without adding a message.
@@ -733,6 +739,11 @@ impl AgentSession {
             queue.clone(),
             Some(computer_use.clone()),
         );
+        let multi_user = Arc::new(crate::multi_user::MultiUserContext::new());
+        let redactor = Arc::new(crate::privacy::SecretRedactor::with_host_env_secrets());
+        if let Some(api_key) = config.api_key_override.as_ref() {
+            redactor.register_secret(api_key.as_str());
+        }
         let session = Self {
             provider,
             credential_type,
@@ -814,6 +825,8 @@ impl AgentSession {
             plugin_auto_turns: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             settings: None,
             workspace_resource_options: None,
+            multi_user,
+            redactor,
         };
         session.queue.set_plugins(plugins);
         session.persist_current_thinking_selection()?;
@@ -1768,11 +1781,41 @@ impl AgentSession {
         self.retry_control.clone()
     }
 
+    /// Multi-user room coordination state shared with the server worker and
+    /// interaction channel.
+    pub fn multi_user_context(&self) -> Arc<crate::multi_user::MultiUserContext> {
+        Arc::clone(&self.multi_user)
+    }
+
+    /// Shared output redactor used to scrub host secrets in multi-user mode.
+    pub fn secret_redactor(&self) -> Arc<crate::privacy::SecretRedactor> {
+        Arc::clone(&self.redactor)
+    }
+
+    /// Register a literal host secret (for example a server bearer token or
+    /// grant secret) so multi-user output scrubbing always redacts it.
+    pub fn register_redacted_secret(&self, secret: impl AsRef<str>) {
+        self.redactor.register_secret(secret.as_ref());
+    }
+
+    /// Propagate the current multi-user privacy enforcement flag to permissions,
+    /// tool filesystem, and command executor.
+    pub(crate) fn sync_multi_user_privacy(&mut self) {
+        let enforced = self.multi_user.is_privacy_enforced();
+        self.permission.multi_user_privacy = enforced;
+        self.tool_workspace.set_privacy_filter(enforced);
+        self.command_executor.set_strip_sensitive_env(enforced);
+    }
+
     /// Attach a frontend that can answer `ask` and permission requests.
     /// Without one, those requests fail closed and are returned to the model
     /// as tool errors.
     pub fn set_interaction_client(&mut self, client: InteractionClient) {
-        self.interaction = Some(client.attach_queue(self.queue.clone()));
+        self.interaction = Some(
+            client
+                .attach_queue(self.queue.clone())
+                .with_multi_user(Arc::clone(&self.multi_user), Arc::clone(&self.redactor)),
+        );
     }
 
     /// Detach the interaction frontend. Any subsequent user or permission
@@ -1944,6 +1987,7 @@ impl AgentSession {
             self.permission
                 .revoke_session_grants(&mut self.session_allowed_tools);
         }
+        executor.set_strip_sensitive_env(self.multi_user.is_privacy_enforced());
         self.command_executor = Arc::clone(&executor);
         *self
             .command_executor_handle
@@ -1966,6 +2010,7 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Arc::clone(&self.command_executor);
+        self.sync_multi_user_privacy();
     }
 
     /// Retry a sandbox that could not start. Adopt a working sandbox or an
@@ -2005,6 +2050,7 @@ impl AgentSession {
         let access = self.permission.tool_file_access();
         self.tool_workspace
             .set_file_access(access.read_outside, access.write_outside);
+        self.sync_multi_user_privacy();
     }
 
     /// Return the current plan-mode state.

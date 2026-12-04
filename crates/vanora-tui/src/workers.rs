@@ -826,6 +826,7 @@ pub(crate) fn remote_prompt_size_error(
         message: message.to_owned(),
         images: rpc_image_values(images),
         streaming_behavior: None,
+        intent: None,
     });
     remote_record_size_error(&record)
 }
@@ -882,6 +883,7 @@ pub(crate) async fn send_remote_queue_input(
             id: Some(id.clone()),
             message: request.message.clone(),
             images,
+            intent: None,
         },
     };
     pending_settings.insert(id, SessionSettingRequest::QueueInput(request));
@@ -1130,6 +1132,7 @@ pub(crate) async fn run_remote_session_connection(
                     message: prompt.text,
                     images,
                     streaming_behavior: None,
+                    intent: None,
                 })).await?;
             }
             setting = async {
@@ -1515,6 +1518,7 @@ pub(crate) async fn run_remote_session_connection(
                                     id: Some(id),
                                     message: request.message,
                                     images,
+                                    intent: None,
                                 },
                             };
                             writer

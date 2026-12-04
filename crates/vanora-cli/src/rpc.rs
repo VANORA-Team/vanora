@@ -2308,6 +2308,7 @@ async fn handle_idle_command(
             id,
             message,
             images,
+            ..
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -3159,6 +3160,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             message,
             images,
             streaming_behavior,
+            ..
         } => {
             queue_streaming_prompt(
                 id,
@@ -3194,6 +3196,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             id,
             message,
             images,
+            ..
         } => {
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
@@ -3870,6 +3873,7 @@ mod tests {
                     question: "Continue?".to_owned(),
                     choices: vec!["yes".to_owned()],
                     questions: Vec::new(),
+                    target: None,
                 })
                 .await
         });

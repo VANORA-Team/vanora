@@ -24,7 +24,9 @@ pub(super) fn description() -> String {
          each a short label with an optional description; put the option you recommend first and \
          say so in its description. The user can always answer in their own words, so never add \
          an \"Other\" option. Set multi_select when several options can apply, and give each \
-         question a header of a word or two."
+         question a header of a word or two. In a multi-user session, pass target to direct the \
+         question to a specific participant by name or ID, or \"everyone\" when any participant \
+         may answer."
     )
 }
 
@@ -60,7 +62,11 @@ pub(super) fn input_schema() -> Value {
                     "additionalProperties": false
                 }
             },
-            "blocking": {"type": "boolean", "default": false}
+            "blocking": {"type": "boolean", "default": false},
+            "target": {
+                "type": "string",
+                "description": "In a multi-user session, the participant name or ID to address, or \"everyone\"."
+            }
         },
         "required": ["questions"],
         "additionalProperties": false
@@ -73,6 +79,8 @@ struct AskInput {
     questions: Vec<QuestionInput>,
     #[serde(default)]
     blocking: bool,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -119,8 +127,9 @@ impl From<QuestionInput> for AskQuestion {
     }
 }
 
-/// The questions an `ask` input puts to the user, and whether it waits.
-fn parse_input(input: &Value) -> Result<(Vec<AskQuestion>, bool)> {
+/// The questions an `ask` input puts to the user, whether it waits, and its
+/// optional multi-user target.
+fn parse_input(input: &Value) -> Result<(Vec<AskQuestion>, bool, Option<String>)> {
     let input = AskInput::deserialize(input).context("invalid ask input")?;
     let questions = input
         .questions
@@ -128,7 +137,7 @@ fn parse_input(input: &Value) -> Result<(Vec<AskQuestion>, bool)> {
         .map(AskQuestion::from)
         .collect::<Vec<_>>();
     validate_questions(&questions).map_err(|error| anyhow!("invalid ask input: {error}"))?;
-    Ok((questions, input.blocking))
+    Ok((questions, input.blocking, present(input.target)))
 }
 
 pub(super) async fn run(
@@ -136,37 +145,62 @@ pub(super) async fn run(
     interaction: Option<&InteractionClient>,
     host_task: bool,
 ) -> Result<ToolResult> {
-    let (questions, blocking) = parse_input(input)?;
+    let (questions, blocking, requested_target) = parse_input(input)?;
     let interaction = interaction.ok_or_else(|| {
         anyhow!("ask tool requires an interaction frontend, but none is connected")
     })?;
+    let target = interaction
+        .multi_user()
+        .map(|ctx| ctx.resolve_ask_target(requested_target.as_deref()))
+        .transpose()?
+        .flatten();
     // A delegated task retires its worker when the run settles. Keeping the
     // question in the run ensures it can still be answered after reconnect.
     if !blocking && !host_task {
-        let id = interaction.defer_questions(questions)?;
-        return Ok(ToolResult::text(
-            json!({"status": "pending", "questionId": id}).to_string(),
-            false,
-        ));
+        let id = interaction.defer_questions(questions, target.clone())?;
+        let payload = match target {
+            Some(target) => json!({
+                "status": "pending",
+                "questionId": id,
+                "target": target,
+            }),
+            None => json!({"status": "pending", "questionId": id}),
+        };
+        return Ok(ToolResult::text(payload.to_string(), false));
     }
-    let response = interaction
-        .request(InteractionKind::ask(questions.clone()))
+    let multi_user_active = interaction
+        .multi_user()
+        .is_some_and(|ctx| ctx.is_privacy_enforced());
+    let (response, responder_author) = interaction
+        .request_authored(InteractionKind::ask_targeted(questions.clone(), target))
         .await
         .context("user question failed; no answer was assumed")?;
     let answers = response
         .answers_to(&questions)
         .map_err(|error| anyhow!(error))?;
-    Ok(answered(&questions, &answers))
+    let attributed = multi_user_active.then_some(responder_author).flatten();
+    Ok(answered(&questions, &answers, attributed.as_ref()))
 }
 
 /// The result of a blocking call: the answers for the model, structured
 /// answers for the transcript card, and both together for a CodeMode script.
-fn answered(questions: &[AskQuestion], answers: &[AskAnswer]) -> ToolResult {
+fn answered(
+    questions: &[AskQuestion],
+    answers: &[AskAnswer],
+    responder: Option<&vanora_protocol::MessageAuthor>,
+) -> ToolResult {
+    let header = match responder {
+        Some(author) => format!("{} ({}) answered:", author.name, author.role),
+        None => "The user answered:".to_owned(),
+    };
     let mut result = ToolResult::text(
-        format!("The user answered:\n{}", answer_lines(questions, answers)),
+        format!("{header}\n{}", answer_lines(questions, answers)),
         false,
     );
-    result.details = Some(json!({"answers": answers}));
+    result.details = Some(match responder {
+        Some(author) => json!({"answers": answers, "responder": author}),
+        None => json!({"answers": answers}),
+    });
     result.codemode_value = Some(json!({
         "answers": questions
             .iter()
@@ -210,12 +244,18 @@ mod tests {
 
     #[test]
     fn input_is_trimmed_and_checked() {
-        let (questions, blocking) = parse_input(&form()).unwrap();
+        let (questions, blocking, target) = parse_input(&form()).unwrap();
         assert!(blocking);
+        assert!(target.is_none());
         assert_eq!(questions.len(), 3);
         assert_eq!(questions[0].header.as_deref(), Some("Database"));
         assert_eq!(questions[0].options[1].description, None);
         assert!(questions[1].multi_select);
+
+        let mut targeted = form();
+        targeted["target"] = json!("  Alice  ");
+        let (_, _, target) = parse_input(&targeted).unwrap();
+        assert_eq!(target.as_deref(), Some("Alice"));
 
         for invalid in [
             json!({"question": "Old shape?"}),
@@ -235,7 +275,7 @@ mod tests {
 
     #[test]
     fn answer_lines_read_each_question_and_its_answer() {
-        let (questions, _) = parse_input(&form()).unwrap();
+        let (questions, _, _) = parse_input(&form()).unwrap();
         let answers = [
             AskAnswer::option("Postgres"),
             AskAnswer {

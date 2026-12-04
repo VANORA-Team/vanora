@@ -801,6 +801,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             input,
             reason,
             prefix_rule,
+            ..
         } => {
             let session_command = (tool_name == "write_stdin")
                 .then(|| input.get("sessionId").and_then(serde_json::Value::as_str))
@@ -1802,6 +1803,8 @@ mod tests {
                     prefix_rule: None,
                     tool_name: "bash".to_owned(),
                     input: json!({ "command": "ls" }),
+                    requested_by: None,
+                    owner_only: false,
                 },
             });
 
@@ -1816,6 +1819,7 @@ mod tests {
                     question: "Ship it?".to_owned(),
                     choices: vec!["yes".to_owned(), "no".to_owned()],
                     questions: Vec::new(),
+                    target: None,
                 },
             });
 
@@ -2021,6 +2025,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "cargo test" }),
+            requested_by: None,
+            owner_only: false,
         });
         let rows = interaction_banner(&app, 80, 40);
         let texts = panel_texts(&rows);
@@ -2094,6 +2100,7 @@ mod tests {
             question: "Which file?".to_owned(),
             choices: vec!["src/main.rs".to_owned(), "src/lib.rs".to_owned()],
             questions: Vec::new(),
+            target: None,
         });
         app.interaction_choice = 1;
         let texts = panel_texts(&interaction_banner(&app, 80, 40));
@@ -2147,6 +2154,8 @@ mod tests {
             prefix_rule: None,
             tool_name: "bash".to_owned(),
             input: json!({ "command": "ls" }),
+            requested_by: None,
+            owner_only: false,
         });
         let rows = panel_texts(&interaction_banner(&app, 80, 4));
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -2165,6 +2174,8 @@ mod tests {
                 "command": format!("example {}\ncommand-end", "argument ".repeat(40)),
                 "justification": "Further explanation\nJustification end",
             }),
+            requested_by: None,
+            owner_only: false,
         });
         let (controls, details) = interaction_layout(&app, 32, 2);
         assert_eq!(controls.len(), 2);
@@ -2195,6 +2206,7 @@ mod tests {
             question: String::new(),
             choices: Vec::new(),
             questions: vec![question],
+            target: None,
         });
         let (controls, details) = interaction_layout(&app, 32, 2);
         assert_eq!(controls.len(), 2);
@@ -2210,6 +2222,7 @@ mod tests {
             question: "Continue?".to_owned(),
             choices: Vec::new(),
             questions: Vec::new(),
+            target: None,
         });
         assert_eq!(crate::widgets::status_line::working_label(&app), None);
     }

@@ -3131,6 +3131,7 @@ mod tests {
                 message: "hold the worker open".to_owned(),
                 images: Vec::new(),
                 streaming_behavior: None,
+                intent: None,
             }))
             .await
             .expect("start run");
@@ -3238,6 +3239,7 @@ mod tests {
             SessionRunSummary {
                 run_id: "run-user".to_owned(),
                 outcome: vanora_protocol::SessionRunOutcome::Completed,
+                silent: false,
             },
             Some("p-1".to_owned()),
             true,
@@ -3265,6 +3267,7 @@ mod tests {
             SessionRunSummary {
                 run_id: "run-bg".to_owned(),
                 outcome: vanora_protocol::SessionRunOutcome::Completed,
+                silent: false,
             },
             None,
             true,

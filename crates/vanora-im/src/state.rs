@@ -705,6 +705,7 @@ mod tests {
                 message: "original text".to_owned(),
                 images: Vec::new(),
                 streaming_behavior: Some(vanora_protocol::StreamingBehavior::Steer),
+                intent: None,
             },
         );
         {

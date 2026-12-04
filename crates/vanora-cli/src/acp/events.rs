@@ -254,6 +254,7 @@ impl TurnEvents {
                 input,
                 reason,
                 prefix_rule,
+                ..
             } => {
                 let mut options = vec![
                     permission_option("once", "Allow once", "allow_once"),

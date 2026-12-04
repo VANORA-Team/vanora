@@ -662,6 +662,7 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                     message: "A WebSocket must not be able to prompt this task".to_owned(),
                     images: Vec::new(),
                     streaming_behavior: None,
+                    intent: None,
                 }))
                 .await;
             let prompt = desktop

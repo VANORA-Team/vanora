@@ -744,14 +744,27 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
         })),
         "user_at" => {
             let payload = payload.as_object()?;
-            Some(json!({
+            let mut message = json!({
                 "role": "user",
                 "content": payload.get("text")?.as_str()?,
                 "timestamp": payload
                     .get("timestamp")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(timestamp),
-            }))
+            });
+            if let Some(author) = payload.get("author")
+                && !author.is_null()
+            {
+                message["author"] = author.clone();
+            }
+            if let Some(room_class) = payload
+                .get("roomClass")
+                .or_else(|| payload.get("room_class"))
+                && !room_class.is_null()
+            {
+                message["roomClass"] = room_class.clone();
+            }
+            Some(message)
         }
         "user_with_images" => {
             let payload = payload.as_object()?;
@@ -776,14 +789,27 @@ fn pi_session_message(data: &serde_json::Value, timestamp: u64) -> Option<serde_
                     "mimeType": mime_type,
                 }));
             }
-            Some(json!({
+            let mut message = json!({
                 "role": "user",
                 "content": content,
                 "timestamp": payload
                     .get("timestamp")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(timestamp),
-            }))
+            });
+            if let Some(author) = payload.get("author")
+                && !author.is_null()
+            {
+                message["author"] = author.clone();
+            }
+            if let Some(room_class) = payload
+                .get("roomClass")
+                .or_else(|| payload.get("room_class"))
+                && !room_class.is_null()
+            {
+                message["roomClass"] = room_class.clone();
+            }
+            Some(message)
         }
         "assistant" => {
             if let Some(replay) = payload.get("replay") {

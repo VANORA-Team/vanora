@@ -320,6 +320,8 @@ fn prepared_message(entry: &SessionEntry) -> Result<Option<PreparedMessage>> {
             message: Message::UserAt {
                 text: branch_summary_context_text(&summary.summary),
                 timestamp: entry.created_at_ms,
+                author: None,
+                room_class: None,
             },
             is_summary: true,
         }));
@@ -497,6 +499,8 @@ mod tests {
             serde_json::to_value(Message::UserAt {
                 text: "hello".to_owned(),
                 timestamp: 1,
+                author: None,
+                room_class: None,
             })
             .unwrap(),
         );

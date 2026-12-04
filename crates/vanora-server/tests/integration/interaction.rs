@@ -207,6 +207,7 @@ async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
             message: id.to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         })
     };
     plain.send(prompt("plain-without-coordination")).await;
@@ -374,6 +375,7 @@ async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
             message: "Ask for a label while working.".to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await;
     let question = socket.interaction().await;
@@ -514,6 +516,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
             message: "Ask for a label, then write it to the test file.".to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await;
     let question = owner_socket.interaction().await;

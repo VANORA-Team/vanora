@@ -158,6 +158,8 @@ pub(crate) fn prepare_queued_input(
         text,
         images: normalized,
         kind: UserInputKind::User,
+        author: None,
+        intent: vanora_protocol::MessageIntent::Auto,
     }
 }
 
@@ -202,6 +204,8 @@ pub(crate) struct UserInput {
     pub text: String,
     pub images: Vec<ImageContent>,
     pub kind: UserInputKind,
+    pub author: Option<vanora_protocol::MessageAuthor>,
+    pub intent: vanora_protocol::MessageIntent,
 }
 
 /// Milliseconds since the Unix epoch, matching Pi's message timestamps.
@@ -218,6 +222,8 @@ impl UserInput {
             text,
             images: Vec::new(),
             kind: UserInputKind::User,
+            author: None,
+            intent: vanora_protocol::MessageIntent::Auto,
         }
     }
 
@@ -226,10 +232,15 @@ impl UserInput {
             text,
             images: Vec::new(),
             kind: UserInputKind::Developer,
+            author: None,
+            intent: vanora_protocol::MessageIntent::Auto,
         }
     }
 
-    pub(crate) fn into_message(self) -> Message {
+    pub(crate) fn into_message_with_class(
+        self,
+        room_class: Option<vanora_protocol::RoomMessageClass>,
+    ) -> Message {
         let timestamp = unix_timestamp_ms();
         match self.kind {
             UserInputKind::Developer => Message::Developer {
@@ -243,11 +254,15 @@ impl UserInput {
             UserInputKind::User if self.images.is_empty() => Message::UserAt {
                 text: self.text,
                 timestamp,
+                author: self.author,
+                room_class,
             },
             UserInputKind::User => Message::UserWithImages {
                 text: self.text,
                 images: self.images,
                 timestamp,
+                author: self.author,
+                room_class,
             },
         }
     }
@@ -265,6 +280,10 @@ pub(crate) enum Message {
     UserAt {
         text: String,
         timestamp: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<vanora_protocol::MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_class: Option<vanora_protocol::RoomMessageClass>,
     },
     UserWithImages {
         text: String,
@@ -273,6 +292,10 @@ pub(crate) enum Message {
         /// Defaults to zero for transcripts written before it existed.
         #[serde(default)]
         timestamp: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<vanora_protocol::MessageAuthor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_class: Option<vanora_protocol::RoomMessageClass>,
     },
     /// Runtime-generated instruction for the model, never shown as a user turn.
     Developer {
@@ -318,6 +341,8 @@ pub(crate) struct UserEntryContent<'a> {
     pub text: Option<&'a str>,
     pub images: &'a [Value],
     pub rpc_bash: bool,
+    pub author: Option<vanora_protocol::MessageAuthor>,
+    pub room_class: Option<vanora_protocol::RoomMessageClass>,
 }
 
 /// Decode the user-message variants accepted by persisted sessions. `user_at`
@@ -337,6 +362,13 @@ pub(crate) fn user_entry_content(data: &Value) -> Option<UserEntryContent<'_>> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let author = payload
+        .get("author")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let room_class = payload
+        .get("room_class")
+        .or_else(|| payload.get("roomClass"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
     Some(UserEntryContent {
         text,
         images,
@@ -344,6 +376,8 @@ pub(crate) fn user_entry_content(data: &Value) -> Option<UserEntryContent<'_>> {
             .get(RPC_BASH_ENTRY_FIELD)
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        author,
+        room_class,
     })
 }
 
@@ -355,6 +389,24 @@ pub(crate) fn developer_turn_text(text: &str) -> String {
 }
 
 impl Message {
+    /// Return the server-assigned author of a user turn, when recorded.
+    pub(crate) fn author(&self) -> Option<&vanora_protocol::MessageAuthor> {
+        match self {
+            Self::UserAt { author, .. } | Self::UserWithImages { author, .. } => author.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Return the multi-user room classification of a user turn, when recorded.
+    pub(crate) fn room_class(&self) -> Option<vanora_protocol::RoomMessageClass> {
+        match self {
+            Self::UserAt { room_class, .. } | Self::UserWithImages { room_class, .. } => {
+                *room_class
+            }
+            _ => None,
+        }
+    }
+
     /// Providers without a notification role receive a tagged data message
     /// through their lowest-priority text input role.
     pub(crate) fn text_for_provider<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
@@ -386,18 +438,26 @@ impl Message {
             Self::User(content) => PiMessage::User(PiUserMessage {
                 content: PiUserContent::Text(content.clone()),
                 timestamp,
+                author: None,
+                room_class: None,
             }),
             Self::UserAt {
                 text,
                 timestamp: recorded,
+                author,
+                room_class,
             } => PiMessage::User(PiUserMessage {
                 content: PiUserContent::Text(text.clone()),
                 timestamp: *recorded,
+                author: author.clone(),
+                room_class: *room_class,
             }),
             Self::UserWithImages {
                 text,
                 images,
                 timestamp: recorded,
+                author,
+                room_class,
             } => {
                 let text_block_count = if text.is_empty() { 0 } else { 1 };
                 let mut content = Vec::with_capacity(images.len() + text_block_count);
@@ -416,6 +476,8 @@ impl Message {
                 PiMessage::User(PiUserMessage {
                     content: PiUserContent::Blocks(content),
                     timestamp: if *recorded == 0 { timestamp } else { *recorded },
+                    author: author.clone(),
+                    room_class: *room_class,
                 })
             }
             Self::Developer {
@@ -639,6 +701,10 @@ pub(crate) enum PiSystemContentBlock {
 pub(crate) struct PiUserMessage {
     pub content: PiUserContent,
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<vanora_protocol::MessageAuthor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_class: Option<vanora_protocol::RoomMessageClass>,
 }
 
 /// User messages accept either a plain string or ordered text/image blocks.

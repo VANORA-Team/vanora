@@ -6761,6 +6761,7 @@ fn send_tui_queued_input(
                 id,
                 message: message.clone(),
                 images,
+                intent: None,
             },
         };
         if let Some(error) = remote_record_size_error(&RpcInputRecord::Command(command)) {

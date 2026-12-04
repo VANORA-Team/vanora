@@ -2172,6 +2172,8 @@ mod tests {
                 mime_type: "image/png".to_owned(),
             }],
             timestamp: 0,
+            author: None,
+            room_class: None,
         }]
     }
 

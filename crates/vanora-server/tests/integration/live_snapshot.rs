@@ -82,6 +82,7 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
             message: "Give a partial answer and then ask a question.".to_owned(),
             images: Vec::new(),
             streaming_behavior: None,
+            intent: None,
         }))
         .await
         .expect("start prompt");

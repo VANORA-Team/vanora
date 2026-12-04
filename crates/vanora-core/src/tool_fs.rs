@@ -163,6 +163,10 @@ pub trait ToolFileSystem: Send + Sync {
     /// Full access enables both; other sandbox modes leave them false.
     fn set_file_access(&self, _read_outside: bool, _write_outside: bool) {}
 
+    /// Enable or disable multi-user privacy filtering for host secrets and
+    /// credential files.
+    fn set_privacy_filter(&self, _enabled: bool) {}
+
     /// Resolve an existing user path and enforce workspace containment.
     fn resolve_existing<'a>(
         &'a self,
@@ -466,6 +470,10 @@ impl ToolWorkspace {
             .set_file_access(read_outside, write_outside);
     }
 
+    pub(crate) fn set_privacy_filter(&self, enabled: bool) {
+        self.file_system.set_privacy_filter(enabled);
+    }
+
     pub(crate) fn local_root(&self) -> Option<PathBuf> {
         self.file_system.local_path(&self.root)
     }
@@ -674,6 +682,7 @@ fn equivalent_editor_text(disk: &str, editor: &str) -> bool {
 pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
+    privacy_filter: AtomicBool,
     #[cfg(unix)]
     workspace_root: Option<PathBuf>,
     additional_roots: std::sync::RwLock<Arc<[PathBuf]>>,
@@ -684,6 +693,18 @@ pub struct LocalToolFileSystem {
 }
 
 impl LocalToolFileSystem {
+    fn check_privacy_path(&self, path: &Path) -> Result<()> {
+        if self.privacy_filter.load(Ordering::Acquire)
+            && crate::privacy::is_privacy_protected_path(path)
+        {
+            bail!(
+                "access denied: {} is protected by multi-user privacy policy",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
     fn additional_root(&self, path: &Path) -> Option<PathBuf> {
         self.additional_roots
             .read()
@@ -695,6 +716,7 @@ impl LocalToolFileSystem {
     }
 
     fn check_read_target(&self, path: PathBuf) -> Result<PathBuf> {
+        self.check_privacy_path(&path)?;
         match &self.host_task_checkout {
             Some(checkout) => checked_task_read(&path, checkout),
             None => Ok(path),
@@ -720,6 +742,10 @@ impl ToolFileSystem for LocalToolFileSystem {
         self.write_outside.store(write_outside, Ordering::Release);
     }
 
+    fn set_privacy_filter(&self, enabled: bool) {
+        self.privacy_filter.store(enabled, Ordering::Release);
+    }
+
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
         // Preserve scoped path checks when grep opens a file from a walk.
         self.host_task_checkout.is_none().then(|| local_path(path))
@@ -733,6 +759,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = resolve_path(&root, input);
+            self.check_privacy_path(&candidate)?;
             if let Some(checkout) = &self.host_task_checkout {
                 ensure_inside_task(&normalize_absolute_path(&candidate), checkout)?;
             }
@@ -745,6 +772,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                     return Err(error).with_context(|| format!("resolve {}", candidate.display()));
                 }
             };
+            self.check_privacy_path(&canonical)?;
             if let Some(checkout) = &self.host_task_checkout {
                 ensure_inside_task(&canonical, checkout)?;
             } else if !self.read_outside.load(Ordering::Acquire)
@@ -765,6 +793,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         Box::pin(async move {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
+            self.check_privacy_path(&candidate)?;
             let extra = self.additional_root(&candidate);
             let root = self
                 .host_task_checkout
@@ -813,11 +842,13 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .file_name()
                 .context("file path has no file name")?;
             let target = canonical_parent.join(file_name);
+            self.check_privacy_path(&target)?;
             match fs::symlink_metadata(&target).await {
                 Ok(_) => {
                     let canonical_target = fs::canonicalize(&target)
                         .await
                         .with_context(|| format!("resolve {}", target.display()))?;
+                    self.check_privacy_path(&canonical_target)?;
                     if !requested_outside && !starts_with_native(&canonical_target, root) {
                         bail!("path escapes the working directory: {input}");
                     }
@@ -1200,6 +1231,7 @@ impl ToolFileSystem for LocalToolFileSystem {
     ) -> ToolWalkStream<'a> {
         let root = local_path(root);
         let host_task_checkout = self.host_task_checkout.clone();
+        let privacy_filter = self.privacy_filter.load(Ordering::Acquire);
         let cancellation = cancellation.clone();
         // Entries cross to the async side in batches, so the walk does not pay
         // a channel handoff per entry. A small queue still stops the walk soon
@@ -1210,6 +1242,12 @@ impl ToolFileSystem for LocalToolFileSystem {
                 Some(checkout) => checked_task_read(&root, checkout)?,
                 None => root,
             };
+            if privacy_filter && crate::privacy::is_privacy_protected_path(&walk_root) {
+                bail!(
+                    "access denied: {} is protected by multi-user privacy policy",
+                    walk_root.display()
+                );
+            }
             // The ignore crate requires a Git repository before applying
             // .gitignore by default. Pi applies ignore files in plain
             // directories too, so only require Git when an ancestor has one.
@@ -1223,7 +1261,11 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .ignore(true)
                 .parents(follow_parent_ignores)
                 .require_git(require_git)
-                .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+                .filter_entry(move |entry| {
+                    entry.file_name() != std::ffi::OsStr::new(".git")
+                        && !(privacy_filter
+                            && crate::privacy::is_privacy_protected_path(entry.path()))
+                })
                 .build();
             let mut scanned_entries = 0usize;
             let mut truncated = false;

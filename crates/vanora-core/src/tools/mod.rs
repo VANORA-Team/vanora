@@ -871,6 +871,7 @@ pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub session_id: &'a str,
     pub session_search: Option<(&'a crate::SessionStore, crate::SessionId)>,
     pub plugin_actions: Option<Arc<PluginActions>>,
+    pub multi_user_mode: crate::multi_user::SuperAgentTurnMode,
 }
 
 pub(crate) async fn execute<PG, PT, PP, EE, PC>(
@@ -915,6 +916,7 @@ where
         session_id,
         session_search,
         plugin_actions,
+        multi_user_mode,
     } = context;
 
     let interaction = interaction.map(|client| client.for_tool_call(&call.id));
@@ -1276,7 +1278,7 @@ where
                 root,
                 workspace,
                 command_executor,
-                ChildPermission::inherit(permissions),
+                ChildPermission::inherit_for_mode(permissions, multi_user_mode),
                 interaction,
                 session_allowed_tools,
                 subagent_config,
@@ -2427,6 +2429,8 @@ async fn request_permission(
         input: crate::browser::approval_input(call),
         reason: Some(reason.to_owned()),
         prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
+        requested_by: None,
+        owner_only: false,
     });
     // Every permission prompt is cancellable. write/edit settle after
     // cancellation, so an uncancellable prompt would keep an aborted turn
@@ -2944,17 +2948,31 @@ pub(crate) struct ChildPermission {
     rules: PermissionRules,
     approval_lifetime: CancellationToken,
     web_search: SearchSession,
+    multi_user_privacy: bool,
+    read_only_subagents_only: bool,
     pub(crate) workflow: Option<crate::subagent_runtime::WorkflowSubagents>,
     pub(crate) on_task_started: Option<SubagentStartObserver>,
 }
 
 impl ChildPermission {
     pub(crate) fn inherit(permissions: &SessionPermissions) -> Self {
+        Self::inherit_for_mode(
+            permissions,
+            crate::multi_user::SuperAgentTurnMode::SingleUser,
+        )
+    }
+
+    pub(crate) fn inherit_for_mode(
+        permissions: &SessionPermissions,
+        mode: crate::multi_user::SuperAgentTurnMode,
+    ) -> Self {
         Self {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
             approval_lifetime: permissions.approval_lifetime.clone(),
             web_search: permissions.web_search.clone(),
+            multi_user_privacy: permissions.multi_user_privacy,
+            read_only_subagents_only: matches!(mode, crate::multi_user::SuperAgentTurnMode::Advise),
             workflow: None,
             on_task_started: None,
         }
@@ -3074,6 +3092,7 @@ fn child_session_permissions(
     child.sandbox_refusal = command_executor.sandbox_refusal().map(str::to_owned);
     child.approval_lifetime = permission.approval_lifetime.clone();
     child.web_search = permission.web_search.child();
+    child.multi_user_privacy = permission.multi_user_privacy;
     child
 }
 
@@ -4362,6 +4381,8 @@ async fn confirm_project_agents(
         input: json!({"agents": ungranted_names, "invocation": invocation}),
         reason: Some("Project-defined agents require approval before they can run.".to_owned()),
         prefix_rule: None,
+        requested_by: None,
+        owner_only: false,
     });
     let response = tokio::select! {
         biased;
@@ -4664,6 +4685,12 @@ async fn run_child_agent(
     // granting the parent's writes.
     let child_permission_mode =
         definition_permission_mode(&definition, permission_mode_for(&child_permissions))?;
+    if permission.read_only_subagents_only && child_permission_mode != PermissionMode::ReadOnly {
+        bail!(
+            "multi-user advisory mode only permits read-only subagents (such as explorer), not {:?}",
+            definition.name
+        );
+    }
     if child_permission_mode == PermissionMode::ReadOnly
         || matches!(
             location,
@@ -4719,12 +4746,17 @@ async fn run_child_agent(
         }
         restored
     } else if task.context == crate::SubagentContext::Fork {
-        let forked = config
+        let mut forked = config
             .fork_messages
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .unwrap_or_default();
+        if child_permissions.multi_user_privacy {
+            forked.retain(|message| {
+                message.room_class() != Some(vanora_protocol::RoomMessageClass::Chitchat)
+            });
+        }
         if let Some(step) = step {
             for message in &forked {
                 step.record_message(message);
@@ -4765,6 +4797,8 @@ async fn run_child_agent(
     };
     let child_access = child_permissions.tool_file_access();
     child_workspace.set_file_access(child_access.read_outside, child_access.write_outside);
+    child_workspace.set_privacy_filter(child_permissions.multi_user_privacy);
+    command_executor.set_strip_sensitive_env(child_permissions.multi_user_privacy);
     let child_interaction = interaction.map(|interaction| interaction.for_subagent(step));
     let prompt = prompt_override.unwrap_or(task.task);
     let result = crate::agent::run_prompt(
@@ -4822,6 +4856,15 @@ async fn run_child_agent(
             _ => None,
         })
         .context("subagent completed without a final assistant response")?;
+    let output = if child_permissions.multi_user_privacy {
+        if let Some(redactor) = interaction.and_then(|client| client.redactor()) {
+            redactor.redact_text(&output)
+        } else {
+            crate::privacy::SecretRedactor::with_host_env_secrets().redact_text(&output)
+        }
+    } else {
+        output
+    };
     if let Some(schema) = &schema {
         crate::subagent_request::validate_structured_output(&output, schema)?;
     }
@@ -6207,7 +6250,10 @@ mod tool_alignment_tests {
         std::fs::write(root.join("ready"), [])?;
         let event =
             tokio::time::timeout(Duration::from_secs(3), queue.next_background_input()).await?;
-        let message = event.into_model_input().into_message().pi_event_value(0)?;
+        let message = event
+            .into_model_input()
+            .into_message_with_class(None)
+            .pi_event_value(0)?;
         assert_eq!(message["role"], "custom");
         assert_eq!(message["customType"], crate::RUNTIME_NOTIFICATION_TYPE);
         let event = message["content"].as_str().context("completion text")?;
@@ -6675,6 +6721,8 @@ mod tool_alignment_tests {
                 .expect("permission rules"),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
             workflow: None,
             on_task_started: None,
         };
@@ -7563,6 +7611,7 @@ mod tool_alignment_tests {
             session_id: "s1",
             session_search: None,
             plugin_actions: None,
+            multi_user_mode: crate::multi_user::SuperAgentTurnMode::SingleUser,
         })
         .await;
         assert!(denied.is_error);
@@ -7615,6 +7664,7 @@ mod tool_alignment_tests {
             session_id: "s1",
             session_search: None,
             plugin_actions: None,
+            multi_user_mode: crate::multi_user::SuperAgentTurnMode::SingleUser,
         })
         .await;
         assert!(ro_denied.is_error);
@@ -8057,6 +8107,7 @@ mod flat_tool_tests {
             session_id: "lead-session",
             session_search: None,
             plugin_actions: None,
+            multi_user_mode: crate::multi_user::SuperAgentTurnMode::SingleUser,
         })
         .await;
         assert!(!result.is_error, "{}", result.content);
@@ -8325,6 +8376,8 @@ pub(crate) mod subagent_sync_tests {
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
+                multi_user_privacy: false,
+                read_only_subagents_only: false,
                 workflow: None,
                 on_task_started: None,
             },
@@ -8602,6 +8655,8 @@ pub(crate) mod subagent_sync_tests {
                 rules: PermissionRules::empty(),
                 approval_lifetime: CancellationToken::new(),
                 web_search: SearchSession::default(),
+                multi_user_privacy: false,
+                read_only_subagents_only: false,
                 workflow: None,
                 on_task_started: None,
             },
@@ -8700,6 +8755,8 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
             workflow: None,
             on_task_started: None,
         };
@@ -8909,6 +8966,8 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
             workflow: None,
             on_task_started: None,
         };
@@ -9084,6 +9143,8 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
             workflow: None,
             on_task_started: None,
         };
@@ -9154,6 +9215,8 @@ pub(crate) mod subagent_sync_tests {
             rules: PermissionRules::empty(),
             approval_lifetime: CancellationToken::new(),
             web_search: SearchSession::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
             workflow: None,
             on_task_started: None,
         };

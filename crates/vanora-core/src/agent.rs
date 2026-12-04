@@ -1054,6 +1054,9 @@ fn mid_convo_updates(
 /// same turn number before the next provider request.
 pub(crate) enum RunPromptOutcome {
     Completed(bool),
+    /// Multi-user room turn settled silently without persisting an assistant
+    /// reply (for example when the Super Agent emitted `[[NO_REPLY]]`).
+    Silent,
     PendingSwitch {
         next_turn: usize,
         allow_follow_up: bool,
@@ -1065,6 +1068,57 @@ fn is_private_tool(name: &str) -> bool {
         name,
         crate::computer_use::TOOL_NAME | vanora_protocol::browser::TOOL_NAME
     )
+}
+
+fn redact_assistant_message_secrets(
+    message: &mut Message,
+    redactor: &crate::privacy::SecretRedactor,
+) {
+    if let Message::Assistant { text, replay, .. } = message {
+        *text = redactor.redact_text(text);
+        if let Some(replay) = replay {
+            for block in &mut replay.content {
+                match block {
+                    PiAssistantContent::Text(content) => {
+                        content.text = redactor.redact_text(&content.text);
+                    }
+                    PiAssistantContent::Thinking(thinking) => {
+                        thinking.thinking = redactor.redact_text(&thinking.thinking);
+                    }
+                    PiAssistantContent::ToolCall(call) => {
+                        for value in call.arguments.values_mut() {
+                            redactor.redact_json_value(value);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = replay.error_message.as_mut() {
+                *error = redactor.redact_text(error);
+            }
+        }
+    }
+}
+
+fn redact_tool_result_secrets(
+    result: &mut tools::ToolResult,
+    redactor: &crate::privacy::SecretRedactor,
+) {
+    result.content = redactor.redact_text(&result.content);
+    if let Some(details) = result.details.as_mut() {
+        redactor.redact_json_value(details);
+    }
+    for block in &mut result.content_blocks {
+        if let PiInputContent::Text(content) = block {
+            content.text = redactor.redact_text(&content.text);
+        }
+    }
+    if let Some(blocks) = result.ordered_content.as_mut() {
+        for block in blocks {
+            if let PiInputContent::Text(content) = block {
+                content.text = redactor.redact_text(&content.text);
+            }
+        }
+    }
 }
 
 async fn wait_for_revocation(signal: Option<&CancellationToken>) {
@@ -1127,6 +1181,10 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) start_turn: usize,
     pub(crate) start_with_follow_up: bool,
     pub(crate) pending_switch: Option<&'a PendingSwitchHandle>,
+    pub(crate) multi_user_mode: crate::multi_user::SuperAgentTurnMode,
+    pub(crate) multi_user: Option<&'a crate::multi_user::MultiUserContext>,
+    pub(crate) redactor: Option<&'a crate::privacy::SecretRedactor>,
+    pub(crate) initial_room_class: Option<vanora_protocol::RoomMessageClass>,
 }
 
 pub(crate) struct SessionRunPermissions<'a> {
@@ -1226,6 +1284,7 @@ pub(crate) async fn run_prompt(
     let mut persist_retry_exclusion =
         |_message_index: usize, _reason: &str| -> Result<()> { Ok(()) };
     let mut command_executor = Arc::clone(command_executor);
+    let child_privacy = permissions.multi_user_privacy;
     let context = PromptRunContext {
         computer_use: None,
         browser: None,
@@ -1282,6 +1341,12 @@ pub(crate) async fn run_prompt(
         start_turn: 1,
         start_with_follow_up: false,
         pending_switch: None,
+        multi_user_mode: crate::multi_user::SuperAgentTurnMode::SingleUser,
+        multi_user: None,
+        redactor: child_privacy
+            .then(|| interaction.and_then(|client| client.redactor()))
+            .flatten(),
+        initial_room_class: None,
     };
     let callbacks = PromptRunCallbacks {
         persist,
@@ -1296,6 +1361,7 @@ pub(crate) async fn run_prompt(
     };
     match run_prompt_inner(context, callbacks, None).await? {
         RunPromptOutcome::Completed(cancelled) => Ok(cancelled),
+        RunPromptOutcome::Silent => Ok(false),
         RunPromptOutcome::PendingSwitch { .. } => {
             unreachable!("run_prompt does not install a pending-switch handle")
         }
@@ -1432,6 +1498,10 @@ async fn run_prompt_body(
         start_turn,
         start_with_follow_up,
         pending_switch,
+        multi_user_mode,
+        multi_user,
+        redactor,
+        initial_room_class,
     } = context;
     // `tools::execute` takes its callbacks as sized generic references, so it
     // borrows these trait-object references through mutable bindings.
@@ -1570,6 +1640,14 @@ async fn run_prompt_body(
     {
         catalog.add_optional(crate::html_preview::tool_spec());
     }
+    let has_subagent_tool = !permissions.plan.is_active()
+        && (catalog.direct.iter().any(|tool| tool.name == "agent")
+            || catalog.deferred.iter().any(|tool| tool.name == "agent"));
+    if let Some(super_agent_tools) =
+        crate::multi_user::super_agent_turn_allowlist(multi_user_mode, has_subagent_tool)
+    {
+        catalog.retain_super_agent_tools(&super_agent_tools);
+    }
     let starting_from_queue = prompt.is_none();
     let continuing_assistant_tail = starting_from_queue
         && messages.last().is_some_and(|message| {
@@ -1581,7 +1659,7 @@ async fn run_prompt_body(
     let mut retry_attempt = 0_u32;
     let mut overflow_recovery_attempted = false;
     if let Some(prompt) = prompt {
-        let message = prompt.into_message();
+        let message = prompt.into_message_with_class(initial_room_class);
         append_message(messages, message.clone(), persist)?;
         pending_wire_messages.push(message);
     }
@@ -1597,7 +1675,7 @@ async fn run_prompt_body(
         if let Some(control) = live_goals {
             control.apply_pending(goal, todos, persist_goal, sink)?;
             if let Some(update) = control.take_objective_update(goal) {
-                let message = UserInput::developer(update).into_message();
+                let message = UserInput::developer(update).into_message_with_class(None);
                 append_message(messages, message, persist)?;
             }
             if working_on_goal_alone
@@ -1692,7 +1770,9 @@ async fn run_prompt_body(
                 working_on_goal_alone = false;
             }
             for message in queued_for_turn.drain(..) {
-                let message = message.into_message();
+                let room_class = (message.intent == vanora_protocol::MessageIntent::ChatOnly)
+                    .then_some(vanora_protocol::RoomMessageClass::Chitchat);
+                let message = message.into_message_with_class(room_class);
                 append_message(messages, message.clone(), persist)?;
                 pending_wire_messages.push(message);
             }
@@ -1727,6 +1807,21 @@ async fn run_prompt_body(
                     prompt.push_str("\n\n");
                     prompt.push_str(&crate::goal::goal_context(current));
                 }
+            }
+            if multi_user_mode != crate::multi_user::SuperAgentTurnMode::SingleUser {
+                let participants = multi_user
+                    .map(crate::multi_user::MultiUserContext::participants)
+                    .unwrap_or_default();
+                let active_runs = background_subagents
+                    .map(BackgroundSubagentManager::runs)
+                    .unwrap_or_default();
+                prompt.push_str("\n\n");
+                prompt.push_str(&crate::multi_user::super_agent_system_prompt(
+                    multi_user_mode,
+                    &participants,
+                    &active_runs,
+                    tools.iter().any(|tool| tool.name == "agent"),
+                ));
             }
             prompt
         };
@@ -1800,7 +1895,7 @@ async fn run_prompt_body(
             if let Some(update) = control.take_objective_update(goal) {
                 append_message(
                     messages,
-                    UserInput::developer(update).into_message(),
+                    UserInput::developer(update).into_message_with_class(None),
                     persist,
                 )?;
                 request_view = None;
@@ -1910,6 +2005,15 @@ async fn run_prompt_body(
 
         // Freeze the schema set for this model response. A `tool_search` call
         // can load tools for the next request, not the current call batch.
+        let multi_user_active = multi_user_mode
+            != crate::multi_user::SuperAgentTurnMode::SingleUser
+            || multi_user.is_some_and(|ctx| ctx.is_active(messages));
+        if multi_user_active {
+            context_messages = std::borrow::Cow::Owned(
+                crate::multi_user::project_room_context_messages(&context_messages, true)
+                    .into_owned(),
+            );
+        }
         let request_tool_names = tool_specs
             .iter()
             .map(|tool| tool.name.clone())
@@ -1950,6 +2054,12 @@ async fn run_prompt_body(
         let sink_error = Mutex::new(None::<String>);
         let stream_started = AtomicBool::new(false);
         let stream_terminal = AtomicBool::new(false);
+        // In multi-user turns, buffer only the tiny prefix that could still be
+        // `[[NO_REPLY]]` so silent decisions never leak sentinel tokens to UIs.
+        let sentinel_buffer = Mutex::new(
+            (multi_user_mode != crate::multi_user::SuperAgentTurnMode::SingleUser && turn == 1)
+                .then(String::new),
+        );
         // When the first token arrived: the saved response keeps it, so the time the model spent
         // writing (and its token speed) can be read back from the session.
         let first_token_at = Mutex::new(None::<Instant>);
@@ -2007,39 +2117,8 @@ async fn run_prompt_body(
                 }
                 Ok(())
             };
-            let mut on_text = |text: &str| {
-                first_token_at
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_or_insert_with(Instant::now);
-                streamed_text.push_str(text);
-                if sink_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some()
-                {
-                    return Err(anyhow::anyhow!("agent event sink already failed"));
-                }
-                let result = (sink_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner))(
-                    AgentEvent::TextDelta {
-                        text: text.to_owned(),
-                    },
-                );
-                if let Err(error) = result {
-                    *sink_error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(format!("{error:#}"));
-                    return Err(error);
-                }
-                report_streamed(crate::provider::estimate::text_length(text))
-            };
-            let mut on_stream_event = |event| {
-                if matches!(&event, AssistantStreamEvent::Start)
-                    && !stream_started.swap(true, Ordering::Relaxed)
-                {
+            let ensure_message_started = || -> Result<()> {
+                if !stream_started.swap(true, Ordering::Relaxed) {
                     if sink_error
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2062,6 +2141,110 @@ async fn run_prompt_body(
                         return Err(error);
                     }
                 }
+                Ok(())
+            };
+            let flush_sentinel_buffer = || -> Result<()> {
+                let buffered = sentinel_buffer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let Some(buffered) = buffered else {
+                    return Ok(());
+                };
+                if !buffered.is_empty() {
+                    ensure_message_started()?;
+                    let emitted = redactor
+                        .map(|r| r.redact_text(&buffered))
+                        .unwrap_or(buffered);
+                    let result = (sink_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                        AgentEvent::TextDelta {
+                            text: emitted.clone(),
+                        },
+                    );
+                    if let Err(error) = result {
+                        *sink_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(format!("{error:#}"));
+                        return Err(error);
+                    }
+                    report_streamed(crate::provider::estimate::text_length(&emitted))?;
+                }
+                Ok(())
+            };
+            let mut on_text = |text: &str| {
+                first_token_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(Instant::now);
+                streamed_text.push_str(text);
+                if sink_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+                {
+                    return Err(anyhow::anyhow!("agent event sink already failed"));
+                }
+                let maybe_emit = {
+                    let mut guard = sentinel_buffer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(buffer) = guard.as_mut() {
+                        buffer.push_str(text);
+                        let trimmed = buffer.trim_start();
+                        let still_possible_sentinel = trimmed.is_empty()
+                            || crate::multi_user::NO_REPLY_SENTINEL.starts_with(trimmed);
+                        if still_possible_sentinel {
+                            None
+                        } else {
+                            guard.take()
+                        }
+                    } else {
+                        Some(text.to_owned())
+                    }
+                };
+                let Some(chunk) = maybe_emit else {
+                    return Ok(());
+                };
+                ensure_message_started()?;
+                let emitted = redactor.map(|r| r.redact_text(&chunk)).unwrap_or(chunk);
+                let result = (sink_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                    AgentEvent::TextDelta {
+                        text: emitted.clone(),
+                    },
+                );
+                if let Err(error) = result {
+                    *sink_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{error:#}"));
+                    return Err(error);
+                }
+                report_streamed(crate::provider::estimate::text_length(&emitted))
+            };
+            let mut on_stream_event = |event| {
+                let deferring_sentinel = sentinel_buffer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if matches!(&event, AssistantStreamEvent::Start) && !deferring_sentinel {
+                    ensure_message_started()?;
+                }
+                if deferring_sentinel
+                    && matches!(
+                        &event,
+                        AssistantStreamEvent::ToolCallStart { .. }
+                            | AssistantStreamEvent::ToolCallDelta { .. }
+                            | AssistantStreamEvent::ToolCallEnd { .. }
+                    )
+                {
+                    flush_sentinel_buffer()?;
+                    ensure_message_started()?;
+                }
                 match &event {
                     AssistantStreamEvent::Start => {}
                     AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
@@ -2074,6 +2257,18 @@ async fn run_prompt_body(
                             .get_or_insert_with(Instant::now);
                     }
                 }
+                if deferring_sentinel
+                    && matches!(
+                        &event,
+                        AssistantStreamEvent::Start
+                            | AssistantStreamEvent::TextStart { .. }
+                            | AssistantStreamEvent::TextDelta { .. }
+                            | AssistantStreamEvent::TextEnd { .. }
+                            | AssistantStreamEvent::Done { .. }
+                    )
+                {
+                    return Ok(());
+                }
                 if sink_error
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2082,6 +2277,20 @@ async fn run_prompt_body(
                     return Err(anyhow::anyhow!("agent event sink already failed"));
                 }
                 let event = match event {
+                    AssistantStreamEvent::TextDelta {
+                        content_index,
+                        delta,
+                    } if redactor.is_some() => AssistantStreamEvent::TextDelta {
+                        content_index,
+                        delta: redactor.expect("checked").redact_text(&delta),
+                    },
+                    AssistantStreamEvent::ThinkingDelta {
+                        content_index,
+                        delta,
+                    } if redactor.is_some() => AssistantStreamEvent::ThinkingDelta {
+                        content_index,
+                        delta: redactor.expect("checked").redact_text(&delta),
+                    },
                     AssistantStreamEvent::ToolCallStart {
                         content_index,
                         id,
@@ -2199,6 +2408,13 @@ async fn run_prompt_body(
                 if let Some(patch) = &context_projection_patch {
                     request_view.apply_projection_messages(messages, &mut context_messages, patch);
                 }
+
+                if multi_user_active {
+                    context_messages = std::borrow::Cow::Owned(
+                        crate::multi_user::project_room_context_messages(&context_messages, true)
+                            .into_owned(),
+                    );
+                }
                 desktop_request_cancellation = None;
                 browser_request_cancellation = None;
                 desktop_frame = None;
@@ -2308,6 +2524,9 @@ async fn run_prompt_body(
         );
         crate::computer_use::redact_assistant_message(&mut assistant_message);
         crate::browser::redact_assistant_message(&mut assistant_message);
+        if let Some(redactor) = redactor {
+            redact_assistant_message_secrets(&mut assistant_message, redactor);
+        }
         if let (
             Message::Assistant {
                 replay: Some(replay),
@@ -2326,6 +2545,26 @@ async fn run_prompt_body(
             replay.first_token_ms = Some(first_token_ms.min(u128::from(u64::MAX)) as u64);
         }
         let call_count = tool_calls.len();
+        if multi_user_mode != crate::multi_user::SuperAgentTurnMode::SingleUser
+            && call_count == 0
+            && !matches!(stop_reason.as_deref(), Some("error" | "aborted"))
+            && crate::multi_user::is_no_reply_sentinel(&completion.text)
+        {
+            sink(AgentEvent::TurnEnd {
+                turn,
+                tool_calls: 0,
+                usage,
+                stop_reason: Some("silent".to_owned()),
+                response_id: None,
+                error_message: None,
+                message: None,
+                tool_results: Vec::new(),
+            })?;
+            return Ok(RunPromptOutcome::Silent);
+        }
+        let remaining_sentinel_text = sentinel_buffer
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recoverable_length = is_recoverable_length(
             provider,
             request_options,
@@ -2380,6 +2619,14 @@ async fn run_prompt_body(
             sink(AgentEvent::MessageStart {
                 message: pending_assistant_start.clone(),
             })?;
+        }
+        if let Some(buffered) = remaining_sentinel_text
+            && !buffered.is_empty()
+        {
+            let emitted = redactor
+                .map(|r| r.redact_text(&buffered))
+                .unwrap_or(buffered);
+            sink(AgentEvent::TextDelta { text: emitted })?;
         }
         if let Err(error) = append_message(messages, assistant_message, persist) {
             // The streamed response is complete, but it is not part of the
@@ -2752,15 +2999,34 @@ async fn run_prompt_body(
             }
             if let Some(queue) = queue {
                 // Select once for this turn, including in OneAtATime mode.
-                queued_for_turn = queue
-                    .take_inputs_for_turn(
-                        true,
-                        image_resize_options(provider, auto_resize_images),
-                        cancellation,
-                    )
-                    .await?;
-                if !queued_for_turn.is_empty() {
+                loop {
+                    queued_for_turn = queue
+                        .take_inputs_for_turn(
+                            true,
+                            image_resize_options(provider, auto_resize_images),
+                            cancellation,
+                        )
+                        .await?;
+                    if queued_for_turn.is_empty() {
+                        break;
+                    }
+                    if queued_for_turn
+                        .iter()
+                        .all(|input| input.intent == vanora_protocol::MessageIntent::ChatOnly)
+                    {
+                        for input in queued_for_turn.drain(..) {
+                            let message = input.into_message_with_class(Some(
+                                vanora_protocol::RoomMessageClass::Chitchat,
+                            ));
+                            append_message(messages, message.clone(), persist)?;
+                            emit_message_start_end(&message, sink)?;
+                        }
+                        continue;
+                    }
                     turn = turn.saturating_add(1);
+                    break;
+                }
+                if !queued_for_turn.is_empty() {
                     continue;
                 }
                 if cancellation.is_cancelled() {
@@ -2912,6 +3178,7 @@ async fn run_prompt_body(
                 plugins,
                 session_id,
                 plugin_actions,
+                redactor,
                 messages,
                 &mut tool_result_values,
                 persist,
@@ -3438,6 +3705,7 @@ async fn run_prompt_body(
                         session_id,
                         session_search,
                         plugin_actions: plugin_actions.cloned(),
+                        multi_user_mode,
                     }));
                     let work = async {
                         if settles_before_cancel {
@@ -3586,6 +3854,10 @@ async fn run_prompt_body(
                         goal: goal.clone(),
                         todos: todos.clone(),
                     })?;
+                }
+
+                if let Some(redactor) = redactor {
+                    redact_tool_result_secrets(&mut result, redactor);
                 }
 
                 sink(AgentEvent::ToolCallEnd {
@@ -3962,6 +4234,27 @@ impl ModelToolCatalog {
     fn remove(&mut self, name: &str) {
         self.direct.retain(|tool| tool.name != name);
         self.deferred.retain(|tool| tool.name != name);
+    }
+
+    /// Restrict the top-level Super Agent catalog to coordination tools so
+    /// workspace reads, edits, and shell commands execute inside isolated
+    /// worker subagents rather than polluting the shared room context.
+    pub(crate) fn retain_super_agent_tools(&mut self, allowed: &HashSet<String>) {
+        self.direct.retain(|tool| allowed.contains(&tool.name));
+        for tool in std::mem::take(&mut self.deferred) {
+            if allowed.contains(&tool.name)
+                && !self
+                    .direct
+                    .iter()
+                    .any(|existing| existing.name == tool.name)
+            {
+                self.direct.push(tool);
+            }
+        }
+        self.write_stdin = None;
+        self.exit_plan_mode = None;
+        self.codemode_tools.clear();
+        self.compact = false;
     }
 
     pub(crate) fn restrict_to_workspace(&mut self, workspace: &ToolWorkspace) {
@@ -4625,6 +4918,7 @@ async fn execute_parallel_tool_batch<P, F>(
     plugins: Option<&PluginManager>,
     session_id: &str,
     plugin_actions: Option<&Arc<PluginActions>>,
+    redactor: Option<&crate::privacy::SecretRedactor>,
     messages: &mut Vec<Message>,
     tool_result_values: &mut Vec<Value>,
     persist: &mut P,
@@ -4857,6 +5151,9 @@ where
                             }
                         }
                     }
+                    if let Some(redactor) = redactor {
+                        redact_tool_result_secrets(&mut result, redactor);
+                    }
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -4968,6 +5265,7 @@ mod parallel_tool_tests {
                 None,
                 "",
                 None,
+                None,
                 &mut messages,
                 &mut tool_results,
                 &mut persist,
@@ -5066,6 +5364,7 @@ mod parallel_tool_tests {
                 None,
                 None,
                 "",
+                None,
                 None,
                 &mut messages,
                 &mut tool_result_values,
@@ -5245,6 +5544,7 @@ mod parallel_tool_tests {
             None,
             Some(&manager),
             "s-parallel",
+            None,
             None,
             &mut messages,
             &mut tool_results,

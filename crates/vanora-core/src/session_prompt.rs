@@ -2,6 +2,37 @@
 
 use super::*;
 
+/// Outcome of submitting an authored prompt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PromptRunResult {
+    /// True when a multi-user room message was handled silently (for example
+    /// human-only `chitchat` or `[[NO_REPLY]]`) without producing an assistant
+    /// response.
+    pub silent: bool,
+}
+
+struct ActiveTriggerAuthorGuard {
+    multi_user: Arc<crate::multi_user::MultiUserContext>,
+}
+
+impl ActiveTriggerAuthorGuard {
+    fn set(
+        multi_user: &Arc<crate::multi_user::MultiUserContext>,
+        author: Option<vanora_protocol::MessageAuthor>,
+    ) -> Self {
+        multi_user.set_active_trigger_author(author);
+        Self {
+            multi_user: Arc::clone(multi_user),
+        }
+    }
+}
+
+impl Drop for ActiveTriggerAuthorGuard {
+    fn drop(&mut self) {
+        self.multi_user.set_active_trigger_author(None);
+    }
+}
+
 /// Text, visible reasoning and tool calls all count as activity on a continuation.
 pub(crate) fn goal_turn_has_activity(message: Option<&Value>, tool_calls: usize) -> bool {
     tool_calls > 0
@@ -229,8 +260,17 @@ impl AgentSession {
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
         let input = input.into_model_input();
-        self.run_prepared_prompt(input.text, input.images, input.kind, cancellation, sink)
-            .await
+        self.run_prepared_prompt_authored(
+            input.text,
+            input.images,
+            input.kind,
+            input.author,
+            Some(vanora_protocol::MessageIntent::Command),
+            cancellation,
+            sink,
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn apply_input_hook(&self, text: String) -> Result<Option<String>> {
@@ -389,6 +429,29 @@ impl AgentSession {
         // once and its future stays `Send` for spawned sessions.
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
+        self.run_prepared_prompt_authored(prompt, images, kind, None, None, cancellation, sink)
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_prepared_prompt_authored<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<ImageContent>,
+        kind: model::UserInputKind,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: Option<vanora_protocol::MessageIntent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<PromptRunResult>
+    where
+        // The agent loop takes its sink as a `Send` trait object so it compiles
+        // once and its future stays `Send` for spawned sessions.
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        let _author_guard = ActiveTriggerAuthorGuard::set(&self.multi_user, author.clone());
+        self.sync_multi_user_privacy();
         if self.provider.refresh_vanora_model(
             &self.subagent_config.provider,
             self.subagent_config.api,
@@ -412,6 +475,107 @@ impl AgentSession {
             .transpose()?;
         // Retry after a startup failure so a repaired sandbox can take over.
         self.adopt_available_sandbox().await;
+        self.sync_multi_user_privacy();
+
+        let collaborator_turn = author.as_ref().is_some_and(|a| !a.role.is_owner());
+        let multi_user_active = self.multi_user.is_active(&self.messages);
+        let explicit_intent = intent.unwrap_or_default();
+        let mut initial_input = Some(model::UserInput {
+            text: prompt,
+            images,
+            kind,
+            author,
+            intent: explicit_intent,
+        });
+        let (multi_user_mode, initial_room_class) = if multi_user_active
+            && kind == model::UserInputKind::User
+        {
+            let participants = self.multi_user.participants();
+            let active_runs = self.background_subagents.runs();
+            let (input_text, input_author) = {
+                let input = initial_input.as_ref().expect("initial input present");
+                (input.text.as_str(), input.author.as_ref())
+            };
+            let class = if cancellation.is_cancelled() {
+                vanora_protocol::RoomMessageClass::Command
+            } else {
+                Box::pin(crate::multi_user::classify_room_message(
+                    &self.provider,
+                    &self.request_options,
+                    &participants,
+                    &active_runs,
+                    &self.messages,
+                    input_text,
+                    input_author,
+                    explicit_intent,
+                    cancellation,
+                ))
+                .await
+            };
+            match class {
+                vanora_protocol::RoomMessageClass::Chitchat => {
+                    let message = initial_input
+                        .take()
+                        .expect("initial input present")
+                        .into_message_with_class(Some(vanora_protocol::RoomMessageClass::Chitchat));
+                    let entry_ids =
+                        active_message_entry_ids(self.persistence.as_ref(), &self.read_snapshot)?;
+                    append_conversation_message(
+                        self.persistence.as_ref(),
+                        &self.read_snapshot,
+                        &message,
+                        &entry_ids,
+                    )?;
+                    self.messages.push(message.clone());
+                    self.invalidate_context_usage();
+                    let timestamp = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64;
+                    let event_value = message.pi_event_value(timestamp)?;
+                    sink(AgentEvent::AgentStart)?;
+                    sink(AgentEvent::MessageStart {
+                        message: event_value.clone(),
+                    })?;
+                    sink(AgentEvent::MessageEnd {
+                        message: event_value,
+                    })?;
+                    sink(AgentEvent::AgentEnd)?;
+                    if self.queue.settle_if_empty() {
+                        sink(AgentEvent::AgentSettled { aborted: false })?;
+                        return Ok(PromptRunResult { silent: true });
+                    }
+                    // Another input arrived while classifying; run the queued pass.
+                    (
+                        crate::multi_user::SuperAgentTurnMode::Command,
+                        Some(vanora_protocol::RoomMessageClass::Chitchat),
+                    )
+                }
+                vanora_protocol::RoomMessageClass::Advise => (
+                    crate::multi_user::SuperAgentTurnMode::Advise,
+                    Some(vanora_protocol::RoomMessageClass::Advise),
+                ),
+                vanora_protocol::RoomMessageClass::Command => (
+                    crate::multi_user::SuperAgentTurnMode::Command,
+                    Some(vanora_protocol::RoomMessageClass::Command),
+                ),
+            }
+        } else if multi_user_active {
+            (crate::multi_user::SuperAgentTurnMode::Command, None)
+        } else {
+            (crate::multi_user::SuperAgentTurnMode::SingleUser, None)
+        };
+
+        let effective_tool_allowlist = self.tool_allowlist.clone();
+        let mut collaborator_permission = (collaborator_turn
+            && self.permission.effective_sandbox_mode() == SandboxMode::DangerFullAccess)
+            .then(|| self.permission.tightened_for_multi_user(true));
+        let has_collaborator_permission = collaborator_permission.is_some();
+        let privacy_redactor = self
+            .multi_user
+            .is_privacy_enforced()
+            .then(|| Arc::clone(&self.redactor));
         // Model goal actions may create state the session cannot persist (an
         // ephemeral --no-session run) or exceed a configured budget cap.
         self.goal.policy = GoalPolicy {
@@ -465,8 +629,12 @@ impl AgentSession {
             self.plugins_started = true;
         }
         let system_prompt = self.system_prompt_with_skills();
+        let before_prompt_text = initial_input
+            .as_ref()
+            .map(|input| input.text.as_str())
+            .unwrap_or_default();
         let system_prompt = self
-            .apply_before_agent_start(&prompt, system_prompt)
+            .apply_before_agent_start(before_prompt_text, system_prompt)
             .await?;
         self.subagent_config.system_prompt = system_prompt.clone();
         let retry_control = self.retry_control.clone();
@@ -647,11 +815,18 @@ impl AgentSession {
                 pending_switch,
                 live_permissions,
                 bash_control,
+                multi_user,
                 ..
             } = self;
             let compaction_trigger_percent = settings
                 .as_deref()
                 .and_then(|settings| settings.compaction_trigger_percent);
+            let active_permission = collaborator_permission.as_mut().unwrap_or(permission);
+            let active_live_permissions = if has_collaborator_permission {
+                None
+            } else {
+                live_permissions.as_ref()
+            };
             tracked_sink(AgentEvent::AgentStart)?;
             // MCP startup can spend up to the configured timeout per server.
             // Keep abort responsive during that setup, then let the normal
@@ -659,7 +834,7 @@ impl AgentSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {},
-                _ = mcp.connect(permission, interaction.as_ref()) => {},
+                _ = mcp.connect(active_permission, interaction.as_ref()) => {},
             }
             for message in mcp.take_diagnostics() {
                 tracked_sink(AgentEvent::Warning { message })?;
@@ -785,11 +960,7 @@ impl AgentSession {
                 Ok(())
             };
 
-            let mut next_prompt = Some(model::UserInput {
-                text: prompt,
-                images,
-                kind,
-            });
+            let mut next_prompt = initial_input.take();
             let mut start_turn = 1;
             let mut start_with_follow_up = false;
             // Only runtime-started turns count toward the automatic turn cap.
@@ -832,16 +1003,16 @@ impl AgentSession {
                     provider,
                     request_options,
                 );
-                let outcome = agent::run_prompt_with_queue(
+                let outcome = Box::pin(agent::run_prompt_with_queue(
                     agent::PromptRunContext {
                         provider,
                         messages,
                         tool_dir,
                         tool_workspace,
                         command_executor,
-                        permissions: permission,
+                        permissions: active_permission,
                         session_permissions: Some(agent::SessionRunPermissions {
-                            control: live_permissions.as_ref(),
+                            control: active_live_permissions,
                             executor_mode: command_executor_sandbox_mode,
                         }),
                         computer_use: Some(&self.computer_use),
@@ -866,7 +1037,7 @@ impl AgentSession {
                         prompt: next_prompt.take(),
                         cancellation,
                         system_prompt: &system_prompt,
-                        allowed_tools: self.tool_allowlist.as_ref(),
+                        allowed_tools: effective_tool_allowlist.as_ref(),
                         compact_tool_catalog,
                         codemode_store,
                         workflows,
@@ -885,6 +1056,10 @@ impl AgentSession {
                         start_turn,
                         start_with_follow_up,
                         pending_switch: Some(pending_switch),
+                        multi_user_mode,
+                        multi_user: Some(multi_user),
+                        redactor: privacy_redactor.as_deref(),
+                        initial_room_class,
                     },
                     agent::PromptRunCallbacks {
                         persist: &mut persist,
@@ -898,18 +1073,22 @@ impl AgentSession {
                         sink: &mut tracked_sink,
                     },
                     workspace_undo.as_mut(),
-                )
+                ))
                 .await?;
-                if *command_executor_sandbox_mode != permission.effective_sandbox_mode() {
+                if !has_collaborator_permission
+                    && *command_executor_sandbox_mode != active_permission.effective_sandbox_mode()
+                {
                     *command_executor_sandbox_mode = rebuild_command_executor_for_session(
                         tool_dir,
                         host_task_checkout.as_deref(),
                         command_executor,
-                        permission,
+                        active_permission,
                     );
+                    command_executor.set_strip_sensitive_env(multi_user.is_privacy_enforced());
                 }
-                let cancelled = match outcome {
-                    agent::RunPromptOutcome::Completed(cancelled) => cancelled,
+                let (cancelled, silent) = match outcome {
+                    agent::RunPromptOutcome::Completed(cancelled) => (cancelled, false),
+                    agent::RunPromptOutcome::Silent => (false, true),
                     agent::RunPromptOutcome::PendingSwitch {
                         next_turn,
                         allow_follow_up,
@@ -955,7 +1134,7 @@ impl AgentSession {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
                     }
-                    return Ok(true);
+                    return Ok((true, false));
                 }
 
                 if pass_open.load(Ordering::Relaxed) {
@@ -975,14 +1154,17 @@ impl AgentSession {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = synced;
                 }
+                if silent && queue.settle_if_empty() {
+                    return Ok((false, true));
+                }
                 let usage_limited = pass_ended_at_usage_limit.load(Ordering::Relaxed);
                 let request_goal_id = live_goals.as_ref().and_then(|control| control.request_goal_id()).unwrap_or(pass_goal_id);
                 let stopped_at_budget = usage_limited && goal.current().is_some_and(|goal| {
                     Some(goal.id) == request_goal_id && goal.status == crate::goal::GoalStatus::BudgetLimited
                 });
-                if (goal.active().is_some() || stopped_at_budget)
+                if !silent && (goal.active().is_some() || stopped_at_budget)
                     && !sink_failed.load(Ordering::Relaxed)
-                    && !permission.plan.is_active()
+                    && !active_permission.plan.is_active()
                 {
                     let turns = pass_turns.swap(0, Ordering::Relaxed) as u32;
                     let trailing_empty =
@@ -1012,7 +1194,7 @@ impl AgentSession {
                 }
                 // A queued user prompt always wins over automatic work.
                 if !sink_failed.load(Ordering::Relaxed)
-                    && !permission.plan.is_active()
+                    && !active_permission.plan.is_active()
                     && !pass_ended_in_error.load(Ordering::Relaxed)
                     && !queue.has_pending()
                     && let Some(current) = goal.active()
@@ -1024,11 +1206,7 @@ impl AgentSession {
                     continue;
                 }
                 if queue.settle_if_empty() {
-                    return Ok(false);
-                }
-
-                if !queue.has_pending() && queue.settle_if_empty() {
-                    return Ok(false);
+                    return Ok((false, silent));
                 }
 
                 // Input queued by an `agent_end` observer starts one more pass
@@ -1043,9 +1221,10 @@ impl AgentSession {
         // Deliver the terminal event before publishing idle so waiters cannot
         // observe a settled queue while its final lifecycle event is pending.
         match result {
-            Ok(aborted) => {
+            Ok((aborted, silent)) => {
                 self.flush_rpc_bash_results(&mut tracked_sink)?;
-                tracked_sink(AgentEvent::AgentSettled { aborted })
+                tracked_sink(AgentEvent::AgentSettled { aborted })?;
+                Ok(PromptRunResult { silent })
             }
 
             Err(error) => {
@@ -1154,23 +1333,71 @@ impl AgentSession {
     where
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
-        let Some(prompt) = self.try_plugin_command(prompt).await? else {
-            return Ok(());
-        };
-        let Some(prompt) = self.apply_input_hook(prompt).await? else {
-            return Ok(());
+        self.prompt_with_raw_images_authored(prompt, images, None, None, cancellation, sink)
+            .await?;
+        Ok(())
+    }
+
+    /// Submit a raw-image prompt attributed to a server-verified participant
+    /// with an optional multi-user intent override (`/chat`, `/advise`).
+    pub async fn prompt_with_raw_images_authored<F>(
+        &mut self,
+        prompt: String,
+        images: Vec<RawImageContent>,
+        author: Option<vanora_protocol::MessageAuthor>,
+        intent: Option<vanora_protocol::MessageIntent>,
+        cancellation: &CancellationToken,
+        sink: &mut F,
+    ) -> Result<PromptRunResult>
+    where
+        F: FnMut(AgentEvent) -> Result<()> + Send,
+    {
+        if let Some(author) = &author {
+            self.multi_user.remember_author(author);
+        }
+        let (prompt, resolved_intent) = crate::multi_user::parse_message_shortcut(
+            &prompt,
+            intent.unwrap_or(vanora_protocol::MessageIntent::Auto),
+        );
+        let intent =
+            (resolved_intent != vanora_protocol::MessageIntent::Auto).then_some(resolved_intent);
+        if intent == Some(vanora_protocol::MessageIntent::ChatOnly)
+            && prompt.trim().is_empty()
+            && images.is_empty()
+        {
+            return Ok(PromptRunResult { silent: true });
+        }
+        let can_control = author.as_ref().is_none_or(|a| a.role.can_control_session());
+        let allow_expansion =
+            can_control && intent != Some(vanora_protocol::MessageIntent::ChatOnly);
+        let prompt = if allow_expansion {
+            let Some(prompt) = self.try_plugin_command(prompt).await? else {
+                return Ok(PromptRunResult { silent: false });
+            };
+            let Some(prompt) = self.apply_input_hook(prompt).await? else {
+                return Ok(PromptRunResult { silent: false });
+            };
+            prompt
+        } else {
+            prompt
         };
         let _run = self
             .queue
             .start(QueueRunState::PreparingPrompt, cancellation.clone())?;
-        let prompt = self.queue.expand_prompt(prompt)?;
+        let prompt = if allow_expansion {
+            self.queue.expand_prompt(prompt)?
+        } else {
+            prompt
+        };
         let image_resize = self.image_resize_options().cloned();
         let images = normalize_raw_images_for_model(images, image_resize).await?;
         self.queue.start_prepared_prompt();
-        self.run_prepared_prompt(
+        self.run_prepared_prompt_authored(
             prompt,
             images,
             model::UserInputKind::User,
+            author,
+            intent,
             cancellation,
             sink,
         )

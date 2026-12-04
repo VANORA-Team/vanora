@@ -490,6 +490,8 @@ mod tests {
                 text: String::new(),
                 images: Vec::new(),
                 timestamp: 0,
+                author: None,
+                room_class: None,
             },
             assistant(&["call_b"], Some("toolUse")),
         ];
