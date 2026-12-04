@@ -16,6 +16,11 @@ pub(crate) struct FeedbackHit {
     pub(crate) text: String,
 }
 
+enum FeedbackMessage<'a> {
+    Diagnostic(Cow<'a, str>),
+    Status(&'a str),
+}
+
 fn join_messages<'a>(mut messages: impl Iterator<Item = &'a str>) -> Option<Cow<'a, str>> {
     let first = messages.next()?;
     let Some(second) = messages.next() else {
@@ -31,55 +36,58 @@ fn join_messages<'a>(mut messages: impl Iterator<Item = &'a str>) -> Option<Cow<
     )
 }
 
-fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<Cow<'a, str>> {
-    let status = || (!app.status.trim().is_empty()).then(|| app.status.as_str().into());
+fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMessage<'a>> {
+    use FeedbackMessage::Diagnostic;
+
     if crate::trust_prompt::workspace_dialog_open(app) {
         return None;
     }
     if let Some(search) = &app.history_search {
-        return search.diagnostic().map(Into::into);
+        return search
+            .diagnostic()
+            .map(|message| Diagnostic(message.into()));
     }
     if let Some(panel) = &app.plugin_panel {
-        return panel.diagnostic().map(Into::into);
+        return panel.diagnostic().map(|message| Diagnostic(message.into()));
     }
     if crate::tui_plugins::is_open(app) {
-        return status();
+        return Some(Diagnostic(app.status.as_str().into()));
     }
     if app.host_tasks.is_open() {
         if let Some(message) = join_messages(host_tasks::diagnostics(app)) {
-            return Some(message);
+            return Some(Diagnostic(message));
         }
     } else if let Some(hosts::HostPicker::HostError(error)) = &app.host_picker {
-        return Some(error.as_str().into());
+        return Some(Diagnostic(error.as_str().into()));
     } else if app.host_picker.is_none() {
         if app.login.is_some() {
             if let Some(message) = join_messages(login::diagnostics(app)) {
-                return Some(message);
+                return Some(Diagnostic(message));
             }
         } else if app.im_setup.is_some() {
             if let Some(message) = join_messages(im_setup::diagnostics(app)) {
-                return Some(message);
+                return Some(Diagnostic(message));
             }
         } else if let Some(picker) = &app.mcp_picker {
             if let Some(message) = picker.diagnostic() {
-                return Some(message.into());
+                return Some(Diagnostic(message.into()));
             }
         } else if let Some(message) =
             join_messages(crate::widgets::overlays::model_picker_diagnostics(app))
         {
-            return Some(message);
+            return Some(Diagnostic(message));
         }
     }
     if rows.side_question.is_some()
         && let Some(question) = app.shown_side_question()
         && let crate::SideQuestionStatus::Failed(error) = &question.status
     {
-        return Some(error.as_str().into());
+        return Some(Diagnostic(error.as_str().into()));
     }
     if !rows.agent_diagnostics.is_empty() {
-        return Some(rows.agent_diagnostics.as_str().into());
+        return Some(Diagnostic(rows.agent_diagnostics.as_str().into()));
     }
-    status()
+    Some(FeedbackMessage::Status(&app.status))
 }
 
 /// Paint one shared focus control and keep the full text independently of terminal width.
@@ -89,12 +97,19 @@ pub(crate) fn draw(
     tab_id: usize,
     rows: &DrawnRows,
 ) -> Option<FeedbackHit> {
-    let message = sanitize_terminal_text(&current_message(app, rows)?);
+    let message = current_message(app, rows)?;
+    let (message, show_control) = match &message {
+        FeedbackMessage::Diagnostic(text) => (text.as_ref(), true),
+        FeedbackMessage::Status(text) => (*text, app.feedback_focused),
+    };
+    let message = sanitize_terminal_text(message);
     let bounds = frame.area();
     if message.trim().is_empty() {
         return None;
     }
-    if bounds.height < 2 || app.flash.is_some() {
+    // Progress updates change with each model turn. Keep them available by keyboard without
+    // drawing a control that appears and disappears as the status changes.
+    if !show_control || bounds.height < 2 || app.flash.is_some() {
         return Some(FeedbackHit {
             tab_id,
             area: Rect::default(),
@@ -143,4 +158,51 @@ pub(crate) fn draw(
         area: Rect::new(x, y, width, 1),
         text: message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+
+    #[test]
+    fn progress_does_not_show_a_focus_control_between_model_turns() {
+        crate::widgets::init_test_theme();
+        let mut app = App::new("test", None, "test", String::new(), None);
+        let mut rows = DrawnRows::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        for status in ["", "Running tool: bash", "", "Turn 2 complete"] {
+            app.status = status.to_owned();
+            terminal
+                .draw(|frame| match draw(frame, &app, 0, &rows) {
+                    Some(hit) => {
+                        assert_eq!(hit.text, status);
+                        assert!(hit.area.is_empty());
+                    }
+                    None => assert!(status.is_empty()),
+                })
+                .unwrap();
+        }
+
+        app.feedback_focused = true;
+        terminal
+            .draw(|frame| {
+                let hit = draw(frame, &app, 0, &rows).unwrap();
+                assert_eq!(hit.text, "Turn 2 complete");
+                assert!(!hit.area.is_empty());
+            })
+            .unwrap();
+
+        app.feedback_focused = false;
+        rows.agent_diagnostics = "Full diagnostic".to_owned();
+        terminal
+            .draw(|frame| {
+                let hit = draw(frame, &app, 0, &rows).unwrap();
+                assert_eq!(hit.text, "Full diagnostic");
+                assert!(!hit.area.is_empty());
+            })
+            .unwrap();
+    }
 }
