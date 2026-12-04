@@ -191,18 +191,20 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
         }
         BracketedPasteTarget::ModelPicker => {
             let pasted = single_line_paste(text);
-            let mut picker = app.model_picker.take();
-            if let Some(picker) = picker.as_mut() {
-                picker.query.insert(&pasted);
-                picker.refilter(
+            if !pasted.is_empty()
+                && let Some(picker) = app.model_picker.as_mut()
+            {
+                picker.edit_query(
                     app.model_picker_scope,
                     &app.scoped_models,
                     app.current_model_value.as_deref(),
                     app.default_model_value.as_deref(),
+                    |query| {
+                        query.insert(&pasted);
+                        true
+                    },
                 );
-                picker.selected = 0;
             }
-            app.model_picker = picker;
             false
         }
         BracketedPasteTarget::ScopedModels => {
@@ -216,12 +218,11 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             if let Some(picker) = app.session_picker.as_mut() {
                 match &mut picker.mode {
                     SessionPickerMode::Rename(rename) => rename.name.insert(&pasted),
-                    SessionPickerMode::Browse => {
-                        picker.query.insert(&pasted);
-                        picker.refilter();
-                        picker.selected = 0;
-                    }
-                    SessionPickerMode::ConfirmDelete(_) => {}
+                    SessionPickerMode::Browse if !pasted.is_empty() => picker.edit_query(|query| {
+                        query.insert(&pasted);
+                        true
+                    }),
+                    _ => {}
                 }
             }
             false

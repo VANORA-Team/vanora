@@ -289,6 +289,17 @@ impl LineEditor {
         true
     }
 
+    /// Deletes before the cursor without saving the removed text in the kill ring.
+    pub(crate) fn delete_to_start(&mut self) -> bool {
+        let end = self.cursor_byte();
+        if end == 0 {
+            return false;
+        }
+        self.query.drain(..end);
+        self.set_cursor(0);
+        true
+    }
+
     /// Kills the grapheme range `start..end` into the prompt editor's kill ring, reporting whether
     /// the query changed.
     fn kill(&mut self, ring: &mut KillRing, start: usize, end: usize, prepend: bool) -> bool {
@@ -3365,7 +3376,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.model_picker = Some(picker);
             return Action::None;
         }
-        let mut changed = false;
         match key.code {
             KeyCode::Up => {
                 picker.selected = if picker.selected == 0 {
@@ -3414,20 +3424,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.status = "No matching models".to_owned();
                 return Action::None;
             }
-            _ => {
-                changed =
-                    edit_query_line(&mut picker.query, &mut app.prompt_kill_ring, &keymap, &key);
-            }
-        }
-        // Only a query edit resets the selection; moving the query cursor keeps it.
-        if changed {
-            picker.refilter(
+            _ => picker.edit_query(
                 app.model_picker_scope,
                 &app.scoped_models,
                 app.current_model_value.as_deref(),
                 app.default_model_value.as_deref(),
-            );
-            picker.selected = 0;
+                |query| edit_query_line(query, &mut app.prompt_kill_ring, &keymap, &key),
+            ),
         }
         app.model_picker = Some(picker);
         return Action::None;
@@ -4072,7 +4075,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return Action::None;
         }
-        let mut changed = false;
         match key.code {
             KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
             KeyCode::Down => {
@@ -4099,15 +4101,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 app.status = "Resume cancelled".to_owned();
                 return Action::None;
             }
-            _ => {
-                changed =
-                    edit_query_line(&mut picker.query, &mut app.prompt_kill_ring, &keymap, &key);
-            }
-        }
-        // Only a query edit resets the selection; moving the query cursor keeps it.
-        if changed {
-            picker.refilter();
-            picker.selected = 0;
+            _ => picker.edit_query(|query| {
+                edit_query_line(query, &mut app.prompt_kill_ring, &keymap, &key)
+            }),
         }
         app.session_picker = Some(picker);
         return Action::None;

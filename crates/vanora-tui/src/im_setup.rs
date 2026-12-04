@@ -11,14 +11,15 @@ use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
 use tokio::sync::oneshot;
+use unicode_segmentation::UnicodeSegmentation;
 use vanora_im::setup::{
     self, Existing, Field, FieldKind, PLATFORMS, Platform, Probe, ProbeEvent, Saved, SecretStorage,
     SetupPlan, Verified,
 };
 
 use super::{
-    App, PromptAutocompleteItem, clear_submitted_command, display_width, normalize_bracketed_paste,
-    sanitize_single_line, sanitize_terminal_text, theme, widgets::text,
+    App, LineEditor, PromptAutocompleteItem, clear_submitted_command, display_width,
+    normalize_bracketed_paste, sanitize_single_line, sanitize_terminal_text, theme, widgets::text,
 };
 
 /// Log lines the pairing step keeps from the adapter.
@@ -89,72 +90,35 @@ impl Step {
 
 struct FieldInput {
     field: &'static Field,
-    input: TextInput,
+    input: LineEditor,
     /// Where the pre-filled value came from.
     source: Option<&'static str>,
 }
 
-#[derive(Default)]
-struct TextInput {
-    chars: Vec<char>,
-    cursor: usize,
-}
-
-impl TextInput {
-    fn with(value: &str) -> Self {
-        let chars = value.chars().collect::<Vec<_>>();
-        Self {
-            cursor: chars.len(),
-            chars,
+/// Edits a field without sending removed text to the shared kill ring.
+fn edit_field_key(input: &mut LineEditor, key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace => return input.delete_backward(),
+        KeyCode::Delete => return input.delete_forward(),
+        KeyCode::Left => input.move_left(),
+        KeyCode::Right => input.move_right(),
+        KeyCode::Home => input.set_cursor(0),
+        KeyCode::End => input.set_cursor(input.as_str().graphemes(true).count()),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            return input.delete_to_start();
         }
-    }
-
-    fn value(&self) -> String {
-        self.chars.iter().collect()
-    }
-
-    fn insert_str(&mut self, text: &str) {
-        for ch in text.chars().filter(|ch| !ch.is_control()) {
-            self.chars.insert(self.cursor, ch);
-            self.cursor += 1;
+        KeyCode::Char(ch)
+            if !ch.is_control()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            input.insert(ch.encode_utf8(&mut [0; 4]));
+            return true;
         }
+        _ => {}
     }
-
-    /// Edit keys shared by every text field. Returns whether the key edited.
-    fn edit(&mut self, key: &KeyEvent) -> bool {
-        match key.code {
-            KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.chars.remove(self.cursor);
-                }
-            }
-            KeyCode::Delete => {
-                if self.cursor < self.chars.len() {
-                    self.chars.remove(self.cursor);
-                }
-            }
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.chars.len(),
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.chars.drain(..self.cursor);
-                self.cursor = 0;
-            }
-            KeyCode::Char(ch)
-                if !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.chars.insert(self.cursor, ch);
-                self.cursor += 1;
-            }
-            _ => return false,
-        }
-        true
-    }
+    false
 }
 
 struct Pairing {
@@ -165,7 +129,7 @@ struct Pairing {
     log: Vec<String>,
     hint: Option<&'static str>,
     ignored: Vec<String>,
-    manual: Option<TextInput>,
+    manual: Option<LineEditor>,
     manual_error: Option<String>,
 }
 
@@ -286,7 +250,7 @@ impl ImSetupUi {
                     };
                     FieldInput {
                         field,
-                        input: TextInput::with(value.trim()),
+                        input: LineEditor::at_end(value.trim()),
                         source,
                     }
                 })
@@ -308,7 +272,7 @@ impl ImSetupUi {
         self.form
             .iter()
             .filter_map(|input| {
-                let value = input.input.value().trim().to_owned();
+                let value = input.input.trim().to_owned();
                 (!value.is_empty()).then(|| (input.field.env.to_owned(), value))
             })
             .collect()
@@ -699,33 +663,48 @@ pub(super) fn handle_paste(app: &mut App, text: &str) -> bool {
         return false;
     };
     let pasted = normalize_bracketed_paste(text);
-    let pasted = pasted.trim();
+    let pasted: String = pasted
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    if pasted.is_empty() {
+        return false;
+    }
+    let insert = |input: &mut LineEditor| {
+        input.insert(&pasted);
+        true
+    };
     match &ui.step {
-        Step::Credentials => {
-            let focus = ui.focus;
-            if let Some(input) = ui.form.get_mut(focus) {
-                input.input.insert_str(pasted);
-                input.source = None;
-                ui.form_error = None;
-                ui.verified = None;
-                ui.owners.clear();
-                return true;
-            }
-            false
-        }
-        Step::Pair => {
-            if let Some(manual) = ui
-                .pairing
-                .as_mut()
-                .and_then(|pairing| pairing.manual.as_mut())
-            {
-                manual.insert_str(pasted);
-                return true;
-            }
-            false
-        }
+        Step::Credentials => edit_credentials(ui, insert),
+        Step::Pair => ui
+            .pairing
+            .as_mut()
+            .is_some_and(|pairing| edit_manual_owner(pairing, insert)),
         _ => false,
     }
+}
+
+fn edit_credentials(ui: &mut ImSetupUi, edit: impl FnOnce(&mut LineEditor) -> bool) -> bool {
+    let Some(input) = ui.form.get_mut(ui.focus) else {
+        return false;
+    };
+    if !edit(&mut input.input) {
+        return false;
+    }
+    input.source = None;
+    ui.form_error = None;
+    ui.verified = None;
+    ui.owners.clear();
+    true
+}
+
+fn edit_manual_owner(pairing: &mut Pairing, edit: impl FnOnce(&mut LineEditor) -> bool) -> bool {
+    if pairing.manual.as_mut().is_some_and(edit) {
+        pairing.manual_error = None;
+        return true;
+    }
+    false
 }
 
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
@@ -861,7 +840,7 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
             let Some(input) = ui.form.get(ui.focus) else {
                 return;
             };
-            if let Err(message) = setup::check_field(input.field, &input.input.value()) {
+            if let Err(message) = setup::check_field(input.field, &input.input) {
                 ui.form_error = Some(sanitize_terminal_text(&message));
                 return;
             }
@@ -884,15 +863,7 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
             }
         }
         _ => {
-            let focus = ui.focus;
-            if let Some(input) = ui.form.get_mut(focus)
-                && input.input.edit(key)
-            {
-                input.source = None;
-                ui.form_error = None;
-                ui.verified = None;
-                ui.owners.clear();
-            }
+            edit_credentials(ui, |input| edit_field_key(input, key));
         }
     }
 }
@@ -910,7 +881,7 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
                 pairing.manual_error = None;
             }
             KeyCode::Enter => {
-                let id = manual.value().trim().to_owned();
+                let id = manual.trim().to_owned();
                 if id.is_empty() || id.chars().any(char::is_whitespace) || id.contains(':') {
                     pairing.manual_error =
                         Some("Enter the ID alone, without spaces or a prefix.".to_owned());
@@ -922,9 +893,7 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
                 ui.add_owner(setup::owner_entry(&instance, &id), None);
             }
             _ => {
-                if manual.edit(key) {
-                    pairing.manual_error = None;
-                }
+                edit_manual_owner(pairing, |input| edit_field_key(input, key));
             }
         }
         return;
@@ -942,7 +911,7 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
             }
         }
         KeyCode::Char('m') => {
-            pairing.manual = Some(TextInput::default());
+            pairing.manual = Some(LineEditor::default());
             pairing.manual_error = None;
         }
         KeyCode::Char('r') if matches!(pairing.state, PairState::Stopped(_)) => ui.start_pairing(),
@@ -1133,7 +1102,7 @@ fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
             " ".repeat(label_width.saturating_sub(display_width(&label)))
         );
         let value_width = rows.width.saturating_sub(display_width(&label) + 1).max(8);
-        let value = input.input.value();
+        let value = input.input.as_str();
         let mut spans = vec![text::span(
             if focused {
                 theme::fg("accent")
@@ -1184,16 +1153,17 @@ fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
 
 /// The text of a focused plain field with a block cursor, scrolled so the
 /// cursor stays visible.
-fn visible_input(input: &TextInput, focused: bool, width: usize) -> String {
-    let mut chars = input
-        .chars
-        .iter()
-        .map(|ch| sanitize_single_line(&ch.to_string()))
-        .collect::<Vec<_>>();
+fn visible_input(input: &LineEditor, focused: bool, width: usize) -> String {
+    let sanitized = sanitize_single_line(input);
+    let mut chars = sanitized.graphemes(true).collect::<Vec<_>>();
+    let cursor = if focused {
+        input.cursor.min(chars.len())
+    } else {
+        chars.len()
+    };
     if focused {
-        chars.insert(input.cursor.min(chars.len()), "█".to_owned());
+        chars.insert(cursor, "█");
     }
-    let cursor = if focused { input.cursor } else { chars.len() };
     let mut start = 0;
     let total = |from: usize, to: usize| {
         chars[from..to]
@@ -1848,6 +1818,24 @@ mod tests {
     }
 
     #[test]
+    fn credential_navigation_keeps_errors_until_a_grapheme_is_edited() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut app = test_app(&directory);
+        handle_key(&mut app, key(KeyCode::Enter));
+        handle_key(&mut app, key(KeyCode::Enter));
+        let setup = app.im_setup.as_mut().unwrap();
+        setup.form[0].input = LineEditor::at_end("e\u{301}x");
+        setup.form_error = Some("Invalid credential".to_owned());
+
+        assert!(handle_key(&mut app, key(KeyCode::Left)));
+        assert_eq!(ui(&app).form_error.as_deref(), Some("Invalid credential"));
+        assert!(handle_key(&mut app, key(KeyCode::Backspace)));
+        assert_eq!(ui(&app).form[0].input, "x");
+        assert!(ui(&app).form_error.is_none());
+        assert!(crate::focused_clipboard_text(&app).is_none());
+    }
+
+    #[test]
     fn secrets_render_as_bullets() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut app = test_app(&directory);
@@ -1855,7 +1843,7 @@ mod tests {
         handle_key(&mut app, key(KeyCode::Enter));
         let secret = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
         if let Some(ui) = app.im_setup.as_mut() {
-            ui.form[0].input = TextInput::default();
+            ui.form[0].input = LineEditor::default();
         }
         assert!(handle_paste(&mut app, secret));
         let text = panel_text(&app, 120);

@@ -99,6 +99,20 @@ impl ModelPicker {
         );
     }
 
+    pub(crate) fn edit_query(
+        &mut self,
+        scope: ModelScope,
+        scoped_models: &[ScopedModel],
+        current_model: Option<&str>,
+        default_model: Option<&str>,
+        edit: impl FnOnce(&mut LineEditor) -> bool,
+    ) {
+        if edit(&mut self.query) {
+            self.refilter(scope, scoped_models, current_model, default_model);
+            self.selected = 0;
+        }
+    }
+
     /// The item a `filtered` position shows.
     pub(crate) fn filtered_item(&self, position: usize) -> Option<&PromptAutocompleteItem> {
         self.filtered

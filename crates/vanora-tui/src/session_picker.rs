@@ -131,6 +131,13 @@ impl SessionPicker {
         );
     }
 
+    pub(crate) fn edit_query(&mut self, edit: impl FnOnce(&mut LineEditor) -> bool) {
+        if edit(&mut self.query) {
+            self.refilter();
+            self.selected = 0;
+        }
+    }
+
     pub(crate) fn finish_rename(&mut self, id: SessionId, name: &str) {
         if matches!(&self.mode, SessionPickerMode::Rename(rename) if rename.session_id == id) {
             self.mode = SessionPickerMode::Browse;
