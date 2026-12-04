@@ -110,6 +110,8 @@ pub(crate) fn coerce_call_for_known_tool(
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
+pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "When a tool confirms that it will send a completion notification, continue independent work. If the remaining work depends on that result, end the current turn. The notification can start the next turn. Do not use shell sleep or repeated polling to wait for the notification.";
+
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 
 const TOOL_OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(100);
@@ -1836,7 +1838,10 @@ async fn register_process_completion(
         .unwrap_or(false);
     if registered {
         details["completionNotification"] = json!(true);
-        result.content.push_str("\nAn exit notification will arrive in this session. Continue independent work or finish the turn while the process runs.");
+        result
+            .content
+            .push_str("\nAn exit notification will arrive in this session. ");
+        result.content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
     }
 }
 
@@ -3621,7 +3626,8 @@ async fn run_subagents(
         if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
             && target.watch(subagent_completion(manager.subscribe(), task_id))
         {
-            content.push_str(" A completion notification will arrive in this session. Continue other work instead of polling.");
+            content.push_str(" A completion notification will arrive in this session. ");
+            content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
         }
         if let Some(warning) = &owns_warning {
             content.push_str("\n\n");
@@ -6418,6 +6424,7 @@ mod tool_alignment_tests {
         )
         .await?;
         register_process_completion(&mut start, &executor, Some(&queue)).await;
+        assert!(start.content.contains(BACKGROUND_COMPLETION_GUIDANCE));
         let details = start.details.unwrap();
         assert_eq!(details["completionNotification"], true);
         let id = details["sessionId"].as_str().unwrap();

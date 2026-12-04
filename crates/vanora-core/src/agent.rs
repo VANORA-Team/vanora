@@ -71,6 +71,10 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
                 "Use write_stdin with the bash session ID to collect output, send input, or stop the command.",
             ),
             (
+                has("bash") || has("agent") || has("workflow"),
+                tools::BACKGROUND_COMPLETION_GUIDANCE,
+            ),
+            (
                 has("ask"),
                 "If part of the task needs a decision or clarification from the user, call ask before ending the turn to wait for a reply. Keep working on independent steps while waiting. Set blocking to true only when all meaningful work needs the answer.",
             ),

@@ -1012,9 +1012,13 @@ async fn start_with_seed(
                 if let Some(target) = background
                     && target.watch(workflow_completion(Arc::clone(&record)))
                 {
-                    result.content.push_str(
-                        "The session will receive a completion notification. Continue independent work instead of polling.\n",
-                    );
+                    result
+                        .content
+                        .push_str("The session will receive a completion notification. ");
+                    result
+                        .content
+                        .push_str(tools::BACKGROUND_COMPLETION_GUIDANCE);
+                    result.content.push('\n');
                     if let Some(details) = &mut result.details {
                         details["completionNotification"] = Value::Bool(true);
                     }
