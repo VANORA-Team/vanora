@@ -1,8 +1,11 @@
 //! The session picker, the branch picker and the session tree.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 
 pub(crate) struct SessionPicker {
+    pub(crate) mount_id: u64,
     pub(crate) remote: bool,
     pub(crate) can_manage: bool,
     pub(crate) mutation_pending: bool,
@@ -11,11 +14,9 @@ pub(crate) struct SessionPicker {
     /// and whenever the query, scope, filters, sort or items change, never per frame.
     pub(crate) filtered: Vec<usize>,
     pub(crate) selected: usize,
-    pub(crate) rename: Option<SessionRenameEditor>,
+    pub(crate) mode: SessionPickerMode,
     pub(crate) query: LineEditor,
     pub(crate) scope: SessionScope,
-    /// The session awaiting a delete confirmation; `None` keeps normal picker input.
-    pub(crate) pending_delete: Option<SessionId>,
     pub(crate) sort: SessionSort,
     /// The current tab's working directory; the `Current` scope filters on it and `None` behaves
     /// like `All`.
@@ -26,6 +27,12 @@ pub(crate) struct SessionPicker {
     pub(crate) show_path: bool,
     /// Whether only sessions with a display name are listed; Ctrl+N toggles it.
     pub(crate) named_only: bool,
+}
+
+pub(crate) enum SessionPickerMode {
+    Browse,
+    Rename(SessionRenameEditor),
+    ConfirmDelete(SessionId),
 }
 
 pub(crate) struct SessionRenameEditor {
@@ -65,17 +72,18 @@ impl SessionPicker {
         current_dir: Option<PathBuf>,
         current_session: Option<SessionId>,
     ) -> Self {
+        static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
         let mut picker = Self {
+            mount_id: NEXT_MOUNT.fetch_add(1, Ordering::Relaxed),
             remote: false,
             can_manage: true,
             mutation_pending: false,
             filtered: Vec::new(),
             items,
             selected: 0,
-            rename: None,
+            mode: SessionPickerMode::Browse,
             query: LineEditor::default(),
             scope: SessionScope::All,
-            pending_delete: None,
             sort: SessionSort::Threaded,
             current_dir,
             current_session,
@@ -124,7 +132,9 @@ impl SessionPicker {
     }
 
     pub(crate) fn finish_rename(&mut self, id: SessionId, name: &str) {
-        self.rename = None;
+        if matches!(&self.mode, SessionPickerMode::Rename(rename) if rename.session_id == id) {
+            self.mode = SessionPickerMode::Browse;
+        }
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
             item.name = name.to_owned();
             item.display_name = Some(name.to_owned());
@@ -135,6 +145,20 @@ impl SessionPicker {
             .iter()
             .position(|index| self.items[*index].id == id)
             .unwrap_or_else(|| self.selected.min(self.filtered.len().saturating_sub(1)));
+    }
+
+    pub(crate) fn pending_delete(&self) -> Option<SessionId> {
+        match self.mode {
+            SessionPickerMode::ConfirmDelete(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rename_editor(&self) -> Option<&SessionRenameEditor> {
+        match &self.mode {
+            SessionPickerMode::Rename(rename) => Some(rename),
+            _ => None,
+        }
     }
 
     pub(crate) fn finish_delete(&mut self, id: SessionId) {

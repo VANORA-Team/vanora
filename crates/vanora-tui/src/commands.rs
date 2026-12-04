@@ -2415,7 +2415,6 @@ pub(crate) enum ClipboardPasteTarget {
         index: usize,
     },
     Editor(BracketedPasteTarget),
-    SessionRename(SessionId),
     Login(u64),
     ImSetup(usize),
 }
@@ -2904,15 +2903,6 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
             interaction: current_question_key(app)?,
             index: app.ask_form.current,
         }),
-        Target::SessionPicker => Some(
-            app.session_picker
-                .as_ref()?
-                .rename
-                .as_ref()
-                .map_or(ClipboardPasteTarget::Editor(target), |rename| {
-                    ClipboardPasteTarget::SessionRename(rename.session_id)
-                }),
-        ),
         Target::Prompt => Some(ClipboardPasteTarget::Prompt),
         _ => Some(ClipboardPasteTarget::Editor(target)),
     }

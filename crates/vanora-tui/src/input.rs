@@ -2159,7 +2159,7 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     if app
         .session_picker
         .as_ref()
-        .is_some_and(|picker| picker.rename.is_some() || picker.pending_delete.is_some())
+        .is_some_and(|picker| !matches!(picker.mode, SessionPickerMode::Browse))
     {
         return None;
     }
@@ -3941,12 +3941,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
 
     if let Some(mut picker) = app.session_picker.take() {
         let key = remap_selection_key(&keymap, &key);
-        if let Some(rename) = picker.rename.as_mut() {
+        if let SessionPickerMode::Rename(rename) = &mut picker.mode {
             let action = match key.code {
                 _ if keymap.matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) => Action::PasteClipboard,
                 KeyCode::Esc => {
                     app.status = "Session rename cancelled".to_owned();
-                    picker.rename = None;
+                    picker.mode = SessionPickerMode::Browse;
                     Action::None
                 }
                 KeyCode::Enter => {
@@ -3973,24 +3973,24 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.session_picker = Some(picker);
             return action;
         }
-        if let Some(session_id) = picker.pending_delete {
+        if let SessionPickerMode::ConfirmDelete(session_id) = picker.mode {
             let plain_n = key.code == KeyCode::Char('n')
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             match key.code {
                 KeyCode::Enter => {
-                    picker.pending_delete = None;
+                    picker.mode = SessionPickerMode::Browse;
                     app.session_picker = Some(picker);
                     app.status = format!("Deleting session {session_id}…");
                     return Action::DeleteSession(session_id);
                 }
                 KeyCode::Esc => {
-                    picker.pending_delete = None;
+                    picker.mode = SessionPickerMode::Browse;
                     app.status = "Session deletion cancelled".to_owned();
                 }
                 _ if plain_n => {
-                    picker.pending_delete = None;
+                    picker.mode = SessionPickerMode::Browse;
                     app.status = "Session deletion cancelled".to_owned();
                 }
                 _ => {}
@@ -4008,7 +4008,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 } else {
                     item.name.clone()
                 };
-                picker.rename = Some(SessionRenameEditor {
+                picker.mode = SessionPickerMode::Rename(SessionRenameEditor {
                     session_id: item.id,
                     name: LineEditor::at_end(current_name),
                 });
@@ -4064,7 +4064,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     && picker.query.is_empty()))
         {
             if let Some(item) = picker.filtered_item(picker.selected) {
-                picker.pending_delete = Some(item.id);
+                picker.mode = SessionPickerMode::ConfirmDelete(item.id);
                 app.status = "Delete session? Enter confirm · Esc cancel".to_owned();
             } else {
                 app.status = "No session selected to delete".to_owned();

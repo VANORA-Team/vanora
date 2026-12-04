@@ -1341,7 +1341,13 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
         ),
         Action::None
     ));
-    assert!(app.session_picker.as_ref().unwrap().rename.is_some());
+    assert!(
+        app.session_picker
+            .as_ref()
+            .unwrap()
+            .rename_editor()
+            .is_some()
+    );
     assert!(matches!(
         handle_key(
             &mut app,
@@ -1359,9 +1365,10 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
         ),
         Action::PasteClipboard
     ));
+    let target = clipboard_paste_target(&app).unwrap();
     assert!(!apply_clipboard_paste(
         &mut app,
-        ClipboardPasteTarget::SessionRename(id),
+        target,
         ClipboardPayload::Text(" done".to_owned()),
     ));
     match handle_key(
@@ -1386,7 +1393,7 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
     let mut picker = SessionPicker::new(vec![session_item(id, "old", None)], None, None);
     picker.query = LineEditor::at_end("old");
     picker.refilter();
-    picker.rename = Some(SessionRenameEditor {
+    picker.mode = SessionPickerMode::Rename(SessionRenameEditor {
         session_id: id,
         name: LineEditor::at("renamed", 3),
     });
@@ -1396,7 +1403,7 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
     let app = &tabs[0].app;
     let picker = app.session_picker.as_ref().unwrap();
     assert!(app.status.contains("Could not rename session"));
-    let draft = &picker.rename.as_ref().unwrap().name;
+    let draft = &picker.rename_editor().unwrap().name;
     assert_eq!(draft.as_str(), "renamed");
     assert_eq!(draft.cursor, 3);
     assert_eq!(picker.query.as_str(), "old");
@@ -1406,7 +1413,7 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
         .unwrap();
     rename_picked_session(&mut tabs, 0, &store, id, "renamed");
     let picker = tabs[0].app.session_picker.as_ref().unwrap();
-    assert!(picker.rename.is_none());
+    assert!(picker.rename_editor().is_none());
     assert!(picker.filtered.is_empty());
     assert_eq!(picker.items[0].display_name.as_deref(), Some("renamed"));
     assert_eq!(store.load(id).unwrap().display_name(), Some("renamed"));
@@ -2323,7 +2330,7 @@ fn session_picker_rename_uses_the_filtered_selection() {
     let rename = app
         .session_picker
         .as_ref()
-        .and_then(|picker| picker.rename.as_ref())
+        .and_then(SessionPicker::rename_editor)
         .expect("Ctrl+R opens the rename editor");
     assert_eq!(rename.session_id, beta);
     assert_eq!(rename.name, "beta notes");
@@ -2580,7 +2587,7 @@ fn session_picker_delete_requires_confirmation() {
         Action::None
     ));
     let picker = app.session_picker.as_ref().unwrap();
-    assert_eq!(picker.pending_delete, Some(beta));
+    assert_eq!(picker.pending_delete(), Some(beta));
     assert_eq!(picker.query, "", "Ctrl+D is not typed into the query");
 
     assert!(matches!(
@@ -2592,11 +2599,18 @@ fn session_picker_delete_requires_confirmation() {
         Action::None
     ));
     let picker = app.session_picker.as_ref().unwrap();
-    assert_eq!(picker.pending_delete, Some(beta));
+    assert_eq!(picker.pending_delete(), Some(beta));
     assert_eq!(
         picker.query, "",
         "other keys do not edit the query while confirming"
     );
+    assert!(clipboard_paste_target(&app).is_none());
+    assert!(focused_clipboard_text(&app).is_none());
+    assert!(!route_bracketed_paste(&mut app, "alpha"));
+    let picker = app.session_picker.as_ref().unwrap();
+    assert!(picker.query.is_empty());
+    assert_eq!(picker.selected, 1);
+    assert_eq!(picker.pending_delete(), Some(beta));
 
     assert!(matches!(
         handle_key(
@@ -2607,7 +2621,7 @@ fn session_picker_delete_requires_confirmation() {
         Action::None
     ));
     assert_eq!(
-        app.session_picker.as_ref().unwrap().pending_delete,
+        app.session_picker.as_ref().unwrap().pending_delete(),
         None,
         "Esc cancels the deletion"
     );
@@ -2632,7 +2646,25 @@ fn session_picker_delete_requires_confirmation() {
         .session_picker
         .as_ref()
         .expect("the picker stays open for the delete result");
-    assert_eq!(picker.pending_delete, None);
+    assert_eq!(picker.pending_delete(), None);
+}
+
+#[test]
+fn session_picker_drops_a_clipboard_read_from_a_previous_mount() {
+    let mut app = test_app();
+    app.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
+    let target = clipboard_paste_target(&app).unwrap();
+    app.clipboard_paste_focus = Some(target.clone());
+    let focus_version = app.clipboard_focus_version;
+
+    app.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
+    app.handle_worker_event(UiEvent::ClipboardPasteFinished {
+        target,
+        focus_version,
+        payload: ClipboardPayload::Text("old search".to_owned()),
+    });
+
+    assert!(app.session_picker.as_ref().unwrap().query.is_empty());
 }
 
 #[test]
@@ -2680,14 +2712,14 @@ fn session_picker_flags_follow_the_keymap_and_ctrl_backspace_deletes() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.query, "");
-    assert_eq!(picker.pending_delete, None);
+    assert_eq!(picker.pending_delete(), None);
 
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::CONTROL), 80),
         Action::None
     ));
     assert_eq!(
-        app.session_picker.as_ref().unwrap().pending_delete,
+        app.session_picker.as_ref().unwrap().pending_delete(),
         Some(alpha),
         "an empty query starts the delete confirmation"
     );

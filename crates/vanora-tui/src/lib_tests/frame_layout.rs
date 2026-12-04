@@ -1416,7 +1416,7 @@ fn a_press_does_not_confirm_a_session_delete() {
     let alpha = SessionId::new();
     let mut picker = session_picker_with(vec![session_item(alpha, "alpha notes", None)], None);
     // The delete confirmation's Enter deletes the session, so the press keeps away from it.
-    picker.pending_delete = Some(alpha);
+    picker.mode = SessionPickerMode::ConfirmDelete(alpha);
     let mut app = scrollable_app();
     app.session_picker = Some(picker);
     let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
@@ -1435,7 +1435,7 @@ fn a_press_does_not_confirm_a_session_delete() {
         app.session_picker
             .as_ref()
             .expect("the picker stays open")
-            .pending_delete,
+            .pending_delete(),
         Some(alpha)
     );
 }

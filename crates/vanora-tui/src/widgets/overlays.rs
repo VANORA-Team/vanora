@@ -21,14 +21,15 @@ use crate::{
     ModelScope, ModelThinkingLevelChoice, ModelThinkingStage, PermissionPreset,
     PickerMouseActivate, PickerMouseHits, PickerMousePanel, PickerMouseRow, PickerMouseTarget,
     SCOPED_MODELS_VISIBLE, ScopedModelsEditor, ScopedModelsEditorItem, SessionPicker,
-    SessionPickerItem, SessionScope, StreamingToolCall, TRUST_PICKER_OPTIONS, ThinkingSelection,
-    ToolCallDetails, display_width, distinct_model_name, filtered_scoped_models_indices, keymap,
-    login, model_picker_identity, model_thinking_level_choices, model_value_label,
-    model_with_provider, permission_preset_description, permission_preset_label,
-    permission_settings_description, sanitize_single_line, sanitize_terminal_text,
-    scoped_selection_is_enabled, session_picker_item_label, session_picker_item_stats,
-    session_picker_tree_prefixes, settings_row_value, streaming_arguments_preview, theme,
-    thinking_selection_label, unix_now_ms, widgets::text,
+    SessionPickerItem, SessionPickerMode, SessionScope, StreamingToolCall, TRUST_PICKER_OPTIONS,
+    ThinkingSelection, ToolCallDetails, display_width, distinct_model_name,
+    filtered_scoped_models_indices, keymap, login, model_picker_identity,
+    model_thinking_level_choices, model_value_label, model_with_provider,
+    permission_preset_description, permission_preset_label, permission_settings_description,
+    sanitize_single_line, sanitize_terminal_text, scoped_selection_is_enabled,
+    session_picker_item_label, session_picker_item_stats, session_picker_tree_prefixes,
+    settings_row_value, streaming_arguments_preview, theme, thinking_selection_label, unix_now_ms,
+    widgets::text,
 };
 
 /// The rows appended after the transcript body, in the order the ANSI string appended them.
@@ -1572,7 +1573,7 @@ fn session_picker_hint_runs(app: &App, picker: &SessionPicker, width: u16) -> [V
     let width = usize::from(width.max(1));
     let keymap = app.keymap.current();
     let keys = |action: &str| primary_display_keys(&keymap, action);
-    if picker.pending_delete.is_some() {
+    if picker.pending_delete().is_some() {
         let answers = hint_steps_text([
             (keys(keymap::SELECT_CONFIRM), "confirm"),
             (keys(keymap::SELECT_CANCEL), "cancel"),
@@ -1647,7 +1648,7 @@ fn session_picker_name_color(
     item: &SessionPickerItem,
     picker: &SessionPicker,
 ) -> Option<&'static str> {
-    if picker.pending_delete == Some(item.id) {
+    if picker.pending_delete() == Some(item.id) {
         Some("error")
     } else if picker.current_session == Some(item.id) {
         Some("accent")
@@ -1714,7 +1715,7 @@ fn session_picker_row_runs(
     let mut name_run = row_run(session_picker_name_color(item, picker), name);
     name_run.bold = selected;
     let cursor = if selected { "› " } else { "  " };
-    let right_color = if picker.pending_delete == Some(item.id) {
+    let right_color = if picker.pending_delete() == Some(item.id) {
         "error"
     } else {
         "dim"
@@ -1758,8 +1759,12 @@ fn session_picker_block(app: &App, width: u16) -> PickerBlock {
             .into_iter()
             .map(runs_row),
     );
-    rows.push(runs_row(query_row_runs(&picker.query, width, true)));
-    if let Some(rename) = &picker.rename {
+    rows.push(runs_row(query_row_runs(
+        &picker.query,
+        width,
+        matches!(picker.mode, SessionPickerMode::Browse),
+    )));
+    if let Some(rename) = picker.rename_editor() {
         let name: &str = &rename.name;
         let (before, after) = name
             .grapheme_indices(true)
@@ -3600,7 +3605,9 @@ mod tests {
     ) -> SessionPicker {
         let mut picker = SessionPicker::new(items, None, None);
         picker.selected = selected;
-        picker.rename = rename;
+        if let Some(rename) = rename {
+            picker.mode = SessionPickerMode::Rename(rename);
+        }
         picker
     }
 
@@ -3898,7 +3905,7 @@ mod tests {
                 let items = session_items(2);
                 let deleted = items[1].id;
                 let mut picker = session_picker_state(items, 1, None);
-                picker.pending_delete = Some(deleted);
+                picker.mode = SessionPickerMode::ConfirmDelete(deleted);
                 app.session_picker = Some(picker);
             }),
         );
@@ -5848,7 +5855,7 @@ mod tests {
         let items = aged_session_items(SessionId::new());
         let id = items[1].id;
         let mut picker = session_picker_state(items, 1, None);
-        picker.pending_delete = Some(id);
+        picker.mode = SessionPickerMode::ConfirmDelete(id);
         let app = app_with(|app| app.session_picker = Some(picker));
 
         let rows = session_picker(&app, 120);

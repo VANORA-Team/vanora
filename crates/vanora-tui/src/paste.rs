@@ -12,7 +12,8 @@ pub(crate) enum BracketedPasteTarget {
     Mcp(u64, mcp_picker::TextField),
     ModelPicker,
     ScopedModels,
-    SessionPicker,
+    SessionQuery(u64),
+    SessionRename(u64, SessionId),
     TreeSearch,
     Search,
     HistorySearch,
@@ -94,8 +95,14 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if app.scoped_models_editor.is_some() {
         return BracketedPasteTarget::ScopedModels;
     }
-    if app.session_picker.is_some() {
-        return BracketedPasteTarget::SessionPicker;
+    if let Some(picker) = &app.session_picker {
+        return match &picker.mode {
+            SessionPickerMode::Browse => Target::SessionQuery(picker.mount_id),
+            SessionPickerMode::Rename(rename) => {
+                Target::SessionRename(picker.mount_id, rename.session_id)
+            }
+            SessionPickerMode::ConfirmDelete(_) => Target::Ignored,
+        };
     }
     if app
         .branch_picker
@@ -204,15 +211,17 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             clamp_scoped_models_selection(app);
             false
         }
-        BracketedPasteTarget::SessionPicker => {
+        BracketedPasteTarget::SessionQuery(_) | BracketedPasteTarget::SessionRename(..) => {
             let pasted = single_line_paste(text);
             if let Some(picker) = app.session_picker.as_mut() {
-                if let Some(rename) = picker.rename.as_mut() {
-                    rename.name.insert(&pasted);
-                } else {
-                    picker.query.insert(&pasted);
-                    picker.refilter();
-                    picker.selected = 0;
+                match &mut picker.mode {
+                    SessionPickerMode::Rename(rename) => rename.name.insert(&pasted),
+                    SessionPickerMode::Browse => {
+                        picker.query.insert(&pasted);
+                        picker.refilter();
+                        picker.selected = 0;
+                    }
+                    SessionPickerMode::ConfirmDelete(_) => {}
                 }
             }
             false
@@ -290,12 +299,12 @@ pub(crate) fn focused_clipboard_text(
         }
         Target::ModelPicker => ("model search", &app.model_picker.as_ref()?.query),
         Target::ScopedModels => ("model scope search", &app.scoped_models_query),
-        Target::SessionPicker => {
+        Target::SessionQuery(_) | Target::SessionRename(..) => {
             let picker = app.session_picker.as_ref()?;
-            if let Some(rename) = &picker.rename {
-                ("session name", &rename.name)
-            } else {
-                ("session search", &picker.query)
+            match &picker.mode {
+                SessionPickerMode::Rename(rename) => ("session name", &rename.name),
+                SessionPickerMode::Browse => ("session search", &picker.query),
+                SessionPickerMode::ConfirmDelete(_) => return None,
             }
         }
         Target::TreeSearch => (

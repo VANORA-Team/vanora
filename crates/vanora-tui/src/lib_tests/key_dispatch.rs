@@ -837,10 +837,10 @@ fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
 
     let mut app = test_app();
     app.session_picker = Some(SessionPicker::new(Vec::new(), None, None));
-    assert_eq!(
+    assert!(matches!(
         bracketed_paste_target(&app),
-        BracketedPasteTarget::SessionPicker
-    );
+        BracketedPasteTarget::SessionQuery(_)
+    ));
     assert!(!route_bracketed_paste(&mut app, "beta\r\ngamma"));
     assert_eq!(
         app.session_picker.as_ref().unwrap().query,

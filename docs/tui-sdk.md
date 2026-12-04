@@ -45,6 +45,9 @@ field, including search boxes and inputs in SDK popups. `Ctrl+X` or
 `Ctrl+Shift+C` copies the focused field. In the model scope editor,
 `Ctrl+X` clears the scope and `Ctrl+Shift+C` copies the search text.
 Masked credentials accept paste.
+In `/resume`, clipboard shortcuts follow the search or rename field while
+editing. The delete confirmation keeps its keyboard and mouse focus until
+you confirm or cancel.
 
 Click **focus message** or press `Alt+C` to focus a displayed status or
 diagnostic. Use the same copy shortcut to copy its full text. Press
