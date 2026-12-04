@@ -1081,9 +1081,29 @@ pub(crate) fn working_row_layout(
     now: Instant,
 ) -> (Line<'static>, Vec<Line<'static>>) {
     let name = app.session_name.as_deref().map(sanitize_single_line);
-    let reserved_for_name = name
+    let presence = (app.participants.len() > 1).then(|| {
+        let names = app
+            .participants
+            .iter()
+            .take(3)
+            .map(|p| sanitize_single_line(&p.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if app.participants.len() > 3 {
+            format!("{} online ({names}…)", app.participants.len())
+        } else {
+            format!("{} online ({names})", app.participants.len())
+        }
+    });
+    let right_label = match (presence, name) {
+        (Some(presence), Some(name)) => Some(format!("{presence} · {name}")),
+        (Some(presence), None) => Some(presence),
+        (None, Some(name)) => Some(name),
+        (None, None) => None,
+    };
+    let reserved_for_name = right_label
         .as_ref()
-        .map_or(0, |name| (display_width(name) + 3).min(width / 3));
+        .map_or(0, |label| (display_width(label) + 3).min(width / 3));
     let mut left = Vec::new();
     if let Some(label) = working_label(app) {
         let waiting = app.state == RunState::AwaitingInteraction;
@@ -1109,7 +1129,7 @@ pub(crate) fn working_row_layout(
                 format!(" {}", format_elapsed(elapsed)),
             ));
         }
-        if matches!(app.state, RunState::Running | RunState::Connecting) {
+        if matches!(app.state, RunState::Running | RunState::Connecting) && !app.is_message_only() {
             let key = app
                 .keymap
                 .current()
@@ -1187,7 +1207,7 @@ pub(crate) fn working_row_layout(
 
     let mut line = text::line(left);
     let used = text::line_width(&line);
-    if let Some(name) = name {
+    if let Some(name) = right_label {
         let room = width.saturating_sub(used + 3);
         if room >= 6 {
             let name = truncate_right(&name, room);

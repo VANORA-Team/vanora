@@ -181,6 +181,12 @@ impl App {
             UiEvent::Agent(event) => self.handle_agent_event(event),
             UiEvent::WorkflowRuns(runs) => self.apply_workflow_runs(runs),
             UiEvent::BackgroundProcesses(processes) => self.apply_background_processes(processes),
+            UiEvent::ParticipantsChanged(participants) => {
+                if let Some(panel) = self.access_panel.as_mut() {
+                    panel.participants = participants.clone();
+                }
+                self.participants = participants;
+            }
             UiEvent::SessionMessageResult(message) => {
                 self.status = sanitize_terminal_text(&message)
             }

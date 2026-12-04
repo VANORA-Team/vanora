@@ -6,15 +6,17 @@ pub(crate) struct AccessPanel {
     pub(crate) identity: RemoteAccess,
     pub(crate) session_id: String,
     pub(crate) grants: Vec<RemoteSessionGrant>,
+    pub(crate) participants: Vec<vanora_protocol::SessionParticipant>,
     pub(crate) selected: usize,
     pub(crate) created_token: Option<RemoteCreatedGrant>,
+    pub(crate) naming: Option<(RemoteGrantPermission, String)>,
     pub(crate) confirmation: Option<AccessConfirmation>,
     pub(crate) status: String,
 }
 
 pub(crate) enum AccessConfirmation {
     Revoke(String),
-    SharePersonalDesktopHistory(RemoteGrantPermission),
+    SharePersonalDesktopHistory(RemoteGrantPermission, Option<String>),
 }
 
 pub(crate) struct DurablePanel {
@@ -196,10 +198,15 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
                     let expires_at = grant
                         .expires_at_ms
                         .map_or_else(|| "never".to_owned(), format_unix_ms);
+                    let participant_suffix = grant
+                        .participant_name
+                        .as_deref()
+                        .map(|name| format!(" ({})", sanitize_terminal_text(name)))
+                        .unwrap_or_default();
                     lines.push(access_row(
                         token,
                         format!(
-                            "{marker} {} · grant {} · created {} · expires {expires_at}",
+                            "{marker} {}{participant_suffix} · grant {} · created {} · expires {expires_at}",
                             grant.permission,
                             sanitize_terminal_text(&grant.grant_id),
                             format_unix_ms(grant.created_at_ms)
@@ -210,7 +217,7 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
             lines.push(text::line(Vec::new()));
             lines.push(access_row(
                 "muted",
-                "View grants can read this session. Full grants can send prompts and control it.",
+                "View: read-only. Message: send messages & answer targeted ask. Full: full control.",
             ));
         }
         RemoteAccess::Grant {
@@ -218,10 +225,16 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
             session_id,
             permission,
             expires_at_ms,
-            ..
+            participant_name,
         } => {
             lines.push(access_row("text", "Identity: guest bearer grant"));
             lines.push(access_row("text", format!("Permission: {permission}")));
+            if let Some(name) = participant_name {
+                lines.push(access_row(
+                    "text",
+                    format!("Participant: {}", sanitize_terminal_text(name)),
+                ));
+            }
             lines.push(access_row(
                 "text",
                 format!("Grant ID: {}", sanitize_terminal_text(grant_id)),
@@ -242,6 +255,30 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
                 "This token applies to this session only.",
             ));
         }
+    }
+    if !panel.participants.is_empty() {
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row("accent", "Online participants:"));
+        for participant in &panel.participants {
+            lines.push(access_row(
+                "text",
+                format!(
+                    "  • {} ({})",
+                    sanitize_terminal_text(&participant.name),
+                    participant.role
+                ),
+            ));
+        }
+    }
+    if let Some((permission, draft)) = &panel.naming {
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row(
+            "accent",
+            format!(
+                "Participant name for new {permission} grant (optional): {}_",
+                sanitize_terminal_text(draft)
+            ),
+        ));
     }
     if let Some(created) = &panel.created_token {
         lines.push(text::line(Vec::new()));
@@ -272,7 +309,7 @@ pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
                     sanitize_terminal_text(grant_id)
                 ),
             )),
-            AccessConfirmation::SharePersonalDesktopHistory(permission) => {
+            AccessConfirmation::SharePersonalDesktopHistory(permission, _) => {
                 lines.push(access_row(
                     "warning",
                     format!(
@@ -315,8 +352,10 @@ mod tests {
                 expires_at_ms: Some(1_700_003_600_000),
                 participant_name: None,
             }],
+            participants: Vec::new(),
             selected: 0,
             created_token: None,
+            naming: None,
             confirmation: None,
             status: String::new(),
         };

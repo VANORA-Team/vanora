@@ -929,6 +929,16 @@ pub(crate) fn append_user_transcript_message(
     text: &str,
     image_marker: &str,
 ) {
+    append_authored_user_transcript_message(transcript, None, false, text, image_marker);
+}
+
+pub(crate) fn append_authored_user_transcript_message(
+    transcript: &mut Transcript,
+    author: Option<&str>,
+    is_chitchat: bool,
+    text: &str,
+    image_marker: &str,
+) {
     transcript.interrupted_notice_shown = false;
     if !transcript.is_empty() {
         transcript.separate_message();
@@ -939,6 +949,16 @@ pub(crate) fn append_user_transcript_message(
     // they carry `userMessageBg` like the text does. The trailing blank row the block ends on sits
     // past the band, which is what separates the message from the output that follows it.
     let mut content = String::from("\n");
+    if let Some(author) = author.filter(|name| !name.is_empty()) {
+        let safe = crate::sanitize_single_line(author);
+        content.push_str("**");
+        content.push_str(&safe);
+        content.push_str("**");
+        if is_chitchat {
+            content.push_str(" *(chat)*");
+        }
+        content.push('\n');
+    }
     content.push_str(text);
     content.push_str(image_marker);
     // The message ends on a blank band row of its own; the row past the band separates it from

@@ -655,8 +655,10 @@ fn access_panel_for_test() -> AccessPanel {
         },
         session_id: "session".to_owned(),
         grants: Vec::new(),
+        participants: Vec::new(),
         selected: 0,
         created_token: None,
+        naming: None,
         confirmation: None,
         status: "access".to_owned(),
     }
@@ -669,6 +671,7 @@ fn sharing_personal_desktop_history_requires_explicit_confirmation() {
     panel.identity = RemoteAccess::Owner;
     panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(
         RemoteGrantPermission::View,
+        None,
     ));
     app.access_panel = Some(panel);
 

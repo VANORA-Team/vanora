@@ -410,7 +410,7 @@ fn legacy_render_access_panel(panel: &AccessPanel) -> String {
                 "\n{}\n",
                 row(
                     "muted",
-                    "View grants can read this session. Full grants can send prompts and control it."
+                    "View: read-only. Message: send messages & answer targeted ask. Full: full control."
                 )
             ));
         }
@@ -563,8 +563,10 @@ fn access_panel_for(identity: RemoteAccess) -> AccessPanel {
         identity,
         session_id: "session-1".to_owned(),
         grants: Vec::new(),
+        participants: Vec::new(),
         selected: 0,
         created_token: None,
+        naming: None,
         confirmation: None,
         status: "access".to_owned(),
     }

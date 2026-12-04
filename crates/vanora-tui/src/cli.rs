@@ -107,6 +107,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) server_token: Option<String>,
 
+    /// Display name shown to other participants when joining a shared remote session.
+    #[arg(long = "participant-name", value_name = "NAME")]
+    pub(crate) participant_name: Option<String>,
+
     /// Attach to the user-level Vanora daemon, starting it when it is not
     /// running. Uses a new session unless --session is given.
     #[arg(long)]

@@ -15,6 +15,9 @@ enum Handler {
     OptionalSettings(fn(&mut App, Option<&SettingSender>, &str) -> bool),
     Session(CommandHandler),
     Prompt(fn(&mut Tab) -> Option<&'static str>),
+    /// Forward the full slash-prefixed text as a normal prompt once non-empty
+    /// arguments are supplied (used by multi-user `/chat` and `/advise`).
+    ForwardPrompt,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +49,7 @@ pub(crate) struct SlashCommand {
     handler: Handler,
     suggest_during: SuggestDuring,
     allow_view_only: bool,
+    allow_message_only: bool,
     allow_pending: bool,
     requires_host_access: bool,
     local_only: bool,
@@ -68,6 +72,7 @@ impl SlashCommand {
             nested_arguments: &[],
             suggest_during: SuggestDuring::Editing,
             allow_view_only: false,
+            allow_message_only: false,
             allow_pending: true,
             requires_host_access: false,
             local_only: false,
@@ -120,6 +125,12 @@ impl SlashCommand {
 
     const fn view_only(mut self) -> Self {
         self.allow_view_only = true;
+        self.allow_message_only = true;
+        self
+    }
+
+    const fn message_only(mut self) -> Self {
+        self.allow_message_only = true;
         self
     }
 
@@ -158,6 +169,8 @@ impl SlashCommand {
             Some("available in local sessions")
         } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
+        } else if !self.allow_message_only && access.message_only {
+            Some("unavailable for message-only guests")
         } else if self.requires_host_access && access.session_grant {
             Some("restricted to Core host access")
         } else if !matches!(access.state, RunState::Editing | RunState::Running) {
@@ -188,13 +201,14 @@ pub(crate) struct CommandAccess {
     state: RunState,
     remote: bool,
     view_only: bool,
+    message_only: bool,
     session_grant: bool,
     pending: bool,
 }
 
 impl CommandAccess {
     pub(crate) fn allows_prompt_resources(self) -> bool {
-        self.state == RunState::Editing && !self.view_only && !self.pending
+        self.state == RunState::Editing && !self.view_only && !self.message_only && !self.pending
     }
 }
 
@@ -204,6 +218,7 @@ impl From<RunState> for CommandAccess {
             state,
             remote: false,
             view_only: false,
+            message_only: false,
             session_grant: false,
             pending: false,
         }
@@ -216,6 +231,7 @@ impl From<&App> for CommandAccess {
             state: app.state,
             remote: app.remote_access.is_some(),
             view_only: app.is_view_only(),
+            message_only: app.is_message_only(),
             session_grant: app
                 .remote_access
                 .as_ref()
@@ -303,6 +319,12 @@ impl PromptSubmission {
                         SubmissionOutcome::Blocked,
                         SubmissionOutcome::PreparedPrompt,
                     );
+                }
+                false
+            }
+            Handler::ForwardPrompt => {
+                if !self.arguments().trim().is_empty() {
+                    return SubmissionOutcome::Prompt;
                 }
                 false
             }
@@ -573,6 +595,22 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both)
     .view_only(),
     Command::new(
+        "chat",
+        "Send a human-only side message without invoking the agent",
+        "<message>",
+        Handler::ForwardPrompt,
+    )
+    .suggest_during(Both)
+    .message_only(),
+    Command::new(
+        "advise",
+        "Ask the room coordinator for brief read-only technical advice",
+        "<message>",
+        Handler::ForwardPrompt,
+    )
+    .suggest_during(Both)
+    .message_only(),
+    Command::new(
         "follow-up",
         "Queue a follow-up message while the agent is running",
         "<message>",
@@ -580,6 +618,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .aliases(&["followup"])
     .suggest_during(Both)
+    .message_only()
     .requires_settled_session(),
     // A fork copies the path up to an earlier message into a new tab, so the running turn is
     // neither copied nor touched.

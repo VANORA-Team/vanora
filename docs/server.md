@@ -615,7 +615,7 @@ and session grant tokens; permissions differ by route.
 | `GET` | `/v2/sessions/{session_id}/previews/{preview_id}` | Owner, paired device, or matching grant | Download the latest HTML preview for that ID on the active branch. |
 | `POST` | `/v2/sessions/{session_id}/fork` | Owner or paired device | Create an independent session copied through a selected entry. |
 | `GET` | `/v2/sessions/{session_id}/grants` | Owner | List unrevoked, unexpired grants for a session. |
-| `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view` or `full` bearer grant, optionally with an expiry. |
+| `POST` | `/v2/sessions/{session_id}/grants` | Owner | Create a `view`, `message`, or `full` bearer grant, optionally with an expiry and bound `participantName`. |
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant. |
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner, paired device, or matching grant | Upgrade to the session RPC and event stream. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List compiled Durable task definitions available to this server. |
@@ -832,31 +832,35 @@ Responses include `protocolVersion: 4`. The `/v2` path is the HTTP route prefix;
 the protocol version is reported separately. `GET /v2/access` returns
 `principal: {"kind":"owner"}` for the owner, `{"kind":"paired","deviceId":"…"}`
 for a paired LAN device, or a grant principal containing `grantId`, `sessionId`,
-`permission`, and `expiresAtMs`.
+`permission`, `expiresAtMs`, and optional `participantName`.
 `GET /v2/sessions` returns the `sessions` array of IDs and a parallel
 `sessionSummaries` array. Each summary includes `sessionId`, `createdAtMs`,
 `entryCount`, optional `sessionName`, and optional `activeLeaf`. A grant token
 is bound to one session. Both arrays contain that session while it is active
 and the grant allows access.
 
-Create a grant with a JSON body such as `{"permission":"view"}` or
-`{"permission":"full"}`. Add a positive `expiresInMs` integer to set its
-lifetime relative to creation, for example
-`{"permission":"view","expiresInMs":3600000}` for one hour. Omitting it
-preserves the current non-expiring behavior; zero or a duration that overflows
-the stored timestamp returns `400`. The response includes its `grantId`,
-`sessionId`, permission, `createdAtMs`, `revokedAtMs`, `expiresAtMs`, and
-`bearerToken`. `expiresAtMs` is `null` when no expiry was requested. The bearer
+Create a grant with a JSON body such as `{"permission":"view"}`,
+`{"permission":"message"}`, or `{"permission":"full"}`. Add a positive
+`expiresInMs` integer to set its lifetime relative to creation, for example
+`{"permission":"message","expiresInMs":3600000,"participantName":"Alice"}` for
+a one-hour collaborator grant bound to the display name `Alice`. Omitting
+`expiresInMs` preserves the non-expiring behavior; zero or a duration that
+overflows the stored timestamp returns `400`. When `participantName` is set on
+a grant (1–48 single-line non-control characters), the server uses that bound
+name authoritatively and ignores any `?participantName=` WebSocket query value.
+The response includes `grantId`, `sessionId`, `permission`, `createdAtMs`,
+`revokedAtMs`, `expiresAtMs`, optional `participantName`, and `bearerToken`.
+`expiresAtMs` is `null` when no expiry was requested. The bearer
 token is returned only at creation; it cannot be recovered from the grants
 database. `GET` on the grants route returns active grant metadata without
 bearer tokens and excludes expired grants. Expired grants may still be revoked
 by ID; revoking an unknown or already-revoked grant returns `404`.
 
-If the session records access to a personal desktop, both View and Full grant
-creation return `409 personal_desktop_history_confirmation_required` unless the
-request includes `"confirmPersonalDesktopHistory": true`. The owner must
-confirm separately because session history can include model descriptions of
-the desktop. The TUI access panel prompts for this confirmation. Sessions
+If the session records access to a personal desktop, View, Message, and Full
+grant creation return `409 personal_desktop_history_confirmation_required`
+unless the request includes `"confirmPersonalDesktopHistory": true`. The owner
+must confirm separately because session history can include model descriptions
+of the desktop. The TUI access panel prompts for this confirmation. Sessions
 that only use dedicated test desktops can be shared through the usual flow.
 
 Grant revocation and expiry are enforced on each incoming WebSocket RPC. An
@@ -926,7 +930,7 @@ Rust clients can use `archive_session`, `list_archived_sessions`, and
 `restore_session` on `RemoteServerClient`. Start a new session coordinator
 after the owner restores a session.
 
-## `view` and `full` access
+## `view`, `message`, and `full` access
 
 The owner token can access all persisted sessions and all owner-only HTTP and
 RPC operations. A paired LAN device has host-level access to manage and drive
@@ -935,36 +939,43 @@ management, Durable task routes, live Computer Use controls, and host-file
 export (`export_html`) remain strictly owner-only. A session grant is a bearer
 capability for one session, not a user account.
 
-| Capability | Owner | Paired device | `view` grant | `full` grant |
-| --- | --- | --- | --- | --- |
-| Read session state and history | Yes | Yes | Yes | Yes |
-| Download a saved session as HTML (`GET …/export.html`) | Yes | Yes | Yes | Yes |
-| Prompt, steer, queue follow-up, abort, clear queue | Yes | Yes | No | Yes |
-| Answer `ask` questions or tool permission requests | Yes | Yes | No | Yes |
-| Change the session sandbox or approval policy | Yes | Yes | No | No |
-| Create, archive, rename, delete, or fork sessions over HTTP | Yes | Yes | No | No |
-| Switch to a new session; fork or clone over WebSocket | Yes | Yes | No | No |
-| Create, list, or revoke grants; manage Durable tasks | Yes | No | No | No |
-| Export a session to a host file (`export_html` RPC) | Yes (writable, non-task session) | No | No | No |
+| Capability | Owner | Paired device | `view` grant | `message` grant | `full` grant |
+| --- | --- | --- | --- | --- | --- |
+| Read session state and history | Yes | Yes | Yes | Yes | Yes |
+| Download a saved session as HTML (`GET …/export.html`) | Yes | Yes | Yes | Yes | Yes |
+| Send messages (`prompt`, `steer`, `follow_up`) | Yes | Yes | No | Yes | Yes |
+| Answer `ask` questions addressed to self or `"everyone"` | Yes | Yes | No | Yes | Yes |
+| Approve tool `Permission` or `PlanApproval` requests | Yes | Yes | No | No | Yes (single-user); Owner-only in multi-user mode |
+| Abort runs, clear queue, run `!bash`, switch model/thinking, compact | Yes | Yes | No | No | Yes |
+| Change the session sandbox or approval policy | Yes | Yes | No | No | No |
+| Create, archive, rename, delete, or fork sessions over HTTP | Yes | Yes | No | No | No |
+| Switch to a new session; fork or clone over WebSocket | Yes | Yes | No | No | No |
+| Create, list, or revoke grants; manage Durable tasks | Yes | No | No | No | No |
+| Export a session to a host file (`export_html` RPC) | Yes (writable, non-task session) | No | No | No | No |
 
 The read-only RPC commands are `get_state`, `get_messages`,
 `get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`,
-`get_session_stats`, and `get_commands`. Both grant types may use these
+`get_session_stats`, and `get_commands`. All three grant types may use these
 commands. `get_available_models` and `get_available_thinking_levels` are not in
-the `view` allowance: they expose the server-wide model catalog and require the
-owner, a paired device, or a `full` grant, matching the access rule for
-`GET /v2/models`. `full` also allows the normal session control commands and
-interaction replies, but it does not allow a grant holder to create grants or
-change which session the connection is attached to. Changing the permission
-preset or axes requires an owner or paired-device connection. `export_html`
-writes directly to the Core host filesystem and is strictly owner-only: it is
-rejected for paired devices, session grants, Host task sessions, and sessions
-whose effective permissions are `read-only`.
+the `view` or `message` allowance: they expose the server-wide model catalog
+and require the owner, a paired device, or a `full` grant, matching the access
+rule for `GET /v2/models`. A `message` grant additionally permits `prompt`,
+`steer`, `follow_up`, and `reply_interaction` strictly for `ask` question
+answers (`answer` / `answers`), while rejecting `bash`, `abort`, `clear_queue`,
+`compact`, model/thinking switches, session settings, path completions, and
+permission/plan approvals. `full` also allows the normal session control
+commands and interaction replies, but it does not allow a grant holder to
+create grants or change which session the connection is attached to. Changing
+the permission preset or axes requires an owner or paired-device connection.
+`export_html` writes directly to the Core host filesystem and is strictly
+owner-only: it is rejected for paired devices, session grants, Host task
+sessions, and sessions whose effective permissions are `read-only`.
 
 `get_state` includes `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`, `goal`,
 `todos`, `plan`, `permission`, `permissionPreset`, `isBusy`, `isBashRunning`,
-`isCompacting`, and `pendingMessageCount`. `permission` reports the axes in
+`isCompacting`, `pendingMessageCount`, and (when multi-user collaboration is
+active) `participants`. `permission` reports the axes in
 force (`sandboxMode`, `approvalPolicy`, `autoReview`) and `permissionPreset`
 names the matching bundle, or `custom` after an axis was set individually.
 `pendingSteeringCount` and `pendingFollowUpCount` show the breakdown of the
@@ -976,6 +987,60 @@ during direct Bash or manual compaction, and while queued work remains.
 `isCompacting` identifies active manual or automatic compaction.
 `isBashRunning` identifies the direct Bash operation.
 Snapshot-only readers may omit live worker fields.
+
+### Multi-user shared sessions
+
+Creating a `message` grant (via `POST /v2/sessions/{session_id}/grants` or `m`
+in the TUI `/access` panel) activates multi-user room mode for that session
+while leaving ordinary single-user, `view`-only, and `full`-only sessions
+unchanged.
+
+- **Server-authoritative identity and presence**: Each WebSocket connection
+  resolves a `MessageAuthor` (`id`, `name`, `role`). A grant's server-bound
+  `participantName` always overrides `?participantName=` on the WebSocket URL;
+  otherwise a validated `?participantName=` (or `--participant-name` in the
+  TUI) is used, falling back to `Owner`, `Paired-<short>`, or `Guest-<short>`.
+  Connected participants are announced via ephemeral
+  `session_participants_changed` events (without advancing replay cursors) and
+  reported in `get_state.participants`. Persisted user messages record `author`
+  and `room_class`, and model context renders non-chitchat turns as
+  `[Name (role)]: ...`.
+- **3-way room routing and Super Agent / worker context separation**:
+  Incoming turns are classified into:
+  - `chitchat`: human-to-human side-talk; persisted and broadcast immediately
+    with `roomClass: "chitchat"`, settles with `session_settled.silent = true`
+    (zero main-turn tokens, no assistant reply), and is excluded from both the
+    Super Agent and forked worker contexts.
+  - `advise`: human technical debate/disagreement; the Super Agent replies
+    briefly in read-only mode (delegating only to read-only explorers if
+    needed).
+  - `command`: actionable request; the Super Agent keeps the shared room
+    context concise (limited to coordination tools such as `agent`, `workflow`,
+    `task_*`, `send_message`, `list_agents`, `agent_workspaces`, `ask`, `todo`,
+    `goal`, and `search_sessions`) and delegates workspace reads, edits, and
+    shell commands to isolated worker subagents.
+  Explicit shortcuts bypass classification: `/chat <msg>` forces silent
+  chitchat, `/advise <msg>` forces brief advice, and `@vanora` / `@ai` /
+  `@agent` skips `chitchat`. A secondary `[[NO_REPLY]]` stream-prefix sentinel
+  also settles silently if the model decides no reply is needed.
+- **Targeted `ask`**: The `ask` tool accepts an optional `target` (participant
+  name, participant ID, or `"everyone"`), defaulting to the speaker who
+  triggered the turn. `InteractionKind::Question` carries `target`; only the
+  addressed participant (or the Host Owner as fallback) may answer, and answers
+  are returned with responder attribution (`"<Name> (<role>) answered:\n..."`).
+- **Host Owner approval and 4-layer privacy guardrails**:
+  - Tool `Permission` requests set `ownerOnly: true` and `requestedBy`; both
+    `Permission` and `PlanApproval` require Host Owner approval. Collaborator
+    turns tighten `DangerFullAccess` down to `WorkspaceWrite` + `OnRequest`,
+    and personal desktop `computer_use` is disabled for the shared session.
+  - Sensitive credential paths (such as `.env*`, `~/.ssh`, `~/.aws`, `~/.kube`,
+    `~/.vanora/auth.json`, `grants.sqlite`, private keys, and token files) are
+    hard-denied to file tools, sensitive host environment variables are
+    stripped from shell/sandbox processes, a session `SecretRedactor` scrubs
+    host secrets, provider API keys, server owner tokens, and minted grant
+    tokens to `[redacted]` across tool output, permission payloads, assistant
+    streams, and subagent summaries, and explicit privacy redlines are injected
+    into the Super Agent prompt.
 
 ## Managing saved sessions
 
@@ -1907,5 +1972,5 @@ which has its own session store and local JSONL RPC workers. The App and Relay
 network service are maintained upstream. The server does not provide user
 accounts or trusted-proxy identity headers. Multiple sessions
 can run in one server process, but they share the server's startup
-configuration and owner credential; session grants provide per-session `view`
-or `full` bearer access without creating user accounts.
+configuration and owner credential; session grants provide per-session `view`,
+`message`, or `full` bearer access without creating user accounts.

@@ -4499,15 +4499,24 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     }
 
     if let Some(panel) = app.access_panel.as_ref() {
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if panel.naming.is_some() {
+            return match key.code {
+                KeyCode::Esc => Action::Access(AccessAction::CancelName),
+                KeyCode::Enter => Action::Access(AccessAction::SubmitName),
+                KeyCode::Backspace => Action::Access(AccessAction::NameBackspace),
+                KeyCode::Char(ch) if unmodified => Action::Access(AccessAction::NameChar(ch)),
+                _ => Action::None,
+            };
+        }
         if key.code == KeyCode::Esc
             || key.code == KeyCode::Char('q')
             || keymap.matches(&key, keymap::ACCESS_TOGGLE)
         {
             return Action::Access(AccessAction::Close);
         }
-        let unmodified = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if let Some(confirmation) = &panel.confirmation {
             return match (confirmation, key.code) {
                 (_, KeyCode::Char('y')) if unmodified => Action::Access(AccessAction::Confirm),
@@ -4529,6 +4538,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 KeyCode::Char('v') if unmodified => {
                     Action::Access(AccessAction::Create(RemoteGrantPermission::View))
                 }
+                KeyCode::Char('m') if unmodified => Action::Access(AccessAction::BeginNamedCreate(
+                    RemoteGrantPermission::Message,
+                )),
                 KeyCode::Char('f') if unmodified => {
                     Action::Access(AccessAction::Create(RemoteGrantPermission::Full))
                 }
@@ -4649,7 +4661,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
-    if prompt_editor_active(app) {
+    if prompt_editor_active(app) && app.can_control_session() {
         if keymap.matches(&key, keymap::THINKING_CYCLE) {
             return Action::CycleThinkingLevel;
         }
@@ -4710,6 +4722,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             if keymap.matches(&key, keymap::APP_INTERRUPT)
                 && (app.state == RunState::Running || app.bash_running)
             {
+                if app.is_message_only() {
+                    app.status = "Message-only guest · cancellation is disabled".to_owned();
+                    return Action::None;
+                }
                 return Action::Cancel;
             }
             if keymap.matches(&key, keymap::INPUT_NEW_LINE)
@@ -4912,6 +4928,35 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             _ => Action::None,
         },
         RunState::AwaitingInteraction => {
+            let can_answer = app
+                .current_interaction()
+                .is_none_or(|req| app.can_answer_interaction(req.kind()));
+            if !can_answer {
+                return match key.code {
+                    KeyCode::PageUp => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_add(5);
+                        Action::None
+                    }
+                    KeyCode::PageDown => {
+                        app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(5);
+                        Action::None
+                    }
+                    _ => {
+                        app.status = match app.current_interaction().map(UiInteractionRequest::kind)
+                        {
+                            Some(InteractionKind::Question {
+                                target: Some(target),
+                                ..
+                            }) => format!(
+                                "Waiting for {} to answer",
+                                sanitize_single_line(&target.participant_name)
+                            ),
+                            _ => "Waiting for Host Owner approval".to_owned(),
+                        };
+                        Action::None
+                    }
+                };
+            }
             let cancels = keymap.matches(&key, keymap::SELECT_CANCEL)
                 || keymap.matches(&key, keymap::APP_INTERRUPT);
             // A non-blocking question holds no run, and there may be none to interrupt, so the
@@ -5389,8 +5434,10 @@ mod authorization_key_tests {
             identity: RemoteAccess::Owner,
             session_id: "session".to_owned(),
             grants: Vec::new(),
+            participants: Vec::new(),
             selected: 0,
             created_token: None,
+            naming: None,
             confirmation: None,
             status: String::new(),
         }
@@ -5470,6 +5517,7 @@ mod authorization_key_tests {
             let mut panel = owner_access_panel();
             panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(
                 RemoteGrantPermission::Full,
+                None,
             ));
             app.access_panel = Some(panel);
             let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char('y'), modifiers), 80);

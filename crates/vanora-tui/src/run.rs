@@ -291,9 +291,15 @@ pub(crate) fn start_prompt(
     } else {
         format!(" [{image_count} image(s) attached]")
     };
-    append_submitted_prompt(&mut tab.app.transcript, prompt, &attached);
-    tab.app.painted_submitted_prompt = true;
-    tab.app.painted_submitted_prompt_text = Some(prompt.to_owned());
+    // Multi-user rooms render the server's broadcast in authoritative order.
+    if tab.app.is_multi_user() {
+        tab.app.painted_submitted_prompt = false;
+        tab.app.painted_submitted_prompt_text = None;
+    } else {
+        append_submitted_prompt(&mut tab.app.transcript, prompt, &attached);
+        tab.app.painted_submitted_prompt = true;
+        tab.app.painted_submitted_prompt_text = Some(prompt.to_owned());
+    }
     if !prompt.is_empty() && tab.app.session_name.is_none() && tab.title.starts_with("Session ") {
         tab.set_session_title(prompt);
     }
@@ -803,7 +809,7 @@ async fn run_with_args(
         {
             bail!("local provider and --resume options cannot be combined with --server or --host");
         }
-        let client = if let Some(name) = args.host.as_deref() {
+        let mut client = if let Some(name) = args.host.as_deref() {
             host_profiles
                 .get(name)
                 .with_context(|| format!("unknown host {name:?} in the host profiles"))?
@@ -821,6 +827,9 @@ async fn run_with_args(
                 token,
             )?
         };
+        if let Some(participant_name) = args.participant_name.as_deref() {
+            client = client.with_participant_name(participant_name)?;
+        }
         let remote =
             RemoteSessionMode::connect(client, args.host.as_deref().map(Arc::from), keymap).await?;
         if remote.access.is_view_only() && !prompt.trim().is_empty() {
@@ -2291,9 +2300,22 @@ async fn run_with_args(
                                 let app = &mut tabs[active_tab].app;
                                 app.status = app.signed_out_status().to_owned();
                             } else if tabs[active_tab].app.state == RunState::Running {
-                                tabs[active_tab].app.status =
-                                    "While running, use /steer <message> or /follow-up <message>"
-                                        .to_owned();
+                                if tabs[active_tab].app.is_multi_user() {
+                                    let remote = matches!(mode, SessionMode::Remote(_));
+                                    let tab = &mut tabs[active_tab];
+                                    let _ = send_tui_queued_input(
+                                        &mut tab.app,
+                                        &tab.queue_tx,
+                                        remote,
+                                        QueueInputMode::FollowUp,
+                                        prompt.to_owned(),
+                                        prompt.to_owned(),
+                                    );
+                                } else {
+                                    tabs[active_tab].app.status =
+                                        "While running, use /steer <message> or /follow-up <message>"
+                                            .to_owned();
+                                }
                                 tabs[active_tab].app.follow_output();
                             } else if matches!(mode, SessionMode::Remote(_))
                                 && let Some(error) = remote_prompt_size_error(
@@ -2340,6 +2362,11 @@ async fn run_with_args(
                             command,
                             exclude_from_context,
                         } => {
+                            if !tabs[active_tab].app.can_control_session() {
+                                tabs[active_tab].app.status =
+                                    "Direct shell commands require full session control".to_owned();
+                                continue;
+                            }
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             if setting_tx
                                 .send(SessionSettingRequest::Bash {
@@ -2368,6 +2395,9 @@ async fn run_with_args(
                             if tab.app.is_view_only() {
                                 tab.app.status =
                                     "View-only guest · cancellation is disabled".to_owned();
+                            } else if tab.app.is_message_only() {
+                                tab.app.status =
+                                    "Message-only guest · cancellation is disabled".to_owned();
                             } else if !host_tasks::cancel_managed_task(tab, mode, &event_tx) {
                                 if tab.app.bash_running {
                                     let sent = match mode {
@@ -2399,6 +2429,12 @@ async fn run_with_args(
                             if tabs[active_tab].app.is_view_only() {
                                 tabs[active_tab].app.status =
                                     "View-only guest · interactions cannot be answered".to_owned();
+                            } else if tabs[active_tab].app.current_interaction().is_some_and(
+                                |req| !tabs[active_tab].app.can_answer_interaction(req.kind()),
+                            ) {
+                                tabs[active_tab].app.status =
+                                    "This interaction is waiting for another participant or the Host Owner"
+                                        .to_owned();
                             } else if let Some(reply) =
                                 tabs[active_tab].app.respond_to_interaction(response)
                             {
@@ -3567,6 +3603,7 @@ async fn run_with_args(
                                     &remote.client,
                                     remote.access.clone(),
                                     session_id,
+                                    tabs[active_tab].app.participants.clone(),
                                 )
                                 .await;
                                 tabs[active_tab].app.access_panel = Some(panel);

@@ -552,6 +552,8 @@ pub(crate) struct App {
     pub(crate) http_idle_timeout_ms: u64,
     pub(crate) queue_modes_initialized: bool,
     pub(crate) workspace_root: Option<PathBuf>,
+    /// Live connected participants in a shared remote session.
+    pub(crate) participants: Vec<vanora_protocol::SessionParticipant>,
     pub(crate) bash_running: bool,
     /// The `!` command still running, streamed above the transcript tail until it finishes.
     pub(crate) live_bash: Option<LiveBash>,
@@ -898,6 +900,7 @@ impl App {
             http_idle_timeout_ms: DEFAULT_HTTP_IDLE_TIMEOUT_MS,
             queue_modes_initialized: false,
             workspace_root: None,
+            participants: Vec::new(),
             bash_running: false,
             live_bash: None,
         }
@@ -913,6 +916,68 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    pub(crate) fn is_message_only(&self) -> bool {
+        self.remote_access
+            .as_ref()
+            .is_some_and(RemoteAccess::is_message_only)
+    }
+
+    pub(crate) fn can_control_session(&self) -> bool {
+        self.remote_access
+            .as_ref()
+            .is_none_or(RemoteAccess::can_control_session)
+    }
+
+    pub(crate) fn is_session_owner(&self) -> bool {
+        self.remote_access
+            .as_ref()
+            .is_none_or(RemoteAccess::is_owner)
+    }
+
+    pub(crate) fn local_participant_id(&self) -> Option<String> {
+        self.remote_access
+            .as_ref()
+            .map(RemoteAccess::participant_id)
+    }
+
+    pub(crate) fn is_multi_user(&self) -> bool {
+        self.participants.len() > 1 || self.is_message_only()
+    }
+
+    /// Whether this client is permitted to resolve `kind`.
+    pub(crate) fn can_answer_interaction(&self, kind: &InteractionKind) -> bool {
+        match kind {
+            InteractionKind::Permission { owner_only, .. } => {
+                if *owner_only {
+                    self.is_session_owner()
+                } else {
+                    self.can_control_session()
+                }
+            }
+            InteractionKind::PlanApproval { .. } => {
+                if self.is_multi_user() {
+                    self.is_session_owner()
+                } else {
+                    self.can_control_session()
+                }
+            }
+            InteractionKind::HostCoordination { .. } => self.is_session_owner(),
+            InteractionKind::Question { target, .. } => {
+                if self.is_view_only() {
+                    return false;
+                }
+                match target {
+                    Some(target) if !target.is_any() => {
+                        self.is_session_owner()
+                            || self.local_participant_id().as_deref()
+                                == Some(target.participant_id.as_str())
+                    }
+                    _ => true,
+                }
+            }
+        }
     }
 
     pub(crate) fn sync_image_preview_settings(&mut self) {

@@ -2005,6 +2005,18 @@ pub(crate) async fn run_remote_session_connection(
                                 .get("sessionName")
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_owned);
+                            let participants = data
+                                .get("participants")
+                                .and_then(|value| {
+                                    serde_json::from_value::<Vec<vanora_protocol::SessionParticipant>>(
+                                        value.clone(),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default();
+                            event_tx
+                                .send((tab_id, UiEvent::ParticipantsChanged(participants)))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             event_tx
                                 .send((tab_id, UiEvent::SessionNameInfo(session_name.clone())))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -3171,7 +3183,7 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                     append_runtime_notification(&mut transcript, text);
                 }
             }
-            "user" | "user_with_images" => {
+            "user" | "user_with_images" | "user_at" => {
                 let text = payload.and_then(serde_json::Value::as_str).or_else(|| {
                     payload
                         .and_then(|value| value.get("text"))
@@ -3186,7 +3198,23 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                     let text = text.map(sanitize_terminal_text).unwrap_or_default();
                     let image_marker = if has_images { " [image]" } else { "" };
                     if has_images || !append_deferred_answers(&mut transcript, &text) {
-                        append_user_transcript_message(&mut transcript, &text, image_marker);
+                        let author = payload
+                            .and_then(|value| value.get("author"))
+                            .and_then(|author| author.get("name"))
+                            .and_then(serde_json::Value::as_str);
+                        let is_chitchat = payload
+                            .and_then(|value| {
+                                value.get("room_class").or_else(|| value.get("roomClass"))
+                            })
+                            .and_then(serde_json::Value::as_str)
+                            == Some("chitchat");
+                        append_authored_user_transcript_message(
+                            &mut transcript,
+                            author,
+                            is_chitchat,
+                            &text,
+                            image_marker,
+                        );
                     }
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
@@ -3430,6 +3458,19 @@ pub(crate) fn handle_remote_record(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
+            if event_type == vanora_protocol::EVENT_SESSION_PARTICIPANTS_CHANGED {
+                if let Some(participants) = event.get("participants").and_then(|value| {
+                    serde_json::from_value::<Vec<vanora_protocol::SessionParticipant>>(
+                        value.clone(),
+                    )
+                    .ok()
+                }) {
+                    event_tx
+                        .send((tab_id, UiEvent::ParticipantsChanged(participants)))
+                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                }
+                return Ok(());
+            }
             if event_type == "session_model_changed" {
                 let model_info = event.get("model").filter(|model| {
                     model

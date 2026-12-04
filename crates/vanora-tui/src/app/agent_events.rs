@@ -784,7 +784,22 @@ impl App {
                 } else {
                     format!(" [{image_count} image(s) attached]")
                 };
-                append_user_transcript_message(&mut self.transcript, &text, &attached);
+                let author = message
+                    .get("author")
+                    .and_then(|author| author.get("name"))
+                    .and_then(Value::as_str);
+                let is_chitchat = message
+                    .get("roomClass")
+                    .or_else(|| message.get("room_class"))
+                    .and_then(Value::as_str)
+                    == Some("chitchat");
+                append_authored_user_transcript_message(
+                    &mut self.transcript,
+                    author,
+                    is_chitchat,
+                    &text,
+                    &attached,
+                );
             }
             self.transcript.record_message_images(message);
             self.follow_stream_output();

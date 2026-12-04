@@ -6733,7 +6733,7 @@ pub(crate) fn handle_tui_queue_input_command(
     )
 }
 
-fn send_tui_queued_input(
+pub(crate) fn send_tui_queued_input(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
     remote: bool,

@@ -122,13 +122,16 @@ pub(crate) async fn open_access_panel(
     client: &RemoteServerClient,
     identity: RemoteAccess,
     session_id: String,
+    participants: Vec<vanora_protocol::SessionParticipant>,
 ) -> AccessPanel {
     let mut panel = AccessPanel {
         identity,
         session_id,
         grants: Vec::new(),
+        participants,
         selected: 0,
         created_token: None,
+        naming: None,
         confirmation: None,
         status: String::new(),
     };
@@ -171,7 +174,44 @@ pub(crate) async fn handle_access_action(
             }
         }
         AccessAction::Create(permission) => {
-            create_grant(panel, client, permission, false).await;
+            create_grant(panel, client, permission, None, false).await;
+        }
+        AccessAction::BeginNamedCreate(permission) => {
+            if !matches!(&panel.identity, RemoteAccess::Owner) {
+                return;
+            }
+            if panel.created_token.is_some() {
+                panel.status =
+                    "Copy or record the visible token, then press c before creating another"
+                        .to_owned();
+                return;
+            }
+            panel.naming = Some((permission, String::new()));
+            panel.status = format!(
+                "Type optional participant name for {permission} grant, Enter create, Esc cancel"
+            );
+        }
+        AccessAction::NameChar(ch) => {
+            if let Some((_, draft)) = panel.naming.as_mut()
+                && draft.chars().count() < vanora_protocol::MAX_PARTICIPANT_NAME_CHARS
+            {
+                draft.push(ch);
+            }
+        }
+        AccessAction::NameBackspace => {
+            if let Some((_, draft)) = panel.naming.as_mut() {
+                draft.pop();
+            }
+        }
+        AccessAction::SubmitName => {
+            if let Some((permission, draft)) = panel.naming.take() {
+                let participant_name = (!draft.trim().is_empty()).then(|| draft.trim().to_owned());
+                create_grant(panel, client, permission, participant_name, false).await;
+            }
+        }
+        AccessAction::CancelName => {
+            panel.naming = None;
+            panel.status = "Grant creation cancelled".to_owned();
         }
         AccessAction::MoveUp => {
             panel.selected = panel.selected.saturating_sub(1);
@@ -206,8 +246,8 @@ pub(crate) async fn handle_access_action(
                     }
                 }
             }
-            Some(AccessConfirmation::SharePersonalDesktopHistory(permission)) => {
-                create_grant(panel, client, permission, true).await;
+            Some(AccessConfirmation::SharePersonalDesktopHistory(permission, participant_name)) => {
+                create_grant(panel, client, permission, participant_name, true).await;
             }
             None => {}
         },
@@ -215,7 +255,7 @@ pub(crate) async fn handle_access_action(
             Some(AccessConfirmation::Revoke(_)) => {
                 panel.status = "Grant revocation cancelled".to_owned();
             }
-            Some(AccessConfirmation::SharePersonalDesktopHistory(_)) => {
+            Some(AccessConfirmation::SharePersonalDesktopHistory(_, _)) => {
                 panel.status = "Grant creation cancelled".to_owned();
             }
             None => {}
@@ -231,6 +271,7 @@ async fn create_grant(
     panel: &mut AccessPanel,
     client: &RemoteServerClient,
     permission: RemoteGrantPermission,
+    participant_name: Option<String>,
     confirmed: bool,
 ) {
     if !matches!(&panel.identity, RemoteAccess::Owner) {
@@ -241,19 +282,21 @@ async fn create_grant(
             "Copy or record the visible token, then press c before creating another".to_owned();
         return;
     }
-    let response = if confirmed {
-        client
-            .create_session_grant_confirming_personal_desktop_history(
-                &panel.session_id,
-                permission,
-                None,
-            )
-            .await
-    } else {
-        client
-            .create_session_grant(&panel.session_id, permission)
-            .await
-    };
+    if let Some(name) = participant_name.as_deref()
+        && let Err(reason) = vanora_protocol::validate_participant_name(name)
+    {
+        panel.status = format!("Invalid participant name: {reason}");
+        return;
+    }
+    let response = client
+        .create_session_grant_with_options(
+            &panel.session_id,
+            permission,
+            None,
+            participant_name.as_deref(),
+            confirmed,
+        )
+        .await;
     match response {
         Ok(created) => {
             panel.grants.push(created.grant.clone());
@@ -270,7 +313,10 @@ async fn create_grant(
                         RemoteServerHttpErrorCode::PersonalDesktopHistoryConfirmationRequired,
                     ) =>
         {
-            panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(permission));
+            panel.confirmation = Some(AccessConfirmation::SharePersonalDesktopHistory(
+                permission,
+                participant_name,
+            ));
             panel.status = "Confirm sharing personal desktop history".to_owned();
         }
         Err(error) => panel.status = format!("Could not create grant: {error:#}"),

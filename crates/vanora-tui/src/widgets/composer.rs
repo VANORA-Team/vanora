@@ -273,6 +273,15 @@ fn bottom_border_hint(app: &App) -> Vec<Span<'static>> {
             text::span(theme::fg("dim").add_modifier(Modifier::ITALIC), " cancel"),
         ];
     }
+    if app.is_message_only() {
+        return vec![
+            text::span(theme::fg("accent"), "message-only"),
+            text::span(
+                theme::fg("dim").add_modifier(Modifier::ITALIC),
+                " · /chat · /advise",
+            ),
+        ];
+    }
     let keys = app.keymap.current();
     let Some(key) = keys
         .action_keys(keymap::THINKING_CYCLE)
@@ -801,12 +810,14 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             input,
             reason,
             prefix_rule,
+            requested_by,
             ..
         } => {
             let session_command = (tool_name == "write_stdin")
                 .then(|| input.get("sessionId").and_then(serde_json::Value::as_str))
                 .flatten()
                 .and_then(|id| app.transcript.process_commands.get(id).cloned());
+            let can_answer = app.can_answer_interaction(kind);
             let detail = crate::ToolCallDetails {
                 name: tool_name.clone(),
                 input: input.clone(),
@@ -832,6 +843,16 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     app.workspace_root.as_deref(),
                 )]
             };
+            if let Some(author) = requested_by {
+                body.extend(panel_text(
+                    &format!(
+                        "Requested by: {} ({})",
+                        sanitize_single_line(&author.name),
+                        author.role
+                    ),
+                    theme::fg("text"),
+                ));
+            }
             if let Some(reason) = reason {
                 body.extend(panel_text(&format!("Reason: {reason}"), theme::fg("text")));
             }
@@ -873,10 +894,19 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 });
             }
             body.push(text::line(Vec::new()));
-            body.push(option_row(
-                &options,
-                app.interaction_choice.min(options.len() - 1),
-            ));
+            let hint = if can_answer {
+                body.push(option_row(
+                    &options,
+                    app.interaction_choice.min(options.len() - 1),
+                ));
+                keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")])
+            } else {
+                body.push(text::line(vec![text::span(
+                    theme::fg("warning").add_modifier(Modifier::ITALIC),
+                    "Waiting for Host Owner approval…",
+                )]));
+                "host owner approval required".to_owned()
+            };
             let title = vec![
                 text::span(theme::fg("warning").add_modifier(Modifier::BOLD), "!"),
                 text::span(
@@ -884,14 +914,10 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     format!(" Allow {}?", sanitize_single_line(tool_name)),
                 ),
             ];
-            (
-                title,
-                body,
-                keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
-                "warning",
-            )
+            (title, body, hint, "warning")
         }
         InteractionKind::PlanApproval { .. } => {
+            let can_answer = app.can_answer_interaction(kind);
             let options = crate::PLAN_APPROVAL_CHOICES
                 .iter()
                 .enumerate()
@@ -905,14 +931,27 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     },
                 })
                 .collect::<Vec<_>>();
-            let body = vec![
-                text::line(vec![text::span(
-                    theme::fg("muted"),
-                    "The agent proposed a plan and waits for your decision.",
-                )]),
-                text::line(Vec::new()),
-                option_row(&options, app.interaction_choice.min(options.len() - 1)),
-            ];
+            let (body, hint) = if can_answer {
+                (
+                    vec![
+                        text::line(vec![text::span(
+                            theme::fg("muted"),
+                            "The agent proposed a plan and waits for your decision.",
+                        )]),
+                        text::line(Vec::new()),
+                        option_row(&options, app.interaction_choice.min(options.len() - 1)),
+                    ],
+                    keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
+                )
+            } else {
+                (
+                    vec![text::line(vec![text::span(
+                        theme::fg("warning").add_modifier(Modifier::ITALIC),
+                        "Waiting for Host Owner approval of the proposed plan…",
+                    )])],
+                    "host owner approval required".to_owned(),
+                )
+            };
             let title = vec![
                 text::span(theme::fg("warning").add_modifier(Modifier::BOLD), "!"),
                 text::span(
@@ -920,12 +959,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     " Approve the plan?",
                 ),
             ];
-            (
-                title,
-                body,
-                keys(&[("↑↓", "select"), ("enter", "confirm"), ("esc", "cancel")]),
-                "warning",
-            )
+            (title, body, hint, "warning")
         }
         InteractionKind::HostCoordination { .. } => (
             vec![text::plain("Review the Host task")],
@@ -933,7 +967,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             String::new(),
             "warning",
         ),
-        InteractionKind::Question { .. } => {
+        InteractionKind::Question { target, .. } => {
             let questions = kind.questions().unwrap_or_default();
             let current = app.ask_form.current.min(questions.len().saturating_sub(1));
             if questions.is_empty() {
@@ -942,9 +976,33 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
             let deferred = app
                 .current_interaction()
                 .is_some_and(crate::UiInteractionRequest::is_deferred);
-            let title = question_panel_title(app, &questions, current, deferred, inner);
-            let (body, hint) = question_panel_body(app, &questions, current, deferred, inner);
-            (title, body, hint, "accent")
+            let mut title = question_panel_title(app, &questions, current, deferred, inner);
+            if let Some(target) = target.as_ref().filter(|target| !target.is_any()) {
+                title.push(text::span(
+                    theme::fg("accent"),
+                    format!(" · for {}", sanitize_single_line(&target.participant_name)),
+                ));
+            }
+            if !app.can_answer_interaction(kind) {
+                let target_name = target
+                    .as_ref()
+                    .map(|t| sanitize_single_line(&t.participant_name))
+                    .unwrap_or_else(|| "another participant".to_owned());
+                let question_row = text::line(vec![text::span(
+                    theme::fg("text"),
+                    sanitize_single_line(&questions[current].question),
+                )]);
+                let mut body = vec![question_row];
+                body.push(text::line(Vec::new()));
+                body.push(text::line(vec![text::span(
+                    theme::fg("muted").add_modifier(Modifier::ITALIC),
+                    format!("Waiting for {target_name} to answer…"),
+                )]));
+                (title, body, format!("addressed to {target_name}"), "accent")
+            } else {
+                let (body, hint) = question_panel_body(app, &questions, current, deferred, inner);
+                (title, body, hint, "accent")
+            }
         }
     };
     let framed = text::framed_box(
@@ -1278,10 +1336,13 @@ fn queued_message_rows(
 
 /// The controls row shown while the remote access panel is open.
 fn access_panel_controls(panel: &AccessPanel) -> String {
+    if panel.naming.is_some() {
+        return " Type optional participant name · Enter create · Esc cancel ".to_owned();
+    }
     if let Some(confirmation) = &panel.confirmation {
         return match confirmation {
             AccessConfirmation::Revoke(_) => " y confirm revoke · n cancel · Esc close ",
-            AccessConfirmation::SharePersonalDesktopHistory(_) => {
+            AccessConfirmation::SharePersonalDesktopHistory(_, _) => {
                 " y share personal desktop history · n cancel · Esc close "
             }
         }
@@ -1292,7 +1353,7 @@ fn access_panel_controls(panel: &AccessPanel) -> String {
     }
     match &panel.identity {
         RemoteAccess::Owner => {
-            " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
+            " ↑/↓ select · v view · m message · f full · d revoke · r refresh · Esc close "
                 .to_owned()
         }
         RemoteAccess::Paired { .. } => " Paired LAN device · Esc close ".to_owned(),
@@ -1702,8 +1763,10 @@ mod tests {
                 identity,
                 session_id: "session".to_owned(),
                 grants: Vec::new(),
+                participants: Vec::new(),
                 selected: 0,
                 created_token,
+                naming: None,
                 confirmation: revoke_confirmation.map(AccessConfirmation::Revoke),
                 status: String::new(),
             });
@@ -1987,6 +2050,9 @@ mod tests {
     }
 
     fn legacy_access_panel_controls(panel: &AccessPanel) -> String {
+        if panel.naming.is_some() {
+            return " Type optional participant name · Enter create · Esc cancel ".to_owned();
+        }
         if matches!(panel.confirmation, Some(AccessConfirmation::Revoke(_))) {
             return " y confirm revoke · n cancel · Esc close ".to_owned();
         }
@@ -1996,7 +2062,7 @@ mod tests {
         match &panel.identity {
             RemoteAccess::Paired { .. } => " Paired LAN device · Esc close ".to_owned(),
             RemoteAccess::Owner => {
-                " ↑/↓ select · v create view token · f create full token · d revoke · r refresh · Esc close "
+                " ↑/↓ select · v view · m message · f full · d revoke · r refresh · Esc close "
                     .to_owned()
             }
             RemoteAccess::Grant {
@@ -2238,5 +2304,78 @@ mod tests {
             target: None,
         });
         assert_eq!(crate::widgets::status_line::working_label(&app), None);
+    }
+
+    #[test]
+    fn multi_user_permission_and_targeted_question_show_read_only_state_for_non_responders() {
+        init_test_theme();
+        let alice_access = RemoteAccess::Grant {
+            grant_id: "alice".to_owned(),
+            session_id: "sess-1".to_owned(),
+            permission: RemoteGrantPermission::Message,
+            expires_at_ms: None,
+            participant_name: Some("Alice".to_owned()),
+        };
+        let bob_access = RemoteAccess::Grant {
+            grant_id: "bob".to_owned(),
+            session_id: "sess-1".to_owned(),
+            permission: RemoteGrantPermission::Message,
+            expires_at_ms: None,
+            participant_name: Some("Bob".to_owned()),
+        };
+
+        // 1. Owner-only permission shows requester and blocks collaborator approval.
+        let mut collab_perm = waiting_on(InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({ "command": "cargo test" }),
+            reason: None,
+            prefix_rule: None,
+            requested_by: Some(vanora_protocol::MessageAuthor::new(
+                "grant:alice",
+                "Alice",
+                vanora_protocol::ParticipantRole::Message,
+            )),
+            owner_only: true,
+        });
+        collab_perm.remote_access = Some(alice_access.clone());
+        let collab_text = panel_texts(&interaction_banner(&collab_perm, 90, 40)).join("\n");
+        assert!(
+            collab_text.contains("Requested by: Alice (message)"),
+            "{collab_text}"
+        );
+        assert!(
+            collab_text.contains("Waiting for Host Owner approval"),
+            "{collab_text}"
+        );
+        assert!(!collab_text.contains("Allow once"), "{collab_text}");
+
+        collab_perm.remote_access = Some(RemoteAccess::Owner);
+        let owner_text = panel_texts(&interaction_banner(&collab_perm, 90, 40)).join("\n");
+        assert!(owner_text.contains("Allow once"), "{owner_text}");
+
+        // 2. Targeted question addressed to Bob is read-only for Alice, answerable by Bob and Owner.
+        let mut targeted = waiting_on(InteractionKind::ask_targeted(
+            vec![vanora_core::AskQuestion::with_choices(
+                "Which region?",
+                &["us-east".to_owned(), "eu-west".to_owned()],
+            )],
+            Some(vanora_protocol::InteractionTarget {
+                participant_id: "grant:bob".to_owned(),
+                participant_name: "Bob".to_owned(),
+            }),
+        ));
+        targeted.remote_access = Some(alice_access);
+        assert!(!targeted.can_answer_interaction(targeted.current_interaction().unwrap().kind()));
+        let alice_q = panel_texts(&interaction_banner(&targeted, 90, 40)).join("\n");
+        assert!(alice_q.contains("for Bob"), "{alice_q}");
+        assert!(alice_q.contains("Waiting for Bob to answer"), "{alice_q}");
+
+        targeted.remote_access = Some(bob_access);
+        assert!(targeted.can_answer_interaction(targeted.current_interaction().unwrap().kind()));
+        let bob_q = panel_texts(&interaction_banner(&targeted, 90, 40)).join("\n");
+        assert!(bob_q.contains("us-east"), "{bob_q}");
+
+        targeted.remote_access = Some(RemoteAccess::Owner);
+        assert!(targeted.can_answer_interaction(targeted.current_interaction().unwrap().kind()));
     }
 }

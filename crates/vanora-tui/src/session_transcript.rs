@@ -110,7 +110,23 @@ pub(crate) fn transcript_from_entries<'a>(
                         append_skill_card(&mut transcript, entry.id, name, &content);
                     } else if has_images || !append_deferred_answers(&mut transcript, &text) {
                         let image_marker = if has_images { " [image]" } else { "" };
-                        append_user_transcript_message(&mut transcript, &text, image_marker);
+                        let author = payload
+                            .and_then(|value| value.get("author"))
+                            .and_then(|author| author.get("name"))
+                            .and_then(serde_json::Value::as_str);
+                        let is_chitchat = payload
+                            .and_then(|value| {
+                                value.get("room_class").or_else(|| value.get("roomClass"))
+                            })
+                            .and_then(serde_json::Value::as_str)
+                            == Some("chitchat");
+                        append_authored_user_transcript_message(
+                            &mut transcript,
+                            author,
+                            is_chitchat,
+                            &text,
+                            image_marker,
+                        );
                     }
                     if has_images && let Some(payload) = payload {
                         transcript.record_persisted_user_images(payload);
