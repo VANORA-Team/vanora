@@ -156,7 +156,7 @@ uses the resulting package in a dedicated graphical login.
 To build the installer locally, run the following commands on a Mac from the repository root.
 
 ```bash
-cargo build --release --locked --package vanora-cli
+bash scripts/build-release.sh
 bash crates/vanora-computer-use/src/macos/build-installer.sh target/release/vanora target/Vanora.pkg
 ```
 

@@ -1,5 +1,17 @@
 # Third-party notices
 
+## Pinned submodules
+
+Vanora ships code from [vanora-sandbox](https://github.com/VANORA-Team/vanora-sandbox),
+[vanora-tui-sdk](https://github.com/VANORA-Team/vanora-tui-sdk), and
+[Tenon](https://github.com/VANORA-Team/tenon). Tenon declares GPL-3.0-or-later.
+The root GPL text also accompanies Tenon in the release package.
+
+## Lovely Mermaid
+
+The TUI embeds Lovely Mermaid 0.3.3 under Apache-2.0. Its license is included
+with the [bundled renderer](crates/vanora-tui/assets/lovely-mermaid.LICENSE).
+
 ## Pi
 
 Vanora contains adaptations of the following Pi source files.

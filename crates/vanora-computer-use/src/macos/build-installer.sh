@@ -28,6 +28,7 @@ mkdir -p "$app/Contents/MacOS" "$root/usr/local/bin"
 cli="$app/Contents/MacOS/vanora"
 install -m 755 "$binary" "$cli"
 install -m 644 "$source_dir/Info.plist" "$app/Contents/Info.plist"
+bash "$source_dir/../../../../scripts/release-metadata.sh" "$app/Contents/Resources"
 plutil -replace CFBundleVersion -string "$bundle_version" "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$bundle_version" "$app/Contents/Info.plist"
 xcrun --sdk macosx clang -arch "$arch" -O2 -fobjc-arc -fblocks -mmacosx-version-min=14.0 \

@@ -132,9 +132,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build macOS release binary
-        run: >-
-          cargo build --release --locked
-          --package vanora-cli --target ${{ matrix.target }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/build-release.sh --target "$TARGET"
 
       - name: Release · Build macOS installer
         env:
@@ -160,6 +161,8 @@ jobs:
           app=/Applications/Vanora.app
           cli="$app/Contents/MacOS/vanora"
           test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = vanora-computer-use
+          test -s "$app/Contents/Resources/LICENSE"
+          test -s "$app/Contents/Resources/SOURCE.txt"
           test "$(readlink /usr/local/bin/vanora)" = "$cli"
           /usr/local/bin/vanora --version
           for executable in "$cli" "$app/Contents/MacOS/vanora-computer-use"; do
@@ -326,16 +329,23 @@ jobs:
           echo "AR=$AR" >> "$GITHUB_ENV"
 
       - name: Build Linux release binary
-        run: >-
-          cargo build --release --locked
-          --package vanora-cli --target ${{ matrix.target }}
-
-      - name: Release · Package Linux archive
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: >-
-          tar -czf "target/vanora-${TARGET}.tar.gz"
-          -C "target/${TARGET}/release" vanora
+        run: bash scripts/build-release.sh --target "$TARGET"
+
+      - name: Release · Package Linux archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          staging=$(mktemp -d)
+          trap 'rm -rf "$staging"' EXIT
+          install -m 755 "target/$TARGET/release/vanora" "$staging/vanora"
+          bash scripts/release-metadata.sh "$staging"
+          tar -czf "target/vanora-$TARGET.tar.gz" -C "$staging" \
+            vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
 
       - name: Release · Upload Linux archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -394,14 +404,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Windows release binary
-        run: >-
-          cargo build --release --locked
-          --package vanora-cli
+        shell: bash
+        run: bash scripts/build-release.sh
 
-      - name: Release · Upload Windows binary
+      - name: Release · Package Windows binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging=target/windows-package
+          bash scripts/release-metadata.sh "$staging"
+          cp target/release/vanora.exe "$staging/vanora.exe"
+
+      - name: Release · Upload Windows package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vanora-x86_64-pc-windows-msvc
-          path: target/release/vanora.exe
+          path: target/windows-package/
           if-no-files-found: error
           retention-days: 14
