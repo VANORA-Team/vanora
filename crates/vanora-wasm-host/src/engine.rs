@@ -25,7 +25,7 @@ pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Pinned Wasmtime crate version folded into the AOT cache key so `.cwasm`
 /// artifacts never collide across runtime upgrades.
-pub const WASMTIME_CACHE_VERSION: &str = "wasmtime-51.0.0";
+pub const WASMTIME_CACHE_VERSION: &str = "wasmtime-51.0.1";
 
 /// Outcome of loading a component through the content-addressed AOT disk cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
