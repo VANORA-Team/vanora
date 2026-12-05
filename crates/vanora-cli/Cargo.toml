@@ -17,13 +17,13 @@ vertex = ["vanora-core/vertex"]
 
 [dependencies]
 agent-client-protocol.workspace = true
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox" }
+agent-sandbox.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 fs2.workspace = true
 gethostname.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rustls.workspace = true
 rcgen.workspace = true
 if-addrs.workspace = true
@@ -46,10 +46,10 @@ tokio.workspace = true
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }
+agent-sandbox = { workspace = true, features = ["linux-programs"] }
 
 [dev-dependencies]
 base64.workspace = true

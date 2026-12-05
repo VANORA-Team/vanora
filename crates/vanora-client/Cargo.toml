@@ -11,13 +11,13 @@ data-encoding.workspace = true
 mdns-sd = { workspace = true, features = ["async"] }
 ring.workspace = true
 futures-util.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rustls = { workspace = true, features = ["tls12"] }
-rustls-native-certs = "=0.8.5"
+rustls-native-certs.workspace = true
 serde.workspace = true
 url.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-webpki-roots = "=0.26.11"
+webpki-roots.workspace = true
 vanora-protocol = { path = "../vanora-protocol" }

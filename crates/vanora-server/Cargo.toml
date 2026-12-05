@@ -7,7 +7,7 @@ version.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
+axum-server.workspace = true
 futures-util.workspace = true
 fs2.workspace = true
 mdns-sd.workspace = true
@@ -24,6 +24,6 @@ vanora-durable = { path = "../vanora-durable" }
 vanora-protocol = { path = "../vanora-protocol" }
 
 [dev-dependencies]
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 tokio = { workspace = true, features = ["test-util"] }
 vanora-wasm-host = { path = "../vanora-wasm-host" }

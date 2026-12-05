@@ -30,13 +30,16 @@ version = "0.1.0"
 
 [workspace.dependencies]
 agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
+agent-sandbox = { version = "=0.2.0", path = "crates/vanora-sandbox" }
+arboard = "=3.6.1"
 base64 = "=0.22.1"
 data-encoding = "=2.11.1"
 mdns-sd = { version = "=0.22.0", default-features = false }
 ring = "=0.17.14"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 anyhow = "=1.0.104"
-reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots"] }
+# Callers that connect over HTTPS add Rustls roots. The browser bootstraps WebDriver over loopback HTTP.
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
 time = { version = "=0.3.55", features = ["formatting"] }
 rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "futures", "parallel"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -44,7 +47,9 @@ serde_json = "=1.0.154"
 indexmap = { version = "=2.14.2", features = ["serde"] }
 tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "io-std", "net", "signal"] }
 axum = { version = "=0.8.9", features = ["ws"] }
+axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
+dunce = "=1.0.5"
 # The AWS and Google SDKs default to their own TLS stacks: aws-config/bedrock pull in hyper 0.14
 # with rustls 0.21 ("rustls" feature) and aws-lc ("default-https-client"), and google-cloud-auth
 # pulls in aws-lc too. vanora links ring as its only rustls provider, so the defaults are off and
@@ -57,19 +62,26 @@ google-cloud-auth = { version = "=1.19.0", default-features = false }
 aws-smithy-types = "=1.9.4"
 globset = "=0.4.20"
 ignore = "=0.4.33"
+libc = "=0.2.191"
 regex = "=1.13.1"
 rustix = { version = "=1.1.6", features = ["process"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
+windows = "=0.62.2"
+windows-sys = "=0.61.2"
+x11rb = "=0.13.2"
 portable-pty = "=0.9.0"
 zstd = { version = "=0.13.6", default-features = false }
 fs2 = "=0.4.3"
 gethostname = "=1.1.0"
 if-addrs = "=0.15.0"
 rusqlite = { version = "=0.41.1", features = ["bundled", "fallible_uint"] }
+sha1 = "=0.10.7"
 sha2 = "=0.11.1"
 uuid = { version = "=1.26.1", features = ["serde", "v4"] }
+unicode-normalization = "=0.1.26"
 unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.2"
 url = "=2.5.9"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = "=0.29.0"
@@ -77,12 +89,15 @@ qrcode = { version = "=0.14.1", default-features = false }
 aes = "=0.9.3"
 cbc = "=0.2.1"
 clap = { version = "=4.6.7", features = ["derive"] }
+palette = { version = "=0.7.7", default-features = false, features = ["std"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "=0.8.5"
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 # Each user adds the TLS root features it needs.
 tokio-tungstenite = "=0.29.0"
+webpki-roots = "=0.26.11"
 toml = "=0.8.23"
 wasm-encoder = "=0.263.0"
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
@@ -90,6 +105,8 @@ wat = "=1.263.0"
 wit-bindgen = "=0.63.0"
 wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
+yaml-rust2 = { version = "=0.13.0", default-features = false }
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 
 [profile.test]
 # Keep file and line numbers in backtraces without full debug information.
