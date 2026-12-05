@@ -72,11 +72,11 @@ impl SkillCatalog {
                 Ok(file) if file.is_file() && is_markdown(path) => {
                     loader.load_file(path, file, PromptTemplateScope::Temporary, "local", None)
                 }
-                Ok(_) => eprintln!(
+                Ok(_) => log::info!(
                     "vanora: skill path is not a Markdown file: {}",
                     path.display()
                 ),
-                Err(error) => eprintln!(
+                Err(error) => log::warn!(
                     "vanora: could not resolve skill path {}: {error}",
                     path.display()
                 ),
@@ -245,7 +245,7 @@ impl SkillLoader {
             Ok(Some(skill)) => skill,
             Ok(None) => return,
             Err(error) => {
-                eprintln!("vanora: could not load skill {}: {error:#}", path.display());
+                log::warn!("vanora: could not load skill {}: {error:#}", path.display());
                 return;
             }
         };
@@ -254,7 +254,7 @@ impl SkillLoader {
                 self.seen_paths.insert(file);
                 slot.insert(skill);
             }
-            Entry::Occupied(existing) => eprintln!(
+            Entry::Occupied(existing) => log::warn!(
                 "vanora: skill '{}' from {} is already defined by {}",
                 skill.name,
                 path.display(),
@@ -315,13 +315,13 @@ fn read_skill(
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     {
-        eprintln!(
+        log::warn!(
             "vanora: skill name {name:?} in {} does not follow the Agent Skills naming rules",
             path.display()
         );
     }
     if description.encode_utf16().count() > 1024 {
-        eprintln!(
+        log::warn!(
             "vanora: skill description in {} exceeds 1024 characters",
             path.display()
         );

@@ -353,7 +353,7 @@ impl AgentSession {
         {
             Ok(outcome) => Ok(outcome.prompt),
             Err(error) => {
-                eprintln!("vanora: plugin command {name} failed: {error}");
+                log::warn!("vanora: plugin command {name} failed: {error}");
                 Ok(None)
             }
         }

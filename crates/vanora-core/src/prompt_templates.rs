@@ -100,7 +100,7 @@ impl PromptTemplates {
                 Ok(())
             });
             if let Err(error) = result {
-                eprintln!(
+                log::warn!(
                     "vanora: could not inspect prompt template {}: {error}",
                     path.display()
                 );
@@ -153,7 +153,7 @@ impl PromptTemplates {
                 .filter_map(|entry| match entry {
                     Ok(entry) => Some(entry.file_name()),
                     Err(error) => {
-                        eprintln!(
+                        log::warn!(
                             "vanora: could not read a prompt template path in {}: {error}",
                             directory.display()
                         );
@@ -170,7 +170,7 @@ impl PromptTemplates {
         if let Err(error) = result
             && error.kind() != ErrorKind::NotFound
         {
-            eprintln!(
+            log::warn!(
                 "vanora: could not read prompt templates in {}: {error}",
                 directory.display()
             );
@@ -201,7 +201,7 @@ impl PromptTemplates {
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!(
+                log::warn!(
                     "vanora: could not load prompt template {}: {error:#}",
                     path.display()
                 );

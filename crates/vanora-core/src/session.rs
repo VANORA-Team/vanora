@@ -499,7 +499,7 @@ impl AgentSession {
         ) {
             Ok(definitions) => available_subagents_prompt(&definitions),
             Err(error) => {
-                eprintln!("vanora: could not list subagents for the system prompt: {error:#}");
+                log::warn!("vanora: could not list subagents for the system prompt: {error:#}");
                 String::new()
             }
         };
@@ -2320,7 +2320,7 @@ impl AgentSession {
         ) {
             Ok(definitions) => available_subagents_prompt(&definitions),
             Err(error) => {
-                eprintln!("vanora: could not list subagents for the system prompt: {error:#}");
+                log::warn!("vanora: could not list subagents for the system prompt: {error:#}");
                 String::new()
             }
         };

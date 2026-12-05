@@ -99,7 +99,7 @@ pub(super) fn load(
         match read_record(&path) {
             Ok(record) if calls.contains(record.call_id.as_str()) => records.push(record),
             Ok(_) => {}
-            Err(error) => eprintln!(
+            Err(error) => log::warn!(
                 "vanora: could not restore workflow {}: {error:#}",
                 path.display()
             ),

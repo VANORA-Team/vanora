@@ -64,6 +64,7 @@ aws-smithy-types = "=1.9.4"
 globset = "=0.4.20"
 ignore = "=0.4.33"
 libc = "=0.2.191"
+log = "=0.4.35"
 regex = "=1.13.1"
 rustix = { version = "=1.1.6", features = ["process"] }
 wayland-client = "=0.31.15"

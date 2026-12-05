@@ -1274,17 +1274,17 @@ pub async fn refresh_provider_model_catalog_with_timeout(
         credential,
         base_url,
         timeout,
-        |warning| eprintln!("vanora: {warning}"),
+        |warning| log::warn!("vanora: {warning}"),
     )
     .await
     {
         Ok(()) => true,
         Err(error @ ModelCatalogRefreshError::TimedOut(_)) => {
-            eprintln!("vanora: model catalog refresh for {provider_id} {error}");
+            log::warn!("vanora: model catalog refresh for {provider_id} {error}");
             false
         }
         Err(error) => {
-            eprintln!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
+            log::warn!("vanora: model catalog refresh for {provider_id} failed: {error:#}");
             true
         }
     }
@@ -1398,7 +1398,7 @@ pub fn restore_cached_model_catalogs() {
     };
     let store_path = data_dir.join("models-store.json");
     let (store, _) = load_model_catalog_store_shared(&store_path, &mut |warning| {
-        eprintln!("vanora: {warning}");
+        log::warn!("vanora: {warning}");
     });
     let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
 

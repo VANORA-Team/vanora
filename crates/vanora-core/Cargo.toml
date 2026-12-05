@@ -18,6 +18,7 @@ base64.workspace = true
 dunce.workspace = true
 image.workspace = true
 anyhow.workspace = true
+log.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true

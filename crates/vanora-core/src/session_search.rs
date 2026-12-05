@@ -937,7 +937,7 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().metadata().unwrap().len())
             .sum::<u64>();
-        eprintln!(
+        log::warn!(
             "{} sessions, {:.1} MB",
             COPIES + 4,
             bytes as f64 / 1_000_000.0
@@ -958,7 +958,7 @@ mod tests {
                     }
                 }
             }
-            eprintln!(
+            log::warn!(
                 "{query:>16}: {found:>4} hits in {:?} (parse everything)",
                 started.elapsed()
             );
@@ -973,7 +973,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            eprintln!(
+            log::warn!(
                 "{query:>16}: {:>4} hits in {:?}",
                 hits.len(),
                 started.elapsed()
@@ -992,7 +992,7 @@ mod tests {
                 &mut cache,
             )
             .unwrap();
-            eprintln!(
+            log::warn!(
                 "{query:>16}: {:>4} hits in {:?} (typing, cached)",
                 hits.len(),
                 started.elapsed()

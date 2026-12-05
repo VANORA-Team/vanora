@@ -37,6 +37,7 @@ cargo build --release --locked --package vanora-cli
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 输入 `/exit` 或 `/quit` 即可退出 TUI。
+TUI 恢复终端后，运行时诊断信息会从缓冲区输出到标准错误。
 
 ```sh
 vanora                                      # 交互式 TUI

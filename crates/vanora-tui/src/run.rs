@@ -31,6 +31,7 @@ impl StartupTerminal {
         let termination_listener = SignalListener(tokio::spawn(async move {
             let exit_code = signal.wait().await.unwrap_or(1);
             io.restore();
+            log::logger().flush();
             // The event loop can be waiting on a non-cancellable operation.
             std::process::exit(exit_code);
         }));
@@ -4423,6 +4424,7 @@ async fn run_with_args(
     // The screen is restored and every tab had its grace window, so leave now instead of dropping
     // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and
     // dropping it would keep the process alive until that command finishes.
+    log::logger().flush();
     std::process::exit(0);
 }
 

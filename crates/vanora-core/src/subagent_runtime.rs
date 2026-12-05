@@ -677,7 +677,7 @@ fn read_persisted_records(path: &Path) -> BTreeMap<String, PersistedBackgroundSu
             Ok(file) if file.version == PERSISTED_SUBAGENT_TASK_VERSION => {
                 for record in file.tasks {
                     if record.task_id.trim().is_empty() {
-                        eprintln!(
+                        log::warn!(
                             "vanora: warning: ignoring background subagent task with an empty ID in {}",
                             path.display()
                         );
@@ -686,18 +686,18 @@ fn read_persisted_records(path: &Path) -> BTreeMap<String, PersistedBackgroundSu
                     records.insert(record.task_id.clone(), record);
                 }
             }
-            Ok(file) => eprintln!(
+            Ok(file) => log::warn!(
                 "vanora: warning: ignoring background subagent task store {} with unsupported version {}",
                 path.display(),
                 file.version
             ),
-            Err(error) => eprintln!(
+            Err(error) => log::warn!(
                 "vanora: warning: ignoring malformed background subagent task store {}: {error}",
                 path.display()
             ),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!(
+        Err(error) => log::warn!(
             "vanora: warning: could not read background subagent task store {}: {error}",
             path.display()
         ),
@@ -792,7 +792,7 @@ impl BackgroundSubagentPersistence {
         if let Ok(serialized) = serde_json::to_vec(checkpoint)
             && let Err(error) = write_private_file(&path, &serialized, "subagent checkpoint")
         {
-            eprintln!(
+            log::warn!(
                 "vanora: warning: could not save subagent checkpoint {}: {error:#}",
                 path.display()
             );
@@ -920,7 +920,7 @@ impl BackgroundSubagentPersistence {
             tasks: records.values().cloned().collect(),
         };
         if let Err(error) = write_persisted_file(&self.path, &file) {
-            eprintln!(
+            log::warn!(
                 "vanora: warning: could not save background subagent task store {}: {error:#}",
                 self.path.display()
             );
@@ -1149,7 +1149,7 @@ impl HistoryJournal {
     fn fail(&self, state: &mut JournalState, error: &anyhow::Error) {
         state.failed = true;
         state.file = None;
-        eprintln!(
+        log::warn!(
             "vanora: warning: could not keep the subagent history {}: {error:#}",
             self.path.display()
         );

@@ -20,6 +20,7 @@ vertex = ["vanora-core/vertex"]
 agent-client-protocol.workspace = true
 agent-sandbox.workspace = true
 anyhow.workspace = true
+log.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 fs2.workspace = true

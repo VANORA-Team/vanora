@@ -86,7 +86,7 @@ impl WorkspaceResourceOptions {
                 trust_project: false,
             };
             for error in load_plugins(&mut plugins, &config).await {
-                eprintln!("vanora: plugin: {error}");
+                log::warn!("vanora: plugin: {error}");
             }
         }
 
@@ -105,7 +105,7 @@ impl WorkspaceResourceOptions {
                         .into_iter()
                         .map(|(name, server)| (format!("{plugin}__{name}"), server)),
                 ),
-                Err(error) => eprintln!("vanora: plugin {plugin} MCP config: {error:#}"),
+                Err(error) => log::warn!("vanora: plugin {plugin} MCP config: {error:#}"),
             }
         }
 

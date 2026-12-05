@@ -360,7 +360,7 @@ impl VanoraSettings {
 
     fn load_subagent_models(&mut self, path: &Path, value: &Value, project: bool) {
         let Some(object) = value.as_object() else {
-            eprintln!(
+            log::warn!(
                 "vanora: invalid setting subagents in {}. Expected an object.",
                 path.display()
             );
@@ -383,7 +383,7 @@ impl VanoraSettings {
                         source,
                     });
                 }
-                None => eprintln!(
+                None => log::warn!(
                     "vanora: invalid setting subagents.model in {}. Expected a non-empty string.",
                     path.display()
                 ),
@@ -392,7 +392,7 @@ impl VanoraSettings {
         if let Some(value) = object.get("notifyParent") {
             match value.as_bool() {
                 Some(value) => self.subagent_notify_parent = value,
-                None => eprintln!(
+                None => log::warn!(
                     "vanora: invalid setting subagents.notifyParent in {}. Expected a boolean.",
                     path.display()
                 ),
@@ -400,7 +400,7 @@ impl VanoraSettings {
         }
         if let Some(roles) = object.get("roles") {
             let Some(roles) = roles.as_object() else {
-                eprintln!(
+                log::warn!(
                     "vanora: invalid setting subagents.roles in {}. Expected an object.",
                     path.display()
                 );
@@ -408,7 +408,7 @@ impl VanoraSettings {
             };
             for (role, value) in roles {
                 let Some(object) = value.as_object() else {
-                    eprintln!(
+                    log::warn!(
                         "vanora: invalid setting subagents.roles[{role}] in {}. Expected an object.",
                         path.display()
                     );
@@ -431,7 +431,7 @@ impl VanoraSettings {
                             },
                         );
                     }
-                    None => eprintln!(
+                    None => log::warn!(
                         "vanora: invalid setting subagents.roles[{role}].model in {}. Expected a non-empty string.",
                         path.display()
                     ),
@@ -445,7 +445,7 @@ impl VanoraSettings {
             Ok(Some(fields)) => fields,
             Ok(None) => return,
             Err(error) => {
-                eprintln!(
+                log::warn!(
                     "vanora: could not load settings from {}: {error:#}",
                     path.display()
                 );
@@ -482,7 +482,7 @@ impl VanoraSettings {
                         }
                     }
                 }
-                None => eprintln!(
+                None => log::warn!(
                     "vanora: invalid setting modelThinkingLevels in {}. Expected an object keyed by provider/model.",
                     path.display()
                 ),
@@ -602,14 +602,14 @@ impl VanoraSettings {
                             Some(hash) => {
                                 self.trusted_plugins.insert(name.clone(), hash.to_owned());
                             }
-                            None => eprintln!(
+                            None => log::warn!(
                                 "vanora: invalid setting trustedPlugins[{name}] in {}. Expected a string.",
                                 path.display()
                             ),
                         }
                     }
                 }
-                None => eprintln!(
+                None => log::warn!(
                     "vanora: invalid setting trustedPlugins in {}. Expected an object keyed by plugin name.",
                     path.display()
                 ),
@@ -725,7 +725,7 @@ impl VanoraSettings {
                             }
                         }
                     }
-                    None => eprintln!(
+                    None => log::warn!(
                         "vanora: invalid setting compaction.modelOverrides in {}. Expected an object keyed by provider/model.",
                         path.display()
                     ),
@@ -797,7 +797,7 @@ fn read_task_completion_notification_mode(
         match value.as_object() {
             Some(value) => value,
             None => {
-                eprintln!(
+                log::warn!(
                     "vanora: invalid setting notifications in {}. Expected an object.",
                     path.display()
                 );
@@ -938,7 +938,7 @@ fn read_setting<'a, T>(
     match parse(value?) {
         Some(value) => Some(value),
         None => {
-            eprintln!(
+            log::warn!(
                 "vanora: invalid setting {key} in {}. Expected {expected}.",
                 path.display()
             );

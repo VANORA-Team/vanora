@@ -142,7 +142,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} tool_result failed: {error}",
                         contrib.manifest.id
                     );
@@ -201,7 +201,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} input failed: {error}",
                         contrib.manifest.id
                     );
@@ -262,7 +262,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} before_agent_start failed: {error}",
                         contrib.manifest.id
                     );
@@ -319,7 +319,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} before_turn failed: {error}",
                         contrib.manifest.id
                     );
@@ -339,7 +339,7 @@ impl<'a> HookBus<'a> {
             if (allow_field.is_some() || hide_field.is_some())
                 && !contrib.manifest.permissions.loop_control.tool_mask
             {
-                eprintln!(
+                log::warn!(
                     "vanora: plugin {} attempted tool masking without loop.toolMask permission",
                     contrib.manifest.id
                 );
@@ -384,7 +384,7 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             if !contrib.manifest.permissions.loop_control.before_compact {
-                eprintln!(
+                log::warn!(
                     "vanora: plugin {} subscribed to before_compact without loop.beforeCompact permission",
                     contrib.manifest.id
                 );
@@ -403,7 +403,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} before_compact failed: {error}",
                         contrib.manifest.id
                     );
@@ -454,7 +454,7 @@ impl<'a> HookBus<'a> {
                 continue;
             }
             if !contrib.manifest.permissions.loop_control.context_rewrite {
-                eprintln!(
+                log::warn!(
                     "vanora: plugin {} subscribed to context_build without loop.contextRewrite permission",
                     contrib.manifest.id
                 );
@@ -472,7 +472,7 @@ impl<'a> HookBus<'a> {
             {
                 Ok(patch) => patch,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: plugin {} on_context_build failed: {error}",
                         contrib.manifest.id
                     );
@@ -546,9 +546,10 @@ impl<'a> HookBus<'a> {
                 )
                 .await
             {
-                eprintln!(
+                log::warn!(
                     "vanora: plugin {} {:?} failed: {error}",
-                    contrib.manifest.id, event
+                    contrib.manifest.id,
+                    event
                 );
             }
         }

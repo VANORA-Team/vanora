@@ -114,13 +114,13 @@ impl AutoReviewer for PluginAutoReviewer<'_> {
             match tokio::time::timeout(SEAM_REVIEW_TIMEOUT, fut).await {
                 Ok(Ok(raw)) => parse_plugin_review_decision(&raw),
                 Ok(Err(err)) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: permission_reviewer plugin {plugin_id} failed (falling back to Ask): {err}"
                     );
                     ReviewDecision::Ask
                 }
                 Err(_) => {
-                    eprintln!(
+                    log::warn!(
                         "vanora: permission_reviewer plugin {plugin_id} timed out (falling back to Ask)"
                     );
                     ReviewDecision::Ask

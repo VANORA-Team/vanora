@@ -285,7 +285,7 @@ impl WorkflowResumeMeta {
         if let Some((directory, record)) = to_save
             && let Err(error) = record.save(&directory)
         {
-            eprintln!(
+            log::warn!(
                 "vanora: could not save workflow progress {}: {error:#}",
                 record.id
             );
@@ -366,7 +366,7 @@ impl WorkflowRegistry {
         if let Some(directory) = directory.as_deref() {
             match history::load(directory, messages, MAX_WORKFLOW_RUNS) {
                 Ok(loaded) => records = loaded,
-                Err(error) => eprintln!("vanora: could not restore workflow history: {error:#}"),
+                Err(error) => log::warn!("vanora: could not restore workflow history: {error:#}"),
             }
         }
         self.workflow_directory = directory;
@@ -1272,7 +1272,7 @@ fn spawn_workflow_run(
                 .and_then(|result| result)
             {
                 save_failed = true;
-                eprintln!("vanora: could not save workflow result: {error:#}");
+                log::warn!("vanora: could not save workflow result: {error:#}");
                 append_workflow_note(
                     &mut outcome.result,
                     "The result could not be saved. Collect it before leaving this session.",
@@ -1917,7 +1917,7 @@ fn remember_run_result(
                 elapsed_ms: elapsed_ms(record.started_at),
             });
             if let Err(error) = saved.save(directory) {
-                eprintln!(
+                log::warn!(
                     "vanora: could not save collected workflow {}: {error:#}",
                     record.id
                 );

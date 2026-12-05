@@ -241,7 +241,7 @@ async fn model(release: Arc<Notify>) -> (String, async_mpsc::UnboundedReceiver<S
     (base, received)
 }
 
-fn fixture_terminal(directory: &Path, base: &str) -> Terminal {
+fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Terminal {
     let home = directory.join("home");
     let workspace = directory.join("workspace");
     fs::create_dir(&home).unwrap();
@@ -250,6 +250,9 @@ fn fixture_terminal(directory: &Path, base: &str) -> Terminal {
     vanora_core::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, false)
         .unwrap();
+    if let Some(settings) = settings {
+        fs::write(home.join(".vanora/settings.json"), settings.to_string()).unwrap();
+    }
     let models = directory.join("models.json");
     fs::write(
         &models,
@@ -275,6 +278,34 @@ fn fixture_terminal(directory: &Path, base: &str) -> Terminal {
     );
     terminal.wait_for(MODEL);
     terminal
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_diagnostics_follow_alternate_screen_restoration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_prompt = tmp.path().join("missing-prompt.md");
+    let settings = json!({"prompts": [missing_prompt]});
+    let mut terminal = fixture_terminal(tmp.path(), "http://127.0.0.1:1/v1", Some(settings));
+    terminal.type_text("/exit");
+    terminal.press_enter();
+
+    let diagnostic = "vanora: could not inspect prompt template";
+    let deadline = Instant::now() + TIMEOUT;
+    let mut captured = Vec::new();
+    loop {
+        let chunk = terminal
+            .output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("runtime diagnostic after leaving the TUI");
+        captured.extend(chunk);
+        let output = String::from_utf8_lossy(&captured);
+        if let Some(warning) = output.find(diagnostic) {
+            let restored = output.find("\x1b[?1049l").expect("restore primary screen");
+            assert!(restored < warning, "{output:?}");
+            break;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -339,7 +370,7 @@ async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run
     let release = Arc::new(Notify::new());
     let (base, mut prompts) = model(Arc::clone(&release)).await;
     let tmp = tempfile::tempdir().unwrap();
-    let mut terminal = fixture_terminal(tmp.path(), &base);
+    let mut terminal = fixture_terminal(tmp.path(), &base, None);
     terminal.type_text("Start the task.");
     terminal.press_enter();
     let first = tokio::time::timeout(TIMEOUT, prompts.recv())
@@ -371,7 +402,7 @@ async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run
 async fn goal_summary_editor_and_literal_objective_work_through_the_composer() {
     let (base, mut requests) = model(Arc::new(Notify::new())).await;
     let tmp = tempfile::tempdir().unwrap();
-    let mut terminal = fixture_terminal(tmp.path(), &base);
+    let mut terminal = fixture_terminal(tmp.path(), &base, None);
     terminal.type_text("/goal");
     terminal.press_enter();
     // The renderer can position each word separately with terminal cursor escapes.

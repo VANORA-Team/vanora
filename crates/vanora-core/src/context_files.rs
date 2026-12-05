@@ -99,7 +99,7 @@ fn load_context_file(directory: &Path, allowed_root: Option<&Path>) -> Option<Co
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
-                eprintln!(
+                log::warn!(
                     "vanora: could not inspect context file {}: {error}",
                     path.display()
                 );
@@ -117,7 +117,7 @@ fn load_context_file(directory: &Path, allowed_root: Option<&Path>) -> Option<Co
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
-                eprintln!(
+                log::warn!(
                     "vanora: could not inspect context file {}: {error}",
                     path.display()
                 );
@@ -139,7 +139,7 @@ fn load_context_file(directory: &Path, allowed_root: Option<&Path>) -> Option<Co
                 });
             }
             Err(error) => {
-                eprintln!(
+                log::warn!(
                     "vanora: could not read context file {}: {error}",
                     path.display()
                 );

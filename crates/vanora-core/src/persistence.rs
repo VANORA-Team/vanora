@@ -296,7 +296,7 @@ pub(crate) fn apply_session_working_directory(
             config.agent_project_dir = cwd.join(".vanora/agents");
             config.tool_dir = cwd;
         }
-        None => eprintln!(
+        None => log::warn!(
             "vanora: warning: session {session_id} has no stored working directory; using {}",
             config.tool_dir.display()
         ),

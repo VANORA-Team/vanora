@@ -54,7 +54,7 @@ pub async fn configured_chat_models_with_config(
         explicit_api_key,
         base_url,
         model_config,
-        |warning| eprintln!("vanora: {warning}"),
+        |warning| log::warn!("vanora: {warning}"),
     )
     .await
 }

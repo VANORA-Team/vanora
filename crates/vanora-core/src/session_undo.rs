@@ -909,7 +909,7 @@ fn apply(
     match (result, recover(workspace, store)) {
         (Ok(()), Err(error)) => {
             // The session has committed. A later recovery can retry cleanup.
-            eprintln!("vanora: workspace restore cleanup is pending: {error:#}");
+            log::warn!("vanora: workspace restore cleanup is pending: {error:#}");
             Ok(())
         }
         (_, Ok(true)) => Ok(()),

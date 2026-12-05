@@ -494,7 +494,7 @@ fn log_message(message: &Value) {
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    eprintln!("vanora plugin process: [{level}] {text}");
+    log::info!("vanora plugin process: [{level}] {text}");
 }
 
 fn event_name(event: PluginEventName) -> &'static str {

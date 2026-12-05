@@ -266,7 +266,7 @@ where
                             .tool_result(&mut payload, tool_dir, session_id)
                             .await
                         {
-                            eprintln!("vanora: plugin tool_result failed: {error:#}");
+                            log::warn!("vanora: plugin tool_result failed: {error:#}");
                         } else {
                             result.details = payload
                                 .get("details")

@@ -738,7 +738,7 @@ impl AgentQueueHandle {
         match self.queued_text(message.into(), images, false) {
             Ok(input) => self.enqueue(PromptBehavior::Steer, input),
             Err(error) => {
-                eprintln!("vanora: could not queue steering input: {error:#}");
+                log::warn!("vanora: could not queue steering input: {error:#}");
                 QueuedInputDisposition::Queued
             }
         }
@@ -788,7 +788,7 @@ impl AgentQueueHandle {
         match self.queued_text(message.into(), images, false) {
             Ok(input) => self.enqueue(PromptBehavior::FollowUp, input),
             Err(error) => {
-                eprintln!("vanora: could not queue follow-up input: {error:#}");
+                log::warn!("vanora: could not queue follow-up input: {error:#}");
                 QueuedInputDisposition::Queued
             }
         }
@@ -1081,7 +1081,7 @@ impl AgentQueueHandle {
     async fn run_queued_command(&self, text: &str) -> Option<String> {
         let (name, args) = plugin_command_parts(text)?;
         let Some(context) = self.plugin_context() else {
-            eprintln!(
+            log::warn!(
                 "vanora: plugin command /{name} was dropped because no plugin context is active"
             );
             return None;
@@ -1099,7 +1099,7 @@ impl AgentQueueHandle {
         {
             Ok(outcome) => outcome.prompt,
             Err(error) => {
-                eprintln!("vanora: plugin command /{name} failed: {error:#}");
+                log::warn!("vanora: plugin command /{name} failed: {error:#}");
                 None
             }
         }

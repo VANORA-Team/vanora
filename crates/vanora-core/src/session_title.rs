@@ -99,7 +99,7 @@ impl PendingSessionTitleUsage {
             ) {
                 *pending = Some(title);
             } else {
-                eprintln!(
+                log::warn!(
                     "vanora: could not record title usage for session {}: {error}",
                     self.session_id
                 );
@@ -139,7 +139,7 @@ impl Drop for PendingSessionTitleUsage {
                 Ok(_) | Err(vanora_session::SessionError::SessionNotFound(_)) => true,
                 Err(vanora_session::SessionError::WriterBusy(_)) => false,
                 Err(error) => {
-                    eprintln!("vanora: could not record title usage for session {id}: {error}");
+                    log::warn!("vanora: could not record title usage for session {id}: {error}");
                     true
                 }
             }

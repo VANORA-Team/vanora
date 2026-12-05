@@ -38,6 +38,7 @@ On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes it
 
 Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
 Use `/exit` or `/quit` to close the TUI.
+Buffered runtime diagnostics are printed to stderr after the TUI restores the terminal.
 
 ```sh
 vanora                                      # Interactive TUI

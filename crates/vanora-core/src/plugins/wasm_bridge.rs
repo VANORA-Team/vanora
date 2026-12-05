@@ -118,7 +118,7 @@ impl WasmHostBridge {
 
 impl HostBridge for WasmHostBridge {
     fn log(&self, level: &str, message: &str) {
-        eprintln!("vanora plugin {}: [{level}] {message}", self.plugin_id);
+        log::info!("vanora plugin {}: [{level}] {message}", self.plugin_id);
     }
 
     fn get_config_json(&self) -> String {
@@ -461,7 +461,7 @@ impl HostBridge for WasmHostBridge {
         {
             sink(level, message);
         } else {
-            eprintln!(
+            log::warn!(
                 "vanora plugin {} notification [{level}]: {message}",
                 self.plugin_id
             );

@@ -62,7 +62,7 @@ impl<'a> From<&PluginLoadConfig<'a>> for DiscoveryConfig<'a> {
 }
 
 fn stderr_diagnostic(error: PluginError) {
-    eprintln!("vanora: {error}");
+    log::warn!("vanora: {error}");
 }
 
 /// Discover plugins in precedence order: CLI, settings, project, global.

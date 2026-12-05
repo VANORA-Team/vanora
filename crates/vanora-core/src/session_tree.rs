@@ -529,7 +529,7 @@ impl AgentSession {
         session.persistence = Some(persistence);
         session.restore_workflow_history();
         if let Err(error) = session.recover_workspace_undo() {
-            eprintln!("vanora: workspace restore needs attention: {error:#}");
+            log::warn!("vanora: workspace restore needs attention: {error:#}");
         }
         session.sync_session_name_state(session_name);
         if selection_changed {

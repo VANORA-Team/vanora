@@ -28,6 +28,7 @@ use vanora_core::{
 mod acp;
 mod computer_use;
 mod daemon;
+mod diagnostics;
 mod json_admin;
 mod json_events;
 mod mcp;
@@ -471,6 +472,7 @@ fn main() -> ExitCode {
         }
         vanora_core::register_builtin_linux_runner();
     }
+    diagnostics::install();
     install_tls_crypto_provider();
     let cli = thread::Builder::new()
         .name("vanora".into())
@@ -675,6 +677,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     if should_launch_tui(&argv) {
+        let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
         vanora_tui::run(
             |transport, directory| Box::pin(remote_control::start_tui_host(transport, directory)),
             remote_control::local_pairing_admin,
@@ -750,6 +753,7 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
         .session_store()
         .context("locate the session store")?;
     if browse {
+        let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
         if let Some(pick) = vanora_tui::run_history_search(store, tool_dir.clone())? {
             vanora_tui::resume_local_session(
                 pick,
