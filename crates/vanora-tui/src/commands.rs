@@ -1878,17 +1878,13 @@ pub(crate) fn handle_clipboard_event(
                 MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
             ) =>
         {
-            if let Some(feedback) = rows.feedback.as_ref().filter(|feedback| {
+            if rows.feedback.as_ref().is_some_and(|feedback| {
                 feedback.tab_id == tab_id
                     && feedback
                         .area
                         .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
             }) {
                 focus_feedback(app);
-                if feedback.copy_directly || mouse.kind == MouseEventKind::Down(MouseButton::Right)
-                {
-                    copy_feedback(feedback, tab_id, event_tx);
-                }
                 return Some(false);
             }
             app.feedback_focused = false;
@@ -1957,8 +1953,9 @@ fn handle_clipboard_key(
         }
         return true;
     }
-    if (copy_input || copy_message)
-        && let Some(feedback) = feedback.filter(|hit| app.feedback_focused || hit.copy_directly)
+    if app.feedback_focused
+        && (copy_input || copy_message)
+        && let Some(feedback) = feedback
     {
         copy_feedback(feedback, tab_id, event_tx);
         return true;

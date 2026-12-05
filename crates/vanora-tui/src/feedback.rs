@@ -2,7 +2,11 @@
 
 use std::borrow::Cow;
 
-use ratatui::{Frame, layout::Rect, style::Modifier};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+};
 
 use crate::{
     App, DrawnRows, display_width, draw::paint_line_at, host_tasks, hosts, im_setup, keymap, login,
@@ -14,7 +18,6 @@ pub(crate) struct FeedbackHit {
     pub(crate) tab_id: usize,
     pub(crate) area: Rect,
     pub(crate) text: String,
-    pub(crate) copy_directly: bool,
 }
 
 enum FeedbackMessage<'a> {
@@ -106,12 +109,21 @@ fn copy_binding(app: &App) -> String {
     }
 }
 
-pub(crate) fn inline_copy_hint(app: &App) -> String {
-    let binding = copy_binding(app);
-    if binding.is_empty() {
-        "Click to copy error".to_owned()
+pub(crate) fn inline_selection_hint(app: &App) -> String {
+    if app.feedback_focused {
+        let binding = copy_binding(app);
+        if binding.is_empty() {
+            "Error selected".to_owned()
+        } else {
+            format!("{binding} copy error")
+        }
     } else {
-        format!("{binding} copy error")
+        let binding = app.keymap.current().display_keys(keymap::FOCUS_FEEDBACK);
+        if binding.is_empty() {
+            "Click error to select".to_owned()
+        } else {
+            format!("{binding} select error")
+        }
     }
 }
 
@@ -123,27 +135,35 @@ pub(crate) fn draw(
     rows: &DrawnRows,
 ) -> Option<FeedbackHit> {
     let message = current_message(app, rows)?;
-    let (message, show_control, copy_directly) = match &message {
-        FeedbackMessage::Diagnostic(text) => (text.as_ref(), true, false),
-        FeedbackMessage::InlineDiagnostic(text) => (*text, false, true),
-        FeedbackMessage::Status(text) => (*text, app.feedback_focused, false),
+    let (message, inline_area, show_control) = match &message {
+        FeedbackMessage::Diagnostic(text) => (text.as_ref(), None, true),
+        FeedbackMessage::InlineDiagnostic(text) => (*text, rows.inline_feedback_area, true),
+        FeedbackMessage::Status(text) => (*text, None, app.feedback_focused),
     };
     let message = sanitize_terminal_text(message);
     let bounds = crate::draw::frame_viewport(frame.area());
     if message.trim().is_empty() {
         return None;
     }
+    if let Some(area) = inline_area {
+        if app.feedback_focused {
+            frame
+                .buffer_mut()
+                .set_style(area, Style::default().add_modifier(Modifier::REVERSED));
+        }
+        return Some(FeedbackHit {
+            tab_id,
+            area,
+            text: message,
+        });
+    }
     // Progress updates change with each model turn. Keep them available by keyboard without
     // drawing a control that appears and disappears as the status changes.
     if !show_control || bounds.height < 2 || app.flash.is_some() {
         return Some(FeedbackHit {
             tab_id,
-            area: rows
-                .inline_feedback_area
-                .filter(|_| copy_directly)
-                .unwrap_or_default(),
+            area: Rect::default(),
             text: message,
-            copy_directly,
         });
     }
 
@@ -179,7 +199,6 @@ pub(crate) fn draw(
         tab_id,
         area: Rect::new(x, y, width, 1),
         text: message,
-        copy_directly: false,
     })
 }
 

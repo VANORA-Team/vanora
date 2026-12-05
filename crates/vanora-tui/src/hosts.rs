@@ -686,9 +686,12 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 rows.extend(
                     text::wrap_lines(&[Line::raw(sanitize_single_line(error))], width)
                         .into_iter()
-                        .take(max_rows.saturating_sub(rows.len()).max(1)),
+                        .take(max_rows.saturating_sub(rows.len() + 1).max(1)),
                 );
                 feedback_rows = Some(first..rows.len());
+                if rows.len() < max_rows {
+                    rows.push(row("dim", &feedback::inline_selection_hint(app)));
+                }
             } else {
                 let action = if form.selected == Advanced::INTERFACE {
                     "choose interface"
@@ -728,11 +731,11 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             &format!("Creating {} invitation…", transport.name()),
         )),
         HostPicker::HostError(transport, error) => {
-            let first = rows.len();
             rows.push(row(
                 "accent",
                 &format!("Could not create {} invitation", transport.name()),
             ));
+            let first = rows.len();
             let message = error
                 .lines()
                 .map(|line| Line::raw(line.to_owned()))
@@ -743,11 +746,19 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                     .into_iter()
                     .take(available),
             );
+            feedback_rows = Some(first..rows.len());
+            let escape = if app.feedback_focused {
+                "deselect"
+            } else {
+                "close"
+            };
             rows.push(row(
                 "dim",
-                &format!("{} · R retry · Esc close", feedback::inline_copy_hint(app)),
+                &format!(
+                    "{} · R retry · Esc {escape}",
+                    feedback::inline_selection_hint(app)
+                ),
             ));
-            feedback_rows = Some(first..rows.len());
         }
         HostPicker::WorkspaceLoading { host } => {
             rows.push(row("text", &format!("Opening workspace on {host}…")));

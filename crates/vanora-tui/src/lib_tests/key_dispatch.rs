@@ -1007,18 +1007,19 @@ fn clipboard_completion_expires_when_the_original_tab_loses_focus() {
 
 #[test]
 fn focused_feedback_is_a_read_only_clipboard_target() {
+    crate::widgets::init_test_theme();
     let mut tab = test_tab(1);
     let (events, _receiver) = mpsc::unbounded_channel();
     tab.app.clipboard_paste_focus = Some(ClipboardPasteTarget::Prompt);
-    let rows = DrawnRows {
-        feedback: Some(crate::feedback::FeedbackHit {
-            tab_id: tab.id,
-            area: ratatui::layout::Rect::new(1, 1, 20, 1),
-            text: "Could not save".to_owned(),
-            copy_directly: false,
-        }),
+    let mut rows = DrawnRows {
+        agent_diagnostics: "Could not save".to_owned(),
         ..Default::default()
     };
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(50, 12)).unwrap();
+    terminal
+        .draw(|frame| rows.feedback = feedback::draw(frame, &tab.app, tab.id, &rows))
+        .unwrap();
+    let area = rows.feedback.as_ref().unwrap().area;
     let focus = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
     let mut other = test_tab(2);
     assert_eq!(
@@ -1048,6 +1049,21 @@ fn focused_feedback_is_a_read_only_clipboard_target() {
         Some(true)
     );
     assert_eq!(tab.app.prompt, "do not insert");
+
+    // A copied diagnostic would try to spawn a task without a runtime.
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            handle_clipboard_event(&mut tab, &click, &rows, &events),
+            Some(false)
+        );
+        assert!(tab.app.feedback_focused);
+    }
 }
 
 #[test]
@@ -1167,7 +1183,7 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
 }
 
 #[test]
-fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
+fn relay_diagnostic_must_be_selected_before_copying() {
     crate::widgets::init_test_theme();
     let mut tab = test_tab(1);
     let message = format!(
@@ -1189,7 +1205,6 @@ fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
         .as_ref()
         .expect("the painted diagnostic is selectable");
     assert_eq!(hit.text, message);
-    assert!(hit.copy_directly);
     let visible = frame_rows(frame.buffer_mut(), 58, 16);
     let panel = &visible[usize::from(hit.area.top())..usize::from(hit.area.bottom())];
     assert!(
@@ -1197,7 +1212,7 @@ fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
             .iter()
             .any(|line| line.contains("Set VANORA_RELAY_URL"))
     );
-    assert!(panel.iter().any(|line| line.contains("copy error")));
+    assert!(visible.iter().any(|line| line.contains("select error")));
     assert!(
         panel
             .iter()
@@ -1214,19 +1229,39 @@ fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
     assert!(!tab.app.feedback_focused);
     assert_eq!(
         handle_clipboard_event(&mut tab, &copy, &rows, &events),
-        Some(false)
+        None
     );
-    let click = Event::Mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: hit.area.x,
-        row: hit.area.y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: hit.area.x,
+            row: hit.area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            handle_clipboard_event(&mut tab, &click, &rows, &events),
+            Some(false)
+        );
+        assert!(tab.app.feedback_focused);
+        assert_eq!(runtime.metrics().num_alive_tasks(), 0);
+    }
+
+    let mut selected = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
+    selected.feedback = feedback::draw(&mut frame, &tab.app, tab.id, &selected);
+    let hit = selected.feedback.as_ref().unwrap();
+    assert_eq!(hit.text, message);
+    assert!(
+        frame.buffer_mut()[(hit.area.x, hit.area.y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+    let visible = frame_rows(frame.buffer_mut(), 58, 16);
+    assert!(visible.iter().any(|line| line.contains("copy error")));
     assert_eq!(
-        handle_clipboard_event(&mut tab, &click, &rows, &events),
+        handle_clipboard_event(&mut tab, &copy, &selected, &events),
         Some(false)
     );
-    assert!(tab.app.feedback_focused);
+    assert_eq!(runtime.metrics().num_alive_tasks(), 1);
 }
 
 #[test]
