@@ -678,9 +678,7 @@ static TIPS: &[TipSpec] = &[
         segments: &[
             Text("Use "),
             Code("/sandbox status"),
-            Text(" to inspect confinement or "),
-            Code("/sandbox suggest"),
-            Text("."),
+            Text(" to inspect confinement."),
         ],
     },
     TipSpec {

@@ -1,10 +1,8 @@
 //! Opened sandboxes kept between commands.
 //!
-//! Opening a sandbox is cheap, but the first command in it builds a session:
-//! on Windows the broker logs the sandbox account on and prepares a temporary
-//! folder, file grants, firewall filters, a desktop and a runner process,
-//! which takes more than a tenth of a second for every command. A sandbox
-//! keeps its session between commands, so the executor keeps a few idle
+//! The first command builds a session. On Windows that includes an
+//! AppContainer profile and a private temporary directory. A sandbox keeps
+//! its session between commands, so the executor keeps a few idle
 //! sandboxes per mode and hands one to each command; parallel commands each
 //! take their own, because a sandbox runs one command at a time.
 //!
@@ -23,8 +21,7 @@ use anyhow::Result;
 
 use crate::permissions::SandboxMode;
 
-/// Idle sandboxes kept per mode. Each holds a broker session, which on
-/// Windows keeps a runner process and a logon of the sandbox account.
+/// Idle sandboxes kept per mode.
 const MAX_IDLE_PER_MODE: usize = 2;
 /// How long an idle sandbox is kept before its session is released.
 const IDLE_LIFETIME: Duration = Duration::from_secs(10 * 60);

@@ -1212,6 +1212,7 @@ impl SessionRunPermissions<'_> {
                 *self.executor_mode = crate::session::rebuild_command_executor_for_session(
                     tool_dir,
                     permissions.host_task_checkout.clone().as_deref(),
+                    workspace.workspace_trusted,
                     executor,
                     permissions,
                 );

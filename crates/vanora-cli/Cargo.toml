@@ -46,7 +46,7 @@ tokio.workspace = true
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["windows-programs"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 agent-sandbox = { package = "agent-sandbox", version = "0.2.0", path = "../vanora-sandbox", features = ["linux-programs"] }

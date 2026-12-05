@@ -354,18 +354,12 @@ impl App {
             UiEvent::SessionNameInfo(name) => {
                 self.session_name = name;
             }
-            UiEvent::SandboxCommandProgress(message) => {
-                if self.sandbox_command_pending {
-                    self.status = sanitize_single_line(&message);
-                }
-            }
             UiEvent::SandboxCommandFinished { markdown, status } => {
                 self.sandbox_command_pending = false;
                 if let Some(markdown) = markdown {
                     self.finish_assistant_markdown();
                     self.transcript.push('\n');
                     self.transcript.begin_markdown();
-                    // Provisioner output on Windows ends its lines with CRLF.
                     self.transcript
                         .push_str(&sanitize_terminal_text(&markdown.replace('\r', "")));
                     self.transcript.end_markdown();

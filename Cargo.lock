@@ -5140,6 +5140,7 @@ dependencies = [
  "vanora-server",
  "vanora-tui",
  "vanora-wasm-host",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

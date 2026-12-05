@@ -44,7 +44,6 @@ pub(crate) struct SlashCommand {
     pub(crate) description: &'static str,
     pub(crate) usage: &'static str,
     argument_completion: Option<ArgumentCompletion>,
-    nested_arguments: &'static [(&'static str, &'static [&'static str])],
     aliases: &'static [&'static str],
     handler: Handler,
     suggest_during: SuggestDuring,
@@ -69,7 +68,6 @@ impl SlashCommand {
             handler,
             aliases: &[],
             argument_completion: None,
-            nested_arguments: &[],
             suggest_during: SuggestDuring::Editing,
             allow_view_only: false,
             allow_message_only: false,
@@ -89,14 +87,6 @@ impl SlashCommand {
         self
     }
 
-    const fn nested_arguments(
-        mut self,
-        arguments: &'static [(&'static str, &'static [&'static str])],
-    ) -> Self {
-        self.nested_arguments = arguments;
-        self
-    }
-
     const fn requires_host_access(mut self) -> Self {
         self.requires_host_access = true;
         self
@@ -108,14 +98,7 @@ impl SlashCommand {
     }
 
     pub(crate) fn completion_for(&self, preceding: &str) -> Option<ArgumentCompletion> {
-        if preceding.is_empty() {
-            self.argument_completion
-        } else {
-            self.nested_arguments
-                .iter()
-                .find(|(command, _)| command.eq_ignore_ascii_case(preceding))
-                .map(|(_, values)| ArgumentCompletion::Values(values))
-        }
+        self.argument_completion.filter(|_| preceding.is_empty())
     }
 
     const fn suggest_during(mut self, state: SuggestDuring) -> Self {
@@ -839,8 +822,8 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_settled_session(),
     Command::new(
         "sandbox",
-        "Show or manage the OS sandbox for shell commands",
-        "status|install [--from EXE]|upgrade [--from EXE]|reinstall [--from EXE]|uninstall|sync|suggest [add]|trust",
+        "Show the host’s OS sandbox status",
+        "status",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
             let remote = match &*ctx.mode {
@@ -853,24 +836,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             handle_tui_sandbox_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
         }),
     )
-    .arguments(Values(&[
-        "status",
-        "install",
-        "upgrade",
-        "reinstall",
-        "uninstall",
-        "sync",
-        "suggest",
-        "trust",
-    ]))
-    .nested_arguments(&[
-        ("install", &["--from"]),
-        ("upgrade", &["--from"]),
-        ("reinstall", &["--from"]),
-        ("suggest", &["add"]),
-    ])
-    // Installing, upgrading or removing the sandbox swaps out what the running task's shell
-    // commands run in, so the sandbox is managed between runs.
+    .arguments(Values(&["status"]))
     .requires_host_access(),
     // The cycling scope is session state the session saves between runs; a change made during
     // one would hold the editor until the run ends.

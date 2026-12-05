@@ -471,6 +471,7 @@ pub(crate) fn session_boundary(
 pub(crate) fn build_command_executor(
     tool_dir: &Path,
     sandbox_mode: SandboxMode,
+    workspace_trusted: bool,
 ) -> Arc<dyn ToolCommandExecutor> {
     match sandbox_mode {
         SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
@@ -481,7 +482,7 @@ pub(crate) fn build_command_executor(
             Arc::new(LocalToolCommandExecutor::default())
         }
         _ => command_executor_from_config(
-            SandboxExecutorConfig::from_environment(tool_dir),
+            SandboxExecutorConfig::from_environment(tool_dir, workspace_trusted),
             sandbox_mode,
         ),
     }
@@ -551,6 +552,7 @@ fn would_drop_sandbox_refusal(
 pub(crate) fn rebuild_command_executor_for_session(
     tool_dir: &Path,
     host_task_checkout: Option<&Path>,
+    workspace_trusted: bool,
     command_executor: &mut Arc<dyn ToolCommandExecutor>,
     permission: &mut SessionPermissions,
 ) -> SandboxMode {
@@ -558,7 +560,11 @@ pub(crate) fn rebuild_command_executor_for_session(
     // A permission change updates the executor's mode in place, so commands already
     // running keep the confinement they started with instead of being killed.
     if !command_executor.set_sandbox_mode(sandbox_mode) {
-        let executor = build_command_executor(host_task_checkout.unwrap_or(tool_dir), sandbox_mode);
+        let executor = build_command_executor(
+            host_task_checkout.unwrap_or(tool_dir),
+            sandbox_mode,
+            workspace_trusted,
+        );
         // A plan-mode transition or a change between restricted modes must not
         // silently turn a refusal into unconfined execution.
         if !would_drop_sandbox_refusal(command_executor.as_ref(), executor.as_ref(), sandbox_mode) {
@@ -590,8 +596,11 @@ impl SessionToolRuntime {
         } else {
             PermissionRules::load_user()?
         };
-        let command_executor =
-            build_command_executor(host_task_checkout.unwrap_or(tool_dir), axes.sandbox_mode);
+        let command_executor = build_command_executor(
+            host_task_checkout.unwrap_or(tool_dir),
+            axes.sandbox_mode,
+            workspace_trusted,
+        );
         let mut permissions = SessionPermissions::from_axes(axes, rules, false);
         update_command_confinement(&mut permissions, command_executor.as_ref());
         permissions.host_task_checkout = host_task_checkout.map(Path::to_path_buf);
@@ -2021,6 +2030,7 @@ impl AgentSession {
         self.command_executor_sandbox_mode = rebuild_command_executor_for_session(
             &self.tool_dir,
             self.host_task_checkout.as_deref(),
+            self.workspace_trusted,
             &mut self.command_executor,
             &mut self.permission,
         );
@@ -2049,8 +2059,11 @@ impl AgentSession {
             .host_task_checkout
             .clone()
             .unwrap_or_else(|| self.tool_dir.clone());
-        let Ok(executor) =
-            tokio::task::spawn_blocking(move || build_command_executor(&directory, mode)).await
+        let workspace_trusted = self.workspace_trusted;
+        let Ok(executor) = tokio::task::spawn_blocking(move || {
+            build_command_executor(&directory, mode, workspace_trusted)
+        })
+        .await
         else {
             return;
         };
@@ -2818,7 +2831,13 @@ mod sandbox_startup_tests {
 
         permission.set_axes(PermissionPreset::FullAccess.axes());
         assert_eq!(
-            rebuild_command_executor_for_session(workspace, None, &mut blocked, &mut permission),
+            rebuild_command_executor_for_session(
+                workspace,
+                None,
+                false,
+                &mut blocked,
+                &mut permission
+            ),
             SandboxMode::DangerFullAccess,
         );
         assert_eq!(blocked.confinement(), CommandConfinement::Unconfined);

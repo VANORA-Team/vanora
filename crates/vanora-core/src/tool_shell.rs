@@ -175,7 +175,7 @@ impl ToolShell {
         self.kind
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(windows)]
     pub(crate) fn program(&self) -> &Path {
         &self.program
     }

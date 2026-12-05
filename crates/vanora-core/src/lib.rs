@@ -53,7 +53,6 @@ mod queue;
 mod rpc_bash;
 mod sandbox;
 pub use sandbox::admin as sandbox_admin;
-pub use sandbox::{WindowsSandboxRole, windows_sandbox_role_invocation};
 #[cfg(target_os = "linux")]
 pub use sandbox::{is_linux_sandbox_runner_invocation, register_builtin_linux_runner};
 mod session;

@@ -742,13 +742,10 @@ impl SessionReadHandle {
         Ok(())
     }
 
-    /// Inspect the Core host's sandbox installation for this session's workspace.
+    /// Inspect the Core host's sandbox readiness for this session's workspace.
     pub async fn sandbox_host_status(&self) -> Result<vanora_protocol::SandboxHostStatus> {
         let admin = crate::sandbox_admin::SandboxAdmin::from_environment()?;
-        Ok(admin
-            .status(self.working_directory())
-            .await
-            .report("vanora sandbox"))
+        Ok(admin.status(self.working_directory()).await.report())
     }
 
     /// Return shared access to the resizing option, including during a model turn.

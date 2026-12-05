@@ -167,8 +167,6 @@ pub(crate) enum UiEvent {
         message: String,
     },
     SessionNameInfo(Option<String>),
-    /// A step of a running `/sandbox` subcommand, for the status line.
-    SandboxCommandProgress(String),
     /// A `/sandbox` subcommand finished: Markdown for the transcript, if
     /// any, and a status line.
     SandboxCommandFinished {

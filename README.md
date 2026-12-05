@@ -13,7 +13,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-3B82F6?style=flat&colorA=222222" alt="Linux, macOS, Windows" />
-  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Win%20Broker-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
+  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Windows%20AppContainer-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
   <img src="https://img.shields.io/badge/codemode-rquickjs-A855F7?style=flat&colorA=222222" alt="Embedded QuickJS CodeMode" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
@@ -30,7 +30,7 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). On Windows, provision the service once with `vanora sandbox install`.
+On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). Windows launches its AppContainer on demand under the current user.
 
 Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
 Use `/exit` or `/quit` to close the TUI.
@@ -85,7 +85,7 @@ _[Embedded CodeMode](docs/codemode.md)_
 
 ### 05 · OS-level shell sandbox & flexible permissions
 
-Both agent `bash` calls and manual `!` commands run inside a host-level OS sandbox: fresh isolated namespaces per command on Linux (zero setup), or a restricted local account and sandbox broker on Windows. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
+Both agent `bash` calls and manual `!` commands run inside a host-level OS sandbox. Linux uses fresh namespaces per command. Windows uses a per-user AppContainer. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
 
 ![Inline shell permission prompt asking for confirmation before running a command inside the OS sandbox.](assets/screenshots/tui-permissions.gif)
 

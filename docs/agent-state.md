@@ -164,8 +164,6 @@ progress:
 - `/auto-compact` and `/auto-retry` with an argument change how the running
   task compacts or retries.
 - `/logout` removes credentials the running request may still need.
-- `/sandbox` installs, upgrades or removes what the running task's shell
-  commands run in.
 - `/init` sends a prompt of its own, and `/scoped-models` changes session
   state the session saves between runs.
 - The keys that cycle the model and the thinking level (`Ctrl+P` and

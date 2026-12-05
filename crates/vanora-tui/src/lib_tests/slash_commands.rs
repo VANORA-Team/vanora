@@ -503,22 +503,6 @@ fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
 }
 
 #[test]
-fn slash_completion_follows_a_registered_subcommand() {
-    let mut app = test_app();
-    app.set_prompt("/sandbox suggest a".to_owned());
-    let (event_tx, _) = mpsc::unbounded_channel();
-    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, false);
-    let menu = app.prompt_autocomplete_menu.as_ref().unwrap();
-    assert_eq!(
-        menu.items
-            .iter()
-            .map(|item| item.value.as_str())
-            .collect::<Vec<_>>(),
-        ["add"]
-    );
-}
-
-#[test]
 fn prompt_template_and_skill_items_join_slash_autocomplete() {
     let resources = vec![
         PromptAutocompleteItem {
@@ -936,38 +920,7 @@ fn logout_command_parses_the_supported_argument_forms() {
 }
 
 #[test]
-fn sandbox_command_parses_its_subcommands() {
-    use vanora_core::sandbox_admin::InstallOperation;
-
-    assert_eq!(SandboxAction::parse(""), Ok(SandboxAction::Status));
-    assert_eq!(SandboxAction::parse(" status "), Ok(SandboxAction::Status));
-    assert_eq!(
-        SandboxAction::parse("upgrade"),
-        Ok(SandboxAction::Install {
-            operation: InstallOperation::Upgrade,
-            source: None,
-        })
-    );
-    assert_eq!(
-        SandboxAction::parse(r#"install --from "C:\Program Files\Vanora\vanora.exe""#),
-        Ok(SandboxAction::Install {
-            operation: InstallOperation::Install,
-            source: Some(PathBuf::from(r"C:\Program Files\Vanora\vanora.exe")),
-        })
-    );
-    assert_eq!(
-        SandboxAction::parse("suggest add"),
-        Ok(SandboxAction::Suggest { add: true })
-    );
-    assert_eq!(SandboxAction::parse("trust"), Ok(SandboxAction::Trust));
-    assert!(SandboxAction::parse("install --from").is_err());
-    assert!(SandboxAction::parse(r#"upgrade --from "C:\trusted\vanora.exe" extra"#).is_err());
-    assert!(SandboxAction::parse("install now").is_err());
-    assert!(SandboxAction::parse("frobnicate").is_err());
-}
-
-#[test]
-fn sandbox_command_redirects_host_management_and_requires_a_connected_session() {
+fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_session() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
 
@@ -979,15 +932,18 @@ fn sandbox_command_redirects_host_management_and_requires_a_connected_session() 
         "/sandboxes"
     ));
 
-    assert!(handle_tui_sandbox_command(
-        &mut app,
-        1,
-        None,
-        &event_tx,
-        "/sandbox frobnicate"
-    ));
-    assert!(app.status.starts_with("Usage: /sandbox"), "{}", app.status);
-    assert!(!app.sandbox_command_pending);
+    for prompt in [
+        "/sandbox",
+        "/sandbox trust",
+        "/sandbox install",
+        "/sandbox status extra",
+    ] {
+        assert!(handle_tui_sandbox_command(
+            &mut app, 1, None, &event_tx, prompt
+        ));
+        assert_eq!(app.status, "Use /sandbox status");
+        assert!(!app.sandbox_command_pending);
+    }
 
     app.remote_access = Some(RemoteAccess::Owner);
     assert!(handle_tui_sandbox_command(
@@ -995,18 +951,9 @@ fn sandbox_command_redirects_host_management_and_requires_a_connected_session() 
         1,
         None,
         &event_tx,
-        "/sandbox install"
+        "/sandbox status"
     ));
-    assert!(
-        app.status.contains("vanora sandbox install"),
-        "{}",
-        app.status
-    );
-    assert!(!app.sandbox_command_pending);
-    assert!(handle_tui_sandbox_command(
-        &mut app, 1, None, &event_tx, "/sandbox"
-    ));
-    assert_eq!(app.status, "No connected Core session for /sandbox");
+    assert_eq!(app.status, "No connected Core session for /sandbox status");
     assert!(event_rx.try_recv().is_err());
 }
 
@@ -1014,10 +961,6 @@ fn sandbox_command_redirects_host_management_and_requires_a_connected_session() 
 fn sandbox_command_results_land_in_the_transcript() {
     let mut app = test_app();
     app.sandbox_command_pending = true;
-    app.handle_worker_event(UiEvent::SandboxCommandProgress(
-        "Approve the Windows UAC prompt".to_owned(),
-    ));
-    assert_eq!(app.status, "Approve the Windows UAC prompt");
     app.handle_worker_event(UiEvent::SandboxCommandFinished {
         markdown: Some("### Sandbox\r\n\r\n**Ready**\r\n".to_owned()),
         status: "Sandbox ready (workspace-write)".to_owned(),

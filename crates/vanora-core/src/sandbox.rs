@@ -17,7 +17,6 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux_runtime::{is_linux_sandbox_runner_invocation, register_builtin_linux_runner};
-pub use windows::{WindowsSandboxRole, windows_sandbox_role_invocation};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -68,8 +67,6 @@ pub(crate) const MACOS_SANDBOX_DISABLED_MESSAGE: &str =
 ///
 /// The sandbox runner reads the same file for `toolRoots`; the other fields
 /// choose the mode and network policy of the sessions this executor starts.
-/// The Windows-only fields name the broker service that [`admin`] installs;
-/// each has an environment override and a default.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SandboxSettings {
@@ -80,21 +77,9 @@ pub struct SandboxSettings {
     pub network: Option<SandboxNetworkSettings>,
     pub runner_path: Option<PathBuf>,
     /// Folders whose tools sandboxed commands may run. On Linux the runner
-    /// mounts them read-only; on Windows the sandbox account is granted
-    /// read/execute on them by `vanora sandbox sync`.
+    /// mounts them read-only. On Windows the AppContainer gets read/execute
+    /// access for the lifetime of the command.
     pub tool_roots: Vec<String>,
-    /// The machine-managed provisioning folder
-    /// (`VANORA_SANDBOX_INSTALL_ROOT`), `C:\ProgramData\Vanora\Sandbox` by
-    /// default.
-    pub install_root: Option<PathBuf>,
-    /// The broker's control pipe (`VANORA_SANDBOX_PIPE`).
-    pub pipe_name: Option<String>,
-    /// The broker service (`VANORA_SANDBOX_SERVICE`).
-    pub service_name: Option<String>,
-    /// Folders whose Git repositories sandboxed Git may use on Windows,
-    /// where it runs as an account that does not own them. Trusting a folder
-    /// lets sandboxed Git run its repositories' hooks and configuration.
-    pub git_trusted_folders: Vec<PathBuf>,
 }
 
 /// The command's request, not the host's network policy. Linux keeps the
@@ -123,10 +108,6 @@ impl Default for SandboxSettings {
             network: None,
             runner_path: None,
             tool_roots: Vec::new(),
-            install_root: None,
-            pipe_name: None,
-            service_name: None,
-            git_trusted_folders: Vec::new(),
         }
     }
 }
@@ -135,9 +116,6 @@ impl Default for SandboxSettings {
 struct SandboxPaths {
     config_file: PathBuf,
     legacy_config_file: PathBuf,
-    /// Vanora's agent folder, which holds settings and tool-root records.
-    agent_dir: PathBuf,
-    home: PathBuf,
 }
 
 impl SandboxPaths {
@@ -165,8 +143,6 @@ impl SandboxPaths {
         Ok(Self {
             config_file: vanora_dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: agent_dir.join(SETTINGS_FILE_NAME),
-            agent_dir,
-            home,
         })
     }
 }
@@ -357,21 +333,23 @@ pub struct SandboxExecutorConfig {
 }
 
 impl SandboxExecutorConfig {
-    pub fn from_environment(workspace_root: impl Into<PathBuf>) -> Result<Self> {
+    pub fn from_environment(workspace_root: &Path, workspace_trusted: bool) -> Result<Self> {
         let (settings, settings_file) = SandboxSettings::load()?;
         Ok(Self::from_settings(
-            workspace_root.into(),
+            workspace_root.to_path_buf(),
             settings,
             settings_file,
             &Overrides::from_environment(),
+            workspace_trusted,
         ))
     }
 
     fn from_settings(
         workspace_root: PathBuf,
-        mut settings: SandboxSettings,
+        settings: SandboxSettings,
         settings_file: PathBuf,
         overrides: &Overrides,
+        workspace_trusted: bool,
     ) -> Self {
         // On Linux, the `vanora` executable dispatches the sandbox runner
         // directly from `main()`. Test binaries that do not register the
@@ -381,9 +359,8 @@ impl SandboxExecutorConfig {
         } else {
             overrides.runner_override(&settings)
         };
-        settings.pipe_name = overrides.pipe_override(&settings);
         let git_safe_directories = if cfg!(windows) {
-            trusted_git_safe_directories(&workspace_root, &settings.git_trusted_folders)
+            trusted_git_safe_directories(&workspace_root, workspace_trusted)
         } else {
             Vec::new()
         };
@@ -421,14 +398,44 @@ impl SandboxExecutorConfig {
                 "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
             );
         }
-        let mut config = SandboxConfig::new(sandbox_path(&self.workspace_root))
+        let config = SandboxConfig::new(sandbox_path(&self.workspace_root))
             .read_only(mode == SandboxMode::ReadOnly);
-        if let Some(runner) = runner {
-            config = config.runner(runner);
-        }
-        if let Some(pipe) = &self.settings.pipe_name {
-            config = config.broker_pipe(pipe);
-        }
+        let config = match runner {
+            Some(runner) => config.runner(runner),
+            None => config,
+        };
+        #[cfg(windows)]
+        let config = {
+            if self.settings.requested_network() != NetworkMode::Offline {
+                bail!("Windows AppContainer supports offline sandbox sessions");
+            }
+            let home = home_dir().context("HOME or USERPROFILE must be an absolute path")?;
+            let mut tool_roots: Vec<PathBuf> = self
+                .settings
+                .tool_roots
+                .iter()
+                .map(|root| windows::expand_home(root, &home))
+                .collect();
+            let shell = crate::tool_shell::tool_shell();
+            let bash = shell
+                .sandbox_needs_bash()
+                .then(|| shell.program().to_path_buf());
+            // Git for Windows installed for the current user needs an explicit
+            // package grant for its private runtime directory.
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let git = PathBuf::from(local).join(r"Programs\Git");
+                if bash
+                    .as_ref()
+                    .is_some_and(|path| path == &git.join(r"bin\bash.exe"))
+                    && !tool_roots
+                        .iter()
+                        .any(|root| windows::path_is_within(&git, root))
+                {
+                    tool_roots.push(git);
+                }
+            }
+            config.windows_user_app_container(tool_roots, bash)
+        };
         Ok(config)
     }
 
@@ -457,9 +464,6 @@ impl SandboxExecutorConfig {
 pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCommandExecutor> {
     Arc::new(RefusedCommandExecutor {
         reason: format!("Sandbox unavailable; refusing unconfined commands: {error:#}"),
-        open_error_stage: error
-            .downcast_ref::<SandboxOpenError>()
-            .map(|error| error.0.stage),
         retry: true,
         notice_taken: AtomicBool::new(false),
     })
@@ -470,7 +474,6 @@ pub(crate) fn refuse_read_only_shell_on_macos() -> Arc<dyn ToolCommandExecutor> 
         reason: format!(
             "{MACOS_SANDBOX_DISABLED_MESSAGE}. Read-only sessions cannot run shell commands"
         ),
-        open_error_stage: None,
         retry: false,
         notice_taken: AtomicBool::new(false),
     })
@@ -478,7 +481,6 @@ pub(crate) fn refuse_read_only_shell_on_macos() -> Arc<dyn ToolCommandExecutor> 
 
 struct RefusedCommandExecutor {
     reason: String,
-    open_error_stage: Option<HostErrorStage>,
     retry: bool,
     notice_taken: AtomicBool,
 }
@@ -487,7 +489,6 @@ impl RefusedCommandExecutor {
     fn delegated(&self) -> Arc<dyn ToolCommandExecutor> {
         Arc::new(Self {
             reason: self.reason.clone(),
-            open_error_stage: self.open_error_stage,
             retry: self.retry,
             notice_taken: AtomicBool::new(false),
         })
@@ -512,8 +513,12 @@ impl ToolCommandExecutor for RefusedCommandExecutor {
     }
 
     fn take_sandbox_notice(&self) -> Option<String> {
-        (self.retry && !self.notice_taken.swap(true, Ordering::Relaxed))
-            .then(|| sandbox_refusal_notice(&self.reason, self.open_error_stage))
+        (self.retry && !self.notice_taken.swap(true, Ordering::Relaxed)).then(|| {
+            format!(
+                "{}. Check `vanora sandbox status` (or `/sandbox status` in the TUI).",
+                self.reason
+            )
+        })
     }
 
     fn execute(&self, _request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
@@ -676,9 +681,8 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         config.settings.mode = self.current_mode();
         // Vanora cloned this repository for the subagent, and the sandbox
         // keeps its Git directory read-only or out of view, so its
-        // configuration is Vanora's. On Windows sandboxed commands run as
-        // another account, and Git refuses a repository that account does
-        // not own unless it is a safe directory.
+        // configuration is Vanora's. The subagent can use it regardless of
+        // the checkout's owner.
         config.git_safe_directories = vec![git_safe_directory(git_checkout)];
         let child = Self::build(config, false)?;
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
@@ -1264,24 +1268,6 @@ fn sandbox_command(
     command
 }
 
-/// Adds a repair hint to the startup refusal. A Windows broker connection
-/// failure can mean the service has not been installed.
-fn sandbox_refusal_notice(reason: &str, open_error_stage: Option<HostErrorStage>) -> String {
-    let status = "Check `vanora sandbox status` (or `/sandbox`).";
-    if cfg!(windows)
-        && matches!(
-            open_error_stage,
-            Some(HostErrorStage::Transport | HostErrorStage::BrokerUnavailable)
-        )
-    {
-        format!(
-            "{reason}. {status} If the sandbox service is missing, run `vanora sandbox install` (or `/sandbox install`)."
-        )
-    } else {
-        format!("{reason}. {status}")
-    }
-}
-
 /// The shell tool the sandbox registers for Git Bash on Windows.
 const SANDBOX_BASH: &str = "bash";
 
@@ -1302,13 +1288,6 @@ fn sandbox_shell_command(script: &str) -> Command {
 
 /// Why a sandboxed command did not start.
 fn start_error(error: HostError) -> anyhow::Error {
-    if error.stage == HostErrorStage::ToolNotFound
-        && crate::tool_shell::tool_shell().sandbox_needs_bash()
-    {
-        return anyhow!(
-            "cannot start the sandboxed command: shell commands here run in Git Bash, which the installed sandbox has not registered. The sandbox registers the Git Bash it finds when it is provisioned, from a Git for Windows installed for all users or on PATH; install it that way and run `vanora sandbox reinstall` ({error})"
-        );
-    }
     host_error("cannot start the sandboxed command", error)
 }
 
@@ -1320,29 +1299,14 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|home| home.is_absolute())
 }
 
-/// The `safe.directory` values for the repository that contains `workspace`:
-/// the repository and those below it when it lies in one of `trusted`
-/// folders; the repository alone when the user's own Git would use it; and
-/// none otherwise.
-///
-/// On Windows sandboxed commands run as another account, and Git refuses a
-/// repository that account does not own unless it is a safe directory.
-/// Sandboxed Git runs for the user, so it trusts what the user's Git trusts:
-/// a repository the user owns, or one the user's global `safe.directory`
-/// names. The sandbox cannot write `.git`, so the configuration and hooks it
-/// honors are the user's own, and they run inside the sandbox. Repositories
-/// below it, such as submodules another account cloned, are not included.
-fn trusted_git_safe_directories(workspace: &Path, trusted: &[PathBuf]) -> Vec<String> {
+/// An explicit workspace trust decision applies to that repository root.
+/// Opening a trusted subdirectory must not authorize its enclosing repository.
+fn trusted_git_safe_directories(workspace: &Path, workspace_trusted: bool) -> Vec<String> {
     let workspace = sandbox_path(workspace);
     let Some(root) = windows::git_worktree_root(&workspace) else {
         return Vec::new();
     };
-    if trusted
-        .iter()
-        .any(|folder| windows::path_is_within(&root, folder))
-    {
-        return windows::git_safe_directories(&root);
-    }
+    let locally_trusted = workspace_trusted && root == workspace;
     let owned =
         windows::owned_by_current_user(&root) && windows::owned_by_current_user(&root.join(".git"));
     let user_trusts = || {
@@ -1354,7 +1318,7 @@ fn trusted_git_safe_directories(workspace: &Path, trusted: &[PathBuf]) -> Vec<St
             windows::git_safe_directory_trusts(&values, &root)
         })
     };
-    if owned || user_trusts() {
+    if locally_trusted || owned || user_trusts() {
         vec![git_safe_directory(&root)]
     } else {
         Vec::new()
@@ -2184,9 +2148,26 @@ mod tests {
         SandboxPaths {
             config_file: dir.join(SETTINGS_FILE_NAME),
             legacy_config_file: dir.join("agent").join(SETTINGS_FILE_NAME),
-            agent_dir: dir.join("agent"),
-            home: dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn workspace_trust_covers_only_the_repository_opened_as_the_workspace() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let subdirectory = root.join("src");
+        std::fs::create_dir(root.join(".git"))?;
+        std::fs::create_dir(&subdirectory)?;
+
+        assert_eq!(
+            trusted_git_safe_directories(root, true),
+            vec![git_safe_directory(root)]
+        );
+        assert_eq!(
+            trusted_git_safe_directories(&subdirectory, true),
+            trusted_git_safe_directories(root, false),
+        );
+        Ok(())
     }
 
     fn parse_settings(text: &str) -> SandboxSettings {
@@ -2369,18 +2350,10 @@ mod tests {
 
     #[test]
     fn sandbox_refusal_reports_the_reason_and_repair_hint_once() {
-        for (stage, detail, broker_unreachable) in [
-            (
-                HostErrorStage::Transport,
-                "cannot connect to the broker",
-                true,
-            ),
-            (HostErrorStage::BrokerUnavailable, "no broker", true),
-            (
-                HostErrorStage::Authorization,
-                "it is a whole user profile",
-                false,
-            ),
+        for (stage, detail) in [
+            (HostErrorStage::Transport, "cannot connect to the sandbox"),
+            (HostErrorStage::BrokerUnavailable, "no sandbox"),
+            (HostErrorStage::Authorization, "it is a whole user profile"),
         ] {
             let error = anyhow::Error::new(SandboxOpenError(HostError::new(stage, detail)));
             let executor = refuse_unconfined_commands(error);
@@ -2395,11 +2368,7 @@ mod tests {
             let notice = executor.take_sandbox_notice().expect("startup diagnostic");
             assert!(notice.starts_with(refusal), "{notice}");
             assert!(notice.contains("vanora sandbox status"), "{notice}");
-            assert_eq!(
-                notice.contains("vanora sandbox install"),
-                cfg!(windows) && broker_unreachable,
-                "{notice}"
-            );
+            assert!(!notice.contains("vanora sandbox install"), "{notice}");
             assert!(executor.take_sandbox_notice().is_none());
             assert_eq!(executor.sandbox_refusal(), Some(refusal));
         }
@@ -2593,12 +2562,41 @@ mod tests {
         Ok(())
     }
 
-    /// Against the installed broker service, in a folder it can open (not
-    /// under the temp folder, which is in the profile's `AppData`):
-    /// `VANORA_SANDBOX_TEST_DIR`, or the crate's `target` folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_runs_in_app_container_from_its_normal_entry_point() -> Result<()> {
+        let home = std::env::var_os("USERPROFILE").context("missing USERPROFILE")?;
+        let workspace = tempfile::tempdir_in(home)?;
+        let path = workspace.path();
+        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
+            workspace_root: path.to_path_buf(),
+            settings: SandboxSettings::default(),
+            settings_file: path.join(SETTINGS_FILE_NAME),
+            runner: None,
+            git_safe_directories: Vec::new(),
+        })?;
+        let output = executor
+            .execute(ToolCommandRequest {
+                command: "echo sandboxed".to_owned(),
+                working_directory: ToolPath::new(path.to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(30)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "sandboxed");
+        Ok(())
+    }
+
+    /// Runs the sandbox session pool and the interactive Git Bash command path.
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs the installed Windows broker service"]
+    #[ignore = "requires Git Bash and a Windows terminal"]
     fn pooled_sessions_run_one_shot_and_terminal_commands_in_the_windows_sandbox() -> Result<()> {
         let base = std::env::var_os("VANORA_SANDBOX_TEST_DIR")
             .map(PathBuf::from)
@@ -2614,6 +2612,7 @@ mod tests {
             },
             settings_file,
             &Overrides::from_environment(),
+            false,
         );
         let executor = SandboxCommandExecutor::with_config(config)?;
         let runtime = tokio::runtime::Builder::new_current_thread()

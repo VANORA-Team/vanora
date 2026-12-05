@@ -241,7 +241,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox [status|install|upgrade|reinstall|uninstall|sync|suggest|trust].",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -431,12 +431,9 @@ struct ChannelArgs {
 #[command(
     name = "vanora sandbox",
     version,
-    about = "Inspect and manage the OS sandbox that confines shell commands",
-    long_about = "Inspect and manage the OS sandbox that confines shell commands. \
-                  On Windows, commands run as a separate, locked-down account that a broker \
-                  service manages; `install` provisions both through one UAC prompt using \
-                  vanora.exe's built-in sandbox runtime. \
-                  On Linux, `vanora` runs the sandbox runner in-binary and needs no installation. \
+    about = "Inspect the OS sandbox that confines shell commands",
+    long_about = "Inspect the OS sandbox that confines shell commands. \
+                  Windows runs commands in a user AppContainer. Linux uses the built-in namespace runner. \
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
@@ -445,7 +442,7 @@ struct SandboxArgs {
     json: bool,
 
     #[command(subcommand)]
-    command: Option<SandboxCommand>,
+    command: SandboxCommand,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -456,52 +453,9 @@ enum SandboxCommand {
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
     },
-    /// Install the Windows sandbox service from vanora.exe (one UAC prompt).
-    Install {
-        /// Optionally publish a workspace while provisioning the service.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
-        /// Absolute path to a trusted Windows release executable.
-        #[arg(long = "from", value_name = "EXE")]
-        source: Option<PathBuf>,
-    },
-    /// Provision the Windows sandbox again from scratch.
-    Reinstall {
-        /// Optionally replace the published workspace. By default, keep existing policy.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
-        /// Absolute path to a trusted Windows release executable.
-        #[arg(long = "from", value_name = "EXE")]
-        source: Option<PathBuf>,
-    },
-    /// Upgrade the installed Windows sandbox service from vanora.exe, keeping its account and policy.
-    Upgrade {
-        /// Compatibility option for older invocations. Upgrade keeps the published policy.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
-        /// Absolute path to a trusted Windows release executable.
-        #[arg(long = "from", value_name = "EXE")]
-        source: Option<PathBuf>,
-    },
-    /// Remove the Windows broker service and sandbox account (one UAC prompt).
-    Uninstall,
-    /// Grant the sandbox account access to the toolRoots in sandbox.json (Windows).
-    Sync,
-    /// List tool folders on PATH that sandboxed commands cannot reach (Windows).
-    Suggest {
-        /// Add every suggestion to toolRoots and grant it.
-        #[arg(long)]
-        add: bool,
-    },
-    /// Let sandboxed git use the repository that contains PATH (Windows).
-    Trust {
-        /// A folder in the repository. Defaults to the current folder.
-        path: Option<PathBuf>,
-    },
 }
 
-/// Runs `vanora sandbox`. Progress goes to standard error, results to
-/// standard output; `status` exits with 1 while the sandbox is unavailable.
+/// Reports the host's sandbox status and exits with 1 if it is unavailable.
 async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
     let json_output = args.json;
     match run_sandbox_command_inner(args).await {
@@ -525,17 +479,12 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
 }
 
 async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
-    use vanora_core::sandbox_admin::{InstallOperation, SandboxAdmin, tool_root_changes};
+    use vanora_core::sandbox_admin::SandboxAdmin;
 
-    const COMMAND: &str = "vanora sandbox";
     let json_mode = args.json;
     let admin = SandboxAdmin::from_environment()?;
     let current = || env::current_dir().context("read the current folder");
-    let mut progress = |message: &str| eprintln!("{message}");
-    let (operation, workspace, source) = match args
-        .command
-        .unwrap_or(SandboxCommand::Status { workspace: None })
-    {
+    match args.command {
         SandboxCommand::Status { workspace } => {
             let workspace = workspace.map_or_else(current, Ok)?;
             let status = admin.status(&workspace).await;
@@ -549,206 +498,26 @@ async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
                         "isReady": status.is_ready(),
                         "mode": status.mode.to_string(),
                         "summary": status.headline(),
-                        "details": status.to_text(COMMAND),
-                        "markdown": status.to_markdown(COMMAND),
+                        "details": status.to_text(),
+                        "markdown": status.to_markdown(),
                         "workspace": status.workspace,
                         "settingsFile": status.settings_file,
                         "toolRoots": status.tool_roots,
                         "problem": status.problem.as_ref().map(|problem| serde_json::json!({
                             "reason": problem.reason,
-                            "repair": problem.repair.map(|repair| repair.subcommand()),
                         })),
                     }),
                 )?;
             } else {
-                print!("{}", status.to_text(COMMAND));
+                print!("{}", status.to_text());
             }
-            return Ok(if status.problem.is_some() {
+            Ok(if status.problem.is_some() {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
-            });
+            })
         }
-        SandboxCommand::Install { workspace, source } => {
-            (InstallOperation::Install, workspace, source)
-        }
-        SandboxCommand::Reinstall { workspace, source } => {
-            (InstallOperation::Reinstall, workspace, source)
-        }
-        SandboxCommand::Upgrade { workspace, source } => {
-            (InstallOperation::Upgrade, workspace, source)
-        }
-        SandboxCommand::Uninstall => {
-            admin.uninstall(&mut progress).await?;
-            let message = format!(
-                "The sandbox service and account were removed. {} was kept; delete it to forget the sandbox settings.",
-                admin.settings_file().display()
-            );
-            if json_mode {
-                let mut out = io::stdout().lock();
-                write_json_line(
-                    &mut out,
-                    &serde_json::json!({
-                        "ok": true,
-                        "summary": message,
-                    }),
-                )?;
-            } else {
-                println!("{message}");
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-        SandboxCommand::Sync => {
-            let sync = admin.sync_tool_roots().await?;
-            let message = tool_root_changes(&sync)
-                .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned());
-            if json_mode {
-                let mut out = io::stdout().lock();
-                write_json_line(
-                    &mut out,
-                    &serde_json::json!({
-                        "ok": true,
-                        "summary": message,
-                    }),
-                )?;
-            } else {
-                println!("{message}");
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-        SandboxCommand::Suggest { add } => {
-            let suggestions = admin.suggest_tool_roots().await?;
-            if suggestions.is_empty() {
-                let message = "No tool folders to suggest: every PATH folder under your profile is a tool root already, or none holds tools.";
-                if json_mode {
-                    let mut out = io::stdout().lock();
-                    write_json_line(
-                        &mut out,
-                        &serde_json::json!({
-                            "ok": true,
-                            "summary": message,
-                            "suggestions": Vec::<String>::new(),
-                            "items": Vec::<serde_json::Value>::new(),
-                        }),
-                    )?;
-                } else {
-                    println!("{message}");
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            let suggestion_roots = suggestions
-                .iter()
-                .map(|suggestion| suggestion.root.clone())
-                .collect::<Vec<_>>();
-            let suggestion_items = suggestions
-                .iter()
-                .map(|suggestion| {
-                    serde_json::json!({
-                        "root": suggestion.root,
-                        "reason": suggestion.reason,
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !add {
-                if json_mode {
-                    let mut out = io::stdout().lock();
-                    write_json_line(
-                        &mut out,
-                        &serde_json::json!({
-                            "ok": true,
-                            "summary": format!("Found {} suggested tool folder(s).", suggestion_roots.len()),
-                            "suggestions": suggestion_roots,
-                            "items": suggestion_items,
-                        }),
-                    )?;
-                } else {
-                    for suggestion in &suggestions {
-                        println!("{}  ({})", suggestion.root, suggestion.reason);
-                    }
-                    println!(
-                        "\nRun `{COMMAND} suggest --add` to add them all to toolRoots, or add the ones you want to {} and run `{COMMAND} sync`.",
-                        admin.settings_file().display()
-                    );
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            let added = admin.add_tool_roots(&suggestion_roots)?;
-            let sync = SandboxAdmin::from_environment()?.sync_tool_roots().await?;
-            let sync_summary = tool_root_changes(&sync)
-                .unwrap_or_else(|| "Sandbox tool roots are up to date.".to_owned());
-            if json_mode {
-                let mut out = io::stdout().lock();
-                write_json_line(
-                    &mut out,
-                    &serde_json::json!({
-                        "ok": true,
-                        "summary": format!("Added {} tool root(s). {sync_summary}", added.len()),
-                        "added": added,
-                        "suggestions": suggestion_roots,
-                        "items": suggestion_items,
-                    }),
-                )?;
-            } else {
-                for suggestion in &suggestions {
-                    println!("{}  ({})", suggestion.root, suggestion.reason);
-                }
-                println!(
-                    "\nAdded {} tool root(s) to {}.",
-                    added.len(),
-                    admin.settings_file().display()
-                );
-                println!("{sync_summary}");
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-        SandboxCommand::Trust { path } => {
-            let root = admin.trust_git_folder(&path.map_or_else(current, Ok)?)?;
-            let summary = format!(
-                "Sandboxed git now trusts {}. It may run that repository's hooks and configuration inside the sandbox.",
-                root.display()
-            );
-            if json_mode {
-                let mut out = io::stdout().lock();
-                write_json_line(
-                    &mut out,
-                    &serde_json::json!({
-                        "ok": true,
-                        "summary": summary,
-                        "trustedRoot": root,
-                    }),
-                )?;
-            } else {
-                println!("{summary}");
-                if !cfg!(windows) {
-                    println!(
-                        "Folder trust matters on Windows only: elsewhere sandboxed commands keep your user id, so git needs none."
-                    );
-                }
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-    };
-    let report = admin
-        .install_from(
-            operation,
-            workspace.as_deref(),
-            source.as_deref(),
-            &mut progress,
-        )
-        .await?;
-    if json_mode {
-        let mut out = io::stdout().lock();
-        write_json_line(
-            &mut out,
-            &serde_json::json!({
-                "ok": true,
-                "summary": report.summary(),
-            }),
-        )?;
-    } else {
-        println!("{}", report.summary());
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// Stack for the thread that runs the CLI and for the runtime's worker and
@@ -768,26 +537,14 @@ fn install_tls_crypto_provider() {
 }
 
 fn main() -> ExitCode {
-    // On Linux and Windows, `vanora` itself dispatches the OS sandbox roles
-    // (multicall binary) before any threads are spawned. On Linux this keeps
-    // `unshare(CLONE_NEWUSER)` and `fork()` strictly single-threaded.
+    // The Linux runner dispatches before any threads are spawned so
+    // `unshare(CLONE_NEWUSER)` and `fork()` stay single-threaded.
     #[cfg(target_os = "linux")]
     {
         if vanora_core::is_linux_sandbox_runner_invocation() {
             std::process::exit(agent_sandbox::programs::runner::main());
         }
         vanora_core::register_builtin_linux_runner();
-    }
-    #[cfg(windows)]
-    if let Some(role) = vanora_core::windows_sandbox_role_invocation() {
-        match role {
-            vanora_core::WindowsSandboxRole::Broker => agent_sandbox::programs::broker::main(),
-            vanora_core::WindowsSandboxRole::Runner => agent_sandbox::programs::runner::main(),
-            vanora_core::WindowsSandboxRole::Provisioner => {
-                agent_sandbox::programs::provisioner::main()
-            }
-        }
-        return ExitCode::SUCCESS;
     }
     install_tls_crypto_provider();
     let cli = thread::Builder::new()
@@ -3242,21 +2999,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_install_accepts_an_explicit_release_executable() {
-        let workspace = r"D:\Vanora";
-        let release = r"C:\Program Files\Vanora\vanora.exe";
-        let args = SandboxArgs::try_parse_from([
-            "sandbox",
-            "install",
-            "--workspace",
-            workspace,
-            "--from",
-            release,
-        ])
-        .unwrap();
-        assert!(matches!(args.command, Some(SandboxCommand::Install {
-            workspace: Some(dir), source: Some(exe),
-        }) if dir == Path::new(workspace) && exe == Path::new(release)));
+    fn sandbox_cli_only_accepts_the_status_subcommand() {
+        let args = SandboxArgs::try_parse_from(["sandbox", "status", "--json"]).unwrap();
+        assert!(args.json);
+        assert!(matches!(
+            args.command,
+            SandboxCommand::Status { workspace: None }
+        ));
+        assert!(SandboxArgs::try_parse_from(["sandbox"]).is_err());
+        assert!(SandboxArgs::try_parse_from(["sandbox", "trust"]).is_err());
     }
 
     /// Checks the client and server rustls defaults used by the WebSocket clients and HTTPS

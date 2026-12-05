@@ -843,7 +843,7 @@ impl AgentSession {
                 tracked_sink(AgentEvent::Warning { message })?;
             } else if command_executor.sandbox_refusal().is_some() {
                 tracked_sink(AgentEvent::Warning {
-                    message: "Shell commands are still blocked. Check `vanora sandbox status` (or `/sandbox`).".to_owned(),
+                    message: "Shell commands are still blocked. Check `vanora sandbox status` (or `/sandbox status` in the TUI).".to_owned(),
                 })?;
             }
             let persistence = persistence.as_ref();
@@ -1081,6 +1081,7 @@ impl AgentSession {
                     *command_executor_sandbox_mode = rebuild_command_executor_for_session(
                         tool_dir,
                         host_task_checkout.as_deref(),
+                        tool_workspace.workspace_trusted,
                         command_executor,
                         active_permission,
                     );
