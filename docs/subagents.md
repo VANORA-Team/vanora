@@ -163,6 +163,11 @@ rejected on finished/cancelled/restored tasks):
 Parallel runs share one inbox; whichever child reaches a boundary first
 consumes the message.
 
+Each task in `tasks` or `chain` requires `agent` and `task`. Build new task
+objects when delegating from a checklist. A batch with unknown fields is
+rejected before any child starts. Use the reported paths to correct the full
+batch and submit it again.
+
 Per-task options:
 
 - `owns`: repo-relative paths/prefixes injected as `<owned_paths>`, shown in

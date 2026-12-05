@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use crate::subagents::AgentScope;
 
 const MAX_SUBAGENT_TASKS: usize = 8;
+const OPTIONAL_TASK_FIELDS: &[&str] = &["cwd", "isolation", "owns", "context", "schema"];
 
 /// A request to run one or more named subagents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,14 +115,14 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
     }
 
     if parallel_present {
-        let tasks = parse_task_list(object.get("tasks").expect("presence checked"), "`tasks`")?;
+        let tasks = parse_task_list(object.get("tasks").expect("presence checked"), "tasks")?;
         return Ok(ParsedSubagentInvocation {
             invocation: SubagentInvocation::Parallel(tasks),
             agent_scope,
         });
     }
 
-    let tasks = parse_task_list(object.get("chain").expect("presence checked"), "`chain`")?;
+    let tasks = parse_task_list(object.get("chain").expect("presence checked"), "chain")?;
     Ok(ParsedSubagentInvocation {
         invocation: SubagentInvocation::Chain(tasks),
         agent_scope,
@@ -131,37 +132,46 @@ pub fn parse_subagent_invocation(input: &Value) -> Result<ParsedSubagentInvocati
 fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
     let values = value
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("{field} must be an array of subagent tasks"))?;
+        .ok_or_else(|| anyhow::anyhow!("`{field}` must be an array of subagent tasks"))?;
     if values.is_empty() {
-        bail!("{field} must contain at least one subagent task");
+        bail!("`{field}` must contain at least one subagent task");
     }
     if values.len() > MAX_SUBAGENT_TASKS {
-        bail!("{field} supports at most {MAX_SUBAGENT_TASKS} subagent tasks");
+        bail!("`{field}` supports at most {MAX_SUBAGENT_TASKS} subagent tasks");
     }
 
-    values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let context = format!("{field}[{index}]");
-            let object = value
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("{context} must be a JSON object"))?;
-            allow_fields(
-                object,
-                &[
-                    "agent",
-                    "task",
-                    "cwd",
-                    "isolation",
-                    "owns",
-                    "context",
-                    "schema",
-                ],
-            )
-            .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
-            parse_task(object, &context)
-        })
+    // Report the whole rejected batch so the model can correct every item in one call.
+    let mut entries = Vec::with_capacity(values.len());
+    let mut unknown = Vec::new();
+    for (index, value) in values.iter().enumerate() {
+        let path = format!("{field}[{index}]");
+        let object = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("{path} must be a JSON object"))?;
+        unknown.extend(
+            object
+                .keys()
+                .filter(|key| {
+                    let key = key.as_str();
+                    !matches!(key, "agent" | "task") && !OPTIONAL_TASK_FIELDS.contains(&key)
+                })
+                .map(|key| format!("`{path}.{}`", key.escape_debug())),
+        );
+        entries.push((path, object));
+    }
+    if !unknown.is_empty() {
+        bail!(
+            "Unknown subagent task fields {}. No tasks were started. Reissue the full `{field}` \
+             array with every original assignment in order. Each item requires `agent` and `task`. \
+             The only optional item fields are `{}`.",
+            unknown.join(", "),
+            OPTIONAL_TASK_FIELDS.join("`, `"),
+        );
+    }
+
+    entries
+        .into_iter()
+        .map(|(path, object)| parse_task(object, &path))
         .collect()
 }
 
@@ -488,6 +498,28 @@ mod tests {
                 assert_eq!(tasks[1].owns, vec!["crates/vanora-tui".to_owned()]);
             }
             _ => panic!("expected parallel"),
+        }
+    }
+
+    #[test]
+    fn rejected_task_lists_report_unknown_fields_in_every_item() {
+        for field in ["tasks", "chain"] {
+            let error = parse_subagent_invocation(&json!({
+                (field): [
+                    {"agent": "explorer", "task": "Read the guide", "activeForm": "Reading"},
+                    {"agent": "explorer", "task": "Check the examples", "activeForm": "Checking", "owms": []}
+                ]
+            }))
+            .expect_err("reject the whole invocation")
+            .to_string();
+            for path in ["[0].activeForm", "[1].activeForm", "[1].owms"] {
+                assert!(error.contains(&format!("`{field}{path}`")), "{error}");
+            }
+            assert!(error.contains("No tasks were started"), "{error}");
+            assert!(
+                error.contains(&format!("Reissue the full `{field}` array")),
+                "{error}"
+            );
         }
     }
 
