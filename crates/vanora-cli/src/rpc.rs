@@ -132,9 +132,7 @@ pub(crate) struct SessionSwitchContext {
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
     pub plugins: Arc<vanora_core::plugins::PluginManager>,
-    pub load_mcp: bool,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
-    pub session_search_enabled: bool,
     pub workspace_resources: vanora_core::workspace_resources::WorkspaceResourceOptions,
 }
 
@@ -483,20 +481,13 @@ fn browser_status_json(status: BrowserStatus) -> serde_json::Value {
 }
 
 fn handle_browser_request(
-    control: Option<&BrowserControl>,
+    control: &BrowserControl,
     request: BrowserControlRequest,
     output: &Output,
 ) -> Result<()> {
     let id = request.id().map(str::to_owned);
     let command = request.command_name();
-    let Some(control) = control.cloned() else {
-        return write_failure(
-            output,
-            id,
-            command,
-            "Managed browser control is unavailable in this session.",
-        );
-    };
+    let control = control.clone();
     let output = Arc::clone(output);
     tokio::spawn(async move {
         let response = match request {
@@ -550,7 +541,7 @@ impl SideQuestionManager {
     fn handle(
         &mut self,
         request: SideQuestionControlRequest,
-        source: Option<Result<SideQuestionSource>>,
+        source: Result<SideQuestionSource>,
         session_reader: Option<&SessionReadHandle>,
         input_sender: &mpsc::UnboundedSender<InputRecord>,
         output: &Output,
@@ -571,21 +562,13 @@ impl SideQuestionManager {
                     );
                 }
                 let source = match source {
-                    Some(Ok(source)) => source,
-                    Some(Err(error)) => {
+                    Ok(source) => source,
+                    Err(error) => {
                         return write_failure(
                             output,
                             id,
                             vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
                             format!("{error:#}"),
-                        );
-                    }
-                    None => {
-                        return write_failure(
-                            output,
-                            id,
-                            vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
-                            "side questions are unavailable in this session",
                         );
                     }
                 };
@@ -852,9 +835,6 @@ async fn prepare_switched_agent(
             .load_with_trust(&trust.workspace, workspace_trusted)
             .await?;
         resources.configure(&mut config);
-        if !context.load_mcp {
-            config.mcp = vanora_core::McpConfig::default();
-        }
         Some(resources)
     } else {
         None
@@ -862,12 +842,8 @@ async fn prepare_switched_agent(
     config.tool_dir.clone_from(&trust.workspace);
     config.agent_project_dir = config.tool_dir.join(".vanora/agents");
     let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
-    if context.session_search_enabled {
-        agent.enable_session_search();
-    }
-    if context.load_mcp {
-        agent.enable_browser_control();
-    }
+    agent.enable_session_search();
+    agent.enable_browser_control();
     if let Some(resources) = resources {
         resources.install(&mut agent);
     } else {
@@ -989,7 +965,7 @@ fn write_export_html_response(
     }
 }
 
-fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, restricted_worker: bool) {
+fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -1008,64 +984,23 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, restricted_wor
                     }
                 }
                 Ok(LimitedLine::Complete) => match parse_stdio_input(&line) {
-                    Ok(RpcStdioInput::Record(RpcInputRecord::Command(command)))
-                        if restricted_worker
-                            && !matches!(
-                                command,
-                                RpcCommand::Prompt { .. } | RpcCommand::Abort { .. }
-                            ) =>
-                    {
-                        if sender
-                            .send(InputRecord::UnknownCommand {
-                                id: command.id().map(str::to_owned),
-                                command: command.command_name().to_owned(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
                     Ok(RpcStdioInput::Record(record)) => {
                         if sender.send(InputRecord::Record(record)).is_err() {
                             return;
                         }
                     }
                     Ok(RpcStdioInput::ComputerUse(request)) => {
-                        let record = if restricted_worker {
-                            InputRecord::UnknownCommand {
-                                id: Some(request.id().to_owned()),
-                                command: request.command_name().to_owned(),
-                            }
-                        } else {
-                            InputRecord::ComputerUse(request)
-                        };
-                        if sender.send(record).is_err() {
+                        if sender.send(InputRecord::ComputerUse(request)).is_err() {
                             return;
                         }
                     }
                     Ok(RpcStdioInput::Browser(request)) => {
-                        let record = if restricted_worker {
-                            InputRecord::UnknownCommand {
-                                id: request.id().map(str::to_owned),
-                                command: request.command_name().to_owned(),
-                            }
-                        } else {
-                            InputRecord::Browser(request)
-                        };
-                        if sender.send(record).is_err() {
+                        if sender.send(InputRecord::Browser(request)).is_err() {
                             return;
                         }
                     }
                     Ok(RpcStdioInput::SideQuestion(request)) => {
-                        let record = if restricted_worker {
-                            InputRecord::UnknownCommand {
-                                id: request.id().map(str::to_owned),
-                                command: request.command_name().to_owned(),
-                            }
-                        } else {
-                            InputRecord::SideQuestion(request)
-                        };
-                        if sender.send(record).is_err() {
+                        if sender.send(InputRecord::SideQuestion(request)).is_err() {
                             return;
                         }
                     }
@@ -1509,11 +1444,7 @@ fn respond_new_session(
 }
 
 /// Run one headless JSONL RPC process over stdin/stdout.
-pub async fn run(
-    agent: &mut AgentSession,
-    switch_context: SessionSwitchContext,
-    desktop_worker: Option<&crate::desktop_rpc::WorkerSession>,
-) -> Result<()> {
+pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot {
         startup_scoped_models: agent.scoped_models().to_vec(),
         model_scope_defaults: switch_context
@@ -1534,26 +1465,19 @@ pub async fn run(
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     let mut desktop = DesktopRequests::default();
-    let mut browser_control = desktop_worker
-        .is_none()
-        .then(|| agent.enable_browser_control());
+    let mut browser_control = agent.enable_browser_control();
     let mut side_questions = SideQuestionManager::default();
-    spawn_input_reader(input_sender.clone(), desktop_worker.is_some());
+    spawn_input_reader(input_sender.clone());
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-    let interaction_client = if desktop_worker.is_none() {
-        let (client, receiver) =
-            vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
-        queue.enable_background_input();
-        agent.set_interaction_client(client.clone());
-        spawn_interaction_writer(receiver, Arc::clone(&output), Arc::clone(&pending));
-        Some(client)
-    } else {
-        None
-    };
+    let (interaction_client, receiver) =
+        vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
+    queue.enable_background_input();
+    agent.set_interaction_client(interaction_client.clone());
+    spawn_interaction_writer(receiver, Arc::clone(&output), Arc::clone(&pending));
 
     loop {
         let next = tokio::select! {
-            text = queue.next_background_input(), if desktop_worker.is_none() => {
+            text = queue.next_background_input() => {
                 Ok(CliRunInput::Background(text))
             }
             record = input_receiver.recv() => Err(record),
@@ -1571,13 +1495,11 @@ pub async fn run(
                 continue;
             }
             Err(Some(InputRecord::Browser(request))) => {
-                handle_browser_request(browser_control.as_ref(), request, &output)?;
+                handle_browser_request(&browser_control, request, &output)?;
                 continue;
             }
             Err(Some(InputRecord::SideQuestion(request))) => {
-                let source = desktop_worker
-                    .is_none()
-                    .then(|| agent.side_question_source());
+                let source = agent.side_question_source();
                 side_questions.handle(
                     request,
                     source,
@@ -1621,9 +1543,7 @@ pub async fn run(
                 if let RpcCommand::SwitchSession { id, session_path } = command {
                     side_questions.cancel_all();
                     side_questions.flush_to_agent(agent);
-                    if let Some(browser) = &browser_control {
-                        let _ = browser.stop().await;
-                    }
+                    let _ = browser_control.stop().await;
                     if respond_switch_session(
                         agent,
                         &switch_context,
@@ -1636,13 +1556,9 @@ pub async fn run(
                     {
                         queue = agent.queue_handle();
                         close_pending_interactions(&pending, &output, true)?;
-                        if let Some(client) = &interaction_client {
-                            queue.enable_background_input();
-                            agent.set_interaction_client(client.clone());
-                        }
-                        browser_control = desktop_worker
-                            .is_none()
-                            .then(|| agent.enable_browser_control());
+                        queue.enable_background_input();
+                        agent.set_interaction_client(interaction_client.clone());
+                        browser_control = agent.enable_browser_control();
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
@@ -1657,9 +1573,7 @@ pub async fn run(
                 } = command
                 {
                     let bash_executor = agent.rpc_bash_execution_handle();
-                    let side_source = desktop_worker
-                        .is_none()
-                        .then(|| agent.side_question_source());
+                    let side_source = agent.side_question_source();
                     let compact_eof = run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
@@ -1675,7 +1589,7 @@ pub async fn run(
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
                         desktop: &mut desktop,
-                        browser_control: browser_control.as_ref(),
+                        browser_control: &browser_control,
                         side_questions: &mut side_questions,
                         side_source,
                         deferred_model_scope: &mut deferred_model_scope,
@@ -1812,9 +1726,7 @@ pub async fn run(
             Err(Some(InputRecord::Eof) | None) => break,
         };
         let bash_executor = agent.rpc_bash_execution_handle();
-        let side_source = desktop_worker
-            .is_none()
-            .then(|| agent.side_question_source());
+        let side_source = agent.side_question_source();
         let turn_result = run_turn(CliRunTurnParams {
             agent,
             queue: queue.clone(),
@@ -1830,13 +1742,12 @@ pub async fn run(
             input_sender: input_sender.clone(),
             input: &mut input_receiver,
             desktop: &mut desktop,
-            browser_control: browser_control.as_ref(),
+            browser_control: &browser_control,
             side_questions: &mut side_questions,
             side_source,
             deferred_model_scope: &mut deferred_model_scope,
             model_snapshot: &model_snapshot,
             notification_mode: switch_context.task_completion_notification_mode,
-            desktop_worker,
         })
         .await;
         close_pending_interactions(&pending, &output, false)?;
@@ -1866,9 +1777,7 @@ pub async fn run(
         }
         if let Some(manual_compaction) = manual_compaction {
             let bash_executor = agent.rpc_bash_execution_handle();
-            let side_source = desktop_worker
-                .is_none()
-                .then(|| agent.side_question_source());
+            let side_source = agent.side_question_source();
             let compact_eof = run_compact(CliRunCompactParams {
                 agent,
                 queue: &queue,
@@ -1884,7 +1793,7 @@ pub async fn run(
                 input_sender: input_sender.clone(),
                 input: &mut input_receiver,
                 desktop: &mut desktop,
-                browser_control: browser_control.as_ref(),
+                browser_control: &browser_control,
                 side_questions: &mut side_questions,
                 side_source,
                 deferred_model_scope: &mut deferred_model_scope,
@@ -1904,9 +1813,7 @@ pub async fn run(
         }
         if let Some(pending_session_switch) = pending_session_switch {
             side_questions.cancel_all();
-            if let Some(browser) = &browser_control {
-                let _ = browser.stop().await;
-            }
+            let _ = browser_control.stop().await;
             if complete_switch_session(
                 agent,
                 &switch_context,
@@ -1920,13 +1827,9 @@ pub async fn run(
             {
                 queue = agent.queue_handle();
                 close_pending_interactions(&pending, &output, true)?;
-                if let Some(client) = &interaction_client {
-                    queue.enable_background_input();
-                    agent.set_interaction_client(client.clone());
-                }
-                browser_control = desktop_worker
-                    .is_none()
-                    .then(|| agent.enable_browser_control());
+                queue.enable_background_input();
+                agent.set_interaction_client(interaction_client.clone());
+                browser_control = agent.enable_browser_control();
                 queue_updates = QueueUpdateEmitter::new(queue.clone());
                 retry_control = agent.retry_control_handle();
                 bash_control = agent.bash_control_handle();
@@ -1943,15 +1846,11 @@ pub async fn run(
 
     queue.abort();
     side_questions.cancel_all();
-    if desktop_worker.is_none() {
-        agent.computer_use_control().stop();
-        if desktop.transition.is_some() {
-            write_response(&output, desktop.next().await)?;
-        }
-        if let Some(browser) = &browser_control {
-            let _ = browser.stop().await;
-        }
+    agent.computer_use_control().stop();
+    if desktop.transition.is_some() {
+        write_response(&output, desktop.next().await)?;
     }
+    let _ = browser_control.stop().await;
     queue.wait_for_idle().await;
     bash_control.abort_bash();
     bash_control.wait_for_idle().await;
@@ -2045,9 +1944,9 @@ struct CliRunCompactParams<'a> {
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     desktop: &'a mut DesktopRequests,
-    browser_control: Option<&'a BrowserControl>,
+    browser_control: &'a BrowserControl,
     side_questions: &'a mut SideQuestionManager,
-    side_source: Option<Result<SideQuestionSource>>,
+    side_source: Result<SideQuestionSource>,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
 }
 
@@ -2101,10 +2000,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                         handle_browser_request(browser_control, request, output)?;
                     }
                     Some(InputRecord::SideQuestion(request)) => {
-                        let cloned_source = side_source.as_ref().map(|res| match res {
-                            Ok(src) => Ok(src.clone()),
-                            Err(err) => Err(anyhow::anyhow!("{err:#}")),
-                        });
+                        let cloned_source = side_source.as_ref().cloned().map_err(|err| anyhow::anyhow!("{err:#}"));
                         side_questions.handle(
                             request,
                             cloned_source,
@@ -2712,13 +2608,12 @@ struct CliRunTurnParams<'a> {
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
     desktop: &'a mut DesktopRequests,
-    browser_control: Option<&'a BrowserControl>,
+    browser_control: &'a BrowserControl,
     side_questions: &'a mut SideQuestionManager,
-    side_source: Option<Result<SideQuestionSource>>,
+    side_source: Result<SideQuestionSource>,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
-    desktop_worker: Option<&'a crate::desktop_rpc::WorkerSession>,
 }
 
 fn write_session_run_event(
@@ -2772,7 +2667,6 @@ async fn run_turn(
         deferred_model_scope,
         model_snapshot,
         notification_mode,
-        desktop_worker,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
@@ -2798,11 +2692,6 @@ async fn run_turn(
         let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
         let mut sink = |event: AgentEvent| -> Result<()> {
             notification.observe(&event);
-            if matches!(&event, AgentEvent::AgentSettled { .. })
-                && let Some(desktop_worker) = desktop_worker
-            {
-                desktop_worker.sync()?;
-            }
             if let (Some((_, message)), AgentEvent::AgentSettled { aborted }) = (&prompt, &event) {
                 notification.notify(Some(message), notification_mode, *aborted, true);
             }
@@ -2869,10 +2758,7 @@ async fn run_turn(
                                 handle_browser_request(browser_control, request, &output)?;
                             }
                             Some(InputRecord::SideQuestion(request)) => {
-                                let cloned_source = side_source.as_ref().map(|res| match res {
-                                    Ok(src) => Ok(src.clone()),
-                                    Err(err) => Err(anyhow::anyhow!("{err:#}")),
-                                });
+                                let cloned_source = side_source.as_ref().cloned().map_err(|err| anyhow::anyhow!("{err:#}"));
                                 side_questions.handle(
                                     request,
                                     cloned_source,
@@ -3793,9 +3679,7 @@ mod tests {
             prompt_templates: Arc::default(),
             skill_catalog: Arc::default(),
             plugins: Arc::new(vanora_core::plugins::PluginManager::empty()),
-            load_mcp: false,
             task_completion_notification_mode: Default::default(),
-            session_search_enabled: false,
             workspace_resources: WorkspaceResourceOptions::new(user.clone()),
         };
         let off = r#"{"webSearch":{"enabled":false}}"#;

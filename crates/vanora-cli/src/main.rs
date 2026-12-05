@@ -29,7 +29,6 @@ use vanora_core::{
 
 mod acp;
 mod computer_use;
-mod desktop_rpc;
 mod json_admin;
 mod json_events;
 mod mcp;
@@ -694,10 +693,6 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         return remote_control::run(args).await;
     }
 
-    if let Some(profile) = desktop_rpc::worker_profile(&argv) {
-        return desktop_rpc::run_rpc(argv, profile).await;
-    }
-
     if argv.get(1).is_some_and(|argument| argument == "update") {
         if argv.get(2).is_none_or(|argument| argument != "--models") {
             bail!("usage: vanora update --models");
@@ -815,7 +810,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
             .context("report HTML export path")?;
         return Ok(ExitCode::SUCCESS);
     }
-    run_agent(args, store, None).await
+    run_agent(args, store).await
 }
 
 async fn run_search(args: SearchArgs) -> Result<ExitCode> {
@@ -854,11 +849,7 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn run_agent(
-    mut args: Args,
-    mut session_store: SessionStore,
-    desktop_worker: Option<desktop_rpc::SessionOptions<'_>>,
-) -> Result<ExitCode> {
+async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
     let json_mode = args.mode == Some(RunMode::Json);
@@ -917,9 +908,7 @@ async fn run_agent(
         &settings,
         &user_config_dir,
         workspace_trusted,
-        RunConfigMode::Headless {
-            load_mcp: desktop_worker.is_none(),
-        },
+        RunConfigMode::Headless { load_mcp: true },
     )
     .await?;
     if session_id.is_some() && args.runtime.thinking.is_none() {
@@ -980,9 +969,7 @@ async fn run_agent(
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
         plugins: Arc::clone(&plugin_manager),
-        load_mcp: desktop_worker.is_none(),
         task_completion_notification_mode: settings.task_completion_notification_mode,
-        session_search_enabled: desktop_worker.is_none(),
         workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),
     };
     let mut agent = if args.runtime.no_session {
@@ -993,21 +980,13 @@ async fn run_agent(
         } else {
             AgentSession::resume(config, session_store.clone(), id)?
         }
-    } else if let Some((session, _)) = &desktop_worker {
-        AgentSession::create_with_id(
-            config.with_session_defaults(session_defaults),
-            session_store.clone(),
-            session.id(),
-        )?
     } else {
         AgentSession::create(
             config.with_session_defaults(session_defaults),
             session_store.clone(),
         )?
     };
-    if switch_context.session_search_enabled {
-        agent.enable_session_search();
-    }
+    agent.enable_session_search();
     agent.set_plugins(plugin_manager);
     agent.set_settings(Arc::new(settings.clone()));
     agent.set_prompt_templates(templates);
@@ -1017,11 +996,7 @@ async fn run_agent(
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        let worker_session = desktop_worker.map(|(session, tools)| {
-            agent.set_tool_allowlist(tools);
-            session
-        });
-        let result = rpc::run(&mut agent, switch_context, worker_session).await;
+        let result = rpc::run(&mut agent, switch_context).await;
         agent.shutdown_plugins().await;
         result?;
         return Ok(ExitCode::SUCCESS);

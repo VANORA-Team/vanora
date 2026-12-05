@@ -1245,6 +1245,24 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
     );
 }
 
+#[test]
+fn rpc_rejects_the_removed_desktop_worker_flags() {
+    let project = TestProject::new();
+    let output = project
+        .command()
+        .env("VANORA_RELAY_DESKTOP_PROFILE", &project.1)
+        .args(["--mode", "rpc", "--no-extensions"])
+        .output()
+        .expect("run RPC with the removed worker flag");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unexpected argument '--no-extensions'"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn rpc_desktop_controls_correlate_replies_without_a_grant() {
     let project = TestProject::new();

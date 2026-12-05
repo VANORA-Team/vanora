@@ -9,15 +9,13 @@ routes. A WebSocket carries `vanora-protocol` RPC records, interaction requests
 and replies, and runtime events.
 
 The local TUI can run `AgentSession` directly and does not need `vanora serve`.
-A remote desktop TUI or App can connect as a protocol client: the server process
-owns the session runtime, provider calls, and tool execution; the client sends
-commands and renders events. Clients in other languages can implement the
-versioned JSON protocol described below. Desktop integrations can also run a
-local Core worker over JSONL RPC.
+External applications can connect over the versioned WebSocket RPC protocol.
+Vanora owns the session runtime, provider calls, and tool execution. Clients
+send commands and render events.
 
 This describes the server transport currently implemented by `vanora serve`.
-The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
-agent process; it is not a second transport for the multi-session server.
+Clients that launch a single local agent process can use
+`vanora --mode rpc` with [JSONL over stdin and stdout](json-mode.md).
 
 To drive sessions from Telegram, Discord, Feishu, or WeCom, run the chat bridge
 inside the server with `vanora serve --im`; see [Chat IM bridge](im.md).
