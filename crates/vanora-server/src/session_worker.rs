@@ -6,6 +6,10 @@ use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
+use vanora_core::session_rpc::permissions::{
+    apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
+    rpc_permission_settings, updated_permission_axes,
+};
 use vanora_core::session_rpc::{
     is_session_runtime_request, model_scope_changed_event, model_scope_read_response,
     public_model_info, reload_workspace_response, replace_session_model_scope,
@@ -1256,100 +1260,6 @@ fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     }
 }
 
-fn core_permission_preset(
-    preset: vanora_protocol::PermissionPreset,
-) -> vanora_core::permissions::PermissionPreset {
-    match preset {
-        vanora_protocol::PermissionPreset::AskForApproval => {
-            vanora_core::permissions::PermissionPreset::AskForApproval
-        }
-        vanora_protocol::PermissionPreset::ApproveForMe => {
-            vanora_core::permissions::PermissionPreset::ApproveForMe
-        }
-        vanora_protocol::PermissionPreset::FullAccess => {
-            vanora_core::permissions::PermissionPreset::FullAccess
-        }
-        vanora_protocol::PermissionPreset::ReadOnly => {
-            vanora_core::permissions::PermissionPreset::ReadOnly
-        }
-        vanora_protocol::PermissionPreset::Custom => {
-            vanora_core::permissions::PermissionPreset::Custom
-        }
-    }
-}
-
-/// The core preset a `set_permission_preset` command may apply.
-///
-/// The `custom` label carries no bundle of its own, so applying it would
-/// silently overwrite the caller's axes with defaults; a client that wants
-/// individual axes must send `set_permissions` instead.
-fn permission_preset_from_command(
-    preset: vanora_protocol::PermissionPreset,
-) -> anyhow::Result<vanora_core::permissions::PermissionPreset> {
-    if preset == vanora_protocol::PermissionPreset::Custom {
-        anyhow::bail!(
-            "set_permission_preset cannot apply \"custom\" because it carries no permission bundle; send set_permissions with explicit axes instead"
-        );
-    }
-    Ok(core_permission_preset(preset))
-}
-
-pub(crate) fn rpc_permission_preset(
-    preset: vanora_core::permissions::PermissionPreset,
-) -> vanora_protocol::PermissionPreset {
-    match preset {
-        vanora_core::permissions::PermissionPreset::AskForApproval => {
-            vanora_protocol::PermissionPreset::AskForApproval
-        }
-        vanora_core::permissions::PermissionPreset::ApproveForMe => {
-            vanora_protocol::PermissionPreset::ApproveForMe
-        }
-        vanora_core::permissions::PermissionPreset::FullAccess => {
-            vanora_protocol::PermissionPreset::FullAccess
-        }
-        vanora_core::permissions::PermissionPreset::ReadOnly => {
-            vanora_protocol::PermissionPreset::ReadOnly
-        }
-        vanora_core::permissions::PermissionPreset::Custom => {
-            vanora_protocol::PermissionPreset::Custom
-        }
-    }
-}
-
-fn core_sandbox_mode(mode: vanora_protocol::SandboxMode) -> vanora_core::permissions::SandboxMode {
-    match mode {
-        vanora_protocol::SandboxMode::ReadOnly => vanora_core::permissions::SandboxMode::ReadOnly,
-        vanora_protocol::SandboxMode::WorkspaceWrite => {
-            vanora_core::permissions::SandboxMode::WorkspaceWrite
-        }
-        vanora_protocol::SandboxMode::DangerFullAccess => {
-            vanora_core::permissions::SandboxMode::DangerFullAccess
-        }
-    }
-}
-
-fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_protocol::SandboxMode {
-    match mode {
-        vanora_core::permissions::SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
-        vanora_core::permissions::SandboxMode::WorkspaceWrite => {
-            vanora_protocol::SandboxMode::WorkspaceWrite
-        }
-        vanora_core::permissions::SandboxMode::DangerFullAccess => {
-            vanora_protocol::SandboxMode::DangerFullAccess
-        }
-    }
-}
-
-pub(crate) fn rpc_permission_settings(
-    axes: vanora_core::permissions::PermissionAxes,
-) -> vanora_protocol::PermissionSettings {
-    vanora_protocol::PermissionSettings {
-        sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
-        approval_policy: axes.approval.into(),
-        auto_review: axes.auto_review,
-    }
-}
-
 pub(crate) fn agent_model_speed(agent: &AgentSession) -> vanora_core::ModelSpeed {
     agent
         .model_info()
@@ -1368,47 +1278,6 @@ fn sync_agent_state(agent: &AgentSession, events: &SessionEventHub) {
         rpc_permission_settings(agent.permission_axes()),
     );
     events.set_model_speed(agent_model_speed(agent));
-}
-
-/// Start from the preset when the client supplied one, then apply the explicit
-/// axes on top.
-fn apply_permission_settings(
-    agent: &mut AgentSession,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
-    auto_review: Option<bool>,
-) -> anyhow::Result<()> {
-    agent.set_permission_axes(updated_permission_axes(
-        agent.permission_axes(),
-        preset,
-        sandbox_mode,
-        approval_policy,
-        auto_review,
-    ))
-}
-
-fn updated_permission_axes(
-    current: vanora_core::permissions::PermissionAxes,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
-    auto_review: Option<bool>,
-) -> vanora_core::permissions::PermissionAxes {
-    let mut axes = match preset {
-        Some(vanora_protocol::PermissionPreset::Custom) | None => current,
-        Some(preset) => core_permission_preset(preset).axes(),
-    };
-    if let Some(mode) = sandbox_mode {
-        axes.sandbox_mode = core_sandbox_mode(mode);
-    }
-    if let Some(policy) = approval_policy {
-        axes.approval = policy.into();
-    }
-    if let Some(auto_review) = auto_review {
-        axes.auto_review = auto_review;
-    }
-    axes
 }
 
 fn handle_live_permissions(

@@ -6,27 +6,30 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
+use vanora_core::session_rpc::permissions::{
+    apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
+    rpc_permission_settings,
+};
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, model_scope_changed_event, model_scope_read_response,
-    reload_workspace_response, replace_session_model_scope, session_history_response,
+    SessionHistoryFormat, reload_workspace_response, session_history_response,
     session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
     BrowserControl, CancellationToken, InteractionIdAllocator, ManualCompactionResult,
     ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    RpcBashExecutionHandle, ScopedModel, ScopedModelDefaults, SessionForkPosition,
-    SessionNameHandle, SessionReadHandle, SideQuestionSource, TaskCompletionNotificationMode,
-    ThinkingLevel, ThinkingSelection, parse_image_contents,
+    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
+    SideQuestionSource, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
 };
 use vanora_protocol::{
     CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
     PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcResponse, RpcScopedModel, RpcThinkingLevel, StreamingBehavior,
+    RpcQueueMode, RpcResponse, RpcThinkingLevel, StreamingBehavior,
 };
 
 use crate::TaskNotificationTracker;
@@ -34,6 +37,7 @@ use crate::json_events::{PiJsonEventMapper, pi_usage};
 
 mod browser;
 mod interaction;
+mod model;
 mod session_switch;
 mod side_question;
 mod stdio;
@@ -42,6 +46,10 @@ use browser::handle_browser_request;
 use interaction::{
     PendingInteractionState, PendingInteractions, close_pending_interactions,
     handle_interaction_response, spawn_interaction_writer,
+};
+use model::{
+    PendingModelScope, RpcModelSnapshot, apply_model_scope_update, defer_model_scope_update,
+    flush_model_scope_updates, model_read_response,
 };
 use session_switch::{
     PendingSwitchSession, complete_switch_session, resolve_switch_target, respond_switch_session,
@@ -105,53 +113,6 @@ fn reserve_pending_new_session(
     Ok(())
 }
 
-#[derive(Default)]
-struct RpcModelSnapshot {
-    active_model: Mutex<Option<serde_json::Value>>,
-    models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
-    thinking_levels: Option<std::result::Result<Vec<String>, String>>,
-    scoped_models: Vec<RpcScopedModel>,
-    startup_scoped_models: Vec<ScopedModel>,
-    model_scope_defaults: Option<Arc<ScopedModelDefaults>>,
-}
-
-impl RpcModelSnapshot {
-    async fn refresh(&mut self, agent: &AgentSession) {
-        self.models = Some(
-            agent
-                .available_models()
-                .await
-                .map_err(|error| format!("{error:#}")),
-        );
-        self.refresh_active(agent);
-    }
-
-    fn refresh_active(&mut self, agent: &AgentSession) {
-        self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
-        self.remember_model(agent.model_info().ok());
-        self.thinking_levels = Some(
-            agent
-                .available_thinking_levels()
-                .map_err(|error| format!("{error:#}")),
-        );
-    }
-
-    fn default_scoped_models(&self) -> Vec<ScopedModel> {
-        self.model_scope_defaults
-            .as_deref()
-            .and_then(ScopedModelDefaults::saved)
-            .unwrap_or_else(|| self.startup_scoped_models.clone())
-    }
-
-    fn remember_model(&self, model: Option<serde_json::Value>) {
-        *lock(&self.active_model) = model;
-    }
-
-    fn active_model(&self) -> Option<serde_json::Value> {
-        lock(&self.active_model).clone()
-    }
-}
-
 #[derive(Clone)]
 struct QueueUpdateEmitter {
     queue: AgentQueueHandle,
@@ -196,121 +157,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-struct PendingModelScope {
-    id: Option<String>,
-    models: Vec<RpcScopedModel>,
-    save_default: bool,
-}
-
-fn defer_model_scope_update(
-    output: &Output,
-    pending: &mut VecDeque<PendingModelScope>,
-    update: PendingModelScope,
-) -> Result<()> {
-    if pending.len() == 32 {
-        return write_failure(
-            output,
-            update.id,
-            vanora_protocol::COMMAND_SET_SCOPED_MODELS,
-            "too many queued session requests",
-        );
-    }
-    pending.push_back(update);
-    Ok(())
-}
-
-async fn apply_model_scope_update(
-    agent: &mut AgentSession,
-    model_snapshot: &mut RpcModelSnapshot,
-    output: &Output,
-    update: PendingModelScope,
-) -> Result<()> {
-    let command = vanora_protocol::COMMAND_SET_SCOPED_MODELS;
-    let PendingModelScope {
-        id,
-        models,
-        save_default,
-    } = update;
-    let result = replace_session_model_scope(
-        agent,
-        model_snapshot.models.as_ref(),
-        &models,
-        save_default,
-        model_snapshot.model_scope_defaults.as_ref(),
-    )
-    .await;
-    match result {
-        Ok(changed) => {
-            if changed {
-                model_snapshot.scoped_models = models;
-                write_record(
-                    output,
-                    &RpcOutputRecord::Event(model_scope_changed_event(
-                        &model_snapshot.scoped_models,
-                    )),
-                )?;
-            }
-            write_response(output, RpcResponse::success(id, command, None))
-        }
-        Err(error) => write_failure(output, id, command, format!("{error:#}")),
-    }
-}
-
-async fn flush_model_scope_updates(
-    agent: &mut AgentSession,
-    model_snapshot: &mut RpcModelSnapshot,
-    output: &Output,
-    pending: &mut VecDeque<PendingModelScope>,
-) -> Result<()> {
-    while let Some(update) = pending.pop_front() {
-        apply_model_scope_update(agent, model_snapshot, output, update).await?;
-    }
-    Ok(())
-}
-
-fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
-    match command {
-        RpcCommand::GetScopedModels { id } => Some(model_scope_read_response(
-            id.clone(),
-            &snapshot.scoped_models,
-            snapshot.models.as_ref(),
-        )),
-        RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
-            Some(Ok(models)) => RpcResponse::success(
-                id.clone(),
-                "get_available_models",
-                Some(json!({ "models": models })),
-            ),
-            Some(Err(error)) => {
-                RpcResponse::failure(id.clone(), "get_available_models", error.clone())
-            }
-            None => RpcResponse::failure(
-                id.clone(),
-                "get_available_models",
-                "model availability has not been initialized",
-            ),
-        }),
-        RpcCommand::GetAvailableThinkingLevels { id } => {
-            Some(match snapshot.thinking_levels.as_ref() {
-                Some(Ok(levels)) => RpcResponse::success(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    Some(json!({ "levels": levels })),
-                ),
-                Some(Err(error)) => {
-                    RpcResponse::failure(id.clone(), "get_available_thinking_levels", error.clone())
-                }
-                None => RpcResponse::failure(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    "thinking levels have not been initialized",
-                ),
-            })
-        }
-        _ => None,
-    }
 }
 
 fn effective_thinking_level(agent: &AgentSession) -> RpcThinkingLevel {
@@ -363,134 +209,6 @@ fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
         RpcCycleDirection::Forward => ModelCycleDirection::Forward,
         RpcCycleDirection::Backward => ModelCycleDirection::Backward,
     }
-}
-
-fn core_permission_preset(
-    preset: vanora_protocol::PermissionPreset,
-) -> vanora_core::permissions::PermissionPreset {
-    match preset {
-        vanora_protocol::PermissionPreset::AskForApproval => {
-            vanora_core::permissions::PermissionPreset::AskForApproval
-        }
-        vanora_protocol::PermissionPreset::ApproveForMe => {
-            vanora_core::permissions::PermissionPreset::ApproveForMe
-        }
-        vanora_protocol::PermissionPreset::FullAccess => {
-            vanora_core::permissions::PermissionPreset::FullAccess
-        }
-        vanora_protocol::PermissionPreset::ReadOnly => {
-            vanora_core::permissions::PermissionPreset::ReadOnly
-        }
-        vanora_protocol::PermissionPreset::Custom => {
-            vanora_core::permissions::PermissionPreset::Custom
-        }
-    }
-}
-
-/// The core preset a `set_permission_preset` command may apply.
-///
-/// The `custom` label carries no bundle of its own, so applying it would
-/// silently overwrite the caller's axes with defaults; a client that wants
-/// individual axes must send `set_permissions` instead.
-fn permission_preset_from_command(
-    preset: vanora_protocol::PermissionPreset,
-) -> Result<vanora_core::permissions::PermissionPreset> {
-    if preset == vanora_protocol::PermissionPreset::Custom {
-        bail!(
-            "set_permission_preset cannot apply \"custom\" because it carries no permission bundle; send set_permissions with explicit axes instead"
-        );
-    }
-    Ok(core_permission_preset(preset))
-}
-
-fn rpc_permission_preset(
-    preset: vanora_core::permissions::PermissionPreset,
-) -> RpcPermissionPreset {
-    match preset {
-        vanora_core::permissions::PermissionPreset::AskForApproval => {
-            RpcPermissionPreset::AskForApproval
-        }
-        vanora_core::permissions::PermissionPreset::ApproveForMe => {
-            RpcPermissionPreset::ApproveForMe
-        }
-        vanora_core::permissions::PermissionPreset::FullAccess => RpcPermissionPreset::FullAccess,
-        vanora_core::permissions::PermissionPreset::ReadOnly => RpcPermissionPreset::ReadOnly,
-        vanora_core::permissions::PermissionPreset::Custom => RpcPermissionPreset::Custom,
-    }
-}
-
-fn core_sandbox_mode(mode: vanora_protocol::SandboxMode) -> vanora_core::permissions::SandboxMode {
-    match mode {
-        vanora_protocol::SandboxMode::ReadOnly => vanora_core::permissions::SandboxMode::ReadOnly,
-        vanora_protocol::SandboxMode::WorkspaceWrite => {
-            vanora_core::permissions::SandboxMode::WorkspaceWrite
-        }
-        vanora_protocol::SandboxMode::DangerFullAccess => {
-            vanora_core::permissions::SandboxMode::DangerFullAccess
-        }
-    }
-}
-
-fn rpc_sandbox_mode(mode: vanora_core::permissions::SandboxMode) -> vanora_protocol::SandboxMode {
-    match mode {
-        vanora_core::permissions::SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
-        vanora_core::permissions::SandboxMode::WorkspaceWrite => {
-            vanora_protocol::SandboxMode::WorkspaceWrite
-        }
-        vanora_core::permissions::SandboxMode::DangerFullAccess => {
-            vanora_protocol::SandboxMode::DangerFullAccess
-        }
-    }
-}
-
-fn rpc_permission_settings(axes: vanora_core::permissions::PermissionAxes) -> PermissionSettings {
-    PermissionSettings {
-        sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
-        approval_policy: axes.approval.into(),
-        auto_review: axes.auto_review,
-    }
-}
-
-fn updated_permission_axes(
-    current: vanora_core::permissions::PermissionAxes,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
-    auto_review: Option<bool>,
-) -> vanora_core::permissions::PermissionAxes {
-    let mut axes = match preset {
-        Some(vanora_protocol::PermissionPreset::Custom) | None => current,
-        Some(preset) => core_permission_preset(preset).axes(),
-    };
-    if let Some(mode) = sandbox_mode {
-        axes.sandbox_mode = core_sandbox_mode(mode);
-    }
-    if let Some(policy) = approval_policy {
-        axes.approval = policy.into();
-    }
-    if let Some(auto_review) = auto_review {
-        axes.auto_review = auto_review;
-    }
-    axes
-}
-
-/// Start from the preset when the client supplied one, then apply the explicit
-/// axes on top.
-fn apply_permission_settings(
-    agent: &mut AgentSession,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
-    auto_review: Option<bool>,
-) -> Result<()> {
-    let axes = updated_permission_axes(
-        agent.permission_axes(),
-        preset,
-        sandbox_mode,
-        approval_policy,
-        auto_review,
-    );
-    agent.set_permission_axes(axes)
 }
 
 fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
@@ -593,15 +311,7 @@ fn respond_new_session(
 
 /// Run one headless JSONL RPC process over stdin/stdout.
 pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
-    let mut model_snapshot = RpcModelSnapshot {
-        startup_scoped_models: agent.scoped_models().to_vec(),
-        model_scope_defaults: switch_context
-            .config
-            .agent_user_dir
-            .parent()
-            .map(|directory| Arc::new(ScopedModelDefaults::new(directory.join("settings.json")))),
-        ..RpcModelSnapshot::default()
-    };
+    let mut model_snapshot = RpcModelSnapshot::new(agent, &switch_context.config.agent_user_dir);
     let mut deferred_model_scope = VecDeque::new();
     model_snapshot.refresh(agent).await;
     let mut queue = agent.queue_handle();
@@ -725,6 +435,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
+
                         browser_control: &browser_control,
                         side_questions: &mut side_questions,
                         side_source,
@@ -877,6 +588,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
             bash_executor,
             input_sender: input_sender.clone(),
             input: &mut input_receiver,
+
             browser_control: &browser_control,
             side_questions: &mut side_questions,
             side_source,
@@ -927,6 +639,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                 bash_executor,
                 input_sender: input_sender.clone(),
                 input: &mut input_receiver,
+
                 browser_control: &browser_control,
                 side_questions: &mut side_questions,
                 side_source,
@@ -2628,30 +2341,7 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn permission_preset_rpc_values_map_to_core_presets() {
-        for (rpc, core) in [
-            (
-                vanora_protocol::PermissionPreset::AskForApproval,
-                vanora_core::permissions::PermissionPreset::AskForApproval,
-            ),
-            (
-                vanora_protocol::PermissionPreset::ApproveForMe,
-                vanora_core::permissions::PermissionPreset::ApproveForMe,
-            ),
-            (
-                vanora_protocol::PermissionPreset::FullAccess,
-                vanora_core::permissions::PermissionPreset::FullAccess,
-            ),
-            (
-                vanora_protocol::PermissionPreset::ReadOnly,
-                vanora_core::permissions::PermissionPreset::ReadOnly,
-            ),
-        ] {
-            assert_eq!(core_permission_preset(rpc), core);
-        }
-    }
+    use vanora_core::session_rpc::permissions::updated_permission_axes;
 
     #[test]
     fn preset_commands_reject_the_custom_label() {

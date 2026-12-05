@@ -1,4 +1,6 @@
-//! Shared session-history reads for the JSONL and WebSocket RPC frontends.
+//! Shared session commands for the JSONL and WebSocket RPC frontends.
+
+pub mod permissions;
 
 use std::num::NonZeroUsize;
 

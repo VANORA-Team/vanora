@@ -473,9 +473,9 @@ impl SessionSupervisor {
         // must never settle an active marker owned by another caller.
         let initial_model_speed = crate::session_worker::agent_model_speed(&agent);
         let initial_permission_preset =
-            crate::session_worker::rpc_permission_preset(agent.permission_preset());
+            vanora_core::session_rpc::permissions::rpc_permission_preset(agent.permission_preset());
         let initial_permission =
-            crate::session_worker::rpc_permission_settings(agent.permission_axes());
+            vanora_core::session_rpc::permissions::rpc_permission_settings(agent.permission_axes());
         let event_tx = SessionEventHub::new(
             persistence,
             initial_model_speed,
