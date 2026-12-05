@@ -3,48 +3,50 @@
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
-use std::{
-    collections::{VecDeque, hash_map::Entry},
-    num::NonZeroUsize,
-    sync::Arc,
-};
+use std::{collections::VecDeque, sync::Arc};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
 use vanora_core::session_rpc::{
-    SessionHistoryFormat, is_session_runtime_request, model_scope_changed_event,
-    model_scope_read_response, public_model_info, reload_workspace_response,
-    replace_session_model_scope, session_history_response, session_runtime_response,
-    session_tree_change_event, session_tree_mutation_response,
+    is_session_runtime_request, model_scope_changed_event, model_scope_read_response,
+    public_model_info, reload_workspace_response, replace_session_model_scope,
+    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, AgentSession,
-    BashControlHandle, CancellationToken, InteractionClient, InteractionEvent,
-    InteractionIdAllocator, InteractionReceiver, InteractionRequest, ManualCompactionResult,
-    ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
-    SessionNameHandle, SessionReadHandle, SessionReadSnapshot, ThinkingLevel, ThinkingSelection,
-    parse_image_contents, pi_events::PiJsonEventMapper,
+    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, CancellationToken,
+    InteractionClient, InteractionIdAllocator, ManualCompactionResult, ModelCycleDirection,
+    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, SessionNameHandle,
+    SessionReadHandle, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
-    CompactResult, GetEntriesResult, InteractionKind, InteractionReplyStatus,
-    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponse, MessageAuthor, MessageIntent, PROTOCOL_VERSION,
-    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcSessionState, RpcThinkingLevel, SessionBashSummary, SessionRecentHistory, SessionRunOutcome,
-    SessionRunSummary, SessionSettingChange, SessionSnapshotResponse, StreamingBehavior,
+    CompactResult, InteractionReplyStatus, MessageAuthor, MessageIntent, RpcCommand,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcThinkingLevel, SessionBashSummary, SessionRunOutcome, SessionRunSummary,
+    SessionSettingChange, StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
 use crate::sessions::{
-    AbortResponses, ActivityUpdate, HostCoordinationTicket, PendingInteraction,
-    PendingInteractionRouter, PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub,
-    SessionWorkerRetirement, WorkerRequest, WorkerRequestAuth, WorkerRpcRequest,
+    AbortResponses, ActivityUpdate, HostCoordinationTicket, PendingInteractionRouter,
+    PendingInteractions, SESSION_WORKER_IDLE_CHECK, SessionEventHub, SessionWorkerRetirement,
+    WorkerRequest, WorkerRequestAuth, WorkerRpcRequest,
 };
 use crate::sync::{mutex_lock, read_lock};
 
 use crate::active_bash;
-use crate::session_history;
 
 use anyhow::Context;
+
+mod interaction;
+mod snapshot;
+
+pub(crate) use interaction::is_host_coordination_reply;
+use interaction::{
+    close_pending_interactions, forward_interactions, handle_host_coordination_reply,
+    interaction_reply_response, resolve_interaction,
+};
+pub(crate) use snapshot::{capture_session_snapshot, session_is_busy};
+use snapshot::{queue_status_from_snapshot, session_read_response};
 
 const RPC_ACTIVITY_ID_BYTES: usize = 1024;
 const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
@@ -282,213 +284,6 @@ fn model_selection_changed(previous: &serde_json::Value, current: &serde_json::V
     ["provider", "id", "api", "modelSpeed"]
         .into_iter()
         .any(|field| previous.get(field) != current.get(field))
-}
-
-fn emit_interaction(
-    events: &SessionEventHub,
-    pending: &PendingInteractions,
-    request: InteractionRequest,
-) {
-    let id = request.id();
-    let kind = request.kind().clone();
-    let mut pending = mutex_lock(pending);
-    if pending.closed || !request.is_pending() {
-        return;
-    }
-    let record = InteractionRequestMessage {
-        message_type: InteractionRequestType::Request,
-        id,
-        kind,
-        deferred: request.is_deferred(),
-    };
-    pending.requests.insert(
-        id,
-        PendingInteraction {
-            request,
-            record: record.clone(),
-        },
-    );
-    let _ = events.publish(RpcOutputRecord::InteractionRequest(record));
-}
-
-fn resolve_interaction(
-    interaction_id: u64,
-    response: InteractionResponse,
-    auth: &WorkerRequestAuth,
-    multi_user_privacy: bool,
-    pending: &PendingInteractions,
-    events: &SessionEventHub,
-) -> std::result::Result<InteractionReplyStatus, String> {
-    let mut pending = mutex_lock(pending);
-    let Entry::Occupied(entry) = pending.requests.entry(interaction_id) else {
-        return Ok(InteractionReplyStatus::NotPending);
-    };
-    match entry.get().request.kind() {
-        InteractionKind::Permission {
-            owner_only: true, ..
-        } if !auth.is_owner => {
-            return Err(
-                "permission denied: only the Host Owner may approve high-risk actions in a multi-user session"
-                    .to_owned(),
-            );
-        }
-        InteractionKind::PlanApproval { .. } if multi_user_privacy && !auth.is_owner => {
-            return Err(
-                "permission denied: only the Host Owner may approve plans in a multi-user session"
-                    .to_owned(),
-            );
-        }
-        InteractionKind::Question {
-            target: Some(target),
-            ..
-        } if !target.is_any()
-            && !auth.is_owner
-            && auth.author.as_ref().map(|a| a.id.as_str())
-                != Some(target.participant_id.as_str()) =>
-        {
-            return Err(format!(
-                "permission denied: this question is addressed to {}",
-                target.participant_name
-            ));
-        }
-        _ => {}
-    }
-    if entry.get().request.validate_response(&response).is_err() {
-        return Ok(InteractionReplyStatus::WrongKind);
-    }
-    let status = if entry
-        .remove()
-        .request
-        .respond_authored(response, auth.author.clone())
-        .is_ok()
-    {
-        InteractionReplyStatus::Accepted
-    } else {
-        InteractionReplyStatus::NotPending
-    };
-    let _ = events.publish(RpcOutputRecord::InteractionResolved(
-        InteractionResolvedMessage {
-            message_type: InteractionResolvedType::Resolved,
-            id: interaction_id,
-        },
-    ));
-    Ok(status)
-}
-
-fn interaction_reply_response(
-    id: Option<String>,
-    interaction_id: u64,
-    result: std::result::Result<InteractionReplyStatus, String>,
-) -> RpcResponse {
-    match result {
-        Ok(status) => RpcResponse::interaction_reply(id, interaction_id, status),
-        Err(error) => RpcResponse::failure(id, "reply_interaction", error),
-    }
-}
-
-pub(crate) fn is_host_coordination_reply(record: &RpcInputRecord) -> bool {
-    let response = match record {
-        RpcInputRecord::Command(RpcCommand::ReplyInteraction { response, .. }) => response,
-        RpcInputRecord::InteractionResponse(message) => &message.response,
-        _ => return false,
-    };
-    matches!(response, InteractionResponse::HostCoordination(_))
-}
-
-fn handle_host_coordination_reply(
-    request: WorkerRpcRequest,
-    pending: &PendingInteractions,
-    events: &SessionEventHub,
-) -> Option<WorkerRpcRequest> {
-    if !is_host_coordination_reply(&request.record) {
-        return Some(request);
-    }
-    let auth = request.auth.clone();
-    // The websocket may have queued this response before a reconnect took
-    // ownership. Keep the owner locked through resolution to order handoff
-    // against acceptance by the waiting tool.
-    let answer = request.host_coordination.as_ref().and_then(|ticket| {
-        ticket.while_active(|| match request.record {
-            RpcInputRecord::InteractionResponse(message) => {
-                let _ = resolve_interaction(
-                    message.id,
-                    message.response,
-                    &auth,
-                    false,
-                    pending,
-                    events,
-                );
-                None
-            }
-            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
-                id,
-                interaction_id,
-                response,
-            }) => Some(RpcOutputRecord::Response(interaction_reply_response(
-                id,
-                interaction_id,
-                resolve_interaction(interaction_id, response, &auth, false, pending, events),
-            ))),
-            _ => unreachable!("matched a Host coordination response"),
-        })
-    });
-    let _ = request
-        .response
-        .send(answer.ok_or_else(|| "This connection does not coordinate Host tasks".to_owned()));
-    None
-}
-
-async fn forward_interactions(
-    mut receiver: InteractionReceiver,
-    events: SessionEventHub,
-    pending: PendingInteractions,
-) {
-    while let Some(event) = receiver.recv().await {
-        match event {
-            InteractionEvent::Request(request) => emit_interaction(&events, &pending, request),
-            InteractionEvent::Withdrawn(id) => withdraw_interaction(&events, &pending, id),
-        }
-    }
-}
-
-/// Drop a pending request the agent no longer waits for and tell remote
-/// clients to remove its prompt.
-fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions, id: u64) {
-    let mut pending = mutex_lock(pending);
-    if pending.requests.remove(&id).is_none() {
-        return;
-    }
-    let _ = events.publish(RpcOutputRecord::InteractionResolved(
-        InteractionResolvedMessage {
-            message_type: InteractionResolvedType::Resolved,
-            id,
-        },
-    ));
-}
-
-fn close_pending_interactions(
-    pending: &PendingInteractions,
-    events: &SessionEventHub,
-    session_closing: bool,
-) {
-    let mut pending = mutex_lock(pending);
-    pending.closed = session_closing;
-    pending.requests.retain(|id, entry| {
-        if !session_closing
-            && (entry.request.is_deferred() || entry.request.is_background())
-            && entry.request.is_pending()
-        {
-            return true;
-        }
-        let id = *id;
-        let _ = events.publish(RpcOutputRecord::InteractionResolved(
-            InteractionResolvedMessage {
-                message_type: InteractionResolvedType::Resolved,
-                id,
-            },
-        ));
-        false
-    });
 }
 
 pub(crate) async fn wait_for_worker_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -2918,78 +2713,6 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
     }
 }
 
-pub(crate) fn capture_session_snapshot(
-    reader: Option<&SessionReadHandle>,
-    queue: &AgentQueueHandle,
-    events: &SessionEventHub,
-    recent_limit: Option<NonZeroUsize>,
-) -> Result<SessionSnapshotResponse> {
-    // Persistent writes and cursor-bearing events originate in this worker.
-    // Its other futures cannot advance while this synchronous read runs.
-    // Pending interactions are cursorless and sent separately on attach.
-    let reader = reader.context("session snapshot requires a persistent session")?;
-    let (snapshot, recent_history) = match recent_limit {
-        Some(limit) => {
-            let (snapshot, older_before) =
-                reader.load_recent_active(limit, session_history::TARGET_PAGE_BYTES)?;
-            (
-                snapshot,
-                Some(SessionRecentHistory {
-                    older_before: older_before.map(|id| id.to_string()),
-                }),
-            )
-        }
-        // The response carries state and entries only, so the messages and
-        // statistics of a full projection would be built and discarded.
-        None => (reader.load_state_with_entries()?, None),
-    };
-    let queue = queue.snapshot();
-    events.publish_queue_state(queue_status_from_snapshot(&queue));
-    let activity = events.snapshot_activity();
-    let state = session_state_from_snapshot(
-        &snapshot,
-        Some(&queue),
-        activity.active_bash.is_some(),
-        activity.active_compaction.is_some(),
-        activity.model_speed,
-        reader.image_auto_resize().enabled(),
-        (activity.permission_preset, activity.permission),
-        events.participants(),
-    );
-    Ok(SessionSnapshotResponse {
-        protocol_version: PROTOCOL_VERSION,
-        cursor: activity.cursor,
-        state,
-        entries: GetEntriesResult {
-            entries: snapshot
-                .entries
-                .into_iter()
-                .map(|entry| SessionHistoryFormat::VanoraWebSocket.encode_entry(entry))
-                .collect(),
-            leaf_id: snapshot.active_leaf,
-        },
-        active_run: activity.active_run,
-        last_run: activity.last_run,
-        active_bash: activity.active_bash,
-        last_bash: activity.last_bash,
-        active_compaction: activity.active_compaction,
-        last_compaction: activity.last_compaction,
-        recent_history,
-    })
-}
-
-/// Counts, modes, and running state of one queue read, so a session state never
-/// pairs counts with texts from a different queue moment.
-fn queue_status_from_snapshot(snapshot: &AgentQueueSnapshot) -> AgentQueueStatus {
-    AgentQueueStatus {
-        running: snapshot.running,
-        steering_count: snapshot.steering.len(),
-        follow_up_count: snapshot.follow_up.len(),
-        steering_mode: snapshot.steering_mode,
-        follow_up_mode: snapshot.follow_up_mode,
-    }
-}
-
 async fn replace_model_scope(
     agent: &mut AgentSession,
     snapshot: &mut RpcModelSnapshot,
@@ -3039,126 +2762,6 @@ fn image_auto_resize_response(id: Option<String>, result: Result<()>) -> RpcResp
         Ok(()) => RpcResponse::success(id, command, None),
         Err(error) => RpcResponse::failure(id, command, format!("{error:#}")),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn session_state_from_snapshot(
-    snapshot: &SessionReadSnapshot,
-    queue: Option<&AgentQueueSnapshot>,
-    bash_running: bool,
-    compacting: bool,
-    model_speed: vanora_core::ModelSpeed,
-    auto_resize_images: bool,
-    permissions: (
-        Option<vanora_protocol::PermissionPreset>,
-        Option<vanora_protocol::PermissionSettings>,
-    ),
-    participants: Vec<vanora_protocol::SessionParticipant>,
-) -> RpcSessionState {
-    let (permission_preset, permission) = permissions;
-    let queue_status = queue.map(queue_status_from_snapshot);
-    RpcSessionState {
-        session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
-        session_name: snapshot.session_name.clone(),
-        model: snapshot.model.clone().map(|model| {
-            let mut model = public_model_info(model);
-            if let Some(model) = model.as_object_mut() {
-                model.insert("modelSpeed".to_owned(), json!(model_speed.as_str()));
-            }
-            model
-        }),
-        message_count: snapshot.message_count,
-        is_busy: queue_status.map(|status| session_is_busy(status, bash_running, compacting)),
-        is_bash_running: queue_status.map(|_| bash_running),
-        is_compacting: queue_status.map(|_| compacting),
-        pending_message_count: queue_status
-            .map(|status| status.steering_count.saturating_add(status.follow_up_count)),
-        pending_steering_count: queue_status.map(|status| status.steering_count),
-        pending_follow_up_count: queue_status.map(|status| status.follow_up_count),
-        pending_steering: queue.map(|queue| queue.steering.clone()),
-        pending_follow_up: queue.map(|queue| queue.follow_up.clone()),
-        steering_mode: queue_status.map(|status| rpc_queue_mode(status.steering_mode)),
-        follow_up_mode: queue_status.map(|status| rpc_queue_mode(status.follow_up_mode)),
-        thinking_level: rpc_thinking_level(snapshot.thinking_selection),
-        auto_compaction_enabled: snapshot.auto_compaction_enabled,
-        auto_retry_enabled: snapshot.auto_retry_enabled,
-        auto_resize_images: Some(auto_resize_images),
-        goal: snapshot.goal.clone(),
-        todos: snapshot.todos.clone(),
-        plan: snapshot.plan.clone(),
-        permission_preset,
-        permission,
-        participants: (!participants.is_empty()).then_some(participants),
-    }
-}
-
-pub(crate) fn session_is_busy(
-    queue: AgentQueueStatus,
-    bash_running: bool,
-    compacting: bool,
-) -> bool {
-    bash_running
-        || compacting
-        || queue.running
-        || queue.steering_count > 0
-        || queue.follow_up_count > 0
-}
-
-fn session_read_response(
-    command: &RpcCommand,
-    reader: Option<&SessionReadHandle>,
-    queue: &AgentQueueHandle,
-    events: &SessionEventHub,
-    context_usage: Option<serde_json::Value>,
-) -> Option<RpcResponse> {
-    let (id, command_name, result) = match command {
-        RpcCommand::GetCommands { id } => (
-            id.clone(),
-            "get_commands",
-            Ok(queue.prompt_command_metadata(false)),
-        ),
-        RpcCommand::GetState { id } => (
-            id.clone(),
-            "get_state",
-            session_read_with_handle(reader, |reader| {
-                let snapshot = reader.load_state()?;
-                let queue = queue.snapshot();
-                events.publish_queue_state(queue_status_from_snapshot(&queue));
-                let permissions = events.permissions();
-                Ok(serde_json::to_value(session_state_from_snapshot(
-                    &snapshot,
-                    Some(&queue),
-                    events.is_bash_running(),
-                    events.is_compacting(),
-                    events.model_speed(),
-                    reader.image_auto_resize().enabled(),
-                    permissions,
-                    events.participants(),
-                ))?)
-            }),
-        ),
-        _ => {
-            return session_history_response(
-                command,
-                reader,
-                context_usage,
-                SessionHistoryFormat::VanoraWebSocket,
-            );
-        }
-    };
-    Some(match result {
-        Ok(data) => RpcResponse::success(id, command_name, Some(data)),
-        Err(error) => RpcResponse::failure(id, command_name, format!("{error:#}")),
-    })
-}
-
-fn session_read_with_handle(
-    reader: Option<&SessionReadHandle>,
-    build: impl FnOnce(&SessionReadHandle) -> Result<serde_json::Value>,
-) -> Result<serde_json::Value> {
-    let reader =
-        reader.ok_or_else(|| anyhow::anyhow!("session history requires a persistent session"))?;
-    build(reader)
 }
 
 #[cfg(test)]
