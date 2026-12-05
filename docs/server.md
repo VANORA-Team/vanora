@@ -23,7 +23,7 @@ Authorized HTTP clients can fetch previews via
 ## Remote hosts and pairing
 
 Use `/remote` to host or pair a Core over a Relay or on the local network (one
-active invitation at a time per Core), and `/host` to reopen paired hosts.
+active invitation per transport), and `/host` to reopen paired hosts.
 
 In `/remote` → **Advanced…**, configure the Relay URL, invitation hostname, or
 **Listen interface** (**Automatic** or a specific Wi-Fi/Ethernet/VPN interface,
@@ -36,16 +36,26 @@ with `vanora remote-control stop` before changing its interface.
 Vanora defaults to `wss://relay.vanora.dev` (sign in with `/login` to the same
 Vanora account on both machines). For a self-hosted
 [Vanora Relay](https://github.com/VANORA-Team/vanora-relay) implementing
-`vanora.relay.v1`, set the HTTPS/WSS root URL in **Advanced…** or
-`VANORA_RELAY_URL`, and set `VANORA_RELAY_ACCESS_TOKEN` on both machines.
+`vanora.relay.v1` with short-code support, set the same HTTPS/WSS root URL
+in **Advanced…** or `VANORA_RELAY_URL` on both machines. Set
+`VANORA_RELAY_ACCESS_TOKEN` on each machine too.
 
-- **Host:** choose **Host this computer over Relay** (or run
-  `vanora remote-control pair --relay` headless) and press **C** to copy the
-  single-use invitation link (5-minute TTL). Core keeps the encrypted Relay
-  tunnel open in the background until stopped.
-- **Client:** choose **Pair with a Relay host**, paste the link, and press
-  `Enter`. Each device authenticates to the Relay with its own credentials.
-  Press `Ctrl+X` (or click the diagnostic) to copy a full error message.
+- **Host** — choose **Host this computer over Relay**. Press **C** to copy the
+  20-character code, shown as `XXXX-XXXX-XXXX-XXXX-XXXX`. It works once,
+  expires after five minutes, and **R** replaces it. When a device appears on
+  the same screen, press **Enter** to approve or **Backspace** to decline.
+  Core keeps the encrypted Relay tunnel open in the background until stopped.
+- **Client** — choose **Pair with a Relay host**, enter the code, and press
+  **Enter**. Vanora checks the code on the configured Relay with the client's
+  local credentials.
+- **Headless host** — `vanora remote-control pair --relay` prints the code.
+  `vanora remote-control pending` shows the incoming request ID. Use
+  `vanora remote-control approve <id>` or `vanora remote-control decline <id>`.
+
+On the official Relay, setting `"relay_auto_approve_same_account": true` in
+the host's `~/.vanora/remote.json` automatically approves requests from the
+same Vanora account. Self-hosted nodes using a static token always require
+manual approval.
 
 ### Local network (LAN)
 
