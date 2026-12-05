@@ -97,24 +97,21 @@ JSON escapes and phrases that span multiple text blocks of a reply. Search
 keeps its parsed sessions in a separate cache from open tabs.
 
 `vanora search` opens the interactive history search in a terminal. In an eligible
-TUI session, type `/search [QUERY]`, click **Search history** at the right end
-of the tab strip, or press **Ctrl+Shift+H** to open the same page; `/search`
-with a query searches it as the page opens. Set `vanora.historySearch` to
-change the shortcut.
+TUI session, type `/search [QUERY]`, click **Search history**, or press
+**Ctrl+Shift+H**. With a query, `/search` starts the search when the page
+opens. Set `vanora.historySearch` to change the shortcut.
 The page searches as you type, once typing pauses for a quarter of a second,
 and keeps the previous results on screen until the new ones arrive. It keeps
 the text of the sessions it parsed while it is open, so later searches read
 only the session files that changed. Results are grouped by session under the
 title `/resume` shows: the session's name, or a preview of its first message.
 
-The page is its tab's: the tab strip stays above it and the tab reads
-**⌕ Search history**. Enter, or a click on the selected result, opens the
-match's session in a new tab, the way `/resume` does; pressed while a search is
-still waiting, Enter runs that search at once. The session's tab opens with the
-conversation search (below) on the query, moved to the selected match, so its
-next and previous keys walk the session's other matches from there. The search
-stays open in its own tab: switch back with the tab keys or the tab strip, and
-the session's tab stays open. In the session's tab, Esc at its root view — no
+Enter, or a click on the selected result, opens the match's session in a new
+tab, the way `/resume` does. If a search is pending, Enter runs it immediately.
+The session's tab opens with the conversation search on the query and the
+selected match, so its next and previous keys walk the session's other matches
+from there. Switch between the history search and the session with the tab keys
+or the tab strip. In the session's tab, Esc at its root view — no
 search box, picker or panel left to close, no run going and an empty prompt —
 closes that tab and returns to the search's tab. A session already open in a tab
 is shown there with the conversation search on the query, and Esc keeps its
@@ -122,13 +119,11 @@ usual meaning in it. `vanora search` opens a picked match the same way, in the
 session it resumes.
 
 In a conversation, `/find [TEXT]` or **Ctrl+F** (**Ctrl+Shift+F** outside
-Windows; `tui.altScreen.search`) opens the conversation search in the top right
-corner, on `TEXT` when given. It highlights every match on yellow and the
-current one on orange, counts them, and scrolls the current one into the middle
-of the window. Enter and Shift+Enter, or the box's ↓ and ↑ buttons, step to the
-next and previous match; Esc closes it. A click inside a highlighted match makes
-it the current one without scrolling; a drag that starts on a match selects text
-as any drag does, and a double click still selects the word.
+Windows; `tui.altScreen.search`) opens the conversation search, using `TEXT`
+when given. Enter and Shift+Enter, or the ↓ and ↑ buttons, step through matches
+and scroll to the current one. Esc closes the search. Clicking a highlighted
+match makes it current without scrolling. Dragging from a match selects text,
+and double-clicking selects the word.
 
 Local agents can use the read-only `session_search` tool to query other saved
 sessions from the current working directory. The tool accepts `query` and an

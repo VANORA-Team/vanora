@@ -37,8 +37,7 @@ can be reopened.
 
 ## The card
 
-The answer appears in a card docked above the editor, under the pinned plan.
-The transcript keeps scrolling above it.
+The answer appears in a separate card while the transcript continues to scroll.
 
 ```
 ── btw 3/3 · which files did you change so far? ──────────── esc close ─
@@ -47,22 +46,15 @@ The transcript keeps scrolling above it.
    ↳ ↓ 4 more · pageup/pagedown or wheel to scroll
 ```
 
-- A spinner in the rule shows the answer is still arriving. `✗` marks a failed
-  question, and the card says why.
-- With more than one question in the tab, the rule shows the question's place
-  in the history, such as `3/3`.
+- A failed question shows its error in the card.
 - An answer taller than two fifths of the screen scrolls:
   - **PageUp/PageDown** move it a page at a time. They do this only while the
     card has more to show; otherwise they keep paging the transcript.
   - The **mouse wheel** over the card moves it three rows at a time.
   - While the answer streams, the card follows its newest rows. Scrolling to
     the bottom follows them again.
-  - The footer counts the rows above and below.
-- Once the answer is in, the footer says it was not added to the
-  conversation, what it cost, and how to list the earlier questions.
 - **Esc**, or a click on the rule, closes the card. While the card is open,
-  the first Esc closes it and the next one interrupts the agent; the working
-  row's hint changes to match.
+  the first Esc closes it and the next one interrupts the agent.
 - A full-screen panel (`/session`, `/todos`, a picker) hides the card until the
   panel closes.
 

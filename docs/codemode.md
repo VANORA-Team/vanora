@@ -1,11 +1,9 @@
 # CodeMode
 
-Vanora provides a fixed `codemode` tool for running model-written JavaScript
-against the built-in tool set. It follows the inline call shape used by Pi's
-`packages/codemode` and `packages/coding-agent/src/extensions/codemode`: the
-script runs in QuickJS to completion, nested tool results stay inside the
-script, and only the script's output and return value become the outer tool
-result.
+The `codemode` tool runs model-written JavaScript against built-in and MCP
+tools. It takes `{ code }` and waits for the QuickJS script to finish. Nested
+tool results stay inside the script. Only the script's output and return value
+become the outer tool result. This matches [Pi CodeMode's inline call shape](https://github.com/earendil-works/pi/blob/v1.7.0/packages/codemode/README.md).
 
 In a compact session, load `codemode` with `tool_search` before calling it.
 Use `"toolExposure": "full"` or `codemode.mode: "only"` to expose it immediately.
@@ -16,18 +14,19 @@ text(source.slice(0, 300));
 return { bytes: source.length };
 ```
 
-`codemode` is purely inline tool composition: it takes `{ code }` and returns
-the completed script output in the same call. It does not spawn background
-cells or expose subagent orchestration helpers (`agent`, `parallel`, `pipeline`,
-`phase`). For multi-stage subagent orchestration, use the independent
-[`workflow`](subagents.md#workflow-and-web-tools) tool instead.
+Use [`workflow`](subagents.md#workflow-and-web-tools) for subagent orchestration
+helpers such as `agent`, `parallel`, `pipeline`, and `phase`.
 
 `ALL_TOOLS` lists tools callable from the script and their descriptions.
 `searchTools()`, `describeTool()`, and `describeNamespace()` use that same
-list. Use the model's tool list or `tool_search` to find top-level delegation
-tools such as `agent` or `workflow`.
+list. `codemode.inlineBudget` caps the estimated tokens used to inline nested
+tool schemas in the model-facing CodeMode description. It defaults to 3,000.
+Use the model's tool list or `tool_search` to find top-level delegation tools
+such as `agent` or `workflow`.
 Tool names that are not JavaScript identifiers are available with underscores,
-and the original name remains available with bracket syntax. `text(value)` adds visible output;
+and the original name remains available with bracket syntax. `text(value)`
+adds text output. `image(dataUrlOrImageBlock)` emits an image and reports the
+path of a temporary copy.
 `console.log()` through `console.debug()` are collected after text/return output
 in a `<console_output>` block. `return value` adds a final value, and `exit()`
 ends a script successfully. Nested tool errors reject their promises, so
@@ -52,8 +51,8 @@ is removed before the script runs. The host exposes four bridges: console/text
 output, nested tool dispatch, tool discovery, and the `models` namespace.
 Nested tool calls use the same authorization, workspace, cancellation, and
 output-limit paths as direct model calls; stateless tools run through the
-parallel dispatcher, and `goal`/`todo` mutate the session's state when the
-script completes.
+parallel dispatcher. `goal` and `todo` persist their changes when the script
+completes, using the same session entries as direct calls.
 `models.classify()` and `models.generateImages()` are authorized before they
 run: `ask` prompts and remembers an `AllowSession` decision, `read-only`
 rejects them, and `allow` runs them. Catalog and discovery calls do not consume
@@ -81,15 +80,3 @@ Cancellation requests an interrupt in QuickJS and drops any nested tool future
 currently being awaited. Nested tools retain their own existing cancellation
 behavior; a side effect already accepted by a tool follows that tool's normal
 lifecycle.
-
-## Current scope
-
-This port focuses on the runtime behavior of
-[Pi CodeMode](https://github.com/earendil-works/pi/blob/v1.7.0/packages/codemode/README.md).
-It supports JavaScript, nested built-in and MCP tools, `ALL_TOOLS`, `searchTools`,
-`describeTool`, `describeNamespace`, text/console/return output, `image()`,
-`exit()`, `models.classify`/`models.generateImages`, timeout and resource
-limits, conversation-scoped `store()`/`load()`, and the `codemode.mode` /
-`inlineBudget` settings. Stateless nested tools run concurrently. Scripts can
-call `goal` and `todo`; state changes are persisted when the script finishes
-using the same session entries as direct calls.

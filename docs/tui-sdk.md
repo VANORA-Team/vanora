@@ -37,7 +37,7 @@ cargo test --locked --manifest-path crates/vanora-tui-sdk/Cargo.toml
 The running Vanora TUI uses this runtime for both screen modes. The transcript,
 composer, command completion, host and session management, login, and permission
 panels keep their application state and Ratatui layout through the frame callback.
-The theme picker mounts a shared list and displays its selection in the dock.
+The theme picker mounts a shared list.
 The plugin host renders frontend views with SDK popups.
 
 Open **TUI margins** in Vanora's `/settings` to adjust the outer margins in

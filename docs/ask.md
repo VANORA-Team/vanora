@@ -104,11 +104,8 @@ mode and under `read-only`.
 
 ## Answering in the TUI
 
-The questions open in a panel docked above the editor, framed like a tool card
-in the accent color. The answer is typed on the editor row under it. With
-several questions the title has a tab per question; the current one is solid
-and a confirmed one shows `✓`. A non-blocking form says `agent keeps working`
-in its title.
+Each question has its own tab in a multi-question form. The
+`agent keeps working` label identifies a non-blocking form.
 
 ```
  ╭─ ? ✓ Database  Features  Q3 · agent keeps working ──────────────────────╮

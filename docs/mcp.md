@@ -83,8 +83,8 @@ same provider credential store as model requests, so an API key or an OAuth
 access token from the provider login is used as a bearer token (or as the
 provider-specific headers). The provider entry must resolve at least one
 credential. `auth.provider` is accepted only for HTTPS URLs, or HTTP URLs on
-`localhost`, `127.0.0.1`, or `[::1]`. An `oauth` configuration object is still
-rejected; interactive OAuth discovery and login are not implemented.
+`localhost`, `127.0.0.1`, or `[::1]`. Vanora rejects an `oauth` configuration
+object because interactive OAuth discovery and login are unsupported.
 
 On first use, Vanora posts `initialize`, adopts the server's supported protocol
 version and optional `Mcp-Session-Id`, then posts
@@ -108,7 +108,7 @@ header value expanded from an environment variable such as
 credential once and retries the POST; re-resolution refreshes an expired OAuth
 access token in the provider store and writes the rotated credential back.
 Static-header servers are not retried because Vanora has no refresh hook for
-them. Interactive OAuth login is not implemented.
+them.
 
 In-flight requests have a per-server timeout. Cancelling the Rust future drops
 the active HTTP request; timeout, cancellation, and connection failure do not
@@ -258,19 +258,12 @@ once after HTTP 408, 429, or 5xx responses; MCP tool calls are not retried.
 
 Current boundaries:
 
-- Interactive OAuth discovery and login are not implemented. An `oauth`
-  configuration entry is explicitly rejected instead of being ignored.
-  Provider-token `auth.provider` entries are supported, including refreshing
-  expired OAuth credentials through the provider credential store.
-- Project MCP overlays are supported behind the permission gate described
-  above.
 - A 404 for a POST that carried `Mcp-Session-Id` clears the old session,
   negotiates a fresh session and protocol version without the old headers,
   sends `notifications/initialized`, then retries the original POST once. A
   404 without a session header is not retried; a failed recovery or retry is
   returned as an error. Session IDs must be non-empty visible ASCII.
-- Connection diagnostics appear at session startup. The HTTP GET stream
-  reconnects automatically as described above. A later stdio tool call
+- Connection diagnostics appear at session startup. A later stdio tool call
   reconnects when it finds the connection unusable.
 - MCP servers are not inherited by subagents. A remote TUI does not load its
   local MCP config; the Vanora server loads config for sessions it hosts.

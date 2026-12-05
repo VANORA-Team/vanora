@@ -13,7 +13,6 @@ External applications can connect over the versioned WebSocket RPC protocol.
 Vanora owns the session runtime, provider calls, and tool execution. Clients
 send commands and render events.
 
-This describes the server transport currently implemented by `vanora serve`.
 Clients that launch a single local agent process can use
 `vanora --mode rpc` with [JSONL over stdin and stdout](json-mode.md).
 
@@ -45,7 +44,7 @@ Both paths pair with the same Core and open its workspace picker. The Core
 issues one active invitation at a time and manages the paired devices for both
 paths. Use `/host` to reopen a paired host.
 
-Open **Advanced…** at the bottom of `/remote` to set the Relay URL, the
+Open **Advanced…** in `/remote` to set the Relay URL, the
 hostname shown in invitations, or the Core's **Listen interface**. Choose
 **Automatic** or an active Wi-Fi, Ethernet, or VPN interface. Vanora shows each
 interface's current private IP and resolves it again at startup. The default
@@ -263,24 +262,17 @@ interrupted; their records and prepared directories remain on the Host.
 
 From a host tab, use `/login` or `/login <provider>` to sign in on that Core.
 Use `/logout` to choose an existing stored credential or `/logout <provider>`
-to remove one directly. Use the arrow keys or scroll over the provider list
-to move the selection. The list scrolls with the selection in short terminals.
-These commands are available to the owner and paired devices on HTTPS and
-loopback connections. Session grants cannot manage credentials.
+to remove one directly. These commands are available to the owner and paired
+devices on HTTPS and loopback connections. Session grants cannot manage
+credentials.
 
 Enter an API key in the masked input, or open the OAuth URL in your browser.
-Sign-in, verification, and credential help URLs wrap inside the login panel.
-Each row links to the full URL. The sign-in and verification copy shortcut
-copies the full address. In short terminals, use the mouse wheel, arrow keys,
-or Page Up and Page Down to scroll the login details. The panel reserves
-space for the credential input, callback input, or device code.
+Use the sign-in and verification copy shortcut to copy the full URL.
 If login fails, the panel closes and the error appears in the conversation.
 If login succeeds but the model catalog cannot be loaded, the conversation
 shows a warning with the failure details.
-The OAuth callback page follows the browser's light or dark appearance.
 For browser OAuth, paste the final redirect URL or authorization code into
-the prompt if the browser cannot reach the host's loopback callback. The
-masked field scrolls horizontally as you edit long values. For
+the prompt if the browser cannot reach the host's loopback callback. For
 device-code OAuth, use the verification URL and code when the provider
 offers that method. For Vanora API, run `/login vanora` and choose **Sign in with
 Vanora**, then choose browser sign-in or **Sign in with a device code**. With a
@@ -583,7 +575,8 @@ defaults to `--permission-mode ask`. Use `vanora serve --daemon-file <path>
 
 All protected requests use the `Authorization: Bearer <token>` header. The
 server supports the owner token, paired-device tokens (on LAN-paired hosts),
-and session grant tokens; permissions differ by route.
+and session grant tokens. Permissions differ by route. The server does not
+provide user accounts or accept trusted-proxy identity headers.
 
 | Method | Path | Access | Purpose |
 | --- | --- | --- | --- |
@@ -1910,13 +1903,3 @@ and `fromHook`. A provider-native Codex checkpoint keeps its opaque payload in
 the active branch so resume and projection behave exactly as they did before
 the restart. Sessions written with the older synthetic assistant checkpoint
 message continue to load unchanged.
-
-## Current boundary
-
-Remote listeners terminate TLS directly in Vanora using the configured
-certificate and key. The owner remains a bearer token, and session grants are
-also bearer tokens. External desktop clients can use the server protocol.
-The server does not provide user accounts or trusted-proxy identity headers.
-Multiple sessions can run in one server process, but they share the server's startup
-configuration and owner credential; session grants provide per-session `view`,
-`message`, or `full` bearer access without creating user accounts.

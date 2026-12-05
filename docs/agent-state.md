@@ -115,8 +115,6 @@ The TUI displays images returned by `read` directly in their tool cards.
 
 ### Commands while the agent works
 
-Most commands work while the agent works:
-
 - **Reading and display:** `/session`, `/copy`, `/export`, `/todos`,
   `/hotkeys`, `/theme`, `/settings`, `/debug`, `/durable`, and `/goal`,
   `/auto-compact` and `/auto-retry` without an argument. `/session`, `/copy`
