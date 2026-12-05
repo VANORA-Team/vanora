@@ -1,7 +1,9 @@
-//! Pairing and revocation for the explicitly enabled LAN listener.
+//! Core device pairing over direct TLS and Relay tunnels.
 
 use std::{
+    fs,
     net::SocketAddr,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,6 +18,7 @@ use axum::{
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
+use vanora_client::relay::{RelayChallenge, RelayHost, RelayHostIdentity, RelaySettings};
 use vanora_protocol::lan::{
     INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
     PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
@@ -47,6 +50,7 @@ CREATE TABLE IF NOT EXISTS lan_devices (
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     router
         .route("/v2/lan/invitations", post(invite))
+        .route("/v2/lan/relay-invitations", post(relay_invite))
         .route("/v2/lan/advertised-invitations", post(advertise_invite))
         .route(
             "/v2/lan/advertised-invitations/{locator}",
@@ -184,6 +188,8 @@ impl SessionGrantStore {
 pub(crate) struct PairingDiscovery {
     address: SocketAddr,
     state: Mutex<DiscoveryState>,
+    relay: tokio::sync::Mutex<Option<RelayHost>>,
+    relay_identity: PathBuf,
 }
 
 #[derive(Default)]
@@ -220,10 +226,12 @@ impl Drop for DiscoveryState {
 }
 
 impl PairingDiscovery {
-    pub(crate) fn new(address: SocketAddr) -> Self {
+    pub(crate) fn new(address: SocketAddr, grants_database: &FsPath) -> Self {
         Self {
             address,
             state: Mutex::default(),
+            relay: tokio::sync::Mutex::default(),
+            relay_identity: grants_database.with_extension("relay-identity.json"),
         }
     }
 
@@ -293,16 +301,80 @@ async fn invite(
     headers: HeaderMap,
 ) -> Result<PrivateJson<PairingChallenge>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
-    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let challenge = blocking(move || {
+    let code = issue_invite(&state).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(PairingChallenge { code }),
+    ))
+}
+
+async fn relay_invite(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(settings): Json<RelaySettings>,
+) -> Result<PrivateJson<RelayChallenge>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let settings = settings.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let pairing = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let mut hosting = pairing.relay.lock().await;
+    if hosting
+        .as_ref()
+        .is_none_or(|host| !host.uses_settings(&settings))
+    {
+        let path = pairing.relay_identity.clone();
+        let identity = blocking(move || relay_host_identity(&path)).await?;
+        let host = RelayHost::start(settings, identity, pairing.address)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        *hosting = Some(host);
+    }
+    let host = hosting.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    host.wait_ready()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let challenge = host.challenge(issue_invite(&state).await?);
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(challenge)))
+}
+
+fn relay_host_identity(path: &FsPath) -> Result<RelayHostIdentity> {
+    match fs::read(path) {
+        Ok(saved) => return Ok(serde_json::from_slice(&saved)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // The private routing keys should have the same restrictive file mode as
+    // the managed Core's TLS key. The grant database may use a broader mode.
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."));
+    let identity = RelayHostIdentity::generate()?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(file.as_file_mut(), &identity)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(identity),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(serde_json::from_slice(&fs::read(path)?)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn issue_invite(state: &ServerState) -> Result<String, StatusCode> {
+    let discovery = state.lan_pairing.clone().ok_or(StatusCode::NOT_FOUND)?;
+    let grants = Arc::clone(&state.grants);
+    blocking(move || {
         let mut discovery = mutex_lock(&discovery.state);
         let code = secret();
-        state.grants.issue_invitation(&code)?;
+        grants.issue_invitation(&code)?;
         discovery.clear();
-        Ok(PairingChallenge { code })
+        Ok(code)
     })
-    .await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(challenge)))
+    .await
 }
 
 async fn advertise_invite(

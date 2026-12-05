@@ -431,7 +431,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .suggest_during(Both),
     Command::new(
         "remote",
-        "Host this computer or pair with a LAN host",
+        "Host or pair over Relay or LAN",
         "",
         Immediate(|| Action::OpenRemote),
     )

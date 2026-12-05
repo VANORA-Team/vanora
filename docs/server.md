@@ -42,6 +42,28 @@ session through the protected HTTP API.
 
 ## Use multiple hosts from one TUI
 
+Open `/remote` to host or pair over a Relay or directly on the local network.
+Both paths pair with the same Core and open its workspace picker. The Core
+issues one active invitation at a time and manages the paired devices for both
+paths. Use `/host` to reopen a paired host.
+
+### Pair through a public Relay
+
+Deploy a [Vanora Relay service](https://github.com/VANORA-Team/vanora-relay)
+that supports `vanora.relay.v1`. Set `VANORA_RELAY_URL` to the Relay service
+root and `VANORA_RELAY_ACCESS_TOKEN` to a configured static bearer token on
+both machines. Use HTTPS or WSS for a public Relay.
+
+On the host, choose **Host this computer over Relay** and press **C** to copy
+the invitation link. On the client, choose **Pair with a Relay host**, paste
+the link and press **Enter**. The link expires after five minutes and works
+once. Each device supplies its Relay token from its local configuration.
+
+Core keeps the Relay connection open in the background until the host stops.
+The Relay forwards encrypted traffic between Core and the client. On a host
+without a TUI, `vanora remote-control pair --relay` starts the host and prints
+the same invitation link.
+
 ### Pair on the local network
 
 On the host, open `/remote` in the TUI and choose **Host this computer on LAN**.
@@ -77,8 +99,9 @@ expires after five minutes. The client saves its device credential and trusts
 that certificate for this host. Reconnect with `/host` or `vanora --host <host-name>`.
 
 Run `vanora remote-control devices` on the host to see device IDs and
-`vanora remote-control revoke <id>` to remove a device's access. Paired devices
-can work with host sessions. The host owner manages pairing and sharing grants.
+`vanora remote-control revoke <id>` to remove a device's access over either
+path. Paired devices can work with host sessions. The host owner manages
+pairing and sharing grants.
 
 ### Use an existing server profile
 
@@ -1745,9 +1768,9 @@ Accepted work continues on the session worker when a client loses its socket.
 The coordinator reconnects using its last event cursor and reports any sent
 command that did not receive a response as `RequestOutcomeUnknown`. The Rust
 client allows up to 20 seconds for the WebSocket upgrade and up to 30 seconds
-of idle time on an HTTP read. These limits apply through a Relay as well. A
-Relay that terminates WebSockets must close the client leg when it loses the
-terminal leg so the client can reconnect.
+of idle time on an HTTP read. Through a Relay, the same limits apply to the
+end-to-end Core connection. If the tunnel closes, the coordinator reconnects
+using the same session cursor.
 
 ### Shared settings and pending queues
 

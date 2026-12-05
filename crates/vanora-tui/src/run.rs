@@ -720,8 +720,8 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
         .context("the Vanora daemon did not publish its endpoint")
 }
 
-pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
-    run_with_args(Args::parse(), start_lan_host, None).await
+pub async fn run(start_host: hosts::StartHost) -> Result<()> {
+    run_with_args(Args::parse(), start_host, None).await
 }
 
 /// Resume the session of a match picked in the local history browser, with its conversation
@@ -729,17 +729,17 @@ pub async fn run(start_lan_host: hosts::StartLanHost) -> Result<()> {
 pub async fn resume_local_session(
     pick: history_search::HistoryPick,
     tool_dir: PathBuf,
-    start_lan_host: hosts::StartLanHost,
+    start_host: hosts::StartHost,
 ) -> Result<()> {
     let mut args = Args::try_parse_from(["vanora"])?;
     args.resume = Some(pick.session_id);
     args.tool_dir = Some(tool_dir);
-    run_with_args(args, start_lan_host, Some(pick)).await
+    run_with_args(args, start_host, Some(pick)).await
 }
 
 async fn run_with_args(
     mut args: Args,
-    start_lan_host: hosts::StartLanHost,
+    start_host: hosts::StartHost,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
     let _clipboard_owner = SystemClipboard::acquire();
@@ -1652,8 +1652,8 @@ async fn run_with_args(
                     host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
-                } else if let UiEvent::LanPairingFinished { result } = event {
-                    hosts.finish_pair(tab_id, result, &mut tabs, &event_tx);
+                } else if let UiEvent::HostPairingFinished { transport, result } = event {
+                    hosts.finish_pair(tab_id, transport, result, &mut tabs, &event_tx);
                 } else if let UiEvent::HostTabOpened { name, path, result } = event {
                     hosts.finish_open(
                         (name, path),
@@ -2163,8 +2163,8 @@ async fn run_with_args(
                         );
                         continue;
                     }
-                    if let Action::PairHost(link) = action {
-                        hosts.begin_pair(link, &mut tabs[active_tab], &event_tx);
+                    if let Action::PairHost(transport, link) = action {
+                        hosts.begin_pair(transport, link, &mut tabs[active_tab], &event_tx);
                         continue;
                     }
                     if let Action::OpenRemote = action {
@@ -2173,17 +2173,25 @@ async fn run_with_args(
                         app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
                         continue;
                     }
-                    if let Action::HostOnLan = action {
-                        hosts::begin_hosting(start_lan_host, &mut tabs[active_tab], &event_tx);
+                    if let Action::StartHost(transport) = action {
+                        hosts::begin_hosting(
+                            start_host,
+                            transport,
+                            &mut tabs[active_tab],
+                            &event_tx,
+                        );
                         continue;
                     }
-                    if let Action::CopyLanPairingCode(code) = action {
+                    if let Action::CopyPairingInvitation(transport, code) = action {
                         spawn_clipboard_copy(
                             &event_tx,
                             tab_id,
                             code,
                             false,
-                            ClipboardCopySource::LanPairingCode,
+                            match transport {
+                                hosts::HostTransport::Lan => ClipboardCopySource::LanPairingCode,
+                                hosts::HostTransport::Relay => ClipboardCopySource::RelayInvitation,
+                            },
                         );
                         continue;
                     }
@@ -3747,10 +3755,10 @@ async fn run_with_args(
                         Action::OpenHost(_)
                         | Action::HostTask(_)
                         | Action::HostWorkspace(_)
-                        | Action::PairHost(_)
+                        | Action::PairHost(..)
                         | Action::OpenRemote
-                        | Action::HostOnLan
-                        | Action::CopyLanPairingCode(_)
+                        | Action::StartHost(_)
+                        | Action::CopyPairingInvitation(..)
                         | Action::None => {}
                     }
                     if let Some((source_id, point)) = tabs[active_tab].app.pending_branch.take() {
@@ -4319,8 +4327,8 @@ async fn run_with_args(
                         host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
-                    } else if let UiEvent::LanPairingFinished { result } = event {
-                        hosts.finish_pair(tab_id, result, &mut tabs, &event_tx);
+                    } else if let UiEvent::HostPairingFinished { transport, result } = event {
+                        hosts.finish_pair(tab_id, transport, result, &mut tabs, &event_tx);
                     } else if let UiEvent::HostTabOpened { name, path, result } = event {
                         hosts.finish_open((name, path), tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::BranchedTabReady { result, .. } = event {

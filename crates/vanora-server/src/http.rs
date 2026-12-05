@@ -132,6 +132,7 @@ pub(crate) fn lan_state_for_test(
         owner_token: Arc::from("test-lan-owner-token-for-workspace-access"),
         lan_pairing: Some(Arc::new(crate::pairing::PairingDiscovery::new(
             std::net::SocketAddr::from(([192, 168, 1, 1], 7717)),
+            grants_database,
         ))),
         grants: Arc::new(SessionGrantStore::open(grants_database)?),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -249,7 +250,7 @@ pub async fn serve_tls_without_durable(
     .await
 }
 
-/// Run the authenticated server with LAN invitation and device pairing routes.
+/// Run Core with device pairing over direct TLS or Relay.
 pub async fn serve_lan(
     listener: TcpListener,
     sessions: SessionManager,
@@ -283,8 +284,8 @@ async fn serve_inner(
         .local_addr()
         .context("read Vanora server listener address")?;
     anyhow::ensure!(
-        !lan_pairing || vanora_protocol::lan::is_lan_ip(address.ip()),
-        "LAN pairing requires a private address"
+        !lan_pairing || address.ip().is_loopback() || vanora_protocol::lan::is_lan_ip(address.ip()),
+        "device pairing requires a private or loopback address"
     );
     if !address.ip().is_loopback() && tls.is_none() {
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
@@ -303,7 +304,12 @@ async fn serve_inner(
         host_tasks,
         durable,
         owner_token: Arc::from(owner_token),
-        lan_pairing: lan_pairing.then(|| Arc::new(crate::pairing::PairingDiscovery::new(address))),
+        lan_pairing: lan_pairing.then(|| {
+            Arc::new(crate::pairing::PairingDiscovery::new(
+                address,
+                grants_database,
+            ))
+        }),
         grants: Arc::new(grants),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,

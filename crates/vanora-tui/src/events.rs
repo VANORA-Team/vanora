@@ -65,10 +65,14 @@ pub(crate) enum UiEvent {
         decision: Option<bool>,
         result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
     },
-    LanPairingFinished {
-        result: std::result::Result<(String, vanora_client::LanHostCredentials), String>,
+    HostPairingFinished {
+        transport: hosts::HostTransport,
+        result: std::result::Result<(String, hosts::PairedHost), String>,
     },
-    LanInvitationCreated(std::result::Result<vanora_client::LanPairingInvitation, String>),
+    HostInvitationCreated(
+        hosts::HostTransport,
+        std::result::Result<hosts::PairingInvite, String>,
+    ),
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
         result: Box<BranchedSessionResult>,
@@ -855,9 +859,9 @@ pub(crate) enum Action {
     HostTask(host_tasks::TaskAction),
     HostWorkspace(crate::hosts::HostWorkspaceAction),
     OpenRemote,
-    PairHost(String),
-    HostOnLan,
-    CopyLanPairingCode(String),
+    PairHost(hosts::HostTransport, String),
+    StartHost(hosts::HostTransport),
+    CopyPairingInvitation(hosts::HostTransport, String),
     ResumeTab(SessionId),
     OpenTree,
     OpenFork,

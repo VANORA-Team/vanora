@@ -1,12 +1,15 @@
 //! LAN invitations and automatically trusted host certificates.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::HEXLOWER;
 use reqwest::Url;
-use rustls::RootCertStore;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use vanora_protocol::lan::{
     PairedDevice, PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
@@ -75,15 +78,7 @@ impl LanInvitation {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            (1..=48).contains(&self.name.len())
-                && self.name != "local"
-                && self
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "LAN host name must use letters, numbers, hyphens or underscores"
-        );
+        validate_pairing_name(&self.name)?;
         ensure!(
             self.code.len() == 64 && self.code.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid LAN invitation code"
@@ -95,10 +90,7 @@ impl LanInvitation {
         self.validate()?;
         let client =
             RemoteServerClient::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
-        let url = client.endpoint(&["v2", "lan", "pair"])?;
-        let response: PairingResponse = client
-            .get_json(client.http.post(url).json(&PairingRequest { device_name }))
-            .await?;
+        let response = client.redeem_pairing(device_name).await?;
         Ok(LanHostCredentials {
             url: self.url,
             certificate: self.certificate,
@@ -122,6 +114,18 @@ impl LanHostCredentials {
     pub fn same_host(&self, other: &Self) -> bool {
         self.url == other.url && self.certificate == other.certificate
     }
+}
+
+pub(crate) fn validate_pairing_name(name: &str) -> Result<()> {
+    ensure!(
+        (1..=48).contains(&name.len())
+            && name != "local"
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "paired host name must use letters, numbers, hyphens or underscores"
+    );
+    Ok(())
 }
 
 pub(crate) fn endpoint_address(raw: &str) -> Result<SocketAddr> {
@@ -148,6 +152,19 @@ impl RemoteServerClient {
         certificate: &str,
     ) -> Result<Self> {
         endpoint_address(server_url)?;
+        Self::with_core_pairing_certificate(server_url, token, certificate)
+    }
+
+    /// Connect locally to a managed Core using the certificate from its private state.
+    pub fn with_core_pairing_certificate(
+        server_url: &str,
+        token: impl Into<String>,
+        certificate: &str,
+    ) -> Result<Self> {
+        let url = Url::parse(server_url)?;
+        if !(url.scheme() == "https" && url.host_str() == Some("127.0.0.1")) {
+            endpoint_address(server_url)?;
+        }
         let mut anchors = parse_ca_certificates(certificate.as_bytes())?;
         ensure!(
             anchors.len() == 1,
@@ -155,7 +172,14 @@ impl RemoteServerClient {
         );
         let mut roots = RootCertStore::empty();
         roots.add(anchors.remove(0))?;
-        let tls = build_tls_config(roots)?;
+        Self::with_pairing_tls(server_url, token, build_tls_config(roots)?)
+    }
+
+    pub(crate) fn with_pairing_tls(
+        server_url: &str,
+        token: impl Into<String>,
+        tls: Arc<ClientConfig>,
+    ) -> Result<Self> {
         let mut client = Self::new(server_url, token)?;
         client.http = http_client_builder()
             .no_proxy()
@@ -164,6 +188,12 @@ impl RemoteServerClient {
             .build()?;
         client.websocket_tls = Some(tls);
         Ok(client)
+    }
+
+    pub(crate) async fn redeem_pairing(&self, device_name: String) -> Result<PairingResponse> {
+        let url = self.endpoint(&["v2", "lan", "pair"])?;
+        self.get_json(self.http.post(url).json(&PairingRequest { device_name }))
+            .await
     }
 
     pub async fn create_lan_invitation(&self) -> Result<PairingChallenge> {

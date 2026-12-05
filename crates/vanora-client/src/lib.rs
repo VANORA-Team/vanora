@@ -40,6 +40,7 @@ mod host_task;
 mod lan;
 mod lan_discovery;
 mod provider_auth;
+pub mod relay;
 mod workspace;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
 pub use lan_discovery::LanPairingCode;
@@ -286,6 +287,7 @@ pub struct RemoteServerClient {
     bearer_token: String,
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
+    relay: Option<Arc<relay::Forwarder>>,
     host_coordination: bool,
     computer_use: bool,
     computer_use_preview: bool,
@@ -329,6 +331,7 @@ impl RemoteServerClient {
                 .build()
                 .context("build Vanora HTTP client")?,
             websocket_tls: None,
+            relay: None,
             host_coordination: false,
             computer_use: false,
             computer_use_preview: false,
@@ -338,7 +341,9 @@ impl RemoteServerClient {
 
     /// Display the server host and optional port without the reverse-proxy path.
     pub fn server_authority(&self) -> &str {
-        self.base_url.authority()
+        self.relay
+            .as_ref()
+            .map_or(self.base_url.authority(), |relay| relay.authority.as_str())
     }
 
     /// Derive a scoped client targeting the same server and TLS roots with a
@@ -357,6 +362,7 @@ impl RemoteServerClient {
             bearer_token,
             http: self.http.clone(),
             websocket_tls: self.websocket_tls.clone(),
+            relay: self.relay.clone(),
             host_coordination: false,
             computer_use: false,
             computer_use_preview: false,

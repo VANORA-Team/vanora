@@ -20,7 +20,7 @@ pub(crate) enum BracketedPasteTarget {
     PluginPackage,
     PluginInput(vanora_tui_sdk::ComponentAddress),
     HostPath,
-    LanInvitation,
+    HostInvitation,
     HostTaskDirectory,
     Prompt,
     Interaction,
@@ -52,7 +52,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if let Some(picker) = &app.host_picker {
         return match picker {
             hosts::HostPicker::WorkspacePath { .. } => Target::HostPath,
-            hosts::HostPicker::Invitation { .. } => Target::LanInvitation,
+            hosts::HostPicker::Invitation { .. } => Target::HostInvitation,
             _ => Target::Ignored,
         };
     }
@@ -257,7 +257,7 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             tui_plugins::dispatch(app, &Event::Paste(text.to_owned()));
             false
         }
-        BracketedPasteTarget::HostPath | BracketedPasteTarget::LanInvitation => {
+        BracketedPasteTarget::HostPath | BracketedPasteTarget::HostInvitation => {
             hosts::handle_picker_paste(app, text);
             false
         }
@@ -331,7 +331,7 @@ pub(crate) fn focused_clipboard_text(
         Target::HostTaskDirectory => ("directory", host_tasks::clipboard_directory(app)?),
         Target::Interaction => ("answer text", &app.interaction_input),
         Target::Login => ("provider search", login::clipboard_query(app)?),
-        Target::ImSetup | Target::LanInvitation | Target::Prompt | Target::Ignored => return None,
+        Target::ImSetup | Target::HostInvitation | Target::Prompt | Target::Ignored => return None,
     };
     Some((subject, text.into()))
 }

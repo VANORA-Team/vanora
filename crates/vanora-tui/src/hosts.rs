@@ -2,10 +2,11 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use vanora_client::{
     LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
+    relay::{RelayHostCredentials, RelayInvitation, RelaySettings},
 };
 use vanora_protocol::lan::INVITE_TTL_SECONDS;
 use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
@@ -13,10 +14,47 @@ use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 use super::{trust_prompt::WorkspaceTrustMode, *};
 
 pub(crate) type HostProfiles = BTreeMap<String, HostProfile>;
-pub type StartLanHost =
-    fn(Option<PathBuf>) -> Pin<Box<dyn Future<Output = Result<LanPairingInvitation>> + Send>>;
+pub type StartHost = fn(
+    HostTransport,
+    Option<PathBuf>,
+) -> Pin<Box<dyn Future<Output = Result<PairingInvite>> + Send>>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostTransport {
+    Relay,
+    Lan,
+}
+
+impl HostTransport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Relay => "Relay",
+            Self::Lan => "LAN",
+        }
+    }
+
+    fn invitation_prompt(self) -> &'static str {
+        match self {
+            Self::Relay => "Paste the Relay invitation link",
+            Self::Lan => "Enter pairing code or paste scanned link",
+        }
+    }
+}
+
+pub enum PairingInvite {
+    Relay(RelayInvitation),
+    Lan(LanPairingInvitation),
+}
+
+const REMOTE_MENU: [(HostTransport, bool, &str); 4] = [
+    (HostTransport::Relay, true, "Host this computer over Relay"),
+    (HostTransport::Relay, false, "Pair with a Relay host"),
+    (HostTransport::Lan, true, "Host this computer on LAN"),
+    (HostTransport::Lan, false, "Pair with a LAN host"),
+];
 
 pub(crate) struct HostInvitation {
+    transport: HostTransport,
     name: String,
     code: String,
     qr: Option<PairingQr>,
@@ -32,11 +70,12 @@ pub(crate) enum HostPicker {
         selected: usize,
     },
     Invitation {
+        transport: HostTransport,
         input: String,
     },
-    Pairing,
-    StartingHost,
-    HostError(String),
+    Pairing(HostTransport),
+    StartingHost(HostTransport),
+    HostError(HostTransport, String),
     ShowInvitation(HostInvitation),
     WorkspaceLoading {
         host: Arc<str>,
@@ -90,7 +129,9 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
     if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
         if !matches!(
             picker,
-            HostPicker::Pairing | HostPicker::StartingHost | HostPicker::WorkspaceLoading { .. }
+            HostPicker::Pairing(_)
+                | HostPicker::StartingHost(_)
+                | HostPicker::WorkspaceLoading { .. }
         ) {
             app.host_picker = None;
         }
@@ -129,18 +170,22 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             _ => {}
         },
         HostPicker::RemoteMenu { selected } => match key.code {
-            KeyCode::Up => *selected = 0,
-            KeyCode::Down => *selected = 1,
-            KeyCode::Enter if *selected == 0 => return Some(Action::HostOnLan),
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(REMOTE_MENU.len() - 1),
             KeyCode::Enter => {
+                let (transport, host, _) = REMOTE_MENU[*selected];
+                if host {
+                    return Some(Action::StartHost(transport));
+                }
                 app.host_picker = Some(HostPicker::Invitation {
+                    transport,
                     input: String::new(),
                 });
-                app.status = "Enter the pairing code or paste the scanned link".to_owned();
+                app.status = transport.invitation_prompt().to_owned();
             }
             _ => {}
         },
-        HostPicker::Invitation { input } => match key.code {
+        HostPicker::Invitation { transport, input } => match key.code {
             _ if app
                 .keymap
                 .current()
@@ -149,7 +194,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                 return Some(Action::PasteClipboard);
             }
             KeyCode::Enter if !input.is_empty() => {
-                return Some(Action::PairHost(std::mem::take(input)));
+                return Some(Action::PairHost(*transport, std::mem::take(input)));
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -167,16 +212,19 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         },
         HostPicker::ShowInvitation(invitation) => match key.code {
             KeyCode::Char('c' | 'C') => {
-                return Some(Action::CopyLanPairingCode(invitation.code.clone()));
+                return Some(Action::CopyPairingInvitation(
+                    invitation.transport,
+                    invitation.code.clone(),
+                ));
             }
-            KeyCode::Char('r' | 'R') => return Some(Action::HostOnLan),
+            KeyCode::Char('r' | 'R') => return Some(Action::StartHost(invitation.transport)),
             _ => {}
         },
-        HostPicker::HostError(_) if matches!(key.code, KeyCode::Char('r' | 'R')) => {
-            return Some(Action::HostOnLan);
+        HostPicker::HostError(transport, _) if matches!(key.code, KeyCode::Char('r' | 'R')) => {
+            return Some(Action::StartHost(*transport));
         }
-        HostPicker::HostError(_) => {}
-        HostPicker::Pairing | HostPicker::StartingHost => {}
+        HostPicker::HostError(..) => {}
+        HostPicker::Pairing(_) | HostPicker::StartingHost(_) => {}
         HostPicker::WorkspaceLoading { .. } | HostPicker::WorkspaceTrustLoading { .. } => {}
         HostPicker::WorkspaceBrowser {
             host,
@@ -330,12 +378,12 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
     let Some(picker) = app.host_picker.as_mut() else {
         return false;
     };
-    if let HostPicker::Invitation { input } | HostPicker::WorkspacePath { input, .. } = picker {
+    if let HostPicker::Invitation { input, .. } | HostPicker::WorkspacePath { input, .. } = picker {
         let pasted = pasted.trim();
         if pasted.len() <= 8192 {
             *input = pasted.to_owned();
         } else {
-            app.status = "LAN invitation is too large".to_owned();
+            app.status = "Pairing input is too large".to_owned();
         }
     }
     true
@@ -384,8 +432,10 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<
         }
         HostPicker::RemoteMenu { selected } => {
             rows[1] = row("accent", "── Remote connections ──");
-            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 2);
-            for (index, label) in ["Host this computer on LAN", "Pair with a LAN host"]
+            let visible = max_rows
+                .saturating_sub(rows.len())
+                .clamp(1, REMOTE_MENU.len());
+            for (index, (_, _, label)) in REMOTE_MENU
                 .into_iter()
                 .enumerate()
                 .skip(selected.saturating_sub(visible - 1))
@@ -400,14 +450,15 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<
             }
             rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
         }
-        HostPicker::Invitation { input } => {
+        HostPicker::Invitation { transport, input } => {
             if input.is_empty() {
                 rows.push(row(
                     "text",
-                    "Enter pairing code or paste scanned link · Esc cancel",
+                    &format!("{} · Esc cancel", transport.invitation_prompt()),
                 ));
             } else {
-                if input.len() <= 24
+                if *transport == HostTransport::Lan
+                    && input.len() <= 24
                     && input
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b' '))
@@ -419,10 +470,18 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<
                 rows.push(row("dim", "Enter pair · Backspace edit · Esc cancel"));
             }
         }
-        HostPicker::Pairing => rows.push(row("text", "Pairing LAN host…")),
-        HostPicker::StartingHost => rows.push(row("text", "Creating LAN invitation…")),
-        HostPicker::HostError(error) => {
-            rows.push(row("accent", "Could not create pairing code"));
+        HostPicker::Pairing(transport) => {
+            rows.push(row("text", &format!("Pairing {} host…", transport.name())))
+        }
+        HostPicker::StartingHost(transport) => rows.push(row(
+            "text",
+            &format!("Creating {} invitation…", transport.name()),
+        )),
+        HostPicker::HostError(transport, error) => {
+            rows.push(row(
+                "accent",
+                &format!("Could not create {} invitation", transport.name()),
+            ));
             rows.extend(text::wrap_lines(&[Line::raw(error.clone())], width));
             rows.push(row("dim", "R retry · Esc close"));
         }
@@ -508,11 +567,12 @@ pub(crate) fn review_pending_workspace(app: &mut App, pending: Box<session::Pend
 }
 
 pub(crate) fn begin_hosting(
-    start_lan_host: StartLanHost,
+    start_host: StartHost,
+    transport: HostTransport,
     requester: &mut Tab,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    requester.app.host_picker = Some(HostPicker::StartingHost);
+    requester.app.host_picker = Some(HostPicker::StartingHost(transport));
     let directory = requester
         .local_resources
         .as_ref()
@@ -520,35 +580,52 @@ pub(crate) fn begin_hosting(
     let id = requester.id;
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
-        let result = start_lan_host(directory)
+        let result = start_host(transport, directory)
             .await
             .map_err(|error| format!("{error:#}"));
-        let _ = event_tx.send((id, UiEvent::LanInvitationCreated(result)));
+        let _ = event_tx.send((id, UiEvent::HostInvitationCreated(transport, result)));
     });
 }
 
 pub(crate) fn finish_hosting(
     app: &mut App,
-    result: std::result::Result<LanPairingInvitation, String>,
+    transport: HostTransport,
+    result: std::result::Result<PairingInvite, String>,
 ) {
     let invitation = result.and_then(|pairing| {
-        let qr_text = pairing.qr_text().map_err(|error| format!("{error:#}"))?;
-        let code = pairing.pairing_code.to_string();
-        let qr = PairingQr::new(&qr_text);
-        Ok(HostInvitation {
-            name: pairing.invitation.name,
-            code,
-            qr,
-        })
+        let invitation = match pairing {
+            PairingInvite::Lan(pairing) => {
+                let qr_text = pairing.qr_text().map_err(|error| format!("{error:#}"))?;
+                HostInvitation {
+                    transport,
+                    name: pairing.invitation.name,
+                    code: pairing.pairing_code.to_string(),
+                    qr: PairingQr::new(&qr_text),
+                }
+            }
+            PairingInvite::Relay(invite) => HostInvitation {
+                transport,
+                name: invite.name().to_owned(),
+                code: invite.encode().map_err(|error| format!("{error:#}"))?,
+                qr: None,
+            },
+        };
+        Ok(invitation)
     });
     match invitation {
         Ok(invitation) => {
-            app.status = format!("Hosting {} on the local network", invitation.name);
+            app.status = match transport {
+                HostTransport::Lan => format!("Hosting {} on the local network", invitation.name),
+                HostTransport::Relay => format!("Hosting {} through Relay", invitation.name),
+            };
             app.host_picker = Some(HostPicker::ShowInvitation(invitation));
         }
         Err(error) => {
-            app.status = "Could not create LAN pairing code".to_owned();
-            app.host_picker = Some(HostPicker::HostError(sanitize_terminal_text(&error)));
+            app.status = format!("Could not create {} invitation", transport.name());
+            app.host_picker = Some(HostPicker::HostError(
+                transport,
+                sanitize_terminal_text(&error),
+            ));
         }
     }
 }
@@ -563,7 +640,7 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
         frame,
         0,
         Line::styled(
-            format!("LAN invitation · {}", invite.name),
+            format!("{} invitation · {}", invite.transport.name(), invite.name),
             theme::fg("accent"),
         ),
     );
@@ -575,6 +652,29 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
             INVITE_TTL_SECONDS / 60
         )),
     );
+    if invite.transport == HostTransport::Relay {
+        paint_line(
+            frame,
+            2,
+            Line::styled("C copy link · R regenerate · Esc close", theme::fg("dim")),
+        );
+        let width = usize::from(area.width);
+        for (offset, chunk) in invite
+            .code
+            .as_bytes()
+            .chunks(width.max(1))
+            .take(usize::from(area.height.saturating_sub(4)))
+            .enumerate()
+        {
+            paint_line(
+                frame,
+                4 + offset,
+                Line::raw(String::from_utf8_lossy(chunk).into_owned()),
+            );
+        }
+        paint_flash(frame, app);
+        return true;
+    }
     paint_line(
         frame,
         2,
@@ -966,12 +1066,13 @@ impl Hosts {
 
     pub(crate) fn begin_pair(
         &self,
+        transport: HostTransport,
         link: String,
         requester: &mut Tab,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        requester.app.host_picker = Some(HostPicker::Pairing);
-        requester.app.status = "Pairing LAN host…".to_owned();
+        requester.app.host_picker = Some(HostPicker::Pairing(transport));
+        requester.app.status = format!("Pairing {} host…", transport.name());
         let id = requester.id;
         let reserved = self
             .profiles
@@ -982,12 +1083,22 @@ impl Hosts {
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
             let result = async {
-                let invite = LanInvitation::from_pairing_input(&link).await?;
-                let name = invite.name.clone();
                 let device = env::var("COMPUTERNAME")
                     .or_else(|_| env::var("HOSTNAME"))
                     .unwrap_or_else(|_| "Vanora TUI".to_owned());
-                let credentials = invite.pair(device).await?;
+                let (name, credentials) = match transport {
+                    HostTransport::Lan => {
+                        let invitation = LanInvitation::from_pairing_input(&link).await?;
+                        let name = invitation.name.clone();
+                        (name, PairedHost::Lan(invitation.pair(device).await?))
+                    }
+                    HostTransport::Relay => {
+                        let (name, credentials) = RelayInvitation::decode(&link)?
+                            .pair(&RelaySettings::from_env()?, device)
+                            .await?;
+                        (name, PairedHost::Relay(credentials))
+                    }
+                };
                 tokio::task::spawn_blocking(move || {
                     let name = save_paired_host(name, &credentials, &reserved)?;
                     Ok::<_, anyhow::Error>((name, credentials))
@@ -1005,14 +1116,15 @@ impl Hosts {
                     format!("{error:#}")
                 }
             });
-            let _ = event_tx.send((id, UiEvent::LanPairingFinished { result }));
+            let _ = event_tx.send((id, UiEvent::HostPairingFinished { transport, result }));
         });
     }
 
     pub(crate) fn finish_pair(
         &mut self,
         requester: usize,
-        result: std::result::Result<(String, LanHostCredentials), String>,
+        transport: HostTransport,
+        result: std::result::Result<(String, PairedHost), String>,
         tabs: &mut [Tab],
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
@@ -1031,10 +1143,12 @@ impl Hosts {
             Err(error) => {
                 if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
                     tab.app.host_picker = Some(HostPicker::Invitation {
+                        transport,
                         input: String::new(),
                     });
                     tab.app.status = format!(
-                        "Could not pair LAN host · {}",
+                        "Could not pair {} host · {}",
+                        transport.name(),
                         sanitize_terminal_text(&error)
                     );
                 }
@@ -1061,7 +1175,31 @@ pub(crate) struct ConfiguredHost {
 #[derive(Clone)]
 pub(crate) enum HostProfile {
     Configured(ConfiguredHost),
-    Paired(LanHostCredentials),
+    Paired(PairedHost),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum PairedHost {
+    Lan(LanHostCredentials),
+    Relay(RelayHostCredentials),
+}
+
+impl PairedHost {
+    fn client(&self) -> Result<RemoteServerClient> {
+        match self {
+            Self::Lan(credentials) => credentials.client(),
+            Self::Relay(credentials) => credentials.client(&RelaySettings::from_env()?),
+        }
+    }
+
+    fn same_host(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Lan(left), Self::Lan(right)) => left.same_host(right),
+            (Self::Relay(left), Self::Relay(right)) => left.same_host(right),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn load_profiles() -> Result<HostProfiles> {
@@ -1108,7 +1246,7 @@ fn paired_hosts_path() -> Result<PathBuf> {
     Ok(user_config_dir()?.join("paired-hosts.json"))
 }
 
-fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, LanHostCredentials>> {
+fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, PairedHost>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("read paired hosts at {}", path.display())),
@@ -1119,7 +1257,7 @@ fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, LanHostCredentials>
 
 fn save_paired_host(
     base: String,
-    credentials: &LanHostCredentials,
+    credentials: &PairedHost,
     reserved: &HashSet<String>,
 ) -> Result<String> {
     use std::io::Write as _;
@@ -1145,14 +1283,14 @@ fn save_paired_host(
         (2..)
             .map(|index| format!("{base}-{index}"))
             .find(|candidate| available_name(candidate))
-            .context("no available LAN host name")?
+            .context("no available paired host name")?
     };
     hosts.insert(name.clone(), credentials.clone());
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut staged, &hosts)?;
     staged.write_all(b"\n")?;
     staged.as_file().sync_all()?;
-    staged.persist(&path).context("save paired LAN host")?;
+    staged.persist(&path).context("save paired host")?;
     Ok(name)
 }
 
@@ -1426,12 +1564,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_menu_opens_each_transport_directly() {
+        crate::widgets::init_test_theme();
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        let expected = [
+            (HostTransport::Relay, true, "Host this computer over Relay"),
+            (HostTransport::Relay, false, "Pair with a Relay host"),
+            (HostTransport::Lan, true, "Host this computer on LAN"),
+            (HostTransport::Lan, false, "Pair with a LAN host"),
+        ];
+        for (index, (transport, host, label)) in expected.into_iter().enumerate() {
+            app.host_picker = Some(HostPicker::RemoteMenu { selected: 0 });
+            for _ in 0..index {
+                handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            let menu = render_picker(&app, 80, 10);
+            assert_eq!(menu[2 + index].to_string(), format!("› {label}"));
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let action = handle_picker_key(&mut app, enter);
+            if host {
+                assert!(
+                    matches!(action, Some(Action::StartHost(selected)) if selected == transport)
+                );
+            } else {
+                assert!(handle_picker_paste(&mut app, "fixture-invitation"));
+                assert!(matches!(
+                    handle_picker_key(&mut app, enter),
+                    Some(Action::PairHost(selected, input))
+                        if selected == transport && input == "fixture-invitation"
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn host_picker_copies_the_displayed_lan_code() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let code = "AAAA-AAAA-AAAA-AAAA-AAAA";
         finish_hosting(
             &mut app,
-            Ok(LanPairingInvitation {
+            HostTransport::Lan,
+            Ok(PairingInvite::Lan(LanPairingInvitation {
                 invitation: LanInvitation {
                     name: "test-host".into(),
                     url: "https://192.168.0.10:7717".into(),
@@ -1439,13 +1612,15 @@ mod tests {
                     code: "0".repeat(64),
                 },
                 pairing_code: vanora_client::LanPairingCode::parse(code).unwrap(),
-            }),
+            })),
         );
         let action = handle_picker_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
         );
-        assert!(matches!(action, Some(Action::CopyLanPairingCode(copied)) if copied == code));
+        assert!(
+            matches!(action, Some(Action::CopyPairingInvitation(HostTransport::Lan, copied)) if copied == code)
+        );
     }
 
     #[test]
@@ -1453,14 +1628,17 @@ mod tests {
         crate::widgets::init_test_theme();
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let message = "Pairing codes require an updated background Core";
-        finish_hosting(&mut app, Err(message.to_owned()));
+        finish_hosting(&mut app, HostTransport::Lan, Err(message.to_owned()));
         let panel = render_picker(&app, 80, usize::MAX);
         assert!(panel.iter().any(|line| line.to_string().contains(message)));
         let action = handle_picker_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
         );
-        assert!(matches!(action, Some(Action::HostOnLan)));
+        assert!(matches!(
+            action,
+            Some(Action::StartHost(HostTransport::Lan))
+        ));
     }
 
     #[test]

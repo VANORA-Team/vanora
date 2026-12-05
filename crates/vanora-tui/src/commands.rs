@@ -2375,6 +2375,7 @@ pub(crate) enum ClipboardCopySource {
     PromptInput,
     TranscriptSelection,
     LanPairingCode,
+    RelayInvitation,
     SessionShare,
     BugReport,
     Editor(&'static str),
@@ -2891,7 +2892,7 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
         Target::GoalEditor => Some(ClipboardPasteTarget::GoalEditor(
             app.goal_editor.as_ref()?.goal_id,
         )),
-        Target::HistorySearch | Target::Search | Target::HostPath | Target::LanInvitation => {
+        Target::HistorySearch | Target::Search | Target::HostPath | Target::HostInvitation => {
             Some(ClipboardPasteTarget::Editor(target))
         }
         _ if app.is_view_only() => None,

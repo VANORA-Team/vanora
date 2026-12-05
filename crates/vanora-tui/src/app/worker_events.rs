@@ -87,7 +87,7 @@ impl App {
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
             | UiEvent::HostTask(_)
-            | UiEvent::LanPairingFinished { .. } => {}
+            | UiEvent::HostPairingFinished { .. } => {}
             UiEvent::HostWorkspaceBrowsed { name, path, result } => {
                 crate::hosts::finish_workspace_browse(self, name, path, result);
             }
@@ -100,7 +100,9 @@ impl App {
             UiEvent::RemoteTabWorkspaceReview(pending) => {
                 crate::hosts::review_pending_workspace(self, pending);
             }
-            UiEvent::LanInvitationCreated(result) => hosts::finish_hosting(self, result),
+            UiEvent::HostInvitationCreated(transport, result) => {
+                hosts::finish_hosting(self, transport, result)
+            }
             UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,
@@ -1458,6 +1460,7 @@ impl App {
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
+                    ClipboardCopySource::RelayInvitation => "Relay invitation link",
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::Feedback => "displayed message",

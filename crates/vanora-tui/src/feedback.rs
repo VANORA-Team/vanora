@@ -57,7 +57,7 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
         if let Some(message) = join_messages(host_tasks::diagnostics(app)) {
             return Some(Diagnostic(message));
         }
-    } else if let Some(hosts::HostPicker::HostError(error)) = &app.host_picker {
+    } else if let Some(hosts::HostPicker::HostError(_, error)) = &app.host_picker {
         return Some(Diagnostic(error.as_str().into()));
     } else if app.host_picker.is_none() {
         if app.login.is_some() {

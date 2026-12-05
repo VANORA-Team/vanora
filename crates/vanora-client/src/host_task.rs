@@ -24,7 +24,11 @@ impl RemoteServerClient {
 
         let mut digest = Context::new(&SHA256);
         digest.update(b"vanora-host-dispatch-receipt-v1\0");
-        digest.update(self.base_url.as_str().as_bytes());
+        let destination = self
+            .relay
+            .as_ref()
+            .map_or(self.base_url.as_str(), |relay| relay.binding.as_str());
+        digest.update(destination.as_bytes());
         digest.update(b"\0");
         digest.update(self.bearer_token.as_bytes());
         data_encoding::HEXLOWER.encode(digest.finish().as_ref())

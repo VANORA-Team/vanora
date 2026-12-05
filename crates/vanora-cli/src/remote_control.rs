@@ -17,7 +17,10 @@ use crossterm::{
     terminal,
 };
 use url::{Host, Url};
-use vanora_client::{LanPairingInvitation, RemoteServerClient};
+use vanora_client::{
+    LanPairingInvitation, RemoteServerClient,
+    relay::{RelayInvitation, RelaySettings},
+};
 use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_lan_ip};
 
 #[derive(Debug, Parser)]
@@ -37,17 +40,20 @@ enum Command {
     Start(StartArgs),
     /// Show the host Core's URL and process ID.
     Status,
-    /// Print an invitation for a device on the local network.
+    /// Print a one-time invitation to this Core.
     Pair {
+        /// Make the Core reachable through the configured public Relay.
+        #[arg(long)]
+        relay: bool,
         /// Host name shown to the paired device. Defaults to the system hostname.
         #[arg(long)]
         name: Option<String>,
     },
-    /// List paired LAN devices.
+    /// List paired devices.
     Devices,
     /// Read the local Core's delegated task records.
     Tasks { id: Option<String> },
-    /// Remove a LAN device and invalidate its credential.
+    /// Remove a device and invalidate its credential.
     Revoke { device: String },
     /// Shut down the host Core.
     Stop,
@@ -88,18 +94,23 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     let path = vanora_core::daemon::daemon_file_path()?;
     match args.command {
         Command::Start(args) => {
-            start(&path, args).await?;
+            start(&path, args, false).await?;
             super::daemon_status(&path)
         }
         Command::Status => super::daemon_status(&path),
         Command::Stop => super::stop_daemon(&path).await,
-        Command::Pair { name } => {
+        Command::Pair { relay: true, name } => {
+            let invite = start_relay_and_invite(None, name).await?;
+            println!("{}", invite.encode()?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Pair { relay: false, name } => {
             let invite = create_invitation(&path, name).await?;
             print_invitation(&invite)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Devices => {
-            let (_, _, client) = lan_admin(&path)?;
+            let (_, _, client) = pairing_admin(&path)?;
             for device in client.list_lan_devices().await? {
                 println!("{}  {}", device.id, device.name);
             }
@@ -119,10 +130,24 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Revoke { device } => {
-            let (_, _, client) = lan_admin(&path)?;
+            let (_, _, client) = pairing_admin(&path)?;
             client.revoke_lan_device(&device).await?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+pub(super) async fn start_tui_host(
+    transport: vanora_tui::HostTransport,
+    tool_dir: Option<PathBuf>,
+) -> Result<vanora_tui::PairingInvite> {
+    match transport {
+        vanora_tui::HostTransport::Lan => start_lan_and_invite(tool_dir)
+            .await
+            .map(vanora_tui::PairingInvite::Lan),
+        vanora_tui::HostTransport::Relay => start_relay_and_invite(tool_dir, None)
+            .await
+            .map(vanora_tui::PairingInvite::Relay),
     }
 }
 
@@ -139,13 +164,48 @@ pub(super) async fn start_lan_and_invite(
                 tool_dir,
                 ..StartArgs::default()
             },
+            false,
         )
         .await?;
     }
     create_invitation(&path, None).await
 }
 
-async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
+/// Register the same detached Core used for LAN pairing with a remote Relay.
+pub(super) async fn start_relay_and_invite(
+    tool_dir: Option<PathBuf>,
+    name: Option<String>,
+) -> Result<RelayInvitation> {
+    let settings = RelaySettings::from_env()?;
+    let path = vanora_core::daemon::daemon_file_path()?;
+    if super::live_daemon_endpoint(&path)?.is_none() {
+        let listen = default_lan_ip()
+            .map(|ip| SocketAddr::new(ip, 7717))
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
+        start(
+            &path,
+            StartArgs {
+                lan: true,
+                listen: Some(listen),
+                tool_dir,
+                ..StartArgs::default()
+            },
+            true,
+        )
+        .await?;
+    }
+    let (url, certificate, client) = pairing_admin(&path)?;
+    let name = match name {
+        Some(name) => name,
+        None => default_pair_name(host_ip(&Url::parse(&url)?)?),
+    };
+    client
+        .create_relay_invitation(&settings, name, certificate)
+        .await
+        .context("register Core with the configured Relay")
+}
+
+async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -> Result<()> {
     let listen = match args.listen {
         Some(listen) => listen,
         None if args.lan => SocketAddr::new(default_lan_ip()?, 7717),
@@ -153,7 +213,7 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
     };
     if args.lan {
         ensure!(
-            is_lan_ip(listen.ip()),
+            is_lan_ip(listen.ip()) || (allow_loopback_pairing && listen.ip().is_loopback()),
             "--lan needs a private IP address in --listen"
         );
         let identity = lan_identity(path, listen.ip())?;
@@ -204,7 +264,7 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
     }
     super::start_daemon(path, &forwarded, Some(&expected)).await?;
     if args.lan {
-        let (_, _, client) = lan_admin(path)?;
+        let (_, _, client) = pairing_admin(path)?;
         client
             .list_lan_devices()
             .await
@@ -214,7 +274,7 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
 }
 
 async fn create_invitation(path: &Path, name: Option<String>) -> Result<LanPairingInvitation> {
-    let (url, certificate, client) = lan_admin(path)?;
+    let (url, certificate, client) = pairing_admin(path)?;
     let name = match name {
         Some(name) => name,
         None => default_pair_name(host_ip(&Url::parse(&url)?)?),
@@ -347,7 +407,7 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn lan_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
+fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
     let endpoint = super::live_daemon_endpoint(path)?
         .context("start the host with `vanora remote-control start --lan`")?;
     let ip = host_ip(&Url::parse(&endpoint.url)?)?;
@@ -358,8 +418,11 @@ fn lan_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
         .split_once(marker)
         .context("invalid LAN identity file")?;
     let certificate = format!("{public}{marker}\n");
-    let client =
-        RemoteServerClient::with_lan_certificate(&endpoint.url, endpoint.token, &certificate)?;
+    let client = RemoteServerClient::with_core_pairing_certificate(
+        &endpoint.url,
+        endpoint.token,
+        &certificate,
+    )?;
     Ok((endpoint.url, certificate, client))
 }
 
