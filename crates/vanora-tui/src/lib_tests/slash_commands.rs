@@ -2151,6 +2151,52 @@ fn remote_reload_installs_the_host_catalog_and_reports_context() {
 }
 
 #[test]
+fn manual_compaction_leaves_the_prompt_available_for_the_next_draft() {
+    let mut tab = test_tab(1);
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tab.setting_tx = setting_tx;
+    let command = "/compact keep decisions";
+
+    assert_eq!(
+        test_slash_dispatcher()(std::slice::from_mut(&mut tab), command),
+        SubmissionOutcome::Handled
+    );
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Compact(request))
+            if request.custom_instructions.as_deref() == Some("keep decisions")
+    ));
+    let app = &mut tab.app;
+    assert!(app.manual_compaction_pending);
+    assert_eq!(app.state, RunState::Running);
+    assert!(app.prompt.is_empty());
+
+    handle_key(
+        app,
+        KeyEvent::new(KeyCode::Char('下'), KeyModifiers::NONE),
+        80,
+    );
+    assert!(route_bracketed_paste(app, "一步"));
+    assert_eq!(app.expanded_prompt(), "下一步");
+
+    app.set_prompt(command.to_owned());
+    app.handle_worker_event(UiEvent::ManualCompactionFinished {
+        result: Some(CompactResult {
+            summary: None,
+            tokens_before: 1000,
+            estimated_tokens_after: 400,
+            first_kept_entry_id: None,
+            retained_messages: 4,
+            usage: None,
+        }),
+        error: None,
+        uncertain: false,
+    });
+    assert_eq!(app.prompt, command);
+    assert_eq!(app.state, RunState::Editing);
+}
+
+#[test]
 fn reload_refuses_active_runs_and_compaction() {
     let mut app = test_app();
     assert_eq!(reload_block_reason(&app), None);

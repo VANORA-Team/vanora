@@ -1105,7 +1105,6 @@ fn compact(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
     if tab.app.manual_compaction_pending {
         tab.cancel_tx.send_replace(CancelCommand::Idle);
         tab.app.state = RunState::Running;
-        tab.app.status = "Compacting context… · Esc or Ctrl+C to interrupt".to_owned();
     }
     true
 }

@@ -2876,7 +2876,7 @@ pub(crate) fn current_question_key(app: &App) -> Option<InteractionKey> {
 pub(crate) fn prompt_paste_target_available(app: &App) -> bool {
     matches!(app.state, RunState::Editing | RunState::Running)
         && app.current_interaction().is_none()
-        && !app.has_pending_session_operation()
+        && !app.has_prompt_blocking_session_operation()
         && prompt_editor_active(app)
 }
 
@@ -6442,7 +6442,6 @@ pub(crate) fn parse_tui_manual_compaction_command(prompt: &str) -> Option<Manual
     }
     let instructions = rest.trim();
     Some(ManualCompactionRequest {
-        command: command.to_owned(),
         custom_instructions: (!instructions.is_empty()).then(|| instructions.to_owned()),
     })
 }
@@ -6462,7 +6461,8 @@ pub(crate) fn handle_tui_manual_compaction_command(
     match setting_tx.send(SessionSettingRequest::Compact(request)) {
         Ok(()) => {
             app.manual_compaction_pending = true;
-            app.status = "Compacting context… · Esc or Ctrl+C to interrupt".to_owned();
+            clear_submitted_command(app, prompt);
+            app.status = "Compacting context…".to_owned();
         }
         Err(_) => {
             app.status = "Session unavailable · manual compaction was not sent".to_owned();

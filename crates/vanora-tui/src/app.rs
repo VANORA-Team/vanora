@@ -1252,11 +1252,14 @@ impl App {
     }
 
     pub(crate) fn has_pending_session_operation(&self) -> bool {
+        self.has_prompt_blocking_session_operation() || self.manual_compaction_pending
+    }
+
+    pub(crate) fn has_prompt_blocking_session_operation(&self) -> bool {
         self.session_name_pending
             || self.model_switch_pending
             || self.thinking_switch_pending
             || self.agent_setting_pending.is_some()
-            || self.manual_compaction_pending
     }
 
     /// What the terminal reports for this tab: a blocking dialog

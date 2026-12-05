@@ -171,6 +171,8 @@ progress:
   cycle kept for later could not show which one it would take. Choose with
   `/model` or `/thinking` instead.
 
+While `/compact` runs, you can type or paste your next draft in the prompt.
+
 ## `/goal` command
 
 | Command | Effect |

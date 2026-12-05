@@ -50,7 +50,7 @@ pub(crate) fn prompt_editor_active(app: &App) -> bool {
     }
     match app.state {
         RunState::Editing => true,
-        RunState::Running => !app.has_pending_session_operation(),
+        RunState::Running => !app.has_prompt_blocking_session_operation(),
         RunState::AwaitingInteraction
         | RunState::Cancelling
         | RunState::Connecting
@@ -4711,12 +4711,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::None;
     }
 
-    if app.state == RunState::Running && app.has_pending_session_operation() {
+    if app.state == RunState::Running && app.has_prompt_blocking_session_operation() {
         if keymap.matches(&key, keymap::APP_INTERRUPT) {
             return Action::Cancel;
         }
-        // Compaction and other pending operations keep the run going, so Pi still queues a
-        // follow-up there and restores the queue on dequeue.
+        // Keep queue shortcuts available while a pending operation owns the editor.
         if !prompt_overlay_open(app) {
             if keymap.matches(&key, keymap::MESSAGE_FOLLOW_UP) {
                 return if app.prompt_autocomplete_menu.is_some() {
@@ -4729,8 +4728,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::Dequeue;
             }
             if keymap.matches(&key, keymap::INPUT_SUBMIT) {
-                // Compaction and similar operations keep the editor live in pi;
-                // submissions are queued instead of swallowed.
                 return submit_prompt_action(app);
             }
         }

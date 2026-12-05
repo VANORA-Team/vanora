@@ -471,9 +471,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             }));
                         }
                         SessionSettingRequest::AbortBash => {}
-                        SessionSettingRequest::Compact(request) => {
+                        SessionSettingRequest::Compact(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::ManualCompactionFinished {
-                                command: request.command,
                                 result: None,
                                 error: Some(
                                     "connection was lost while compacting; reconnect and press Ctrl+C to reconcile the session"
@@ -2573,7 +2572,7 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     RpcOutputRecord::Response(response) if response.command == "compact" => {
                         if let Some(id) = response.id.as_deref()
-                            && let Some(SessionSettingRequest::Compact(request)) =
+                            && let Some(SessionSettingRequest::Compact(_)) =
                                 pending_settings.remove(id)
                         {
                             let (result, error) = if !response.success {
@@ -2600,7 +2599,6 @@ pub(crate) async fn run_remote_session_connection(
                             };
                             event_tx
                                 .send((tab_id, UiEvent::ManualCompactionFinished {
-                                    command: request.command,
                                     result,
                                     error,
                                     uncertain: false,
@@ -4584,7 +4582,6 @@ async fn run_session_worker_loop(
                             };
                             event_tx
                                 .send((tab_id, UiEvent::ManualCompactionFinished {
-                                    command: request.command,
                                     result,
                                     error,
                                     uncertain: false,

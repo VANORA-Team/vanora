@@ -737,7 +737,6 @@ fn program_status_reports_a_manual_compaction_and_its_result() {
     );
 
     app.handle_worker_event(UiEvent::ManualCompactionFinished {
-        command: "/compact".to_owned(),
         result: None,
         error: Some("No model configured\n{stack}".to_owned()),
         uncertain: false,

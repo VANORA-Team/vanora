@@ -349,7 +349,6 @@ pub(crate) enum UiEvent {
         enabled: bool,
     },
     ManualCompactionFinished {
-        command: String,
         result: Option<CompactResult>,
         error: Option<String>,
         uncertain: bool,
@@ -693,7 +692,6 @@ pub(crate) struct SharedAgentSettingPending {
 
 #[derive(Clone)]
 pub(crate) struct ManualCompactionRequest {
-    pub(crate) command: String,
     pub(crate) custom_instructions: Option<String>,
 }
 

@@ -1138,7 +1138,6 @@ impl App {
                 self.status = format!("Install telemetry: {}", bool_value(enabled));
             }
             UiEvent::ManualCompactionFinished {
-                command,
                 result,
                 error,
                 uncertain,
@@ -1181,12 +1180,6 @@ impl App {
                         result.estimated_tokens_after,
                         compaction_usage.as_ref(),
                     );
-                    if self.prompt_matches(&command) {
-                        self.clear_prompt_text();
-                        self.cursor = 0;
-                        self.exit_prompt_history_browsing();
-                        self.reset_prompt_undo_after_submit();
-                    }
                 } else {
                     self.state = if uncertain {
                         RunState::Uncertain
@@ -1875,7 +1868,6 @@ mod tests {
         assert!(!app.transcript.text.contains('\x07'));
 
         app.handle_worker_event(UiEvent::ManualCompactionFinished {
-            command: "/compact".to_owned(),
             result: Some(CompactResult {
                 summary: Some("Keep\x1b]52;c;AAAA\x07 \x1b[31mclean\nline 2".to_owned()),
                 tokens_before: 1000,
