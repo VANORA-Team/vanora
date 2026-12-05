@@ -130,8 +130,12 @@ pub use classifier::{
     ClassifierResult, ClassifierScoreQuestion, ClassifierStopReason, ClassifierUsage,
     ClassifierUsageCost,
 };
-pub use control::*;
-pub use events::*;
+pub use control::{CancellationToken, RetryControlHandle};
+pub(crate) use events::subscribed_plugin_notification;
+pub use events::{
+    AgentEvent, AssistantStreamEvent, CompactionReason, ManualCompactionResult, ProviderUsage,
+    ProviderUsageCost,
+};
 pub use export_html::{
     SessionExportFormat, check_export_destination, export_saved_session_html,
     resolve_session_export_path, write_session_html,
@@ -182,7 +186,14 @@ pub use notification::{
     notify_task_completion, task_completion_notification,
 };
 pub use path_completion::complete_workspace_paths;
-pub use persistence::*;
+pub(crate) use persistence::{
+    Persistence, active_message_entry_ids, append_conversation_message, append_session_entry,
+    append_session_entry_with_trigger, apply_session_working_directory, decode_persisted_session,
+    empty_session_snapshot, session_metadata,
+};
+pub use persistence::{
+    pi_iso_timestamp, session_additional_workspace_directories, session_working_directory,
+};
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
 pub use provider::login::{
     LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginInteraction, LoginNotice,
@@ -214,12 +225,39 @@ pub use provider::{
 };
 pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
 pub use queue::{AgentQueueHandle, BackgroundInput};
-pub use rpc_bash::*;
-pub use session::*;
-pub use session_config::*;
+pub(crate) use rpc_bash::persist_completed_rpc_bash_results;
+pub use rpc_bash::{
+    BashControlHandle, BashExecutionResult, RpcBashExecutionHandle, RpcBashExecutionTask,
+};
+#[cfg(test)]
+pub(crate) use session::active_system_prompt;
+pub(crate) use session::rebuild_command_executor_for_session;
+pub use session::{
+    AgentSession, GoalActionResult, SessionGoalControl, SessionPermissionControl,
+    goal_action_starts_run,
+};
+#[cfg(test)]
+pub(crate) use session_config::legacy_permission_preset;
+pub use session_config::{
+    AgentQueueSnapshot, AgentQueueStatus, ClearedQueue, CodeModeMode, PermissionMode,
+    PromptBehavior, PromptDisposition, QueueMode, QueuedInputDisposition, RunConfig,
+    SIGNED_OUT_MODEL_ID, SessionDefaults, SessionStartConfig, ToolExecutionMode,
+    is_signed_out_model, select_host_chat_model, signed_out_placeholder_model,
+};
+pub(crate) use session_config::{
+    DEFAULT_COMPACTION_KEEP_RECENT_TOKENS, DEFAULT_COMPACTION_RESERVE_TOKENS,
+    DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_MAX_AGENT_DELAY_MS, DEFAULT_RETRY_MAX_RETRIES,
+    RuntimeProviderOverrides, SubagentConfig, permission_axes_for_config,
+};
 pub use session_history::{SessionHistoryPage, session_history_page};
-pub use session_model::*;
-pub use session_prompt::*;
+pub use session_model::{
+    ModelCycleDirection, ModelSpeed, PendingSwitchHandle, ThinkingSelection,
+    codex_model_fast_description, codex_model_supports_fast,
+};
+pub(crate) use session_model::{model_info_with_speed, selected_model_speed};
+#[cfg(test)]
+pub(crate) use session_prompt::goal_turn_has_activity;
+pub use session_prompt::{PromptRunResult, run};
 pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
     ImageAutoResizeHandle, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
@@ -233,7 +271,12 @@ pub use session_search::{
     search_session_history_cached, search_session_history_filtered, validate_session_search_query,
 };
 pub use session_title::{PendingSessionTitleUsage, SessionTitle, SessionTitleSource};
-pub use session_tree::*;
+pub use session_tree::{
+    NavigateTreeOptions, NavigateTreeResult, SessionForkPosition, SessionForkResult,
+    SessionForkSelectionError, SessionForkTarget, prepare_session_fork,
+    prepare_session_fork_with_auth, restore_fork_run_config, restore_session_run_config,
+    restore_session_run_config_with_auth, select_session_fork_target,
+};
 pub use settings::{
     CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,
     clear_enabled_models, clear_enabled_models_at, edit_settings_value_at,
