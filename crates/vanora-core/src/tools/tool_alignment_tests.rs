@@ -1059,12 +1059,26 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
         &mut emit,
     )
     .await?;
-    assert!(
-        received.content.contains("received: fixture input"),
-        "{}",
-        received.content
-    );
     assert!(!received.is_error);
+    // The echo can trail the 250 ms write window while the suite runs under
+    // heavy parallelism, so poll the session until it surfaces instead of
+    // asserting on a single read.
+    let mut echoed = received.content;
+    for _ in 0..12 {
+        if echoed.contains("received: fixture input") {
+            break;
+        }
+        let read = run_write_stdin(
+            &json!({"sessionId": session_id, "yieldMs": 250}),
+            &executor,
+            &cancellation,
+            "write-test-input",
+            &mut emit,
+        )
+        .await?;
+        echoed.push_str(&read.content);
+    }
+    assert!(echoed.contains("received: fixture input"), "{echoed}");
 
     let ended = run_write_stdin(
         &json!({"terminate": true, "sessionId": session_id}),
