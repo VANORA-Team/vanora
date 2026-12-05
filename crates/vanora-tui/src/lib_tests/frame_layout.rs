@@ -2975,8 +2975,8 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
     );
     for (index, row) in rows.iter().enumerate() {
         assert!(
-            row.starts_with("  ") && row.ends_with("  "),
-            "row {index} keeps two blank columns on both left and right edges: {row:?}"
+            row.starts_with(' ') && row.ends_with(' '),
+            "row {index} keeps a blank column on both left and right edges: {row:?}"
         );
     }
     assert!(
@@ -2999,31 +2999,19 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
 }
 
 #[test]
-fn frame_margins_fit_each_side_and_can_be_disabled() {
-    let margins = preferences::FrameMargins {
-        enabled: true,
-        top: Some(3),
-        right: Some(6),
-        bottom: Some(2),
-        left: Some(9),
-    };
+fn frame_margins_fit_symmetrically_and_zero_uses_the_full_frame() {
+    let margins = preferences::FrameMargins { size: 3 };
     let area = Rect::new(0, 0, 80, 24);
     assert_eq!(
         viewport_with_margins(area, margins),
-        Rect::new(9, 3, 65, 19)
+        Rect::new(3, 3, 74, 18)
     );
     assert_eq!(
-        viewport_with_margins(Rect::new(0, 0, 24, 12), margins),
-        Rect::new(1, 1, 22, 10)
+        viewport_with_margins(Rect::new(0, 0, 80, 13), margins),
+        Rect::new(1, 1, 78, 11)
     );
     assert_eq!(
-        viewport_with_margins(
-            area,
-            preferences::FrameMargins {
-                enabled: false,
-                ..margins
-            }
-        ),
+        viewport_with_margins(area, preferences::FrameMargins { size: 0 }),
         area
     );
 }

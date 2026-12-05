@@ -296,55 +296,15 @@ impl DoubleEscapeAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MarginSide {
-    Top,
-    Right,
-    Bottom,
-    Left,
-}
-
-impl MarginSide {
-    pub(crate) const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Right => "right",
-            Self::Bottom => "bottom",
-            Self::Left => "left",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Top => "Top",
-            Self::Right => "Right",
-            Self::Bottom => "Bottom",
-            Self::Left => "Left",
-        }
-    }
-}
-
-/// Each unset side uses the terminal-size-dependent default.
+/// The shared outer margin in terminal cells.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FrameMargins {
-    pub(crate) enabled: bool,
-    pub(crate) top: Option<u16>,
-    pub(crate) right: Option<u16>,
-    pub(crate) bottom: Option<u16>,
-    pub(crate) left: Option<u16>,
+    pub(crate) size: u16,
 }
 
 impl Default for FrameMargins {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            top: None,
-            right: None,
-            bottom: None,
-            left: None,
-        }
+        Self { size: 1 }
     }
 }
 
@@ -352,41 +312,20 @@ impl FrameMargins {
     const MAX_CELLS: u16 = 16;
 
     fn from_json(value: &Value) -> Self {
-        let read = |side: MarginSide| {
-            value
-                .get(side.key())
-                .and_then(Value::as_u64)
-                .map(|cells| cells.min(u64::from(Self::MAX_CELLS)) as u16)
-        };
-        Self {
-            enabled: bool_setting(value.get("enabled"), true),
-            top: read(MarginSide::Top),
-            right: read(MarginSide::Right),
-            bottom: read(MarginSide::Bottom),
-            left: read(MarginSide::Left),
-        }
+        value.as_u64().map_or_else(Self::default, |cells| Self {
+            size: cells.min(u64::from(Self::MAX_CELLS)) as u16,
+        })
     }
 
-    pub(crate) fn side(self, side: MarginSide) -> Option<u16> {
-        match side {
-            MarginSide::Top => self.top,
-            MarginSide::Right => self.right,
-            MarginSide::Bottom => self.bottom,
-            MarginSide::Left => self.left,
-        }
+    pub(crate) fn size_label(self) -> String {
+        self.size.to_string()
     }
 
-    pub(crate) fn adjust_side(&mut self, side: MarginSide, increase: bool) {
-        let value = match side {
-            MarginSide::Top => &mut self.top,
-            MarginSide::Right => &mut self.right,
-            MarginSide::Bottom => &mut self.bottom,
-            MarginSide::Left => &mut self.left,
-        };
-        *value = if increase {
-            Some(value.map_or(0, |cells| (cells + 1).min(Self::MAX_CELLS)))
+    pub(crate) fn adjust_size(&mut self, increase: bool) {
+        self.size = if increase {
+            (self.size + 1).min(Self::MAX_CELLS)
         } else {
-            value.and_then(|cells| cells.checked_sub(1))
+            self.size.saturating_sub(1)
         };
     }
 }
@@ -1003,17 +942,7 @@ pub(crate) fn set_output_pad(value: usize) -> Result<()> {
 }
 
 fn persist_frame_margins(path: &Path, margins: FrameMargins) -> Result<()> {
-    edit_settings_value_at(path, TUI_MARGINS, |current| {
-        let section = current
-            .get_or_insert_with(|| json!({}))
-            .as_object_mut()
-            .context("Vanora settings tuiMargins must contain a JSON object")?;
-        section.insert("enabled".to_owned(), json!(margins.enabled));
-        for side in MarginSide::ALL {
-            section.insert(side.key().to_owned(), json!(margins.side(side)));
-        }
-        Ok(())
-    })
+    persist_value(path, TUI_MARGINS, json!(margins.size))
 }
 
 pub(crate) fn set_frame_margins(margins: FrameMargins) -> Result<()> {
@@ -1448,33 +1377,20 @@ mod tests {
     }
 
     #[test]
-    fn frame_margins_round_trip_independent_sides() {
+    fn frame_margins_round_trip_as_one_number() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        fs::write(
-            &path,
-            r#"{"theme":"light","tuiMargins":{"top":4,"right":5,"left":0}}"#,
-        )
-        .unwrap();
+        fs::write(&path, r#"{"theme":"light","tuiMargins":0}"#).unwrap();
         let mut margins = TuiPreferences::load_from(&path).frame_margins;
-        margins.enabled = false;
-        margins.adjust_side(MarginSide::Bottom, true);
-        margins.adjust_side(MarginSide::Bottom, true);
+        assert_eq!(margins.size, 0);
+        margins.adjust_size(false);
+        assert_eq!(margins.size, 0);
+        margins.adjust_size(true);
         persist_frame_margins(&path, margins).unwrap();
-        assert_eq!(read_settings_value_at(&path).unwrap()["theme"], "light");
-        assert_eq!(
-            TuiPreferences::load_from(&path).frame_margins,
-            FrameMargins {
-                enabled: false,
-                top: Some(4),
-                right: Some(5),
-                bottom: Some(1),
-                left: Some(0),
-            }
-        );
-        margins.adjust_side(MarginSide::Left, false);
-        persist_frame_margins(&path, margins).unwrap();
-        assert_eq!(TuiPreferences::load_from(&path).frame_margins.left, None);
+        let settings = read_settings_value_at(&path).unwrap();
+        assert_eq!(settings["theme"], "light");
+        assert_eq!(settings[TUI_MARGINS], 1);
+        assert_eq!(TuiPreferences::load_from(&path).frame_margins, margins);
     }
 
     #[test]

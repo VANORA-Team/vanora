@@ -146,7 +146,7 @@ impl StartupDraft {
                     app.status = "Loading models… Submit when the session is ready.".to_owned();
                     return false;
                 }
-                let width = prompt_input_width(app, editor_width(app, size.0));
+                let width = prompt_input_width(app, editor_width(app, size.0, size.1));
                 return matches!(
                     input::handle_key(app, key, width),
                     Action::Quit | Action::CloseTab
@@ -2036,7 +2036,7 @@ async fn run_with_args(
                     }
                     let input_width = prompt_input_width(
                         &tabs[active_tab].app,
-                        editor_width(&tabs[active_tab].app, width),
+                        editor_width(&tabs[active_tab].app, width, height),
                     );
                     let tab_id = tabs[active_tab].id;
                     let path_source = prompt_path_source(&tabs[active_tab], &hosts);
@@ -2896,10 +2896,7 @@ async fn run_with_args(
                                 }
                                 SettingsRow::FrameMargins => {
                                     let app = &mut tabs[active_tab].app;
-                                    app.frame_margins_draft = Some(FrameMarginsDraft {
-                                        margins: preferences::frame_margins(),
-                                        selected: 0,
-                                    });
+                                    app.frame_margins_draft = Some(preferences::frame_margins());
                                     app.status = "TUI margins".to_owned();
                                 }
                                 SettingsRow::FullscreenExitOutput => {

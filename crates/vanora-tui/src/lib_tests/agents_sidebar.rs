@@ -387,7 +387,7 @@ fn the_sidebar_leaves_the_transcript_scrollbar_its_own_column() {
     let viewport = crate::draw::frame_viewport(Rect::new(0, 0, 140, 30));
     assert_eq!(
         sidebar.x,
-        viewport.x + crate::draw::main_column_width(&app, 140),
+        viewport.x + crate::draw::main_column_width(&app, 140, viewport.width),
         "the sidebar opens where the transcript column ends"
     );
     let scrollbar = drawn

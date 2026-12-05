@@ -4345,7 +4345,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             None => "auto".to_owned(),
         },
         SettingsRow::TuiMode => preferences::current().tui_mode.as_str().to_owned(),
-        SettingsRow::FrameMargins => bool_value(preferences::frame_margins().enabled).to_owned(),
+        SettingsRow::FrameMargins => preferences::frame_margins().size_label(),
         SettingsRow::FullscreenExitOutput => preferences::current()
             .fullscreen_exit_output
             .as_str()

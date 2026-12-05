@@ -7,44 +7,16 @@ pub(crate) fn frame_viewport(area: Rect) -> Rect {
 }
 
 pub(crate) fn viewport_with_margins(area: Rect, margins: preferences::FrameMargins) -> Rect {
-    if !margins.enabled || area.is_empty() {
-        return area;
-    }
-    let pad_x = if area.width >= 48 {
-        2
-    } else if area.width >= 24 {
-        1
-    } else {
-        0
-    };
-    let pad_y = if area.height >= 12 { 1 } else { 0 };
-    let (left, right) = fit_margins(
-        margins.left.unwrap_or(pad_x),
-        margins.right.unwrap_or(pad_x),
-        area.width.saturating_sub(22),
-    );
-    let (top, bottom) = fit_margins(
-        margins.top.unwrap_or(pad_y),
-        margins.bottom.unwrap_or(pad_y),
-        area.height.saturating_sub(10),
-    );
+    let inset = margins
+        .size
+        .min(area.width.saturating_sub(22) / 2)
+        .min(area.height.saturating_sub(10) / 2);
     Rect::new(
-        area.x.saturating_add(left),
-        area.y.saturating_add(top),
-        area.width - left - right,
-        area.height - top - bottom,
+        area.x.saturating_add(inset),
+        area.y.saturating_add(inset),
+        area.width - inset * 2,
+        area.height - inset * 2,
     )
-}
-
-/// When space is tight, share the available padding in proportion to the requested margins.
-fn fit_margins(first: u16, second: u16, available: u16) -> (u16, u16) {
-    let total = u32::from(first) + u32::from(second);
-    if total <= u32::from(available) {
-        (first, second)
-    } else {
-        let first = (u32::from(first) * u32::from(available) / total) as u16;
-        (first, available - first)
-    }
 }
 
 /// Translates an outer screen pointer coordinate into viewport-local coordinates when the frame is
@@ -225,10 +197,11 @@ pub(crate) fn prompt_input_width(app: &App, width: usize) -> usize {
     composer_text_slot(app, width).saturating_sub(1).max(1)
 }
 
-/// The width the editor gets in a terminal `width` columns wide: the main column, which the
+/// The width the editor gets inside the terminal viewport: the main column, which the
 /// subagent sidebar, while it is on screen, takes its columns from.
-pub(crate) fn editor_width(app: &App, width: u16) -> usize {
-    usize::from(main_column_width(app, width).max(1))
+pub(crate) fn editor_width(app: &App, width: u16, height: u16) -> usize {
+    let viewport = frame_viewport(Rect::new(0, 0, width, height));
+    usize::from(main_column_width(app, width, viewport.width).max(1))
 }
 
 /// The rows that open the transcript document: the welcome block, then the progress summary while
@@ -479,24 +452,12 @@ pub(crate) fn draw_transcript_lines(
     // The transcript owns the main column, not the whole frame: while the agents sidebar shows it
     // takes the right of the screen, so every right-edge geometry here (the track, the text width a
     // selection maps back through, the link and image edges) is measured against the column.
-    let column_width = match window.outer_width {
-        Some(outer_width) => usize::from(main_column_width(app, outer_width)),
-        None => usize::from(
-            frame
-                .area()
-                .width
-                .saturating_sub(sidebar_width_for_viewport(
-                    app,
-                    frame.area().width,
-                    frame.area().width,
-                )),
-        ),
-    };
-    let column_width_u16 = u16::try_from(column_width).unwrap_or(u16::MAX);
+    let sidebar_check_width = window.outer_width.unwrap_or(frame.area().width);
+    let column_width_u16 = main_column_width(app, sidebar_check_width, frame.area().width);
+    let column_width = usize::from(column_width_u16);
     let band_width = column_width.saturating_sub(usize::from(
         app.scrollbar_mode == preferences::ScrollbarMode::Always && column_width > 1,
     ));
-    let sidebar_check_width = window.outer_width.unwrap_or(frame.area().width);
     let scroll = if app.durable_panel.is_some() {
         TranscriptScroll::Transcript
     } else if app.show_team {
@@ -983,18 +944,12 @@ fn paint_agents_sidebar(
     hits
 }
 
-pub(crate) fn main_column_width(app: &App, width: u16) -> u16 {
-    let viewport_width = frame_viewport(Rect::new(0, 0, width, 1)).width;
-    viewport_width.saturating_sub(sidebar_width(app, width))
+pub(crate) fn main_column_width(app: &App, outer_width: u16, viewport_width: u16) -> u16 {
+    viewport_width - sidebar_width_for_viewport(app, outer_width, viewport_width)
 }
 
 /// The agents sidebar's columns: wider on a wide terminal, so an agent's current activity fits
 /// on its line, and never more than a third of the viewport.
-pub(crate) fn sidebar_width(app: &App, width: u16) -> u16 {
-    let viewport_width = frame_viewport(Rect::new(0, 0, width, 1)).width;
-    sidebar_width_for_viewport(app, width, viewport_width)
-}
-
 fn sidebar_width_for_viewport(app: &App, outer_width: u16, viewport_width: u16) -> u16 {
     if !crate::subagent_sidebar_visible(app, outer_width) {
         return 0;
@@ -1121,8 +1076,8 @@ fn draw_inner(
     }
     let area = frame.area();
     let (width, height) = (area.width, area.height);
-    let content_width = main_column_width(app, outer_width).min(width);
-    let sidebar_width = width.saturating_sub(content_width);
+    let sidebar_width = sidebar_width_for_viewport(app, outer_width, width);
+    let content_width = width - sidebar_width;
     let sidebar_visible = sidebar_width > 0;
     let safe_width = usize::from(content_width.max(1));
     let safe_height = height.max(1);

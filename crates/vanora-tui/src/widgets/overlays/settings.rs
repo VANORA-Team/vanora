@@ -121,23 +121,10 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         return PickerBlock::default();
     }
     if let Some(draft) = &app.frame_margins_draft {
-        let mut rows = PickerBlock::new([header_row("TUI margins")]);
-        let mut add = |index, label, value: &str| {
-            let selected = index == draft.selected;
-            rows.push_item(
-                [settings_row(label, value, 7, selected, width)],
-                index,
-                selected,
-            );
-        };
-        add(0, "Enabled", crate::bool_value(draft.margins.enabled));
-        for (index, side) in crate::preferences::MarginSide::ALL.into_iter().enumerate() {
-            let value = draft
-                .margins
-                .side(side)
-                .map_or_else(|| "Auto".to_owned(), |cells| cells.to_string());
-            add(index + 1, side.label(), &value);
-        }
+        let mut rows = PickerBlock::new([
+            header_row("TUI margins"),
+            settings_row("Size", &draft.size_label(), 4, true, width),
+        ]);
         let keymap = app.keymap.current();
         rows.push(dim_row(text::clip_text(
             &format!(

@@ -195,7 +195,8 @@ fn remote_image_auto_resize_renders_the_connected_core_value() {
 }
 
 #[test]
-fn frame_margins_editor_saves_or_discards_the_group() {
+fn frame_margins_editor_changes_all_four_sides_from_one_row() {
+    init_test_theme();
     let mut app = test_app();
     open_settings_picker(&mut app);
     let settings = app.settings_picker.as_mut().unwrap();
@@ -205,36 +206,27 @@ fn frame_margins_editor_saves_or_discards_the_group() {
         .position(|row| *row == SettingsRow::FrameMargins)
         .unwrap();
     let settings_row = settings.selected;
-    let saved = preferences::FrameMargins {
-        top: Some(2),
-        right: Some(4),
-        bottom: Some(1),
-        left: Some(5),
-        ..preferences::FrameMargins::default()
-    };
-    app.frame_margins_draft = Some(FrameMarginsDraft {
-        margins: saved,
-        selected: 0,
-    });
+    app.frame_margins_draft = Some(preferences::FrameMargins { size: 1 });
+    let (rows, hits) = crate::widgets::overlays::transcript_dock(&app, 80, 80, usize::MAX);
+    let rendered: String = rows
+        .iter()
+        .flat_map(|row| &row.spans)
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(rendered.contains("Size  1"));
+    assert!(!rendered.contains("Enabled"));
+    assert!(hits.screen_hits(0, rows.len()).items.is_empty());
+
     let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
-    for code in [
-        KeyCode::Left,
-        KeyCode::Down,
-        KeyCode::Right,
-        KeyCode::Down,
-        KeyCode::Left,
-    ] {
-        assert!(matches!(press(&mut app, code), Action::None));
-    }
+    assert!(matches!(press(&mut app, KeyCode::Left), Action::None));
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
-        Action::SaveFrameMargins(preferences::FrameMargins {
-            enabled: false,
-            top: Some(3),
-            right: Some(3),
-            bottom: Some(1),
-            left: Some(5),
-        })
+        Action::SaveFrameMargins(preferences::FrameMargins { size: 0 })
+    ));
+    assert!(matches!(press(&mut app, KeyCode::Right), Action::None));
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Action::SaveFrameMargins(preferences::FrameMargins { size: 1 })
     ));
     assert!(matches!(press(&mut app, KeyCode::Esc), Action::None));
     assert!(app.frame_margins_draft.is_none());
