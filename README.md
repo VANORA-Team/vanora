@@ -24,6 +24,7 @@ One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a 
 
 ## Build & Run
 
+Build with Rust 1.100 or newer. Rustup selects the toolchain pinned in `rust-toolchain.toml`.
 The three submodules are public. For an existing checkout, initialize them with
 `git submodule update --init --recursive`.
 
