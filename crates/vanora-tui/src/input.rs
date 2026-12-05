@@ -2099,6 +2099,7 @@ pub(crate) fn handle_picker_mouse(
                             Some(
                                 PickerMouseTarget::Login
                                     | PickerMouseTarget::Remote
+                                    | PickerMouseTarget::PairedDevices
                                     | PickerMouseTarget::RemoteAdvanced
                                     | PickerMouseTarget::RemoteInterfaces
                             )
@@ -2163,6 +2164,7 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget> {
     match &app.host_picker {
         Some(hosts::HostPicker::RemoteMenu { .. }) => return Some(PickerMouseTarget::Remote),
+        Some(hosts::HostPicker::PairedDevices(_)) => return Some(PickerMouseTarget::PairedDevices),
         Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_some() => {
             return Some(PickerMouseTarget::RemoteInterfaces);
         }
@@ -2249,6 +2251,10 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
 /// The row the picker selects, `None` when it is not open.
 fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usize> {
     match target {
+        PickerMouseTarget::PairedDevices => match app.host_picker.as_mut()? {
+            hosts::HostPicker::PairedDevices(list) if list.can_select() => Some(&mut list.selected),
+            _ => None,
+        },
         PickerMouseTarget::Remote => match app.host_picker.as_mut()? {
             hosts::HostPicker::RemoteMenu { selected } => Some(selected),
             _ => None,
@@ -2332,6 +2338,10 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
 /// How many rows the picker's `selected` index counts, `None` when it is not open.
 fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
     match target {
+        PickerMouseTarget::PairedDevices => match app.host_picker.as_ref()? {
+            hosts::HostPicker::PairedDevices(list) => Some(list.len()),
+            _ => None,
+        },
         PickerMouseTarget::Remote => Some(hosts::REMOTE_ADVANCED + 1),
         PickerMouseTarget::RemoteAdvanced => Some(hosts::Advanced::SAVE + 1),
         PickerMouseTarget::RemoteInterfaces => match app.host_picker.as_ref()? {

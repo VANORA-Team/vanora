@@ -103,6 +103,13 @@ impl App {
             UiEvent::HostInvitationCreated(transport, result, monitor) => {
                 hosts::finish_hosting(self, transport, result, monitor)
             }
+            UiEvent::PairedDevices(request, update) => {
+                if let Some(hosts::HostPicker::PairedDevices(list)) = &mut self.host_picker
+                    && list.request == request
+                {
+                    list.update(*update);
+                }
+            }
             UiEvent::RelayPairingPending {
                 invitation_id,
                 device,

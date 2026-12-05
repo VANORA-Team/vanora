@@ -17,6 +17,7 @@ use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 use super::{trust_prompt::WorkspaceTrustMode, *};
 
 mod advanced;
+pub(crate) mod devices;
 pub(crate) use advanced::Advanced;
 pub use advanced::RemoteOptions;
 
@@ -62,7 +63,8 @@ const REMOTE_MENU: [(HostTransport, bool, &str); 4] = [
     (HostTransport::Lan, true, "Host this computer on LAN"),
     (HostTransport::Lan, false, "Pair with a LAN host"),
 ];
-pub(crate) const REMOTE_ADVANCED: usize = REMOTE_MENU.len();
+pub(crate) const REMOTE_DEVICES: usize = REMOTE_MENU.len();
+pub(crate) const REMOTE_ADVANCED: usize = REMOTE_DEVICES + 1;
 
 pub(crate) struct HostInvitation {
     transport: HostTransport,
@@ -89,6 +91,7 @@ pub(crate) enum HostPicker {
     RemoteMenu {
         selected: usize,
     },
+    PairedDevices(Box<devices::DeviceList>),
     Advanced(Box<Advanced>),
     Invitation {
         transport: HostTransport,
@@ -148,7 +151,14 @@ pub(crate) enum HostWorkspaceAction {
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let picker = app.host_picker.as_mut()?;
     if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
-        if let HostPicker::Advanced(form) = picker {
+        if let HostPicker::PairedDevices(list) = picker {
+            if !list.can_select() {
+                return Some(list.handle_key(key.code));
+            }
+            app.host_picker = Some(HostPicker::RemoteMenu {
+                selected: REMOTE_DEVICES,
+            });
+        } else if let HostPicker::Advanced(form) = picker {
             if form.interface_picker.take().is_some() {
                 return Some(Action::None);
             }
@@ -202,6 +212,9 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         HostPicker::RemoteMenu { selected } => match key.code {
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(REMOTE_ADVANCED),
+            KeyCode::Enter if *selected == REMOTE_DEVICES => {
+                return Some(Action::OpenPairedDevices);
+            }
             KeyCode::Enter if *selected == REMOTE_ADVANCED => {
                 app.host_picker = Some(HostPicker::Advanced(Box::new(Advanced::open())));
                 app.feedback_focused = false;
@@ -219,6 +232,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             }
             _ => {}
         },
+        HostPicker::PairedDevices(list) => return Some(list.handle_key(key.code)),
         HostPicker::Advanced(form) => match key.code {
             _ if form.handle_interface_key(key.code) => {}
             _ if app
@@ -532,12 +546,12 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
         }
         HostPicker::RemoteMenu { selected } => {
             rows[1] = row("accent", "── Remote connections ──");
-            let menu_rows = REMOTE_MENU.len() + 1;
+            let menu_rows = REMOTE_ADVANCED + 1;
             let visible = max_rows.saturating_sub(rows.len() + 1).clamp(1, menu_rows);
             for (index, label) in REMOTE_MENU
                 .into_iter()
                 .map(|(_, _, label)| label)
-                .chain(["Advanced…"])
+                .chain(["Paired devices…", "Advanced…"])
                 .enumerate()
                 .skip(
                     selected
@@ -563,6 +577,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             }
             rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
         }
+        HostPicker::PairedDevices(list) => return list.render(width, max_rows),
         HostPicker::Advanced(form) if let Some(picker) = &form.interface_picker => {
             rows[1] = row("accent", "── Listen interface ──");
             let total = picker.interfaces.len() + 1;

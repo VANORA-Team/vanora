@@ -752,9 +752,10 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     if should_launch_tui(&argv) {
-        vanora_tui::run(|transport, directory| {
-            Box::pin(remote_control::start_tui_host(transport, directory))
-        })
+        vanora_tui::run(
+            |transport, directory| Box::pin(remote_control::start_tui_host(transport, directory)),
+            remote_control::local_pairing_admin,
+        )
         .await?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -827,9 +828,14 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
         .context("locate the session store")?;
     if browse {
         if let Some(pick) = vanora_tui::run_history_search(store, tool_dir.clone())? {
-            vanora_tui::resume_local_session(pick, tool_dir, |transport, directory| {
-                Box::pin(remote_control::start_tui_host(transport, directory))
-            })
+            vanora_tui::resume_local_session(
+                pick,
+                tool_dir,
+                |transport, directory| {
+                    Box::pin(remote_control::start_tui_host(transport, directory))
+                },
+                remote_control::local_pairing_admin,
+            )
             .await?;
         }
     } else {

@@ -720,8 +720,11 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
         .context("the Vanora daemon did not publish its endpoint")
 }
 
-pub async fn run(start_host: hosts::StartHost) -> Result<()> {
-    run_with_args(Args::parse(), start_host, None).await
+pub async fn run(
+    start_host: hosts::StartHost,
+    local_pairing_admin: fn() -> Result<RemoteServerClient>,
+) -> Result<()> {
+    run_with_args(Args::parse(), start_host, local_pairing_admin, None).await
 }
 
 /// Resume the session of a match picked in the local history browser, with its conversation
@@ -730,16 +733,18 @@ pub async fn resume_local_session(
     pick: history_search::HistoryPick,
     tool_dir: PathBuf,
     start_host: hosts::StartHost,
+    local_pairing_admin: fn() -> Result<RemoteServerClient>,
 ) -> Result<()> {
     let mut args = Args::try_parse_from(["vanora"])?;
     args.resume = Some(pick.session_id);
     args.tool_dir = Some(tool_dir);
-    run_with_args(args, start_host, Some(pick)).await
+    run_with_args(args, start_host, local_pairing_admin, Some(pick)).await
 }
 
 async fn run_with_args(
     mut args: Args,
     start_host: hosts::StartHost,
+    local_pairing_admin: fn() -> Result<RemoteServerClient>,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
     let _clipboard_owner = SystemClipboard::acquire();
@@ -2180,6 +2185,14 @@ async fn run_with_args(
                             &mut tabs[active_tab],
                             &event_tx,
                         );
+                        continue;
+                    }
+                    if let Action::OpenPairedDevices = action {
+                        hosts::devices::open(local_pairing_admin, &mut tabs[active_tab], &event_tx);
+                        continue;
+                    }
+                    if let Action::RevokePairedDevice = action {
+                        hosts::devices::revoke(&mut tabs[active_tab], &event_tx);
                         continue;
                     }
                     if let Action::CopyPairingInvitation(transport, code) = action {
@@ -3760,6 +3773,8 @@ async fn run_with_args(
                         | Action::HostWorkspace(_)
                         | Action::PairHost(..)
                         | Action::OpenRemote
+                        | Action::OpenPairedDevices
+                        | Action::RevokePairedDevice
                         | Action::StartHost(_)
                         | Action::CopyPairingInvitation(..)
                         | Action::DecideRelayPairing(_)

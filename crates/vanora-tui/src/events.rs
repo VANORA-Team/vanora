@@ -69,6 +69,7 @@ pub(crate) enum UiEvent {
         transport: hosts::HostTransport,
         result: std::result::Result<(String, hosts::PairedHost), String>,
     },
+    PairedDevices(uuid::Uuid, Box<hosts::devices::DeviceUpdate>),
     HostInvitationCreated(
         hosts::HostTransport,
         std::result::Result<hosts::PairingInvite, String>,
@@ -866,6 +867,8 @@ pub(crate) enum Action {
     HostTask(host_tasks::TaskAction),
     HostWorkspace(crate::hosts::HostWorkspaceAction),
     OpenRemote,
+    OpenPairedDevices,
+    RevokePairedDevice,
     PairHost(hosts::HostTransport, String),
     StartHost(hosts::HostTransport),
     CopyPairingInvitation(hosts::HostTransport, String),

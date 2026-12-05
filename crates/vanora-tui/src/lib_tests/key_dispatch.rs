@@ -1051,6 +1051,28 @@ fn focused_feedback_is_a_read_only_clipboard_target() {
 }
 
 #[test]
+fn remote_paired_devices_opens_on_one_click() {
+    crate::widgets::init_test_theme();
+    for (height, selected) in [(20, 0), (11, hosts::REMOTE_ADVANCED)] {
+        let mut app = test_app();
+        app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected });
+        let (rows, menu) = draw_rows(&app, &[], 80, height);
+        let row = rows
+            .iter()
+            .position(|line| line.contains("Paired devices"))
+            .expect("Paired devices should be visible");
+        let click = mouse_event(MouseEventKind::Down(MouseButton::Left), row as u16, 4);
+        let PickerMouseEvent::Key(key) = handle_picker_mouse(&mut app, &menu.picker, click) else {
+            panic!("Paired devices should activate on the first click at height {height}");
+        };
+        assert!(matches!(
+            hosts::handle_picker_key(&mut app, key),
+            Some(Action::OpenPairedDevices)
+        ));
+    }
+}
+
+#[test]
 fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
     crate::widgets::init_test_theme();
     let mut tab = test_tab(1);
@@ -1073,6 +1095,7 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
         })
         .unwrap()
         .0;
+    assert!(row_symbols(frame.buffer_mut(), advanced_row).contains("Advanced"));
     let PickerMouseEvent::Key(key) =
         handle_picker_mouse(&mut tab.app, &menu.picker, click(advanced_row))
     else {

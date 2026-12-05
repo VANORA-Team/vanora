@@ -454,6 +454,7 @@ pub(crate) fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PickerMouseTarget {
     Remote,
+    PairedDevices,
     RemoteAdvanced,
     RemoteInterfaces,
     Login,

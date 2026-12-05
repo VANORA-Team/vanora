@@ -463,6 +463,11 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
+    let path = vanora_core::daemon::daemon_file_path()?;
+    pairing_admin(&path).map(|(_, _, client)| client)
+}
+
 fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
     let endpoint = super::live_daemon_endpoint(path)?
         .context("start the host with `vanora remote-control start --lan`")?;
