@@ -1728,49 +1728,6 @@ reconnected client can detect a replacement worker even when the old stream had
 not emitted any cursor-bearing events. Treat cursor values as opaque. A
 `server_event_stream_ready` envelope announces the starting cursor.
 
-### Live Computer Use controls
-
-An owner can attach the session WebSocket with `computerUse=true` to read the
-current desktop grant or stop desktop input. Send a raw `computer_use_status`
-or `computer_use_stop` record with a unique `id`. Status replies contain
-`data.session` with the current grant or `null`, and `data.restrictedBySharing`
-when shared session access restricts Computer Use. Stop replies contain
-`data.stopped` indicating whether the server found and revoked an active grant.
-Stop takes effect while a model tool call is in progress. The `computer_use`
-tool reports clipboard availability in its session response.
-
-With desktop helper protocol v6, an opted-in owner can send raw
-`computer_use_pause` and `computer_use_resume` records with unique `id` values.
-Pause clears the preview, interrupts input, and returns `data.session` after
-the helper releases held input. Resume returns `data.session` after validating
-the retained grant and taking a fresh frame. A stop or disconnect of the owner
-connection that submitted the prompt still revokes the grant. Pause and resume
-apply within that foreground run.
-
-To receive live frames, also set `computerUsePreview=true`. The server sends
-`computer_use_preview` records with `sessionId` and the latest `preview`, or
-`null` when the preview is cleared. These records carry no history cursor and
-stay out of session history, replay, and export. The connection stays bound to
-the attached session. Normal connections, paired-device credentials, and
-session grants have no desktop preview or control access.
-
-A prompt submitted over an owner WebSocket keeps its desktop access for the
-lifetime of that connection. When that connection closes, the server releases
-the desktop and clears its preview. The prompt can continue using its other
-tools. Closing a separate preview connection leaves the submitting owner's
-desktop grant active.
-
-For an owner-submitted Host task, `computerUse=true` attaches controls to the
-running task's desktop grant. The task run holds the grant until completion,
-cancellation, or revocation. The owner can reconnect to the running task to
-continue observing it. Eligible test desktops come from the administrator's
-configuration for the task's execution directory.
-
-Creating a Full session grant or accepting a paired-device request that can
-change model input revokes active desktop control and disables Computer Use
-for that session. The server restores this restriction when it opens the session
-again. View grants and paired-device reads keep the existing desktop access.
-
 ### WebSocket liveness
 
 The server and Rust `RemoteSessionCoordinator` send a WebSocket Ping after

@@ -333,7 +333,7 @@ impl DesktopTool {
         control: ComputerUseControl,
         test_only: bool,
     ) -> Result<Option<Self>> {
-        if !control.can_acquire_grant() {
+        if !control.is_available() {
             return Ok(None);
         }
         #[cfg(test)]

@@ -1646,7 +1646,6 @@ pub enum RpcInputRecord {
 #[serde(untagged)]
 pub enum RpcStdioInput {
     Record(RpcInputRecord),
-    ComputerUse(ComputerUseControlRequest),
     Browser(BrowserControlRequest),
     SideQuestion(SideQuestionControlRequest),
 }
@@ -1658,51 +1657,6 @@ pub enum RpcStdioInput {
 pub enum RpcWebSocketInput {
     Request(RpcRequestEnvelope),
     Record(RpcInputRecord),
-    ComputerUse(ComputerUseControlRequest),
-}
-
-pub const COMMAND_COMPUTER_USE_STATUS: &str = "computer_use_status";
-pub const COMMAND_COMPUTER_USE_STOP: &str = "computer_use_stop";
-pub const COMMAND_COMPUTER_USE_PAUSE: &str = "computer_use_pause";
-pub const COMMAND_COMPUTER_USE_RESUME: &str = "computer_use_resume";
-pub const EVENT_COMPUTER_USE_PREVIEW: &str = "computer_use_preview";
-
-/// A live desktop operation for a local RPC client or an opted-in remote owner.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-pub enum ComputerUseControlRequest {
-    #[serde(rename = "computer_use_status")]
-    Status { id: String },
-    #[serde(rename = "computer_use_stop")]
-    Stop { id: String },
-    #[serde(rename = "computer_use_pause")]
-    Pause { id: String },
-    #[serde(rename = "computer_use_resume")]
-    Resume { id: String },
-}
-
-impl ComputerUseControlRequest {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Status { id } | Self::Stop { id } | Self::Pause { id } | Self::Resume { id } => {
-                id
-            }
-        }
-    }
-
-    pub fn command_name(&self) -> &'static str {
-        match self {
-            Self::Status { .. } => COMMAND_COMPUTER_USE_STATUS,
-            Self::Stop { .. } => COMMAND_COMPUTER_USE_STOP,
-            Self::Pause { .. } => COMMAND_COMPUTER_USE_PAUSE,
-            Self::Resume { .. } => COMMAND_COMPUTER_USE_RESUME,
-        }
-    }
-
-    pub fn has_valid_id(&self) -> bool {
-        let id = self.id();
-        !id.trim().is_empty() && id.len() <= MAX_RPC_REQUEST_ID_BYTES
-    }
 }
 
 pub const COMMAND_BROWSER_START: &str = "browser_start";
@@ -2215,40 +2169,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn stdio_desktop_control_has_the_same_wire_shape_as_websocket() {
-        for kind in [
-            COMMAND_COMPUTER_USE_STATUS,
-            COMMAND_COMPUTER_USE_STOP,
-            COMMAND_COMPUTER_USE_PAUSE,
-            COMMAND_COMPUTER_USE_RESUME,
-        ] {
-            let line = format!("{{\"type\":\"{kind}\",\"id\":\"desktop-1\"}}\r\n");
-            let RpcStdioInput::ComputerUse(request) = parse_stdio_input(line.as_bytes()).unwrap()
-            else {
-                panic!("expected a desktop control request");
-            };
-            assert_eq!(request.command_name(), kind);
-            assert!(request.has_valid_id());
-            assert_eq!(
-                serde_json::from_str::<RpcWebSocketInput>(&line).unwrap(),
-                RpcWebSocketInput::ComputerUse(request),
-            );
-        }
-        assert!(
-            parse_stdio_input(br#"{"type":"computer_use_stop","id":"s","sessionId":"other"}"#)
-                .is_err()
-        );
-        assert!(parse_stdio_input(br#"{"type":"computer_use_stop"}"#).is_err());
+    fn desktop_takeover_is_not_a_session_rpc_command() {
+        let input = br#"{"type":"computer_use_pause","id":"request-1"}"#;
+        assert!(parse_stdio_input(input).is_err());
+        assert!(serde_json::from_slice::<RpcWebSocketInput>(input).is_err());
+        assert!(!commands::is_known_stdio_record_type("computer_use_pause"));
+        assert!(!commands::is_known_websocket_record_type(
+            "computer_use_pause"
+        ));
         assert!(
             parse_stdio_input(br#"{"type":"rpc_request","id":"s","command":{"type":"get_state"}}"#)
                 .is_err()
-        );
-        assert!(!ComputerUseControlRequest::Status { id: " ".to_owned() }.has_valid_id());
-        assert!(
-            !ComputerUseControlRequest::Status {
-                id: "a".repeat(MAX_RPC_REQUEST_ID_BYTES + 1)
-            }
-            .has_valid_id()
         );
     }
 

@@ -1283,7 +1283,7 @@ fn rpc_rejects_the_removed_desktop_worker_flags() {
 }
 
 #[tokio::test]
-async fn rpc_desktop_controls_correlate_replies_without_a_grant() {
+async fn rpc_rejects_desktop_controls_as_unknown_commands() {
     let project = TestProject::new();
     let records = project
         .rpc_records(
@@ -1296,19 +1296,15 @@ async fn rpc_desktop_controls_correlate_replies_without_a_grant() {
 "#,
         )
         .await;
-    let status = rpc_response_with_id(&records, "desktop");
-    assert_eq!(status["command"], "computer_use_status");
-    assert_eq!(status["success"], true);
-    assert_eq!(
-        status["data"],
-        json!({"session": null, "restrictedBySharing": false})
-    );
-    let stop = rpc_response_with_id(&records, "stop");
-    assert_eq!(stop["success"], true);
-    assert_eq!(stop["data"], json!({"stopped": false}));
-    for id in ["pause", "resume", " "] {
+    for id in ["desktop", "stop", "pause", "resume", " "] {
         let response = rpc_response_with_id(&records, id);
         assert_eq!(response["success"], false, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported command")
+        );
     }
 }
 

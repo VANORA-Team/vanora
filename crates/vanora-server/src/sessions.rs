@@ -18,12 +18,12 @@ use vanora_core::permissions::SandboxMode;
 use vanora_core::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use vanora_core::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use vanora_core::{
-    AgentQueueHandle, AgentSession, BashControlHandle, CancellationToken, ComputerUseControl,
-    EntryId, ImageContent, InteractionRequest, ModelConfig, ModelRecord, PermissionMode,
-    PromptTemplates, RunConfig, SessionDefaults, SessionError, SessionForkPosition,
-    SessionForkSelectionError, SessionForkTarget, SessionId, SessionImport, SessionReadHandle,
-    SessionSnapshot, SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection,
-    ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandRequest, VanoraSettings,
+    AgentQueueHandle, AgentSession, BashControlHandle, ComputerUseControl, EntryId, ImageContent,
+    InteractionRequest, ModelConfig, ModelRecord, PermissionMode, PromptTemplates, RunConfig,
+    SessionDefaults, SessionError, SessionForkPosition, SessionForkSelectionError,
+    SessionForkTarget, SessionId, SessionImport, SessionReadHandle, SessionSnapshot,
+    SessionStartConfig, SessionStore, SkillCatalog, ThinkingSelection, ToolCommandExecutor,
+    ToolCommandFuture, ToolCommandOutput, ToolCommandRequest, VanoraSettings,
     configured_chat_models_with_config, select_session_fork_target,
 };
 use vanora_protocol::{
@@ -242,7 +242,6 @@ pub(crate) struct WorkerRpcRequest {
     pub(crate) record: RpcInputRecord,
     pub(crate) response: oneshot::Sender<WorkerReply>,
     pub(crate) host_coordination: Option<HostCoordinationTicket>,
-    pub(crate) desktop_connection: Option<CancellationToken>,
     pub(crate) auth: WorkerRequestAuth,
 }
 
@@ -281,7 +280,6 @@ pub(crate) fn enqueue_worker_request(
     permit: mpsc::Permit<'_, WorkerRequest>,
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
-    desktop_connection: Option<CancellationToken>,
     auth: WorkerRequestAuth,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
@@ -289,7 +287,6 @@ pub(crate) fn enqueue_worker_request(
         record,
         response,
         host_coordination,
-        desktop_connection,
         auth,
     }));
     reply
@@ -301,7 +298,6 @@ pub(crate) fn enqueue_owned_worker_request(
     permit: mpsc::OwnedPermit<WorkerRequest>,
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
-    desktop_connection: Option<CancellationToken>,
     auth: WorkerRequestAuth,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
@@ -309,7 +305,6 @@ pub(crate) fn enqueue_owned_worker_request(
         record,
         response,
         host_coordination,
-        desktop_connection,
         auth,
     }));
     reply
@@ -2498,7 +2493,6 @@ impl SessionHandle {
         receive_worker_reply(enqueue_worker_request(
             permit,
             record,
-            None,
             None,
             WorkerRequestAuth::default(),
         ))

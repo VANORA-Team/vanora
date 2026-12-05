@@ -22,9 +22,9 @@ use vanora_core::{
     permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
 };
 use vanora_protocol::{
-    AskQuestion, ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, GranularApprovalPolicy,
-    InteractionKind, InteractionRequestMessage, InteractionResponse, PermissionDecision,
-    PermissionSettings, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    AskQuestion, GranularApprovalPolicy, InteractionKind, InteractionRequestMessage,
+    InteractionResponse, PermissionDecision, PermissionSettings, RpcCommand, RpcInputRecord,
+    RpcOutputRecord,
     host_task::{
         HostTaskCodePresence, HostTaskExecution, HostTaskRecord, HostTaskRequest, HostTaskStatus,
     },
@@ -626,37 +626,8 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
             let session = session_id(&running);
             let pending = wait_pending_task_interaction(&client, &id).await;
 
-            let mut desktop = Socket::connect_computer_use(&client, session, true).await;
-            let preview = desktop
-                .receive("the Host task desktop preview", |record| match record {
-                    RpcOutputRecord::Event(event)
-                        if event["type"] == EVENT_COMPUTER_USE_PREVIEW =>
-                    {
-                        Some(event)
-                    }
-                    _ => None,
-                })
-                .await;
-            assert_eq!(preview["sessionId"], session);
-            assert_eq!(preview["preview"], Value::Null);
-            let status = desktop
-                .desktop_control(ComputerUseControlRequest::Status {
-                    id: "task-desktop-status".to_owned(),
-                })
-                .await;
-            assert!(status.success, "{status:?}");
-            assert_eq!(
-                status.data,
-                Some(json!({"session": null, "restrictedBySharing": false})),
-            );
-            let stop = desktop
-                .desktop_control(ComputerUseControlRequest::Stop {
-                    id: "task-desktop-stop".to_owned(),
-                })
-                .await;
-            assert!(stop.success, "{stop:?}");
-            assert_eq!(stop.data, Some(json!({"stopped": false})));
-            desktop
+            let mut socket = Socket::connect(&client, session).await;
+            socket
                 .send(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some("protected-task-prompt".to_owned()),
                     message: "A WebSocket must not be able to prompt this task".to_owned(),
@@ -665,7 +636,7 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                     intent: None,
                 }))
                 .await;
-            let prompt = desktop
+            let prompt = socket
                 .receive(
                     "the prohibited Host task prompt reply",
                     |record| match record {
@@ -680,18 +651,6 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                 .await;
             assert!(!prompt.success, "{prompt:?}");
             assert!(prompt.error.unwrap().contains("belongs to a Host task"));
-            desktop.disconnect().await;
-
-            let mut socket = Socket::connect(&client, session).await;
-            assert_eq!(socket.interaction().await, pending);
-            let plain = socket
-                .desktop_control(ComputerUseControlRequest::Status {
-                    id: "task-plain-desktop-status".to_owned(),
-                })
-                .await;
-            assert!(!plain.success, "{plain:?}");
-            assert!(plain.error.unwrap().contains("opted-in owner"));
-            socket.disconnect().await;
             let observed = client.observe_host_task(&id).await.unwrap();
             assert_eq!(observed.record.status, HostTaskStatus::Running);
             assert_eq!(
@@ -729,15 +688,6 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
             let finished = wait_terminal(&client, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
-            let mut review = Socket::connect_computer_use(&client, session, true).await;
-            let status = review
-                .desktop_control(ComputerUseControlRequest::Status {
-                    id: "task-review-desktop-status".to_owned(),
-                })
-                .await;
-            assert!(!status.success, "{status:?}");
-            assert!(status.error.unwrap().contains("opted-in owner"));
-            review.disconnect().await;
             assert!(
                 client
                     .observe_host_task(&id)

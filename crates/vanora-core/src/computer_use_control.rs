@@ -4,12 +4,9 @@ mod takeover;
 
 pub(crate) use takeover::TakeoverRoute;
 
-use std::{
-    future::Future,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
 };
 
 use tokio::sync::watch;
@@ -29,7 +26,6 @@ struct ControlState {
     previews: watch::Sender<Option<Preview>>,
     local_target_selection: AtomicBool,
     shared_session: AtomicBool,
-    remote_connection: Mutex<Option<CancellationToken>>,
     #[cfg(test)]
     test_config: Mutex<Option<std::path::PathBuf>>,
 }
@@ -88,44 +84,6 @@ impl ComputerUseControl {
         !self.inner.shared_session.load(Ordering::Acquire)
     }
 
-    pub(crate) fn can_acquire_grant(&self) -> bool {
-        self.is_available()
-            && self
-                .inner
-                .remote_connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .is_none_or(|connection| !connection.is_cancelled())
-    }
-
-    /// Restrict desktop access to the lifetime of the owner connection that submitted a run.
-    /// A disconnect releases the desktop while the rest of the run may continue.
-    pub async fn with_remote_connection<F: Future>(
-        &self,
-        disconnected: CancellationToken,
-        run: F,
-    ) -> F::Output {
-        struct Binding<'a>(&'a Mutex<Option<CancellationToken>>);
-        impl Drop for Binding<'_> {
-            fn drop(&mut self) {
-                *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            }
-        }
-
-        let binding = Binding(&self.inner.remote_connection);
-        *binding.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(disconnected.clone());
-        tokio::pin!(run);
-        tokio::select! {
-            biased;
-            () = disconnected.cancelled() => {
-                self.stop();
-                run.await
-            }
-            result = &mut run => result,
-        }
-    }
-
     /// Register a frontend running in the same graphical login as the helper.
     pub fn enable_local_target_selection(&self) {
         self.inner
@@ -171,7 +129,7 @@ impl ComputerUseControl {
 
     pub(crate) fn begin(&self) -> Option<ComputerUseLease> {
         let mut active = self.active();
-        if !self.can_acquire_grant() {
+        if !self.is_available() {
             return None;
         }
         if let Some(previous) = active.take() {
@@ -374,29 +332,6 @@ mod tests {
         assert!(lease.owner_holds.load(Ordering::Acquire));
         assert!(!lease.publish_current(&observation("late"), &permit));
         assert!(preview.borrow().is_none());
-    }
-
-    #[tokio::test]
-    async fn disconnect_revokes_the_grant_without_cancelling_the_owner_run() {
-        let control = ComputerUseControl::default();
-        let connection = CancellationToken::new();
-        let receiver = control.subscribe();
-        let run = control.with_remote_connection(connection.clone(), async {
-            let lease = control.begin().unwrap();
-            lease.publish(&observation("one"));
-            assert!(receiver.borrow().is_some());
-
-            connection.cancel();
-            lease.cancellation.cancelled().await;
-            assert!(receiver.borrow().is_none());
-            assert!(!control.can_acquire_grant());
-            assert!(control.begin().is_none());
-            assert!(control.is_available());
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(1), run)
-            .await
-            .unwrap();
-        assert!(control.begin().is_some());
     }
 
     #[test]

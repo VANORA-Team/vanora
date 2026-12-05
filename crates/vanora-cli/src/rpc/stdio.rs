@@ -10,8 +10,8 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use vanora_core::{BashExecutionResult, SideAnswer};
 use vanora_protocol::{
-    BrowserControlRequest, ComputerUseControlRequest, RpcInputRecord, RpcOutputRecord, RpcResponse,
-    RpcStdioInput, SideQuestionControlRequest,
+    BrowserControlRequest, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcStdioInput,
+    SideQuestionControlRequest,
     commands::{is_known_stdio_record_type, unknown_record_correlation},
     parse_stdio_input, serialize_jsonl_record,
 };
@@ -26,7 +26,6 @@ pub(super) type Output = Arc<Mutex<io::Stdout>>;
 
 pub(super) enum InputRecord {
     Record(RpcInputRecord),
-    ComputerUse(ComputerUseControlRequest),
     Browser(BrowserControlRequest),
     SideQuestion(SideQuestionControlRequest),
     SideQuestionFinished {
@@ -99,11 +98,6 @@ pub(super) fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
                 Ok(LimitedLine::Complete) => match parse_stdio_input(&line) {
                     Ok(RpcStdioInput::Record(record)) => {
                         if sender.send(InputRecord::Record(record)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(RpcStdioInput::ComputerUse(request)) => {
-                        if sender.send(InputRecord::ComputerUse(request)).is_err() {
                             return;
                         }
                     }
@@ -209,14 +203,14 @@ mod tests {
         assert!(!is_known_stdio_record_type("set_theme"));
         assert!(is_known_stdio_record_type("switch_session"));
         assert!(is_known_stdio_record_type("get_state"));
-        assert!(is_known_stdio_record_type("computer_use_stop"));
+        assert!(is_known_stdio_record_type("browser_stop"));
         assert_eq!(
             unknown_command_record(br#"{"type": "switch_session", "id": "req-2"}"#),
             None,
             "a known command that fails to decode keeps the parse error"
         );
         assert_eq!(
-            unknown_command_record(br#"{"type":"computer_use_stop","id":7}"#),
+            unknown_command_record(br#"{"type":"browser_stop","id":7}"#),
             None
         );
         assert_eq!(unknown_command_record(b"not json"), None);

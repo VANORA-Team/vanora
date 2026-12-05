@@ -11,17 +11,14 @@ use serde::Deserialize;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
 use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch, time::Instant};
 use vanora_core::{
-    BackgroundSubagentSnapshot, BackgroundSubagentStatus, CancellationToken, EntryId,
-    MAX_BACKGROUND_SUBAGENT_TASKS, MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId,
-    SubagentStepSnapshot,
+    BackgroundSubagentSnapshot, BackgroundSubagentStatus, EntryId, MAX_BACKGROUND_SUBAGENT_TASKS,
+    MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId, SubagentStepSnapshot,
 };
 use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
-use vanora_protocol::computer_use::SessionInfo;
 use vanora_protocol::{
-    ComputerUseControlRequest, EVENT_COMPUTER_USE_PREVIEW, EVENT_SUBAGENT_RUNS, InteractionKind,
-    MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES, MAX_WEBSOCKET_WRITE_BUFFER_BYTES,
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcWebSocketInput,
-    SessionEventEnvelope, SessionEventType,
+    EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
 };
 
 use crate::access::{
@@ -29,7 +26,6 @@ use crate::access::{
     grant_recheck_delay,
 };
 use crate::grants::{SessionGrantId, SessionGrantPermission, SessionGrantStore};
-use crate::host_tasks::OWNER_TASK_SUBMITTER;
 use crate::participants::{ParticipantLease, resolve_connection_author};
 use crate::sessions::{
     HostCoordinationTicket, PublishedRecord, PublishedSessionEvent, SessionHandle, SessionManager,
@@ -42,7 +38,7 @@ use crate::http::attach_http_session;
 use crate::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
 use crate::session_worker::{is_host_coordination_reply, wait_for_worker_shutdown};
 
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 
 const SOCKET_OUTBOUND_CAPACITY: usize = 128;
 const SOCKET_INBOUND_CAPACITY: usize = 64;
@@ -62,20 +58,10 @@ struct SocketRpcRequest {
 
 struct SocketDispatchAccess {
     host_coordination: Option<HostCoordinationTicket>,
-    desktop_opt_in: bool,
     grants: Arc<SessionGrantStore>,
     paired_input_store: Option<Arc<SessionGrantStore>>,
-    desktop_connection: Option<CancellationToken>,
     auth: WorkerRequestAuth,
     participant_lease: ParticipantLease,
-}
-
-struct DesktopConnection(CancellationToken);
-
-impl Drop for DesktopConnection {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -88,10 +74,6 @@ pub(crate) struct SessionWebSocketQuery {
     // the legacy copy-based flag must not offer the new protocol to them.
     #[serde(default, rename = "hostDispatchV1")]
     host_coordination: bool,
-    #[serde(default, rename = "computerUse")]
-    computer_use: bool,
-    #[serde(default, rename = "computerUsePreview")]
-    computer_use_preview: bool,
     #[serde(default, rename = "participantName")]
     participant_name: Option<String>,
 }
@@ -134,8 +116,7 @@ pub(crate) async fn session_websocket(
     let grants = Arc::clone(&state.grants);
     let host_tasks = state.host_tasks.clone();
     let host_session = !matches!(principal, AuthenticatedPrincipal::Grant { .. });
-    options.computer_use &= matches!(principal, AuthenticatedPrincipal::Owner);
-    let task = if !host_session || options.host_coordination || options.computer_use {
+    let task = if !host_session || options.host_coordination {
         host_tasks
             .for_session(session.session_id())
             .await
@@ -147,11 +128,6 @@ pub(crate) async fn session_websocket(
         return Err(StatusCode::FORBIDDEN.into());
     }
     options.host_coordination &= host_session && task.is_none();
-    // An attached task worker can still be preparing to run or cancelling.
-    options.computer_use &= task
-        .as_ref()
-        .is_none_or(|task| task.submitted_by == OWNER_TASK_SUBMITTER && !task.status.is_terminal());
-    options.computer_use_preview &= options.computer_use;
     Ok(websocket
         .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
@@ -550,15 +526,7 @@ async fn websocket_connection(
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
 ) {
-    let computer_use = session.computer_use.clone();
     let is_owner = matches!(principal, AuthenticatedPrincipal::Owner);
-    let desktop_connection = is_owner.then(|| DesktopConnection(CancellationToken::new()));
-    let desktop_opt_in = options.computer_use;
-    let mut desktop_preview = options.computer_use_preview.then(|| {
-        let mut subscription = computer_use.subscribe();
-        subscription.mark_changed();
-        subscription
-    });
     let resume_after = options.after;
     // Register presence before subscribing so peers see the join and snapshots
     // include this connection immediately.
@@ -710,27 +678,8 @@ async fn websocket_connection(
     let mut writer_session_id = session.session_id();
     let mut writer_task = tokio::spawn(async move {
         loop {
-            let output = tokio::select! {
-                biased;
-                output = outbound_receiver.recv() => {
-                    let Some(output) = output else { break };
-                    output
-                }
-                update = async {
-                    let preview = desktop_preview.as_mut()?;
-                    preview.changed().await.ok()?;
-                    Some(preview.borrow_and_update().clone())
-                }, if desktop_preview.is_some() => {
-                    let Some(update) = update else {
-                        desktop_preview = None;
-                        continue;
-                    };
-                    SocketOutput::Record(RpcOutputRecord::Event(serde_json::json!({
-                        "type": EVENT_COMPUTER_USE_PREVIEW,
-                        "sessionId": attached_session_id,
-                        "preview": update,
-                    })))
-                }
+            let Some(output) = outbound_receiver.recv().await else {
+                break;
             };
             if writer_revoked.load(Ordering::SeqCst) {
                 let _ = socket_sender.send(Message::Close(None)).await;
@@ -806,12 +755,8 @@ async fn websocket_connection(
         subscription_switches,
         SocketDispatchAccess {
             host_coordination: host_coordination.cloned(),
-            desktop_opt_in,
             grants: Arc::clone(&grants),
             paired_input_store,
-            desktop_connection: desktop_connection
-                .as_ref()
-                .map(|connection| connection.0.clone()),
             auth: WorkerRequestAuth {
                 author: Some(author),
                 is_owner,
@@ -826,7 +771,6 @@ async fn websocket_connection(
 
     let (received_frame, frame_activity) = watch::channel(tokio::time::Instant::now());
     let read_socket = async {
-        let mut desktop_transitions = FuturesUnordered::new();
         loop {
             tokio::select! {
                 revocation = revocations.recv(), if grant_id.is_some() => {
@@ -873,11 +817,6 @@ async fn websocket_connection(
                         }
                     }
                 }
-                Some(response) = desktop_transitions.next(), if !desktop_transitions.is_empty() => {
-                    if outbound.send(SocketOutput::Record(RpcOutputRecord::Response(response))).await.is_err() {
-                        break;
-                    }
-                }
                 result = socket_receiver.next() => {
                     let Some(Ok(message)) = result else {
                         break;
@@ -892,32 +831,6 @@ async fn websocket_connection(
                                         Some(envelope.request_id),
                                     ),
                                     RpcWebSocketInput::Record(record) => (record, None),
-                                    RpcWebSocketInput::ComputerUse(request) => {
-                                        let response = if let Some(response) = immediate_desktop_control_reply(&computer_use, desktop_opt_in, &request) {
-                                            response
-                                        } else if !desktop_transitions.is_empty() {
-                                            RpcResponse::failure(
-                                                Some(request.id().to_owned()),
-                                                request.command_name(),
-                                                "A Computer Use pause or resume is already in progress",
-                                            )
-                                        } else {
-                                            let mut transition = Box::pin(desktop_takeover_reply(&computer_use, request));
-                                            // Start the request against the current lease before reading another record.
-                                            // Poll its acknowledgement beside the socket so stop stays responsive.
-                                            match transition.as_mut().now_or_never() {
-                                                Some(response) => response,
-                                                None => {
-                                                    desktop_transitions.push(transition);
-                                                    continue;
-                                                }
-                                            }
-                                        };
-                                        if outbound.send(SocketOutput::Record(RpcOutputRecord::Response(response))).await.is_err() {
-                                            break;
-                                        }
-                                        continue;
-                                    }
                                 };
                                 if is_host_coordination_reply(&record)
                                     && !host_coordination.is_some_and(HostCoordinationTicket::is_active)
@@ -1026,7 +939,6 @@ async fn websocket_connection(
     }
 
     let revoked = connection_revoked.load(Ordering::SeqCst);
-    drop(desktop_connection);
     drop(requests);
     dispatch_task.abort();
     event_task.abort();
@@ -1108,67 +1020,6 @@ async fn switch_websocket_session(
     true
 }
 
-fn owner_desktop_session(mut session: SessionInfo) -> SessionInfo {
-    // The owner WebSocket has a strict capabilities schema. Clipboard is part of the tool grant.
-    session.capabilities.clipboard_write = false;
-    session
-}
-
-fn immediate_desktop_control_reply(
-    control: &vanora_core::ComputerUseControl,
-    opted_in: bool,
-    request: &ComputerUseControlRequest,
-) -> Option<RpcResponse> {
-    let id = Some(request.id().to_owned());
-    let command = request.command_name();
-    if request.id().trim().is_empty() || request.id().len() > MAX_RPC_REQUEST_ID_BYTES {
-        return Some(RpcResponse::failure(
-            id,
-            command,
-            "Invalid Computer Use correlation ID",
-        ));
-    }
-    if !opted_in {
-        return Some(RpcResponse::failure(
-            id,
-            command,
-            "Computer Use requires an opted-in owner connection",
-        ));
-    }
-    let data = match request {
-        ComputerUseControlRequest::Status { .. } => serde_json::json!({
-            "session": control.snapshot().map(owner_desktop_session),
-            "restrictedBySharing": !control.is_available(),
-        }),
-        ComputerUseControlRequest::Stop { .. } => serde_json::json!({"stopped": control.stop()}),
-        ComputerUseControlRequest::Pause { .. } | ComputerUseControlRequest::Resume { .. } => {
-            return None;
-        }
-    };
-    Some(RpcResponse::success(id, command, Some(data)))
-}
-
-async fn desktop_takeover_reply(
-    control: &vanora_core::ComputerUseControl,
-    request: ComputerUseControlRequest,
-) -> RpcResponse {
-    let id = Some(request.id().to_owned());
-    let command = request.command_name();
-    let result = match request {
-        ComputerUseControlRequest::Pause { .. } => control.pause().await,
-        ComputerUseControlRequest::Resume { .. } => control.resume().await,
-        _ => unreachable!("status and stop complete synchronously"),
-    };
-    match result {
-        Ok(session) => RpcResponse::success(
-            id,
-            command,
-            Some(serde_json::json!({"session": owner_desktop_session(session)})),
-        ),
-        Err(error) => RpcResponse::failure(id, command, error.message),
-    }
-}
-
 async fn dispatch_requests(
     mut requests: mpsc::Receiver<SocketRpcRequest>,
     mut session: SessionHandle,
@@ -1180,10 +1031,8 @@ async fn dispatch_requests(
 ) {
     let SocketDispatchAccess {
         host_coordination,
-        desktop_opt_in,
         grants,
         paired_input_store,
-        desktop_connection,
         auth,
         mut participant_lease,
     } = access;
@@ -1223,7 +1072,7 @@ async fn dispatch_requests(
                 RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
             )
         );
-        if switches_session && (host_coordination.is_some() || desktop_opt_in) {
+        if switches_session && host_coordination.is_some() {
             let (id, command) = rpc_correlation(&record);
             let response = RpcOutputRecord::Response(RpcResponse::failure(
                 id,
@@ -1514,7 +1363,6 @@ async fn dispatch_requests(
             request_id,
             record,
             host_coordination.clone(),
-            desktop_connection.clone(),
             auth.clone(),
         )
         .await;
@@ -1617,33 +1465,6 @@ mod tests {
 
     use super::*;
     use serde_json::json;
-    use vanora_protocol::computer_use::{Access, Capabilities, Scope, SessionState};
-
-    #[test]
-    fn owner_websocket_status_uses_the_existing_capabilities_schema() {
-        let session = SessionInfo {
-            desktop_session_id: "desktop".into(),
-            state: SessionState::Active,
-            access: Access::Control,
-            scope: Scope::TestDesktop,
-            target: None,
-            capabilities: Capabilities {
-                pointer: true,
-                keyboard: true,
-                text: true,
-                window_control: false,
-                clipboard_write: true,
-            },
-        };
-        let owner = serde_json::to_value(owner_desktop_session(session.clone())).unwrap();
-        assert_eq!(
-            owner["capabilities"],
-            json!({"pointer": true, "keyboard": true, "text": true, "windowControl": false}),
-        );
-        let restored = serde_json::from_value::<SessionInfo>(owner).unwrap();
-        assert_eq!(restored, owner_desktop_session(session.clone()));
-        assert!(serde_json::to_value(session).unwrap()["capabilities"]["clipboardWrite"] == true);
-    }
 
     #[test]
     fn remote_subagent_snapshot_preserves_live_steering_ids_and_bounds_details() {

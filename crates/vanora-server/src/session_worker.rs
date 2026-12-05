@@ -559,7 +559,6 @@ pub(crate) async fn run_worker(
                             .host_coordination
                             .as_ref()
                             .is_some_and(HostCoordinationTicket::is_active),
-                        desktop_connection: request.desktop_connection,
                     }
                 }
                 RpcInputRecord::Command(RpcCommand::Compact {
@@ -629,7 +628,6 @@ pub(crate) async fn run_worker(
                             .host_coordination
                             .as_ref()
                             .is_some_and(HostCoordinationTicket::is_active),
-                        desktop_connection: request.desktop_connection,
                     }
                 }
             }
@@ -649,18 +647,7 @@ pub(crate) async fn run_worker(
             &interaction_client
         };
         agent.set_interaction_client(interactive_client.clone());
-        let desktop_connection = match &run {
-            RunInput::Prompt {
-                desktop_connection, ..
-            }
-            | RunInput::GoalContinuation {
-                desktop_connection, ..
-            } => desktop_connection.clone(),
-            RunInput::Background(_) => None,
-        };
-        let desktop_control = agent.computer_use_control();
-        // Keep the session future off the worker stack when wrapping it for disconnects.
-        let run = Box::pin(run_session(RunSessionParams {
+        let pending_compaction = Box::pin(run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
             run,
@@ -674,15 +661,8 @@ pub(crate) async fn run_worker(
             shutdown: &mut shutdown,
             operation_gate: &operation_gate,
             model_snapshot: &model_snapshot,
-        }));
-        let pending_compaction = match desktop_connection {
-            Some(connection) => {
-                desktop_control
-                    .with_remote_connection(connection, run)
-                    .await
-            }
-            None => run.await,
-        };
+        }))
+        .await;
         model_snapshot.refresh_thinking_levels(&agent);
         if let Some(compaction) = pending_compaction {
             if *shutdown.borrow() {
@@ -1995,11 +1975,9 @@ enum RunInput {
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
         coordinate_hosts: bool,
-        desktop_connection: Option<CancellationToken>,
     },
     GoalContinuation {
         coordinate_hosts: bool,
-        desktop_connection: Option<CancellationToken>,
     },
     Background(vanora_core::BackgroundInput),
 }
@@ -2790,7 +2768,6 @@ mod permission_preset_tests {
                 record: RpcInputRecord::Command(command),
                 response,
                 host_coordination: None,
-                desktop_connection: None,
                 auth: WorkerRequestAuth::default(),
             };
             assert!(defer_runtime_request(request, &mut deferred).is_some());

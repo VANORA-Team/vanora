@@ -2,9 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    future::{Future, pending, ready},
     io,
-    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -19,17 +17,16 @@ use vanora_core::session_rpc::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    BrowserControl, CancellationToken, ComputerUseControl, InteractionIdAllocator,
-    ManualCompactionResult, ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent,
-    RetryControlHandle, RpcBashExecutionHandle, ScopedModel, ScopedModelDefaults,
-    SessionForkPosition, SessionNameHandle, SessionReadHandle, SideQuestionSource,
-    TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection, parse_image_contents,
+    BrowserControl, CancellationToken, InteractionIdAllocator, ManualCompactionResult,
+    ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, ScopedModel, ScopedModelDefaults, SessionForkPosition,
+    SessionNameHandle, SessionReadHandle, SideQuestionSource, TaskCompletionNotificationMode,
+    ThinkingLevel, ThinkingSelection, parse_image_contents,
 };
 use vanora_protocol::{
-    CompactResult, ComputerUseControlRequest, InteractionReplyStatus,
-    PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand, RpcCycleDirection,
-    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel, RpcThinkingLevel,
-    StreamingBehavior,
+    CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
+    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcResponse, RpcScopedModel, RpcThinkingLevel, StreamingBehavior,
 };
 
 use crate::TaskNotificationTracker;
@@ -313,83 +310,6 @@ fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Opt
             })
         }
         _ => None,
-    }
-}
-
-#[derive(Default)]
-struct DesktopRequests {
-    transition: Option<Pin<Box<dyn Future<Output = RpcResponse> + Send>>>,
-}
-
-impl DesktopRequests {
-    async fn handle(
-        &mut self,
-        control: &ComputerUseControl,
-        request: ComputerUseControlRequest,
-        output: &Output,
-    ) -> Result<()> {
-        let id = Some(request.id().to_owned());
-        let command = request.command_name();
-        if !request.has_valid_id() {
-            return write_failure(output, id, command, "Invalid Computer Use correlation ID");
-        }
-
-        let response = match request {
-            ComputerUseControlRequest::Status { .. } => RpcResponse::success(
-                id,
-                command,
-                Some(json!({
-                    "session": control.snapshot(),
-                    "restrictedBySharing": !control.is_available(),
-                })),
-            ),
-            ComputerUseControlRequest::Stop { .. } => {
-                RpcResponse::success(id, command, Some(json!({"stopped": control.stop()})))
-            }
-            ComputerUseControlRequest::Pause { .. } | ComputerUseControlRequest::Resume { .. } => {
-                if self.transition.is_some() {
-                    return write_failure(
-                        output,
-                        id,
-                        command,
-                        "A desktop takeover request is already in progress.",
-                    );
-                }
-                let control = control.clone();
-                let mut transition = Box::pin(async move {
-                    let result = match request {
-                        ComputerUseControlRequest::Pause { .. } => control.pause().await,
-                        _ => control.resume().await,
-                    };
-                    match result {
-                        Ok(session) => {
-                            RpcResponse::success(id, command, Some(json!({"session": session})))
-                        }
-                        Err(error) => RpcResponse::failure(id, command, error.message),
-                    }
-                });
-                // Poll now so the control captures this grant before the next input
-                // can stop it or switch sessions.
-                tokio::select! {
-                    biased;
-                    response = &mut transition => response,
-                    _ = ready(()) => {
-                        self.transition = Some(transition);
-                        return Ok(());
-                    }
-                }
-            }
-        };
-        write_response(output, response)
-    }
-
-    async fn next(&mut self) -> RpcResponse {
-        let Some(transition) = &mut self.transition else {
-            return pending().await;
-        };
-        let response = transition.await;
-        self.transition = None;
-        response
     }
 }
 
@@ -692,7 +612,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
     let mut session_reader = agent.session_read_handle();
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
-    let mut desktop = DesktopRequests::default();
     let mut browser_control = agent.enable_browser_control();
     let mut side_questions = SideQuestionManager::default();
     spawn_input_reader(input_sender.clone());
@@ -709,19 +628,9 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                 Ok(CliRunInput::Background(text))
             }
             record = input_receiver.recv() => Err(record),
-            response = desktop.next() => {
-                write_response(&output, response)?;
-                continue;
-            }
         };
         let turn = match next {
             Ok(turn) => turn,
-            Err(Some(InputRecord::ComputerUse(request))) => {
-                desktop
-                    .handle(&agent.computer_use_control(), request, &output)
-                    .await?;
-                continue;
-            }
             Err(Some(InputRecord::Browser(request))) => {
                 handle_browser_request(&browser_control, request, &output)?;
                 continue;
@@ -816,7 +725,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         bash_executor,
                         input_sender: input_sender.clone(),
                         input: &mut input_receiver,
-                        desktop: &mut desktop,
                         browser_control: &browser_control,
                         side_questions: &mut side_questions,
                         side_source,
@@ -969,7 +877,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
             bash_executor,
             input_sender: input_sender.clone(),
             input: &mut input_receiver,
-            desktop: &mut desktop,
             browser_control: &browser_control,
             side_questions: &mut side_questions,
             side_source,
@@ -1020,7 +927,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                 bash_executor,
                 input_sender: input_sender.clone(),
                 input: &mut input_receiver,
-                desktop: &mut desktop,
                 browser_control: &browser_control,
                 side_questions: &mut side_questions,
                 side_source,
@@ -1074,10 +980,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
 
     queue.abort();
     side_questions.cancel_all();
-    agent.computer_use_control().stop();
-    if desktop.transition.is_some() {
-        write_response(&output, desktop.next().await)?;
-    }
     let _ = browser_control.stop().await;
     queue.wait_for_idle().await;
     bash_control.abort_bash();
@@ -1171,7 +1073,6 @@ struct CliRunCompactParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
-    desktop: &'a mut DesktopRequests,
     browser_control: &'a BrowserControl,
     side_questions: &'a mut SideQuestionManager,
     side_source: Result<SideQuestionSource>,
@@ -1193,7 +1094,6 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         bash_executor,
         input_sender,
         input,
-        desktop,
         browser_control,
         side_questions,
         side_source,
@@ -1202,7 +1102,6 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
     model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
     let permission = Some(rpc_permission_settings(agent.permission_axes()));
-    let desktop_control = agent.computer_use_control();
     let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
     let mut sink = |event| {
         for value in event_mapper.map(event)? {
@@ -1217,13 +1116,9 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
     let result = loop {
         tokio::select! {
             biased;
-            response = desktop.next() => write_response(output, response)?,
             result = &mut compact_future => break result,
             input_record = input.recv(), if !eof => {
                 match input_record {
-                    Some(InputRecord::ComputerUse(request)) => {
-                        desktop.handle(&desktop_control, request, output).await?;
-                    }
                     Some(InputRecord::Browser(request)) => {
                         handle_browser_request(browser_control, request, output)?;
                     }
@@ -1835,7 +1730,6 @@ struct CliRunTurnParams<'a> {
     bash_executor: RpcBashExecutionHandle,
     input_sender: mpsc::UnboundedSender<InputRecord>,
     input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
-    desktop: &'a mut DesktopRequests,
     browser_control: &'a BrowserControl,
     side_questions: &'a mut SideQuestionManager,
     side_source: Result<SideQuestionSource>,
@@ -1888,7 +1782,6 @@ async fn run_turn(
         bash_executor,
         input_sender,
         input,
-        desktop,
         browser_control,
         side_questions,
         side_source,
@@ -1899,7 +1792,6 @@ async fn run_turn(
     model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
     let permission = Some(rpc_permission_settings(agent.permission_axes()));
-    let desktop_control = agent.computer_use_control();
     let cancellation = CancellationToken::new();
     let mut pending_undo = Vec::new();
     let mut abort_ids = Vec::new();
@@ -1975,13 +1867,9 @@ async fn run_turn(
             loop {
                 tokio::select! {
                     biased;
-                    response = desktop.next() => write_response(&output, response)?,
                     result = &mut turn_future => break result,
                     next = input.recv(), if !input_closed => {
                         match next {
-                            Some(InputRecord::ComputerUse(request)) => {
-                                desktop.handle(&desktop_control, request, &output).await?;
-                            }
                             Some(InputRecord::Browser(request)) => {
                                 handle_browser_request(browser_control, request, &output)?;
                             }
