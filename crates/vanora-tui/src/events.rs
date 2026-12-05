@@ -72,7 +72,16 @@ pub(crate) enum UiEvent {
     HostInvitationCreated(
         hosts::HostTransport,
         std::result::Result<hosts::PairingInvite, String>,
+        Option<tokio::sync::watch::Sender<()>>,
     ),
+    RelayPairingPending {
+        invitation_id: String,
+        device: Option<vanora_client::relay::RelayPendingDevice>,
+    },
+    RelayPairingDecided {
+        invitation_id: String,
+        result: std::result::Result<bool, String>,
+    },
     /// A branch created and loaded off the event loop, ready to become a tab.
     BranchedTabReady {
         result: Box<BranchedSessionResult>,
@@ -860,6 +869,7 @@ pub(crate) enum Action {
     PairHost(hosts::HostTransport, String),
     StartHost(hosts::HostTransport),
     CopyPairingInvitation(hosts::HostTransport, String),
+    DecideRelayPairing(bool),
     ResumeTab(SessionId),
     OpenTree,
     OpenFork,

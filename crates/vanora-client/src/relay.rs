@@ -1,22 +1,24 @@
 //! Core invitations and authenticated connections carried through a remote Relay.
 
+mod pairing;
 mod tls;
 mod transport;
 
 use std::{env, future::Future, pin::Pin, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::{RemoteServerClient, lan::validate_pairing_name};
-use transport::{Route, Task, client_listener, random_bytes};
+use crate::RemoteServerClient;
+use transport::{Route, Task, client_listener};
 
+pub use pairing::{
+    RelayInvitation, RelayInviteOptions, RelayPairingCode, RelayPairingDecision, RelayPairingGrant,
+    RelayPairingRequest, RelayPendingDevice,
+};
 pub use transport::{RelayHost, RelayHostIdentity};
 
-const PREFIX: &str = "VANORA-RELAY:";
-const MAX_LINK_BYTES: usize = 8192;
 const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 
 /// Resolve the current Vanora account credential for an official Relay connection.
@@ -127,108 +129,6 @@ pub fn service_url(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// The routing information and Core's one-time code returned by the owner API.
-#[derive(Deserialize, Serialize)]
-pub struct RelayChallenge {
-    route: Route,
-    code: String,
-}
-
-impl RelayHost {
-    pub fn challenge(&self, code: String) -> RelayChallenge {
-        RelayChallenge {
-            route: self.route.clone(),
-            code,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct RelayInvitation {
-    name: String,
-    challenge: RelayChallenge,
-    certificate: String,
-}
-
-impl RelayInvitation {
-    pub fn encode(&self) -> Result<String> {
-        self.validate()?;
-        let link = format!(
-            "{PREFIX}{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
-        );
-        ensure!(
-            link.len() <= MAX_LINK_BYTES,
-            "Relay invitation is too large"
-        );
-        Ok(link)
-    }
-
-    pub fn decode(link: &str) -> Result<Self> {
-        let link = link.trim();
-        ensure!(
-            link.len() <= MAX_LINK_BYTES,
-            "Relay invitation is too large"
-        );
-        let encoded = link
-            .strip_prefix(PREFIX)
-            .context("paste a Vanora Relay invitation")?;
-        let invite: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
-        invite.validate()?;
-        Ok(invite)
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn validate(&self) -> Result<()> {
-        validate_pairing_name(&self.name)?;
-        ensure!(
-            self.challenge.code.len() == 64
-                && self
-                    .challenge
-                    .code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit()),
-            "invalid Relay invitation code"
-        );
-        Ok(())
-    }
-
-    pub async fn pair(
-        self,
-        settings: &RelaySettings,
-        device_name: String,
-        resolve_account_token: RelayAccountToken,
-    ) -> Result<(String, RelayHostCredentials)> {
-        self.validate()?;
-        let device_seed = random_bytes()?;
-        let route = self.challenge.route;
-        let client = relay_client(
-            &route,
-            settings,
-            &device_seed,
-            &self.certificate,
-            &self.challenge.code,
-            resolve_account_token,
-        )?;
-        if settings.uses_vanora_account() {
-            resolve_account_token().await?;
-        }
-        let response = client.redeem_pairing(device_name).await?;
-        Ok((
-            self.name,
-            RelayHostCredentials {
-                route,
-                device_seed,
-                certificate: self.certificate,
-                bearer_token: response.bearer_token,
-            },
-        ))
-    }
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RelayHostCredentials {
     route: Route,
@@ -284,26 +184,6 @@ fn relay_client(
         binding: format!("{}/{}", route.relay, route.host_id),
     }));
     Ok(client)
-}
-
-impl RemoteServerClient {
-    pub async fn create_relay_invitation(
-        &self,
-        settings: &RelaySettings,
-        name: String,
-        certificate: String,
-    ) -> Result<RelayInvitation> {
-        validate_pairing_name(&name)?;
-        let endpoint = self.endpoint(&["v2", "lan", "relay-invitations"])?;
-        let challenge = self
-            .get_json(self.http.post(endpoint).json(settings))
-            .await?;
-        Ok(RelayInvitation {
-            name,
-            certificate,
-            challenge,
-        })
-    }
 }
 
 #[cfg(test)]

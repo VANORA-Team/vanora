@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
     time::{interval, sleep, timeout},
 };
@@ -82,7 +82,15 @@ pub struct RelayHost {
     pub(super) route: Route,
     settings: RelaySettings,
     ready: watch::Receiver<bool>,
+    registrations: mpsc::Sender<InviteRegistration>,
     _task: Task,
+}
+
+struct InviteRegistration {
+    id: String,
+    public_key: String,
+    sealed_invitation: String,
+    result: oneshot::Sender<Result<()>>,
 }
 
 impl RelayHost {
@@ -95,7 +103,7 @@ impl RelayHost {
         let endpoint = Arc::new(Endpoint::new(
             &settings,
             &identity.device_seed,
-            &identity.circle_seed,
+            Some(&identity.circle_seed),
             resolve_account_token,
         )?);
         let host_id = fingerprint(&endpoint.device);
@@ -106,9 +114,10 @@ impl RelayHost {
             circle_seed: identity.circle_seed,
         };
         let (ready_tx, ready) = watch::channel(true);
+        let (registrations, mut registration_rx) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             loop {
-                serve_control(&endpoint, &host_id, local, control).await;
+                serve_control(&endpoint, &host_id, local, control, &mut registration_rx).await;
                 ready_tx.send_replace(false);
                 loop {
                     sleep(Duration::from_secs(2)).await;
@@ -124,6 +133,7 @@ impl RelayHost {
             route,
             settings,
             ready,
+            registrations,
             _task: Task(task.abort_handle()),
         })
     }
@@ -139,6 +149,54 @@ impl RelayHost {
             .context("Relay host is reconnecting")??;
         Ok(())
     }
+
+    pub(super) async fn register_short_invite(
+        &self,
+        invite_key: &Ed25519KeyPair,
+        sealed_invitation: String,
+    ) -> Result<String> {
+        self.wait_ready().await?;
+        let id = fingerprint(invite_key);
+        let (result, reply) = oneshot::channel();
+        timeout(CONNECT_TIMEOUT, async {
+            self.registrations
+                .send(InviteRegistration {
+                    id: id.clone(),
+                    public_key: STANDARD.encode(invite_key.public_key().as_ref()),
+                    sealed_invitation,
+                    result,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Relay host disconnected"))?;
+            reply.await.context("Relay host disconnected")?
+        })
+        .await
+        .context("Relay did not confirm the pairing code")??;
+        Ok(id)
+    }
+}
+
+/// A provisional tunnel accepts one local TLS connection using the invite proof.
+pub(super) async fn pairing_listener(
+    settings: &RelaySettings,
+    device_seed: &[u8; 32],
+    invite_key: &Ed25519KeyPair,
+    host_id: &str,
+    resolve_account_token: RelayAccountToken,
+) -> Result<(SocketAddr, Task)> {
+    validate_host_id(host_id)?;
+    let endpoint = Endpoint::new(settings, device_seed, None, resolve_account_token)?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let remote = endpoint
+        .connect(Role::PairingClient(invite_key), host_id, "")
+        .await?;
+    let task = tokio::spawn(async move {
+        if let Ok(Ok((stream, _))) = timeout(CONNECT_TIMEOUT, listener.accept()).await {
+            let _ = bridge(stream, remote).await;
+        }
+    });
+    Ok((address, Task(task.abort_handle())))
 }
 
 pub(super) fn client_listener(
@@ -151,7 +209,7 @@ pub(super) fn client_listener(
     let endpoint = Arc::new(Endpoint::new(
         settings,
         seed,
-        &route.circle_seed,
+        Some(&route.circle_seed),
         resolve_account_token,
     )?);
     ensure!(
@@ -188,7 +246,7 @@ struct Endpoint {
     url: Url,
     authorization: Authorization,
     device: Ed25519KeyPair,
-    circle: Ed25519KeyPair,
+    circle: Option<Ed25519KeyPair>,
     connector: Option<Connector>,
 }
 
@@ -208,16 +266,18 @@ fn bearer_header(token: &str) -> Result<HeaderValue> {
 }
 
 #[derive(Clone, Copy)]
-enum Role {
+enum Role<'a> {
     Host,
     Client,
+    PairingHost,
+    PairingClient(&'a Ed25519KeyPair),
 }
 
 impl Endpoint {
     fn new(
         settings: &RelaySettings,
         device_seed: &[u8; 32],
-        circle_seed: &[u8; 32],
+        circle_seed: Option<&[u8; 32]>,
         resolve_account_token: RelayAccountToken,
     ) -> Result<Self> {
         let url = super::service_url(&settings.url)?;
@@ -230,11 +290,7 @@ impl Endpoint {
             );
             Authorization::Account(resolve_account_token)
         };
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(circle_seed);
-        let mut circle_key = [0; 32];
-        prk.expand(&[b"vanora-circle-ed25519-v1"], hkdf::HKDF_SHA256)
-            .and_then(|key| key.fill(&mut circle_key))
-            .map_err(|_| anyhow::anyhow!("derive Relay Circle key"))?;
+        let circle = circle_seed.map(circle_signing_key).transpose()?;
         let connector = (url.scheme() == "wss")
             .then(|| build_websocket_tls_config(&[]).map(Connector::Rustls))
             .transpose()?;
@@ -242,24 +298,34 @@ impl Endpoint {
             url,
             authorization,
             device: signing_key(device_seed)?,
-            circle: signing_key(&circle_key)?,
+            circle,
             connector,
         })
     }
 
-    async fn connect(&self, role: Role, host_id: &str, connection: &str) -> Result<RelaySocket> {
+    async fn connect(
+        &self,
+        role: Role<'_>,
+        host_id: &str,
+        connection: &str,
+    ) -> Result<RelaySocket> {
         let mut url = self.url.clone();
         url.path_segments_mut()
             .expect("a Relay URL has a host")
             .pop_if_empty()
             .push("ws");
-        let (wire_role, purpose) = match role {
-            Role::Host => ("server", "ws:server"),
-            Role::Client => ("client", "ws:client"),
+        let (wire_role, purpose, pairing) = match role {
+            Role::Host => ("server", "ws:server", false),
+            Role::Client => ("client", "ws:client", false),
+            Role::PairingHost => ("server", "ws:server:pair", true),
+            Role::PairingClient(_) => ("client", "ws:client:pair", true),
         };
         url.query_pairs_mut()
             .append_pair("role", wire_role)
             .append_pair("hostId", host_id);
+        if pairing {
+            url.query_pairs_mut().append_pair("mode", "pair");
+        }
         if !connection.is_empty() {
             ensure!(
                 connection.len() <= 256
@@ -283,13 +349,13 @@ impl Endpoint {
             HeaderValue::from_static(SUBPROTOCOL),
         );
         match role {
-            Role::Host => proof(
+            Role::Host | Role::PairingHost => proof(
                 headers,
                 "host",
                 &self.device,
                 &["vanora-relay-host-v1", host_id, connection],
             )?,
-            Role::Client => proof(
+            Role::Client | Role::PairingClient(_) => proof(
                 headers,
                 "client",
                 &self.device,
@@ -302,18 +368,34 @@ impl Endpoint {
                 ],
             )?,
         }
-        proof(
-            headers,
-            "circle",
-            &self.circle,
-            &[
-                "vanora-relay-circle-v1",
-                &fingerprint(&self.circle),
-                purpose,
-                host_id,
-                connection,
-            ],
-        )?;
+        if let Role::PairingClient(invite) = role {
+            proof(
+                headers,
+                "invite",
+                invite,
+                &[
+                    "vanora-relay-invite-v1",
+                    &fingerprint(invite),
+                    purpose,
+                    host_id,
+                    connection,
+                ],
+            )?;
+        } else {
+            let circle = self.circle.as_ref().context("missing Relay Circle key")?;
+            proof(
+                headers,
+                "circle",
+                circle,
+                &[
+                    "vanora-relay-circle-v1",
+                    &fingerprint(circle),
+                    purpose,
+                    host_id,
+                    connection,
+                ],
+            )?;
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(64 * 1024))
             .max_frame_size(Some(64 * 1024))
@@ -336,16 +418,25 @@ impl Endpoint {
     }
 }
 
-fn signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
+fn circle_signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(seed);
+    let mut circle_key = [0; 32];
+    prk.expand(&[b"vanora-circle-ed25519-v1"], hkdf::HKDF_SHA256)
+        .and_then(|key| key.fill(&mut circle_key))
+        .map_err(|_| anyhow::anyhow!("derive Relay Circle key"))?;
+    signing_key(&circle_key)
+}
+
+pub(super) fn signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_seed_unchecked(seed)
         .map_err(|_| anyhow::anyhow!("initialize Relay signing key"))
 }
 
-fn fingerprint(key: &Ed25519KeyPair) -> String {
+pub(super) fn fingerprint(key: &Ed25519KeyPair) -> String {
     HEXLOWER.encode(digest(&SHA256, key.public_key().as_ref()).as_ref())
 }
 
-fn validate_host_id(id: &str) -> Result<()> {
+pub(super) fn validate_host_id(id: &str) -> Result<()> {
     ensure!(
         id.len() == 64 && HEXLOWER.decode(id.as_bytes()).is_ok(),
         "invalid Relay host identifier"
@@ -395,6 +486,15 @@ enum Control {
         #[serde(rename = "connectionIds")]
         ids: Vec<String>,
     },
+    #[serde(rename = "pair_invite_registered")]
+    InviteRegistered {
+        #[serde(rename = "inviteId")]
+        id: String,
+        #[serde(rename = "lookupAvailable", default)]
+        lookup_available: bool,
+    },
+    #[serde(rename = "pair_invite_rejected")]
+    InviteRejected,
     #[serde(other)]
     Other,
 }
@@ -404,14 +504,35 @@ async fn serve_control(
     host_id: &str,
     local: SocketAddr,
     mut control: RelaySocket,
+    registrations: &mut mpsc::Receiver<InviteRegistration>,
 ) {
     let mut keepalive = interval(Duration::from_secs(20));
     let mut silence = Box::pin(sleep(Duration::from_secs(60)));
     let mut active = HashSet::new();
     let mut tunnels = JoinSet::new();
+    let mut registration: Option<InviteRegistration> = None;
+    let mut registration_timeout = Box::pin(sleep(CONNECT_TIMEOUT));
     loop {
         let incoming = tokio::select! {
             _ = &mut silence => return,
+            _ = &mut registration_timeout, if registration.is_some() => return,
+            Some(request) = registrations.recv(), if registration.is_none() => {
+                if request.result.is_closed() {
+                    continue;
+                }
+                let command = serde_json::json!({
+                    "type": "register_pair_invite",
+                    "invitePublicKey": request.public_key,
+                    "sealedInvitation": request.sealed_invitation,
+                    "ttlSecs": vanora_protocol::lan::INVITE_TTL_SECONDS,
+                });
+                if !matches!(timeout(CONNECT_TIMEOUT, control.send(Message::text(command.to_string()))).await, Ok(Ok(()))) {
+                    return;
+                }
+                registration_timeout.as_mut().reset(tokio::time::Instant::now() + CONNECT_TIMEOUT);
+                registration = Some(request);
+                continue;
+            }
             _ = keepalive.tick() => {
                 if !matches!(timeout(CONNECT_TIMEOUT, control.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
                     return;
@@ -429,8 +550,42 @@ async fn serve_control(
             .reset(tokio::time::Instant::now() + Duration::from_secs(60));
         let ids = match incoming {
             Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                Ok(Control::Connected { id, mode: None }) => vec![id],
-                Ok(Control::Sync { ids }) => ids,
+                Ok(Control::Connected { id, mode: None }) => vec![(id, Role::Host)],
+                Ok(Control::Connected {
+                    id,
+                    mode: Some(mode),
+                }) if mode == "pair" => {
+                    vec![(id, Role::PairingHost)]
+                }
+                Ok(Control::Sync { ids }) => ids.into_iter().map(|id| (id, Role::Host)).collect(),
+                Ok(Control::InviteRegistered {
+                    id,
+                    lookup_available,
+                }) => {
+                    if registration
+                        .as_ref()
+                        .is_some_and(|request| request.id == id)
+                    {
+                        let request = registration.take().expect("matching invite registration");
+                        let result = if lookup_available {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "The configured Relay needs an update to support pairing codes"
+                            ))
+                        };
+                        let _ = request.result.send(result);
+                    }
+                    continue;
+                }
+                Ok(Control::InviteRejected) => {
+                    if let Some(request) = registration.take() {
+                        let _ = request.result.send(Err(anyhow::anyhow!(
+                            "Relay rejected the pairing code registration"
+                        )));
+                    }
+                    continue;
+                }
                 _ => continue,
             },
             Some(Ok(Message::Ping(_))) => {
@@ -442,7 +597,7 @@ async fn serve_control(
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
             _ => continue,
         };
-        for id in ids {
+        for (id, role) in ids {
             if id.is_empty() || active.len() >= MAX_CONNECTIONS || !active.insert(id.clone()) {
                 continue;
             }
@@ -450,7 +605,7 @@ async fn serve_control(
             let host_id = host_id.to_owned();
             tunnels.spawn(async move {
                 let _ = async {
-                    let socket = endpoint.connect(Role::Host, &host_id, &id).await?;
+                    let socket = endpoint.connect(role, &host_id, &id).await?;
                     let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(local)).await??;
                     bridge(stream, socket).await
                 }

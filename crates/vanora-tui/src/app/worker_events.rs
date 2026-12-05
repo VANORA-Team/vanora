@@ -100,8 +100,20 @@ impl App {
             UiEvent::RemoteTabWorkspaceReview(pending) => {
                 crate::hosts::review_pending_workspace(self, pending);
             }
-            UiEvent::HostInvitationCreated(transport, result) => {
-                hosts::finish_hosting(self, transport, result)
+            UiEvent::HostInvitationCreated(transport, result, monitor) => {
+                hosts::finish_hosting(self, transport, result, monitor)
+            }
+            UiEvent::RelayPairingPending {
+                invitation_id,
+                device,
+            } => {
+                hosts::show_relay_pending(self, invitation_id, device);
+            }
+            UiEvent::RelayPairingDecided {
+                invitation_id,
+                result,
+            } => {
+                hosts::finish_relay_decision(self, invitation_id, result);
             }
             UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
@@ -1453,7 +1465,7 @@ impl App {
                     ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
-                    ClipboardCopySource::RelayInvitation => "Relay invitation link",
+                    ClipboardCopySource::RelayInvitation => "Relay pairing code",
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::Feedback => "displayed message",

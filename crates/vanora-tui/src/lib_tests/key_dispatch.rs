@@ -1155,6 +1155,7 @@ fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
         &mut tab.app,
         hosts::HostTransport::Relay,
         Err(message.clone()),
+        None,
     );
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(58, 16)).unwrap();
     let mut frame = terminal.get_frame();

@@ -19,7 +19,7 @@ use crossterm::{
 use url::{Host, Url};
 use vanora_client::{
     LanPairingInvitation, RemoteServerClient,
-    relay::{RelayInvitation, RelaySettings},
+    relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
 };
 use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use vanora_tui::{HostTransport, RemoteOptions};
@@ -52,6 +52,12 @@ enum Command {
     },
     /// List paired devices.
     Devices,
+    /// Show a Relay device waiting for approval.
+    Pending,
+    /// Approve the specified pending Relay device.
+    Approve { request: String },
+    /// Decline the specified pending Relay device.
+    Decline { request: String },
     /// Read the local Core's delegated task records.
     Tasks { id: Option<String> },
     /// Remove a device and invalidate its credential.
@@ -106,8 +112,8 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
         Command::Pair { relay: true, name } => {
             let mut options = RemoteOptions::load()?;
             options.hostname = name.or(options.hostname);
-            let invite = start_relay_and_invite(None, options).await?;
-            println!("{}", invite.encode()?);
+            let (invite, _) = start_relay_and_invite(None, options).await?;
+            println!("{}", invite.code);
             Ok(ExitCode::SUCCESS)
         }
         Command::Pair { relay: false, name } => {
@@ -120,6 +126,24 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             for device in client.list_lan_devices().await? {
                 println!("{}  {}", device.id, device.name);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Pending => {
+            let (_, _, client) = pairing_admin(&path)?;
+            if let Some(device) = client.pending_relay_pairing(None).await? {
+                println!("{}  {}  {}", device.id, device.name, device.fingerprint);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Approve { ref request } | Command::Decline { ref request } => {
+            let (_, _, client) = pairing_admin(&path)?;
+            client
+                .decide_relay_pairing(&RelayPairingDecision {
+                    id: request.clone(),
+                    approve: matches!(args.command, Command::Approve { .. }),
+                })
+                .await
+                .context("respond to the pending Relay device")?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Tasks { id } => {
@@ -157,7 +181,7 @@ pub(super) async fn start_tui_host(
         }
         HostTransport::Relay => start_relay_and_invite(tool_dir, options)
             .await
-            .map(vanora_tui::PairingInvite::Relay),
+            .map(|(invitation, admin)| vanora_tui::PairingInvite::Relay { invitation, admin }),
     }
 }
 
@@ -213,7 +237,7 @@ async fn start_pairing_core(
 async fn start_relay_and_invite(
     tool_dir: Option<PathBuf>,
     options: RemoteOptions,
-) -> Result<RelayInvitation> {
+) -> Result<(RelayInvitation, RemoteServerClient)> {
     let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
     if settings.uses_vanora_account() {
         vanora_core::resolve_vanora_relay_token().await?;
@@ -225,10 +249,16 @@ async fn start_relay_and_invite(
         Some(name) => name,
         None => default_pair_name(host_ip(&Url::parse(&url)?)?),
     };
-    client
-        .create_relay_invitation(&settings, name, certificate)
+    let invitation = client
+        .create_relay_invitation(&RelayInviteOptions {
+            settings,
+            name,
+            certificate,
+            auto_approve_same_account: options.relay_auto_approve_same_account,
+        })
         .await
-        .context("register Core with the configured Relay")
+        .context("register Core with the configured Relay")?;
+    Ok((invitation, client))
 }
 
 async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -> Result<()> {

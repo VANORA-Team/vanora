@@ -168,7 +168,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use vanora_client::{
         LanHostCredentials, LanInvitation, RemoteServerClient, RemoteServerHttpError,
-        relay::{RelayHostCredentials, RelayInvitation, RelaySettings},
+        relay::{RelayHostCredentials, RelayPairingCode, RelaySettings},
     };
 
     const RELAY_TOKEN: &str = "relay-fixture-only-0123456789abcdef0123456789abcdef";
@@ -188,6 +188,8 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             link: &str,
             settings: &RelaySettings,
             device: &str,
+            core: &Core<'_>,
+            approve: bool,
         ) -> anyhow::Result<Paired> {
             match self {
                 Self::Direct => {
@@ -196,15 +198,21 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
                     Ok(Paired::Direct(invite.pair(device.into()).await?))
                 }
                 Self::Relay => {
-                    let invite = RelayInvitation::decode(link)?;
-                    assert_eq!(invite.name(), CORE_HOSTNAME);
-                    let (_, paired) = invite
-                        .pair(settings, device.into(), || {
+                    let pairing =
+                        RelayPairingCode::parse(link)?.pair(settings, device.into(), || {
                             Box::pin(async {
                                 anyhow::bail!("static Relay must not resolve an account token")
                             })
-                        })
-                        .await?;
+                        });
+                    tokio::pin!(pairing);
+                    let (name, paired) = tokio::select! {
+                        result = &mut pairing => result?,
+                        decision = core.answer_request(device, approve) => {
+                            decision?;
+                            pairing.await?
+                        }
+                    };
+                    assert_eq!(name, CORE_HOSTNAME);
                     Ok(Paired::Relay(paired))
                 }
             }
@@ -229,6 +237,54 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             let mut command = self.0.binary_command();
             command.env("VANORA_DAEMON_FILE", self.0.0.join("daemon.json"));
             command
+        }
+
+        async fn answer_request(&self, device: &str, approve: bool) -> anyhow::Result<()> {
+            let id = tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let mut command = self.command();
+                    command.args(["remote-control", "pending"]);
+                    let output = tokio::process::Command::from(command)
+                        .kill_on_drop(true)
+                        .output()
+                        .await?;
+                    ensure!(
+                        output.status.success(),
+                        "list pending Relay request: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    if let Some(line) = String::from_utf8(output.stdout)?.lines().next() {
+                        let (id, remainder) =
+                            line.split_once("  ").context("missing request id")?;
+                        let (name, fingerprint) = remainder
+                            .rsplit_once("  ")
+                            .context("missing device fingerprint")?;
+                        assert_eq!(name, device);
+                        assert_eq!(fingerprint.len(), 64);
+                        let devices = self
+                            .command()
+                            .args(["remote-control", "devices"])
+                            .output()?;
+                        ensure!(devices.status.success(), "list paired devices");
+                        assert!(!String::from_utf8(devices.stdout)?.contains(device));
+                        return Ok::<_, anyhow::Error>(id.to_owned());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("wait for host-local approval request")??;
+            let command = if approve { "approve" } else { "decline" };
+            let output = self
+                .command()
+                .args(["remote-control", command, &id])
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "respond to Relay request: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
         }
     }
     impl Drop for Core<'_> {
@@ -284,16 +340,21 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             &json!({"relay_url": relay_url, "hostname": CORE_HOSTNAME, "listen": {"interface": interface_id, "port": 0}}),
         )?,
     )?;
-    let output = core
+    // The detached Core can inherit the launcher's output handles on Windows.
+    // A file lets the test read the launcher's diagnostic without waiting for Core to exit.
+    let startup_log = project.0.join("core-start.log");
+    let status = core
         .command()
         .args(["remote-control", "start", "--lan"])
         .arg("--tool-dir")
         .arg(&project.0)
-        .output()?;
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&startup_log)?)
+        .status()?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "start Core: {}",
-        String::from_utf8_lossy(&output.stderr)
+        fs::read_to_string(startup_log)?
     );
     let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
         .context("Core did not publish an endpoint")?;
@@ -354,30 +415,57 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     };
 
     let mut clients = Vec::new();
+    let old_code = issue(Route::Relay)?;
+    let denied_code = issue(Route::Relay)?;
+    assert_ne!(old_code, denied_code);
+    assert!(RelayPairingCode::parse("VANORA-RELAY:old-invitation").is_err());
+    for (code, expected, approve) in [
+        (&old_code, "Pairing code is unavailable", true),
+        (&denied_code, "host declined", false),
+        (&denied_code, "Pairing code is unavailable", true),
+    ] {
+        let error = Route::Relay
+            .pair(code, &settings, "declined fixture", &core, approve)
+            .await
+            .err()
+            .context("replaced or denied code paired a device")?;
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
     for (route, device) in [
         (Route::Direct, "direct fixture"),
         (Route::Relay, "relay fixture"),
     ] {
         let link = issue(route)?;
         assert!(!link.contains(RELAY_TOKEN));
-        let paired = route.pair(&link, &settings, device).await?;
-        expired(
-            route
-                .pair(&link, &settings, device)
-                .await
-                .err()
-                .context("invitation was reusable")?,
-        );
-        let expired_link = issue(route)?;
-        rusqlite::Connection::open(project.1.join(".vanora").join("grants.sqlite"))?
-            .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
-        expired(
-            route
-                .pair(&expired_link, &settings, device)
-                .await
-                .err()
-                .context("expired invitation worked")?,
-        );
+        let paired = route.pair(&link, &settings, device, &core, true).await?;
+        let reuse = route
+            .pair(&link, &settings, device, &core, true)
+            .await
+            .err()
+            .context("invitation was reusable")?;
+        match route {
+            Route::Direct => {
+                expired(reuse);
+                let expired_link = issue(route)?;
+                rusqlite::Connection::open(project.1.join(".vanora").join("grants.sqlite"))?
+                    .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
+                expired(
+                    route
+                        .pair(&expired_link, &settings, device, &core, true)
+                        .await
+                        .err()
+                        .context("expired invitation worked")?,
+                );
+            }
+            Route::Relay => {
+                assert_eq!(link.len(), 24);
+                assert_eq!(link.split('-').count(), 5);
+                assert!(
+                    format!("{reuse:#}").contains("Pairing code is unavailable"),
+                    "{reuse:#}"
+                );
+            }
+        }
 
         let client = paired.client(&settings)?;
         assert_eq!(

@@ -1,9 +1,8 @@
 //! Core device pairing over direct TLS and Relay tunnels.
 
 use std::{
-    fs,
     net::SocketAddr,
-    path::{Path as FsPath, PathBuf},
+    path::Path as FsPath,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,7 +17,6 @@ use axum::{
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
-use vanora_client::relay::{RelayChallenge, RelayHost, RelayHostIdentity, RelaySettings};
 use vanora_protocol::lan::{
     INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
     PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
@@ -30,6 +28,8 @@ use crate::{
     grants::{SessionGrantStore, now_ms, token_digest},
     sync::mutex_lock,
 };
+
+mod relay;
 
 pub(crate) const DEVICE_TOKEN_PREFIX: &str = "vlan_";
 /// Minimum interval between expired pairing invitation DELETE writes triggered
@@ -48,17 +48,18 @@ CREATE TABLE IF NOT EXISTS lan_devices (
 );";
 
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
-    router
-        .route("/v2/lan/invitations", post(invite))
-        .route("/v2/lan/relay-invitations", post(relay_invite))
-        .route("/v2/lan/advertised-invitations", post(advertise_invite))
-        .route(
-            "/v2/lan/advertised-invitations/{locator}",
-            get(sealed_invitation),
-        )
-        .route("/v2/lan/pair", post(pair))
-        .route("/v2/lan/devices", get(list))
-        .route("/v2/lan/devices/{id}", delete(revoke))
+    relay::routes(
+        router
+            .route("/v2/lan/invitations", post(invite))
+            .route("/v2/lan/advertised-invitations", post(advertise_invite))
+            .route(
+                "/v2/lan/advertised-invitations/{locator}",
+                get(sealed_invitation),
+            )
+            .route("/v2/lan/pair", post(pair))
+            .route("/v2/lan/devices", get(list))
+            .route("/v2/lan/devices/{id}", delete(revoke)),
+    )
 }
 
 fn secret() -> String {
@@ -131,20 +132,9 @@ impl SessionGrantStore {
         if deleted == 0 {
             return Ok(None);
         }
-        let device = PairedDevice {
-            id: Uuid::new_v4().to_string(),
-            name: device_name,
-        };
-        let bearer_token = format!("{DEVICE_TOKEN_PREFIX}{}", secret());
-        transaction.execute(
-            "INSERT INTO lan_devices (id, name, token_hash) VALUES (?1, ?2, ?3)",
-            params![device.id, device.name, token_digest(&bearer_token)],
-        )?;
+        let response = insert_device(&transaction, device_name)?;
         transaction.commit()?;
-        Ok(Some(PairingResponse {
-            device,
-            bearer_token,
-        }))
+        Ok(Some(response))
     }
 
     fn maybe_cleanup_expired_invitation(
@@ -185,11 +175,29 @@ impl SessionGrantStore {
     }
 }
 
+fn insert_device(
+    connection: &rusqlite::Connection,
+    device_name: String,
+) -> Result<PairingResponse> {
+    let device = PairedDevice {
+        id: Uuid::new_v4().to_string(),
+        name: device_name,
+    };
+    let bearer_token = format!("{DEVICE_TOKEN_PREFIX}{}", secret());
+    connection.execute(
+        "INSERT INTO lan_devices (id, name, token_hash) VALUES (?1, ?2, ?3)",
+        params![device.id, device.name, token_digest(&bearer_token)],
+    )?;
+    Ok(PairingResponse {
+        device,
+        bearer_token,
+    })
+}
+
 pub(crate) struct PairingDiscovery {
     address: SocketAddr,
     state: Mutex<DiscoveryState>,
-    relay: tokio::sync::Mutex<Option<RelayHost>>,
-    relay_identity: PathBuf,
+    relay: relay::RelayPairing,
 }
 
 #[derive(Default)]
@@ -230,8 +238,7 @@ impl PairingDiscovery {
         Self {
             address,
             state: Mutex::default(),
-            relay: tokio::sync::Mutex::default(),
-            relay_identity: grants_database.with_extension("relay-identity.json"),
+            relay: relay::RelayPairing::new(grants_database),
         }
     }
 
@@ -306,64 +313,6 @@ async fn invite(
         [(header::CACHE_CONTROL, "no-store")],
         Json(PairingChallenge { code }),
     ))
-}
-
-async fn relay_invite(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Json(settings): Json<RelaySettings>,
-) -> Result<PrivateJson<RelayChallenge>, StatusCode> {
-    authorize(&headers, &state.owner_token)?;
-    if headers.contains_key(header::ORIGIN) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let settings = settings.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let pairing = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let mut hosting = pairing.relay.lock().await;
-    if hosting
-        .as_ref()
-        .is_none_or(|host| !host.uses_settings(&settings))
-    {
-        let path = pairing.relay_identity.clone();
-        let identity = blocking(move || relay_host_identity(&path)).await?;
-        let host = RelayHost::start(settings, identity, pairing.address, || {
-            Box::pin(vanora_core::resolve_vanora_relay_token())
-        })
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        *hosting = Some(host);
-    }
-    let host = hosting.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    host.wait_ready()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let challenge = host.challenge(issue_invite(&state).await?);
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(challenge)))
-}
-
-fn relay_host_identity(path: &FsPath) -> Result<RelayHostIdentity> {
-    match fs::read(path) {
-        Ok(saved) => return Ok(serde_json::from_slice(&saved)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // The private routing keys should have the same restrictive file mode as
-    // the managed Core's TLS key. The grant database may use a broader mode.
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| FsPath::new("."));
-    let identity = RelayHostIdentity::generate()?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(file.as_file_mut(), &identity)?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(identity),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(serde_json::from_slice(&fs::read(path)?)?)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 async fn issue_invite(state: &ServerState) -> Result<String, StatusCode> {

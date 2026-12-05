@@ -2195,6 +2195,10 @@ async fn run_with_args(
                         );
                         continue;
                     }
+                    if let Action::DecideRelayPairing(approve) = action {
+                        hosts::decide_relay_pairing(&mut tabs[active_tab], approve, &event_tx);
+                        continue;
+                    }
                     let mode = hosts.mode_mut(&tabs[active_tab]);
                     match action {
                         Action::Quit => break 'session,
@@ -3758,6 +3762,7 @@ async fn run_with_args(
                         | Action::OpenRemote
                         | Action::StartHost(_)
                         | Action::CopyPairingInvitation(..)
+                        | Action::DecideRelayPairing(_)
                         | Action::None => {}
                     }
                     if let Some((source_id, point)) = tabs[active_tab].app.pending_branch.take() {

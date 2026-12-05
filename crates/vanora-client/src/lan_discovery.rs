@@ -65,59 +65,72 @@ impl LanPairingCode {
             .to_ascii_lowercase()
     }
 
-    fn digest(&self, domain: &[u8]) -> digest::Digest {
+    pub(crate) fn digest(&self, domain: &[u8]) -> digest::Digest {
         let mut digest = digest::Context::new(&digest::SHA256);
         digest.update(domain);
         digest.update(&self.0);
         digest.finish()
     }
 
-    fn key(&self) -> Result<aead::LessSafeKey> {
-        let hash = self.digest(INVITATION_CONTEXT);
+    fn key(&self, context: &[u8]) -> Result<aead::LessSafeKey> {
+        let hash = self.digest(context);
         aead::UnboundKey::new(&aead::AES_128_GCM, &hash.as_ref()[..16])
             .map(aead::LessSafeKey::new)
-            .map_err(|_| anyhow::anyhow!("initialize LAN pairing key"))
+            .map_err(|_| anyhow::anyhow!("initialize pairing key"))
     }
 
     pub(crate) fn seal(&self, invitation: &LanInvitation) -> Result<String> {
+        self.seal_payload(invitation, INVITATION_CONTEXT, MAX_SEALED_INVITATION_LEN)
+    }
+
+    pub(crate) fn seal_payload(
+        &self,
+        invitation: &impl serde::Serialize,
+        context: &[u8],
+        limit: usize,
+    ) -> Result<String> {
         let mut nonce = [0; aead::NONCE_LEN];
         fill_random(&mut nonce)?;
         let mut payload = serde_json::to_vec(invitation)?;
-        self.key()?
+        self.key(context)?
             .seal_in_place_append_tag(
                 aead::Nonce::assume_unique_for_key(nonce),
-                aead::Aad::from(INVITATION_CONTEXT),
+                aead::Aad::from(context),
                 &mut payload,
             )
-            .map_err(|_| anyhow::anyhow!("encrypt LAN invitation"))?;
+            .map_err(|_| anyhow::anyhow!("encrypt pairing invitation"))?;
         let encoded = URL_SAFE_NO_PAD.encode([nonce.as_slice(), &payload].concat());
-        ensure!(
-            encoded.len() <= MAX_SEALED_INVITATION_LEN,
-            "LAN invitation is too large for discovery"
-        );
+        ensure!(encoded.len() <= limit, "pairing invitation is too large");
         Ok(encoded)
     }
 
     fn open(&self, encoded: &str) -> Result<LanInvitation> {
-        ensure!(
-            encoded.len() <= MAX_SEALED_INVITATION_LEN,
-            "LAN invitation is too large for discovery"
-        );
+        let invite: LanInvitation =
+            self.open_payload(encoded, INVITATION_CONTEXT, MAX_SEALED_INVITATION_LEN)?;
+        invite.validate()?;
+        Ok(invite)
+    }
+
+    pub(crate) fn open_payload<T: serde::de::DeserializeOwned>(
+        &self,
+        encoded: &str,
+        context: &[u8],
+        limit: usize,
+    ) -> Result<T> {
+        ensure!(encoded.len() <= limit, "pairing invitation is too large");
         let mut payload = URL_SAFE_NO_PAD.decode(encoded)?;
         let (nonce, ciphertext) = payload
             .split_first_chunk_mut::<{ aead::NONCE_LEN }>()
-            .context("missing LAN invitation nonce")?;
+            .context("missing pairing invitation nonce")?;
         let plaintext = self
-            .key()?
+            .key(context)?
             .open_in_place(
                 aead::Nonce::assume_unique_for_key(*nonce),
-                aead::Aad::from(INVITATION_CONTEXT),
+                aead::Aad::from(context),
                 ciphertext,
             )
-            .map_err(|_| anyhow::anyhow!("authenticate LAN invitation"))?;
-        let invite: LanInvitation = serde_json::from_slice(plaintext)?;
-        invite.validate()?;
-        Ok(invite)
+            .map_err(|_| anyhow::anyhow!("authenticate pairing invitation"))?;
+        Ok(serde_json::from_slice(plaintext)?)
     }
 
     pub async fn discover_invitation(&self) -> Result<LanInvitation> {

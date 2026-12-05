@@ -1,12 +1,15 @@
 //! Named Vanora server connections available to the terminal frontend.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin};
+use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use vanora_client::{
     LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
-    relay::{RelayHostCredentials, RelayInvitation, RelaySettings},
+    relay::{
+        RelayHostCredentials, RelayInvitation, RelayPairingCode, RelayPairingDecision,
+        RelayPendingDevice, RelaySettings,
+    },
 };
 use vanora_protocol::lan::INVITE_TTL_SECONDS;
 use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
@@ -39,14 +42,17 @@ impl HostTransport {
 
     fn invitation_prompt(self) -> &'static str {
         match self {
-            Self::Relay => "Paste the Relay invitation link",
+            Self::Relay => "Enter the pairing code for the configured Relay",
             Self::Lan => "Enter pairing code or paste scanned link",
         }
     }
 }
 
 pub enum PairingInvite {
-    Relay(RelayInvitation),
+    Relay {
+        invitation: RelayInvitation,
+        admin: RemoteServerClient,
+    },
     Lan(LanPairingInvitation),
 }
 
@@ -63,6 +69,15 @@ pub(crate) struct HostInvitation {
     name: String,
     code: String,
     qr: Option<PairingQr>,
+    relay: Option<Box<RelayApproval>>,
+}
+
+struct RelayApproval {
+    id: String,
+    admin: RemoteServerClient,
+    pending: Option<RelayPendingDevice>,
+    responding: bool,
+    _monitor: Option<tokio::sync::watch::Sender<()>>,
 }
 
 pub(crate) enum HostPicker {
@@ -274,6 +289,14 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                 ));
             }
             KeyCode::Char('r' | 'R') => return Some(Action::StartHost(invitation.transport)),
+            KeyCode::Enter | KeyCode::Backspace
+                if invitation
+                    .relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.pending.is_some() && !relay.responding) =>
+            {
+                return Some(Action::DecideRelayPairing(key.code == KeyCode::Enter));
+            }
             _ => {}
         },
         HostPicker::HostError(transport, _) if matches!(key.code, KeyCode::Char('r' | 'R')) => {
@@ -670,8 +693,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                     &format!("{} · Esc cancel", transport.invitation_prompt()),
                 ));
             } else {
-                if *transport == HostTransport::Lan
-                    && input.len() <= 24
+                if input.len() <= 24
                     && input
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b' '))
@@ -815,7 +837,59 @@ pub(crate) fn begin_hosting(
         let result = start_host(transport, directory)
             .await
             .map_err(|error| format!("{error:#}"));
-        let _ = event_tx.send((id, UiEvent::HostInvitationCreated(transport, result)));
+        let relay = match &result {
+            Ok(PairingInvite::Relay { invitation, admin }) => {
+                Some((invitation.id.clone(), admin.clone()))
+            }
+            _ => None,
+        };
+        let (monitor, watcher) = match &relay {
+            Some(_) => {
+                let (monitor, watcher) = tokio::sync::watch::channel(());
+                (Some(monitor), Some(watcher))
+            }
+            None => (None, None),
+        };
+        if event_tx
+            .send((
+                id,
+                UiEvent::HostInvitationCreated(transport, result, monitor),
+            ))
+            .is_err()
+        {
+            return;
+        }
+        if let Some(((invitation_id, admin), mut watcher)) = relay.zip(watcher) {
+            let poll = async {
+                let mut previous = None;
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if let Ok(device) = admin.pending_relay_pairing(Some(&invitation_id)).await
+                        && device != previous
+                    {
+                        previous = device.clone();
+                        if event_tx
+                            .send((
+                                id,
+                                UiEvent::RelayPairingPending {
+                                    invitation_id: invitation_id.clone(),
+                                    device,
+                                },
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _ = watcher.changed() => {}
+                _ = tokio::time::timeout(Duration::from_secs(INVITE_TTL_SECONDS), poll) => {}
+            }
+        }
     });
 }
 
@@ -823,6 +897,7 @@ pub(crate) fn finish_hosting(
     app: &mut App,
     transport: HostTransport,
     result: std::result::Result<PairingInvite, String>,
+    monitor: Option<tokio::sync::watch::Sender<()>>,
 ) {
     let invitation = result.and_then(|pairing| {
         let invitation = match pairing {
@@ -833,13 +908,21 @@ pub(crate) fn finish_hosting(
                     name: pairing.invitation.name,
                     code: pairing.pairing_code.to_string(),
                     qr: PairingQr::new(&qr_text),
+                    relay: None,
                 }
             }
-            PairingInvite::Relay(invite) => HostInvitation {
+            PairingInvite::Relay { invitation, admin } => HostInvitation {
                 transport,
-                name: invite.name().to_owned(),
-                code: invite.encode().map_err(|error| format!("{error:#}"))?,
+                name: invitation.name,
+                code: invitation.code,
                 qr: None,
+                relay: Some(Box::new(RelayApproval {
+                    id: invitation.id,
+                    admin,
+                    pending: None,
+                    responding: false,
+                    _monitor: monitor,
+                })),
             },
         };
         Ok(invitation)
@@ -859,6 +942,81 @@ pub(crate) fn finish_hosting(
                 sanitize_terminal_text(&error),
             ));
         }
+    }
+}
+
+fn relay_approval(app: &mut App) -> Option<&mut RelayApproval> {
+    let Some(HostPicker::ShowInvitation(invite)) = &mut app.host_picker else {
+        return None;
+    };
+    invite.relay.as_deref_mut()
+}
+
+pub(crate) fn show_relay_pending(
+    app: &mut App,
+    invitation_id: String,
+    device: Option<RelayPendingDevice>,
+) {
+    if let Some(relay) = relay_approval(app).filter(|relay| relay.id == invitation_id) {
+        relay.pending = device;
+    }
+}
+
+pub(crate) fn decide_relay_pairing(
+    requester: &mut Tab,
+    approve: bool,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let Some(relay) = relay_approval(&mut requester.app) else {
+        return;
+    };
+    let Some(device) = relay.pending.as_ref().filter(|_| !relay.responding) else {
+        return;
+    };
+    let request = RelayPairingDecision {
+        id: device.id.clone(),
+        approve,
+    };
+    relay.responding = true;
+    let id = requester.id;
+    let client = relay.admin.clone();
+    let invitation_id = relay.id.clone();
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let result = client
+            .decide_relay_pairing(&request)
+            .await
+            .map(|()| approve)
+            .map_err(|error| format!("{error:#}"));
+        let _ = event_tx.send((
+            id,
+            UiEvent::RelayPairingDecided {
+                invitation_id,
+                result,
+            },
+        ));
+    });
+}
+
+pub(crate) fn finish_relay_decision(
+    app: &mut App,
+    invitation_id: String,
+    result: std::result::Result<bool, String>,
+) {
+    if let Some(relay) = relay_approval(app).filter(|relay| relay.id == invitation_id) {
+        relay.responding = false;
+        if result.is_ok() {
+            relay.pending = None;
+        }
+        let status = match result {
+            Ok(true) => "Relay device approved".to_owned(),
+            Ok(false) => "Relay device declined".to_owned(),
+            Err(error) => format!(
+                "Could not respond to the Relay device: {}",
+                sanitize_terminal_text(&error)
+            ),
+        };
+        app.set_flash(status, Duration::from_secs(4));
     }
 }
 
@@ -884,29 +1042,6 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
             INVITE_TTL_SECONDS / 60
         )),
     );
-    if invite.transport == HostTransport::Relay {
-        paint_line(
-            frame,
-            2,
-            Line::styled("C copy link · R regenerate · Esc close", theme::fg("dim")),
-        );
-        let width = usize::from(area.width);
-        for (offset, chunk) in invite
-            .code
-            .as_bytes()
-            .chunks(width.max(1))
-            .take(usize::from(area.height.saturating_sub(4)))
-            .enumerate()
-        {
-            paint_line(
-                frame,
-                4 + offset,
-                Line::raw(String::from_utf8_lossy(chunk).into_owned()),
-            );
-        }
-        paint_flash(frame, app);
-        return true;
-    }
     paint_line(
         frame,
         2,
@@ -920,6 +1055,37 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
         3,
         Line::styled("C copy code · R regenerate · Esc close", theme::fg("dim")),
     );
+    if let Some(relay) = &invite.relay {
+        if let Some(device) = &relay.pending {
+            // Keep the device and its controls visible even in a short terminal.
+            let prompt_row = usize::from(area.height.saturating_sub(2).min(5));
+            let name = sanitize_terminal_text(&device.name);
+            let fingerprint = device.fingerprint.get(..16).unwrap_or(&device.fingerprint);
+            paint_line(
+                frame,
+                prompt_row,
+                Line::raw(format!("Pair with {name} ({fingerprint})?")),
+            );
+            let controls = if relay.responding {
+                "Sending decision…"
+            } else {
+                "Enter approve · Backspace decline"
+            };
+            paint_line(
+                frame,
+                prompt_row + 1,
+                Line::styled(controls, theme::fg("dim")),
+            );
+        } else {
+            paint_line(
+                frame,
+                5,
+                Line::raw("Enter the code in /remote on the other device."),
+            );
+        }
+        paint_flash(frame, app);
+        return true;
+    }
     let qr_row = 5;
     let qr = invite
         .qr
@@ -1328,7 +1494,7 @@ impl Hosts {
                         let options = RemoteOptions::load()?;
                         let settings =
                             RelaySettings::from_configured_url(options.relay_url.as_deref())?;
-                        let (name, credentials) = RelayInvitation::decode(&link)?
+                        let (name, credentials) = RelayPairingCode::parse(&link)?
                             .pair(&settings, device, || {
                                 Box::pin(vanora_core::resolve_vanora_relay_token())
                             })
@@ -1856,6 +2022,7 @@ mod tests {
                 },
                 pairing_code: vanora_client::LanPairingCode::parse(code).unwrap(),
             })),
+            None,
         );
         let action = handle_picker_key(
             &mut app,
@@ -1867,11 +2034,60 @@ mod tests {
     }
 
     #[test]
+    fn relay_code_and_pending_request_fit_a_short_terminal() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        crate::widgets::init_test_theme();
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        let code = "AAAA-AAAA-AAAA-AAAA-AAAA";
+        finish_hosting(
+            &mut app,
+            HostTransport::Relay,
+            Ok(PairingInvite::Relay {
+                invitation: RelayInvitation {
+                    id: "fixture-invitation".into(),
+                    name: "fixture-host".into(),
+                    code: code.into(),
+                },
+                admin: RemoteServerClient::new("http://127.0.0.1:7717", "fixture").unwrap(),
+            }),
+            None,
+        );
+        let device = RelayPendingDevice {
+            id: "fixture-request".into(),
+            name: "fixture-device".into(),
+            fingerprint: "a".repeat(64),
+        };
+        show_relay_pending(&mut app, "fixture-invitation".into(), Some(device));
+        for height in [5, 18] {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal
+                .draw(|frame| assert!(draw_invitation(&app, frame)))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = buffer
+                .content()
+                .chunks(80)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            assert!(rows.iter().any(|row| row.contains(code)));
+            assert!(rows.iter().any(|row| row.contains("fixture-device")));
+            assert!(rows.iter().any(|row| row.contains("Backspace decline")));
+        }
+        for (key, approve) in [(KeyCode::Enter, true), (KeyCode::Backspace, false)] {
+            assert!(matches!(
+                handle_picker_key(&mut app, KeyEvent::new(key, KeyModifiers::NONE)),
+                Some(Action::DecideRelayPairing(decision)) if decision == approve
+            ));
+        }
+    }
+
+    #[test]
     fn host_picker_keeps_pairing_errors_visible_and_can_retry() {
         crate::widgets::init_test_theme();
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let message = "Pairing codes require an updated background Core";
-        finish_hosting(&mut app, HostTransport::Lan, Err(message.to_owned()));
+        finish_hosting(&mut app, HostTransport::Lan, Err(message.to_owned()), None);
         let panel = render_picker(&app, 80, usize::MAX);
         assert!(
             panel

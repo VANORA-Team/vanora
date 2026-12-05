@@ -24,6 +24,8 @@ const DEFAULT_PORT: u16 = 7717;
 pub struct RemoteOptions {
     pub relay_url: Option<String>,
     pub hostname: Option<String>,
+    #[serde(default)]
+    pub relay_auto_approve_same_account: bool,
     listen: Option<Listen>,
 }
 
@@ -98,6 +100,7 @@ impl RemoteOptions {
 pub(crate) struct Advanced {
     fields: [LineEditor; LABELS.len()],
     listen: Option<Listen>,
+    relay_auto_approve_same_account: bool,
     pub(crate) interface_picker: Option<InterfacePicker>,
     pub(crate) selected: usize,
     pub(crate) error: Option<String>,
@@ -121,6 +124,7 @@ impl Advanced {
                 LineEditor::at_end(options.hostname.unwrap_or_default()),
             ],
             listen: options.listen,
+            relay_auto_approve_same_account: options.relay_auto_approve_same_account,
             interface_picker: None,
             selected: 0,
             error,
@@ -228,6 +232,7 @@ impl Advanced {
         Ok(RemoteOptions {
             relay_url,
             hostname: hostname.map(str::to_owned),
+            relay_auto_approve_same_account: self.relay_auto_approve_same_account,
             listen: self.listen.clone(),
         })
     }
