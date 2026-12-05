@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{AgentEvent, ProviderRequestOptions, ProviderResponse};
 
-use super::is_context_overflow_error;
+use super::context::is_context_overflow_error;
 
 /// Agent-level automatic retry policy resolved from session settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
