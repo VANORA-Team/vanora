@@ -91,6 +91,10 @@ wit-bindgen = "=0.63.0"
 wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
 
+[profile.test]
+# Keep file and line numbers in backtraces without full debug information.
+debug = "line-tables-only"
+
 [profile.release]
 # Whole-program optimisation for the shipped binaries; costs release build time, not dev builds.
 lto = "thin"
