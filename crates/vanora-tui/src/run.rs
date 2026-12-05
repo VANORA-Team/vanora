@@ -3240,7 +3240,9 @@ async fn run_with_args(
                                 SettingsRow::ShowTips => {
                                     let value =
                                         app_tui_preferences(&tabs[active_tab].app).next_show_tips();
-                                    tabs[active_tab].app.show_tips = value;
+                                    for tab in &mut tabs {
+                                        tab.app.show_tips = value;
+                                    }
                                     tabs[active_tab].app.status =
                                         match preferences::set_show_tips(value) {
                                             Ok(()) => format!("Show tips: {}", bool_value(value)),
