@@ -147,9 +147,11 @@ If a previous manual installation occupies `/usr/local/bin/vanora`, move that en
 
 The CLI starts a private executable inside `Vanora.app` when it needs desktop access. To grant permissions manually, open System Settings → Privacy & Security, choose the permission, and select `/Applications/Vanora.app`.
 
-For private submodules, configure the Actions secret `VANORA_CI_REPOSITORIES_TOKEN` with read access to this repository and its Sandbox and TUI SDK submodule repositories. Self-hosted jobs use runner Git credentials without prompting when the secret is absent. A manual Rust CI run can select `windows_hosted` to build and test on GitHub-hosted Windows.
-
-Every branch push starts the Rust CI workflow. The macOS, Linux, and Windows groups run independently. Each group starts builds after its checks pass. After a build succeeds, its release steps package and upload the CI artifact from the same runner. Native graphical acceptance uses the resulting package in a dedicated graphical login.
+Pull requests and branch pushes run public source checks on GitHub-hosted
+Linux. The default branch runs macOS, Linux, and Windows checks before
+packaging release artifacts. A manual run on that branch can select
+`windows_hosted` to use GitHub-hosted Windows. Native graphical acceptance
+uses the resulting package in a dedicated graphical login.
 
 To build the installer locally, run the following commands on a Mac from the repository root.
 

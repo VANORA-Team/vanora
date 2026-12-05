@@ -1,10 +1,8 @@
 name: Rust CI
 
 on:
-  # Every branch push runs CI. There is no pull_request trigger: fork PRs must not reach the
-  # self-hosted runners, and a same-repo PR is already covered by the push of its branch, so the
-  # trigger only ran each PR a second time.
   push:
+  pull_request:
   workflow_dispatch:
     inputs:
       windows_hosted:
@@ -15,17 +13,64 @@ on:
 permissions:
   contents: read
 
-env:
-  VANORA_CI_USE_REPOSITORY_TOKEN: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN != '' }}
-
 concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 
 jobs:
+  source-checks:
+    name: Public source checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Scan source and new commits for credentials
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          scanner_dir=$(mktemp -d)
+          snapshot=$(mktemp -d)
+          trap 'rm -rf "$scanner_dir" "$snapshot"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            -o "$scanner_dir/gitleaks.tar.gz"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
+            "$scanner_dir/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$scanner_dir/gitleaks.tar.gz" -C "$scanner_dir" gitleaks
+          git archive HEAD | tar -xf - -C "$snapshot"
+          "$scanner_dir/gitleaks" dir --config .gitleaks.toml --redact=100 "$snapshot"
+          range="-1 HEAD"
+          if [[ "$SCAN_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${SCAN_BASE}^{commit}" 2>/dev/null; then
+            range="$SCAN_BASE..HEAD"
+          fi
+          "$scanner_dir/gitleaks" git --config .gitleaks.toml --redact=100 --log-opts="$range"
+      - name: Check locked dependencies for vulnerabilities
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit
+      - name: Run Clippy on proposed changes
+        if: github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   # macOS
   macos-checks:
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     name: macOS check (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -34,15 +79,15 @@ jobs:
         runner: [macos-15, macos-15-intel]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -76,17 +121,15 @@ jobs:
             arch: x86_64
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # Hosted runners use HTTPS for the submodules. A private submodule
-          # needs repository read access beyond the workflow token.
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build macOS release binary
         run: >-
@@ -140,7 +183,7 @@ jobs:
           printf '%s\n' "$probe"
 
       - name: Release · Upload macOS installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vanora-${{ matrix.target }}
           path: target/vanora-${{ matrix.target }}.pkg
@@ -150,21 +193,21 @@ jobs:
 
   # Linux
   linux-checks:
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     name: Linux check (x64, Debian 13)
     runs-on: [self-hosted, linux, x64, docker-debian13]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
-          submodules: ${{ env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true' && 'recursive' || 'false' }}
-      - if: env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true'
-        uses: ./.github/actions/checkout-sandbox
-      - uses: dtolnay/rust-toolchain@stable
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -193,9 +236,7 @@ jobs:
 
       # The TUI SDK submodule is its own Cargo package, excluded from the root
       # workspace and checked out alongside crates/vanora-sandbox via recursive
-      # submodules (or ./.github/actions/checkout-sandbox, which runs
-      # `git submodule update --init --recursive`), so check the pinned revision
-      # here.
+      # submodules. Check the pinned revision here.
       - name: Check TUI SDK formatting
         run: cargo fmt --manifest-path crates/vanora-tui-sdk/Cargo.toml --all -- --check
 
@@ -248,17 +289,15 @@ jobs:
             packages: gcc-riscv64-linux-gnu g++-riscv64-linux-gnu
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
-          submodules: ${{ env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true' && 'recursive' || 'false' }}
-      - if: env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true'
-        uses: ./.github/actions/checkout-sandbox
-      - uses: dtolnay/rust-toolchain@stable
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Debian cross compiler
         if: matrix.packages != ''
@@ -299,7 +338,7 @@ jobs:
           -C "target/${TARGET}/release" vanora
 
       - name: Release · Upload Linux archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vanora-${{ matrix.target }}
           path: target/vanora-${{ matrix.target }}.tar.gz
@@ -309,21 +348,21 @@ jobs:
 
   # Windows
   windows-checks:
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     name: Windows check (x64)
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
-          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
-      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
-        uses: ./.github/actions/checkout-sandbox
-      - uses: dtolnay/rust-toolchain@stable
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -345,15 +384,14 @@ jobs:
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.VANORA_CI_REPOSITORIES_TOKEN || github.token }}
           persist-credentials: false
-          submodules: ${{ (inputs.windows_hosted || env.VANORA_CI_USE_REPOSITORY_TOKEN == 'true') && 'recursive' || 'false' }}
-      - if: ${{ !inputs.windows_hosted && env.VANORA_CI_USE_REPOSITORY_TOKEN != 'true' }}
-        uses: ./.github/actions/checkout-sandbox
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Windows release binary
         run: >-
@@ -361,7 +399,7 @@ jobs:
           --package vanora-cli
 
       - name: Release · Upload Windows binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vanora-x86_64-pc-windows-msvc
           path: target/release/vanora.exe

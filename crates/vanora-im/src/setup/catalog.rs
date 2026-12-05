@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn the_discord_bot_id_comes_from_the_token() {
         // "123456789012345678" in unpadded base64url.
-        let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.secret";
+        let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.secret"; // gitleaks:allow
         assert_eq!(discord_bot_id(token).as_deref(), Some("123456789012345678"));
         assert_eq!(discord_bot_id("not-a-token"), None);
         let url = discord_invite_url("123456789012345678");
