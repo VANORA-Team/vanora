@@ -1,10 +1,16 @@
-//! The MCP configuration picker uses the same dock, rows and cursor as other pickers.
+//! MCP configuration picker.
 
+use super::picker::{
+    PickerBlock, SELECT_CURSOR, dim_row, error_row, header_row, hint_steps_text, muted_row,
+    primary_display_keys, select_row, warning_row,
+};
+use super::rows::query_line_window;
 use crate::mcp_picker::{
     Field, Page, Scope, TextField, Transport, clipboard_field, enabled_setting,
 };
-
-use super::*;
+use crate::widgets::text;
+use crate::{App, display_width, keymap, sanitize_single_line, theme};
+use ratatui::{style::Modifier, text::Line};
 
 pub(super) fn picker_block(app: &App, width: u16) -> PickerBlock {
     let Some(picker) = &app.mcp_picker else {
