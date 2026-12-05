@@ -77,7 +77,11 @@ manual approval.
   device credential and pins the host certificate. Reconnect via `/host` or
   `vanora --host <host-name>`.
 
-Manage paired devices on the host with `vanora remote-control devices` and
+Open `/remote` → **Paired devices…** to see the hosts this computer has paired
+with and the devices allowed to access this computer. To revoke incoming
+access, select that device, press **D**, then confirm with **Y**. The local
+Core must be running to list or revoke incoming devices. The same operations
+are available on the host with `vanora remote-control devices` and
 `vanora remote-control revoke <id>`.
 
 ### Server profiles (`hosts.json`)
