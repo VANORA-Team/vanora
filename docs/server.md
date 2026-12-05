@@ -12,8 +12,8 @@ The local TUI can run `AgentSession` directly and does not need `vanora serve`.
 A remote desktop TUI or App can connect as a protocol client: the server process
 owns the session runtime, provider calls, and tool execution; the client sends
 commands and renders events. Clients in other languages can implement the
-versioned JSON protocol described below. For mobile pairing through an external
-Vanora Relay, use `vanora relay`.
+versioned JSON protocol described below. Desktop integrations can also run a
+local Core worker over JSONL RPC.
 
 This describes the server transport currently implemented by `vanora serve`.
 The separate `vanora --mode rpc` command uses JSONL over stdin/stdout for one
@@ -39,49 +39,6 @@ A preview is one self-contained HTML page, up to 128 KiB. Inline CSS and
 JavaScript work inside an isolated browser frame. Use embedded assets and mock
 data for prototyping. Session grants can download a preview on their granted
 session through the protected HTTP API.
-
-## Connect a self-hosted Vanora Relay
-
-Deploy the [Vanora Relay network service](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/deployment.md)
-separately with `RELAY_ACCESS_TOKEN` configured. Install
-the upstream [desktop adapter](https://github.com/VANORA-Team/Vanora-relay/blob/main/docs/desktop.md)
-on the machine running Vanora. The adapter needs access to the OS credential
-store. On Linux this requires an unlocked Secret Service in the desktop session.
-Use the unified `lan` / `relay` Sidecar API introduced in
-[adapter revision `0be0ca2`](https://github.com/VANORA-Team/Vanora-relay/commit/0be0ca2097596e7b167c0ede1655e293dbc3d796).
-
-Set `VANORA_RELAY_ACCESS_TOKEN` on the Vanora host to the relay's configured token,
-then share one workspace explicitly:
-
-```sh
-vanora relay --workspace /path/to/project \
-  --signal-url wss://relay.example/v1/signal \
-  --adapter /path/to/vanora-desktop
-```
-
-The adapter can also be installed on `PATH`. Set `VANORA_RELAY_SIGNAL_URL`
-to reuse a URL across invocations. `VANORA_RELAY_SELF_SIGNAL_URL` and
-`VANORA_RELAY_SELF_TOKEN` are accepted as fallback names. Public endpoints use
-`wss`. Loopback testing can use `ws`. The adapter connects outbound to the relay
-for signaling, and the mobile device exchanges session data with the adapter
-over WebRTC with an encrypted WSS fallback. The adapter launches a local Vanora
-JSONL RPC worker for each mobile run. That worker executes the shared
-`AgentSession` runtime with the host's configured providers and credentials.
-
-Open the one-time pairing link printed by the command in the mobile app and
-supply the relay token separately. `--include-token` embeds it in the link.
-Use `--access read` to give a new device read-only access or `--revoke-all` to
-invalidate previous pairings. Keep the command running while using the app.
-
-The default is text-only. `--tools` enables a comma-separated selection from
-`read`, `grep`, `find`, `ls`, `edit`, `write`, and `bash`. Tool execution uses
-the host's sandbox and permission rules without interactive approval. The
-Relay network service handles signaling. The worker on the Vanora host owns
-the native session history and writes a transcript for the adapter. Each
-shared workspace keeps these local files and its pairing state under
-`~/.vanora/relay`, or under the root set by `--state-dir`.
-The unified adapter stores shared-token pairings in `token.enc`. Devices
-paired by an older adapter using `self.enc` need a new invitation.
 
 ## Use multiple hosts from one TUI
 
@@ -274,9 +231,7 @@ Use `/logout` to choose an existing stored credential or `/logout <provider>`
 to remove one directly. Use the arrow keys or scroll over the provider list
 to move the selection. The list scrolls with the selection in short terminals.
 These commands are available to the owner and paired devices on HTTPS and
-loopback connections. Session grants cannot manage
-credentials. The mobile Relay's workspace adapter remains scoped to
-sessions. Use the host TUI or a paired TUI to sign in for that workspace.
+loopback connections. Session grants cannot manage credentials.
 
 Enter an API key in the masked input, or open the OAuth URL in your browser.
 Sign-in, verification, and credential help URLs wrap inside the login panel.
@@ -1967,10 +1922,7 @@ message continue to load unchanged.
 Remote listeners terminate TLS directly in Vanora using the configured
 certificate and key. The owner remains a bearer token, and session grants are
 also bearer tokens. External desktop clients can use the server protocol.
-Mobile clients use the [self-hosted Relay entry point](#connect-a-self-hosted-vanora-relay),
-which has its own session store and local JSONL RPC workers. The App and Relay
-network service are maintained upstream. The server does not provide user
-accounts or trusted-proxy identity headers. Multiple sessions
-can run in one server process, but they share the server's startup
+The server does not provide user accounts or trusted-proxy identity headers.
+Multiple sessions can run in one server process, but they share the server's startup
 configuration and owner credential; session grants provide per-session `view`,
 `message`, or `full` bearer access without creating user accounts.

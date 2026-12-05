@@ -18,7 +18,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
 
-One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a multi-session server, WebRTC remote relay, and a chat IM bridge.
+One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a multi-session server, and a chat IM bridge.
 
 **40+** providers · **10** streaming APIs · **13** Rust crates · **OS sandbox** · **Embedded JS CodeMode** · **Browser &amp; Computer Use** · **IM bridge**.
 
@@ -107,13 +107,13 @@ Switch across 40+ built-in providers, 10 native streaming APIs, and 10 interacti
 
 _[LSP](docs/lsp.md) · [MCP](docs/mcp.md)_
 
-### 08 · Multi-host server, Relay remote access & chat IM bridge
+### 08 · Multi-host server & chat IM bridge
 
-Run `vanora serve` where your code and GPUs live: pair LAN machines with `/remote` and delegate work across hosts with `/host-task`. With `vanora relay`, connect back over WebRTC via LAN, a self-hosted relay, or the official relay while keeping keys and session history on your own machine. Or run `/im` for a 6-step wizard bridging **Telegram**, **Discord**, **Feishu / Lark**, and **WeCom**.
+Run `vanora serve` where your code and GPUs live: pair LAN machines with `/remote` and delegate work across hosts with `/host-task`. Or run `/im` for a 6-step wizard bridging **Telegram**, **Discord**, **Feishu / Lark**, and **WeCom**.
 
 ![Guided /im setup wizard verifying a chat bot and pairing with a one-time code.](assets/screenshots/tui-im-wizard.png)
 
-_[Server & relay](docs/server.md) · [Chat IM bridge](docs/im.md)_
+_[Server](docs/server.md) · [Chat IM bridge](docs/im.md)_
 
 ### 09 · Scriptable CLI, JSON/RPC & offline search
 
@@ -143,7 +143,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-All 13 crates (`11` workspace members + `2` submodules) use exact dependency pins, a unified `ring` TLS stack, and `--locked` builds for reproducibility — keeping the TUI, CLI, server, relay, and IM bridge thin front ends over `vanora-core`.
+All 13 crates (`11` workspace members + `2` submodules) use exact dependency pins, a unified `ring` TLS stack, and `--locked` builds for reproducibility — keeping the TUI, CLI, server, and IM bridge thin front ends over `vanora-core`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />

@@ -989,7 +989,7 @@ fn write_export_html_response(
     }
 }
 
-fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: bool) {
+fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, restricted_worker: bool) {
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -1009,7 +1009,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                 }
                 Ok(LimitedLine::Complete) => match parse_stdio_input(&line) {
                     Ok(RpcStdioInput::Record(RpcInputRecord::Command(command)))
-                        if relay_worker
+                        if restricted_worker
                             && !matches!(
                                 command,
                                 RpcCommand::Prompt { .. } | RpcCommand::Abort { .. }
@@ -1031,7 +1031,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                         }
                     }
                     Ok(RpcStdioInput::ComputerUse(request)) => {
-                        let record = if relay_worker {
+                        let record = if restricted_worker {
                             InputRecord::UnknownCommand {
                                 id: Some(request.id().to_owned()),
                                 command: request.command_name().to_owned(),
@@ -1044,7 +1044,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                         }
                     }
                     Ok(RpcStdioInput::Browser(request)) => {
-                        let record = if relay_worker {
+                        let record = if restricted_worker {
                             InputRecord::UnknownCommand {
                                 id: request.id().map(str::to_owned),
                                 command: request.command_name().to_owned(),
@@ -1057,7 +1057,7 @@ fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>, relay_worker: 
                         }
                     }
                     Ok(RpcStdioInput::SideQuestion(request)) => {
-                        let record = if relay_worker {
+                        let record = if restricted_worker {
                             InputRecord::UnknownCommand {
                                 id: request.id().map(str::to_owned),
                                 command: request.command_name().to_owned(),
@@ -1512,7 +1512,7 @@ fn respond_new_session(
 pub async fn run(
     agent: &mut AgentSession,
     switch_context: SessionSwitchContext,
-    relay: Option<&crate::relay::WorkerSession>,
+    desktop_worker: Option<&crate::desktop_rpc::WorkerSession>,
 ) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot {
         startup_scoped_models: agent.scoped_models().to_vec(),
@@ -1534,11 +1534,13 @@ pub async fn run(
     let output = Arc::new(Mutex::new(io::stdout()));
     let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
     let mut desktop = DesktopRequests::default();
-    let mut browser_control = relay.is_none().then(|| agent.enable_browser_control());
+    let mut browser_control = desktop_worker
+        .is_none()
+        .then(|| agent.enable_browser_control());
     let mut side_questions = SideQuestionManager::default();
-    spawn_input_reader(input_sender.clone(), relay.is_some());
+    spawn_input_reader(input_sender.clone(), desktop_worker.is_some());
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
-    let interaction_client = if relay.is_none() {
+    let interaction_client = if desktop_worker.is_none() {
         let (client, receiver) =
             vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
         queue.enable_background_input();
@@ -1551,7 +1553,7 @@ pub async fn run(
 
     loop {
         let next = tokio::select! {
-            text = queue.next_background_input(), if relay.is_none() => {
+            text = queue.next_background_input(), if desktop_worker.is_none() => {
                 Ok(CliRunInput::Background(text))
             }
             record = input_receiver.recv() => Err(record),
@@ -1573,7 +1575,9 @@ pub async fn run(
                 continue;
             }
             Err(Some(InputRecord::SideQuestion(request))) => {
-                let source = relay.is_none().then(|| agent.side_question_source());
+                let source = desktop_worker
+                    .is_none()
+                    .then(|| agent.side_question_source());
                 side_questions.handle(
                     request,
                     source,
@@ -1636,7 +1640,9 @@ pub async fn run(
                             queue.enable_background_input();
                             agent.set_interaction_client(client.clone());
                         }
-                        browser_control = relay.is_none().then(|| agent.enable_browser_control());
+                        browser_control = desktop_worker
+                            .is_none()
+                            .then(|| agent.enable_browser_control());
                         queue_updates = QueueUpdateEmitter::new(queue.clone());
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
@@ -1651,7 +1657,9 @@ pub async fn run(
                 } = command
                 {
                     let bash_executor = agent.rpc_bash_execution_handle();
-                    let side_source = relay.is_none().then(|| agent.side_question_source());
+                    let side_source = desktop_worker
+                        .is_none()
+                        .then(|| agent.side_question_source());
                     let compact_eof = run_compact(CliRunCompactParams {
                         agent,
                         queue: &queue,
@@ -1804,7 +1812,9 @@ pub async fn run(
             Err(Some(InputRecord::Eof) | None) => break,
         };
         let bash_executor = agent.rpc_bash_execution_handle();
-        let side_source = relay.is_none().then(|| agent.side_question_source());
+        let side_source = desktop_worker
+            .is_none()
+            .then(|| agent.side_question_source());
         let turn_result = run_turn(CliRunTurnParams {
             agent,
             queue: queue.clone(),
@@ -1826,7 +1836,7 @@ pub async fn run(
             deferred_model_scope: &mut deferred_model_scope,
             model_snapshot: &model_snapshot,
             notification_mode: switch_context.task_completion_notification_mode,
-            relay,
+            desktop_worker,
         })
         .await;
         close_pending_interactions(&pending, &output, false)?;
@@ -1856,7 +1866,9 @@ pub async fn run(
         }
         if let Some(manual_compaction) = manual_compaction {
             let bash_executor = agent.rpc_bash_execution_handle();
-            let side_source = relay.is_none().then(|| agent.side_question_source());
+            let side_source = desktop_worker
+                .is_none()
+                .then(|| agent.side_question_source());
             let compact_eof = run_compact(CliRunCompactParams {
                 agent,
                 queue: &queue,
@@ -1912,7 +1924,9 @@ pub async fn run(
                     queue.enable_background_input();
                     agent.set_interaction_client(client.clone());
                 }
-                browser_control = relay.is_none().then(|| agent.enable_browser_control());
+                browser_control = desktop_worker
+                    .is_none()
+                    .then(|| agent.enable_browser_control());
                 queue_updates = QueueUpdateEmitter::new(queue.clone());
                 retry_control = agent.retry_control_handle();
                 bash_control = agent.bash_control_handle();
@@ -1929,7 +1943,7 @@ pub async fn run(
 
     queue.abort();
     side_questions.cancel_all();
-    if relay.is_none() {
+    if desktop_worker.is_none() {
         agent.computer_use_control().stop();
         if desktop.transition.is_some() {
             write_response(&output, desktop.next().await)?;
@@ -2704,7 +2718,7 @@ struct CliRunTurnParams<'a> {
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
     model_snapshot: &'a RpcModelSnapshot,
     notification_mode: TaskCompletionNotificationMode,
-    relay: Option<&'a crate::relay::WorkerSession>,
+    desktop_worker: Option<&'a crate::desktop_rpc::WorkerSession>,
 }
 
 fn write_session_run_event(
@@ -2758,7 +2772,7 @@ async fn run_turn(
         deferred_model_scope,
         model_snapshot,
         notification_mode,
-        relay,
+        desktop_worker,
     } = params;
     model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
@@ -2785,9 +2799,9 @@ async fn run_turn(
         let mut sink = |event: AgentEvent| -> Result<()> {
             notification.observe(&event);
             if matches!(&event, AgentEvent::AgentSettled { .. })
-                && let Some(relay) = relay
+                && let Some(desktop_worker) = desktop_worker
             {
-                relay.sync()?;
+                desktop_worker.sync()?;
             }
             if let (Some((_, message)), AgentEvent::AgentSettled { aborted }) = (&prompt, &event) {
                 notification.notify(Some(message), notification_mode, *aborted, true);

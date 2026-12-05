@@ -29,11 +29,11 @@ use vanora_core::{
 
 mod acp;
 mod computer_use;
+mod desktop_rpc;
 mod json_admin;
 mod json_events;
 mod mcp;
 mod plugin_cmd;
-mod relay;
 mod remote_control;
 mod rpc;
 
@@ -241,7 +241,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nSelf-hosted relay: vanora relay --workspace PATH --signal-url URL\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -694,14 +694,8 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         return remote_control::run(args).await;
     }
 
-    if argv.get(1).is_some_and(|argument| argument == "relay") {
-        let args = relay::RelayArgs::parse_from(argv.into_iter().skip(1));
-        relay::run(args).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    if let Some(profile) = relay::worker_profile(&argv) {
-        return relay::run_rpc(argv, profile).await;
+    if let Some(profile) = desktop_rpc::worker_profile(&argv) {
+        return desktop_rpc::run_rpc(argv, profile).await;
     }
 
     if argv.get(1).is_some_and(|argument| argument == "update") {
@@ -861,7 +855,7 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
 async fn run_agent(
     mut args: Args,
     mut session_store: SessionStore,
-    relay: Option<relay::SessionOptions<'_>>,
+    desktop_worker: Option<desktop_rpc::SessionOptions<'_>>,
 ) -> Result<ExitCode> {
     validate_session_name(args.name.as_deref())?;
     let rpc_mode = args.mode == Some(RunMode::Rpc);
@@ -922,7 +916,7 @@ async fn run_agent(
         &user_config_dir,
         workspace_trusted,
         RunConfigMode::Headless {
-            load_mcp: relay.is_none(),
+            load_mcp: desktop_worker.is_none(),
         },
     )
     .await?;
@@ -984,9 +978,9 @@ async fn run_agent(
         prompt_templates: Arc::clone(&templates),
         skill_catalog: Arc::clone(&skills),
         plugins: Arc::clone(&plugin_manager),
-        load_mcp: relay.is_none(),
+        load_mcp: desktop_worker.is_none(),
         task_completion_notification_mode: settings.task_completion_notification_mode,
-        session_search_enabled: relay.is_none(),
+        session_search_enabled: desktop_worker.is_none(),
         workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),
     };
     let mut agent = if args.runtime.no_session {
@@ -997,7 +991,7 @@ async fn run_agent(
         } else {
             AgentSession::resume(config, session_store.clone(), id)?
         }
-    } else if let Some((session, _)) = &relay {
+    } else if let Some((session, _)) = &desktop_worker {
         AgentSession::create_with_id(
             config.with_session_defaults(session_defaults),
             session_store.clone(),
@@ -1021,11 +1015,11 @@ async fn run_agent(
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        let relay_worker = relay.map(|(session, tools)| {
+        let worker_session = desktop_worker.map(|(session, tools)| {
             agent.set_tool_allowlist(tools);
             session
         });
-        let result = rpc::run(&mut agent, switch_context, relay_worker).await;
+        let result = rpc::run(&mut agent, switch_context, worker_session).await;
         agent.shutdown_plugins().await;
         result?;
         return Ok(ExitCode::SUCCESS);

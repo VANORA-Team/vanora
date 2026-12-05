@@ -105,13 +105,13 @@ _[托管浏览器](docs/browser.md) · [Computer Use](docs/computer-use.md) · [
 
 _[LSP](docs/lsp.md) · [MCP](docs/mcp.md)_
 
-### 08 · 多机服务端、Relay 远程中继与聊天 IM 桥接
+### 08 · 多机服务端与聊天 IM 桥接
 
-把 `vanora serve` 跑在有代码或显卡的机器上，用 `/remote` 局域网配对、`/host-task` 跨机派活；配合 `vanora relay` 还能通过局域网直连、自建中转或官方中转走 WebRTC 远程连回本机，密钥和会话记录始终留在自己电脑上。终端里敲 `/im`，按 6 步向导就能接上 **Telegram**、**Discord**、**飞书 / Lark** 和 **企业微信**。
+把 `vanora serve` 跑在有代码或显卡的机器上，用 `/remote` 局域网配对、`/host-task` 跨机派活。终端里敲 `/im`，按 6 步向导就能接上 **Telegram**、**Discord**、**飞书 / Lark** 和 **企业微信**。
 
 ![跟着 /im 向导测通聊天机器人，用一次性配对码就能连上手机聊天端。](assets/screenshots/tui-im-wizard.png)
 
-_[服务端与中继](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
+_[服务端](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
 
 ### 09 · 脚本化 CLI、JSON / RPC 与离线搜索
 
