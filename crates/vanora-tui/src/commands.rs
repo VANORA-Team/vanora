@@ -3122,7 +3122,8 @@ pub(crate) fn handle_clipboard_event(
                         .contains(ratatui::layout::Position::new(mouse.column, mouse.row))
             }) {
                 focus_feedback(app);
-                if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+                if feedback.copy_directly || mouse.kind == MouseEventKind::Down(MouseButton::Right)
+                {
                     copy_feedback(feedback, tab_id, event_tx);
                 }
                 return Some(false);
@@ -3193,13 +3194,13 @@ fn handle_clipboard_key(
         }
         return true;
     }
+    if (copy_input || copy_message)
+        && let Some(feedback) = feedback.filter(|hit| app.feedback_focused || hit.copy_directly)
+    {
+        copy_feedback(feedback, tab_id, event_tx);
+        return true;
+    }
     if app.feedback_focused {
-        if (copy_input || copy_message)
-            && let Some(feedback) = feedback
-        {
-            copy_feedback(feedback, tab_id, event_tx);
-            return true;
-        }
         if keymap.matches(key, keymap::CLIPBOARD_PASTE_IMAGE) {
             return true;
         }

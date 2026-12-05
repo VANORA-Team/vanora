@@ -1015,6 +1015,7 @@ fn focused_feedback_is_a_read_only_clipboard_target() {
             tab_id: tab.id,
             area: ratatui::layout::Rect::new(1, 1, 20, 1),
             text: "Could not save".to_owned(),
+            copy_directly: false,
         }),
         ..Default::default()
     };
@@ -1047,6 +1048,68 @@ fn focused_feedback_is_a_read_only_clipboard_target() {
         Some(true)
     );
     assert_eq!(tab.app.prompt, "do not insert");
+}
+
+#[test]
+fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
+    crate::widgets::init_test_theme();
+    let mut tab = test_tab(1);
+    let message = format!(
+        "Set VANORA_RELAY_URL to the service root. {}End of full diagnostic.",
+        "More diagnostic details. ".repeat(40)
+    );
+    hosts::finish_hosting(
+        &mut tab.app,
+        hosts::HostTransport::Relay,
+        Err(message.clone()),
+    );
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(58, 16)).unwrap();
+    let mut frame = terminal.get_frame();
+    let mut rows = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
+    rows.feedback = feedback::draw(&mut frame, &tab.app, tab.id, &rows);
+    let hit = rows
+        .feedback
+        .as_ref()
+        .expect("the painted diagnostic is selectable");
+    assert_eq!(hit.text, message);
+    assert!(hit.copy_directly);
+    let visible = frame_rows(frame.buffer_mut(), 58, 16);
+    let panel = &visible[usize::from(hit.area.top())..usize::from(hit.area.bottom())];
+    assert!(
+        panel
+            .iter()
+            .any(|line| line.contains("Set VANORA_RELAY_URL"))
+    );
+    assert!(panel.iter().any(|line| line.contains("copy error")));
+    assert!(
+        panel
+            .iter()
+            .all(|line| !line.contains("End of full diagnostic"))
+    );
+
+    // Enter a runtime without running clipboard tasks against the test machine's clipboard.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let copy = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert!(!tab.app.feedback_focused);
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &copy, &rows, &events),
+        Some(false)
+    );
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.area.x,
+        row: hit.area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        handle_clipboard_event(&mut tab, &click, &rows, &events),
+        Some(false)
+    );
+    assert!(tab.app.feedback_focused);
 }
 
 #[test]

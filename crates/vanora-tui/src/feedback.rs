@@ -14,10 +14,12 @@ pub(crate) struct FeedbackHit {
     pub(crate) tab_id: usize,
     pub(crate) area: Rect,
     pub(crate) text: String,
+    pub(crate) copy_directly: bool,
 }
 
 enum FeedbackMessage<'a> {
     Diagnostic(Cow<'a, str>),
+    InlineDiagnostic(&'a str),
     Status(&'a str),
 }
 
@@ -58,7 +60,7 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
             return Some(Diagnostic(message));
         }
     } else if let Some(hosts::HostPicker::HostError(_, error)) = &app.host_picker {
-        return Some(Diagnostic(error.as_str().into()));
+        return Some(FeedbackMessage::InlineDiagnostic(error));
     } else if app.host_picker.is_none() {
         if app.login.is_some() {
             if let Some(message) = join_messages(login::diagnostics(app)) {
@@ -90,6 +92,25 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
     Some(FeedbackMessage::Status(&app.status))
 }
 
+fn copy_binding(app: &App) -> String {
+    let keymap = app.keymap.current();
+    let binding = keymap.display_keys(keymap::MESSAGE_COPY);
+    if binding.is_empty() {
+        keymap.display_keys(keymap::INPUT_COPY)
+    } else {
+        binding
+    }
+}
+
+pub(crate) fn inline_copy_hint(app: &App) -> String {
+    let binding = copy_binding(app);
+    if binding.is_empty() {
+        "Click to copy error".to_owned()
+    } else {
+        format!("{binding} copy error")
+    }
+}
+
 /// Paint one shared focus control and keep the full text independently of terminal width.
 pub(crate) fn draw(
     frame: &mut Frame<'_>,
@@ -98,9 +119,10 @@ pub(crate) fn draw(
     rows: &DrawnRows,
 ) -> Option<FeedbackHit> {
     let message = current_message(app, rows)?;
-    let (message, show_control) = match &message {
-        FeedbackMessage::Diagnostic(text) => (text.as_ref(), true),
-        FeedbackMessage::Status(text) => (*text, app.feedback_focused),
+    let (message, show_control, copy_directly) = match &message {
+        FeedbackMessage::Diagnostic(text) => (text.as_ref(), true, false),
+        FeedbackMessage::InlineDiagnostic(text) => (*text, false, true),
+        FeedbackMessage::Status(text) => (*text, app.feedback_focused, false),
     };
     let message = sanitize_terminal_text(message);
     let bounds = crate::draw::frame_viewport(frame.area());
@@ -112,26 +134,22 @@ pub(crate) fn draw(
     if !show_control || bounds.height < 2 || app.flash.is_some() {
         return Some(FeedbackHit {
             tab_id,
-            area: Rect::default(),
+            area: rows
+                .inline_feedback_area
+                .filter(|_| copy_directly)
+                .unwrap_or_default(),
             text: message,
+            copy_directly,
         });
     }
 
-    let keymap = app.keymap.current();
-    let binding = keymap.display_keys(if app.feedback_focused {
-        keymap::MESSAGE_COPY
+    let (binding, action) = if app.feedback_focused {
+        (copy_binding(app), "copy message")
     } else {
-        keymap::FOCUS_FEEDBACK
-    });
-    let action = if app.feedback_focused {
-        "copy message"
-    } else {
-        "focus message"
-    };
-    let binding = if app.feedback_focused && binding.is_empty() {
-        keymap.display_keys(keymap::INPUT_COPY)
-    } else {
-        binding
+        (
+            app.keymap.current().display_keys(keymap::FOCUS_FEEDBACK),
+            "focus message",
+        )
     };
     let label = if binding.is_empty() {
         format!(" {action} ")
@@ -157,6 +175,7 @@ pub(crate) fn draw(
         tab_id,
         area: Rect::new(x, y, width, 1),
         text: message,
+        copy_directly: false,
     })
 }
 

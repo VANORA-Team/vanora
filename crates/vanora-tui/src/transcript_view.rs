@@ -26,6 +26,8 @@ pub(crate) struct DrawnRows {
     pub(crate) host_task_confirmation: Option<String>,
     /// The prompt input rows the frame painted, so a click maps back to a prompt cell.
     pub(crate) editor_input: Option<EditorInputHit>,
+    /// The visible part of the dock's inline diagnostic and its copy hint.
+    pub(crate) inline_feedback_area: Option<Rect>,
     pub(crate) feedback: Option<crate::feedback::FeedbackHit>,
     /// The screen cell (column, row) of the editor's caret, the cell its block cursor covers, while
     /// the editor takes typing. The frame loop parks the terminal's own hidden cursor there, where
@@ -143,6 +145,10 @@ impl DrawnRows {
         if let Some(editor) = &mut self.editor_input {
             editor.first_row = editor.first_row.saturating_add(dy);
             editor.padding = editor.padding.saturating_add(usize::from(dx));
+        }
+        if let Some(area) = &mut self.inline_feedback_area {
+            area.x = area.x.saturating_add(dx);
+            area.y = area.y.saturating_add(dy);
         }
         if let Some((column, row)) = &mut self.caret {
             *column = column.saturating_add(dx);

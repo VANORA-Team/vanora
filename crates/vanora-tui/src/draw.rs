@@ -1765,6 +1765,17 @@ fn draw_inner(
         agent_diagnostics,
         tabs: tab_hits,
         picker: picker_hits,
+        inline_feedback_area: dock_picker_rows.feedback.as_ref().and_then(|range| {
+            let end = range.end.min(dock_overlay_rows);
+            (range.start < end).then(|| {
+                Rect::new(
+                    output_padding as u16,
+                    (dock_overlay_start_row + range.start) as u16,
+                    output_width as u16,
+                    (end - range.start) as u16,
+                )
+            })
+        }),
         host_task_tab: dock_picker_rows
             .host_tasks
             .as_ref()

@@ -88,6 +88,7 @@ pub(crate) struct DockPickerRows {
     items: Vec<(usize, PickerMouseRow)>,
     login_scroll: Option<login::LoginScroll>,
     pub(crate) host_tasks: Option<std::ops::Range<usize>>,
+    pub(crate) feedback: Option<std::ops::Range<usize>>,
 }
 
 impl DockPickerRows {
@@ -142,8 +143,12 @@ fn wrap_dock_rows(
     output_width: usize,
 ) -> (Vec<Line<'static>>, DockPickerRows) {
     let (wrapped, starts) = crate::overlay_rows_starts(lines, output_width);
+    let wrapped_len = wrapped.len();
     let start_of = |dock_row: usize| starts.get(dock_row).copied();
-    let end_of = |dock_row: usize| starts.get(dock_row + 1).copied().unwrap_or(wrapped.len());
+    let end_of = |dock_row: usize| starts.get(dock_row + 1).copied().unwrap_or(wrapped_len);
+    let wrapped_range = |range: &std::ops::Range<usize>| {
+        Some(start_of(range.start)?..end_of(range.end.checked_sub(1)?))
+    };
     let panels = rows
         .panels
         .iter()
@@ -158,17 +163,14 @@ fn wrap_dock_rows(
         .iter()
         .filter_map(|(dock_row, row)| Some((start_of(*dock_row)?, *row)))
         .collect();
-    let host_tasks = rows
-        .host_tasks
-        .as_ref()
-        .and_then(|range| Some(start_of(range.start)?..end_of(range.end.checked_sub(1)?)));
     (
         wrapped,
         DockPickerRows {
             panels,
             items,
             login_scroll: rows.login_scroll,
-            host_tasks,
+            host_tasks: rows.host_tasks.as_ref().and_then(wrapped_range),
+            feedback: rows.feedback.as_ref().and_then(wrapped_range),
         },
     )
 }
@@ -452,7 +454,11 @@ fn push_dock_blocks(
         dock_rows_left(lines, max_rows).saturating_add(1)
     };
     let hosts = crate::hosts::render_picker(app, width, panel_rows_left(lines));
-    push_block(lines, hosts);
+    let host_start = lines.len().saturating_sub(1);
+    rows.feedback = hosts
+        .feedback_rows
+        .map(|range| host_start + range.start..host_start + range.end);
+    push_block(lines, hosts.lines);
     let host_task_start = lines.len();
     let tasks = crate::host_tasks::render(app, width, panel_rows_left(lines));
     push_block(lines, tasks);

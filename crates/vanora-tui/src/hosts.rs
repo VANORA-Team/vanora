@@ -389,16 +389,23 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
     true
 }
 
-pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<'static>> {
+#[derive(Default)]
+pub(crate) struct HostPickerRows {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) feedback_rows: Option<std::ops::Range<usize>>,
+}
+
+pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPickerRows {
     use crate::widgets::text;
     let Some(picker) = &app.host_picker else {
-        return Vec::new();
+        return HostPickerRows::default();
     };
     let width = usize::from(width);
     let row = |token, value: &str| {
         Line::from(text::span(theme::fg(token), text::clip_text(value, width)))
     };
     let mut rows = vec![Line::default(), row("accent", "── Hosts ──")];
+    let mut feedback_rows = None;
     match picker {
         HostPicker::List {
             names,
@@ -478,12 +485,26 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<
             &format!("Creating {} invitation…", transport.name()),
         )),
         HostPicker::HostError(transport, error) => {
+            let first = rows.len();
             rows.push(row(
                 "accent",
                 &format!("Could not create {} invitation", transport.name()),
             ));
-            rows.extend(text::wrap_lines(&[Line::raw(error.clone())], width));
-            rows.push(row("dim", "R retry · Esc close"));
+            let message = error
+                .lines()
+                .map(|line| Line::raw(line.to_owned()))
+                .collect::<Vec<_>>();
+            let available = max_rows.saturating_sub(rows.len() + 1);
+            rows.extend(
+                text::wrap_lines(&message, width)
+                    .into_iter()
+                    .take(available),
+            );
+            rows.push(row(
+                "dim",
+                &format!("{} · R retry · Esc close", feedback::inline_copy_hint(app)),
+            ));
+            feedback_rows = Some(first..rows.len());
         }
         HostPicker::WorkspaceLoading { host } => {
             rows.push(row("text", &format!("Opening workspace on {host}…")));
@@ -535,11 +556,15 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> Vec<Line<
         HostPicker::WorkspaceTrustLoading { .. } => {
             rows.push(row("text", "Checking workspace trust…"));
         }
-        HostPicker::WorkspaceTrust { .. } => return Vec::new(),
-        HostPicker::ShowInvitation(_) => return Vec::new(),
+        HostPicker::WorkspaceTrust { .. } | HostPicker::ShowInvitation(_) => {
+            return HostPickerRows::default();
+        }
     }
     rows.push(Line::default());
-    rows
+    HostPickerRows {
+        lines: rows,
+        feedback_rows,
+    }
 }
 
 pub(crate) fn review_attached_workspace(app: &mut App, host: Option<Arc<str>>, path: &str) {
@@ -1579,7 +1604,7 @@ mod tests {
                 handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             }
             let menu = render_picker(&app, 80, 10);
-            assert_eq!(menu[2 + index].to_string(), format!("› {label}"));
+            assert_eq!(menu.lines[2 + index].to_string(), format!("› {label}"));
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             let action = handle_picker_key(&mut app, enter);
             if host {
@@ -1630,7 +1655,12 @@ mod tests {
         let message = "Pairing codes require an updated background Core";
         finish_hosting(&mut app, HostTransport::Lan, Err(message.to_owned()));
         let panel = render_picker(&app, 80, usize::MAX);
-        assert!(panel.iter().any(|line| line.to_string().contains(message)));
+        assert!(
+            panel
+                .lines
+                .iter()
+                .any(|line| line.to_string().contains(message))
+        );
         let action = handle_picker_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),

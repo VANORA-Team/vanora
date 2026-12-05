@@ -58,6 +58,8 @@ On the host, choose **Host this computer over Relay** and press **C** to copy
 the invitation link. On the client, choose **Pair with a Relay host**, paste
 the link and press **Enter**. The link expires after five minutes and works
 once. Each device supplies its Relay token from its local configuration.
+If Vanora cannot create an invitation, click the diagnostic or press
+`Ctrl+X` to copy the full message.
 
 Core keeps the Relay connection open in the background until the host stops.
 The Relay forwards encrypted traffic between Core and the client. On a host
