@@ -16,17 +16,16 @@ use vanora_core::session_rpc::{
     session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
 use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, CancellationToken,
-    InteractionClient, InteractionIdAllocator, ManualCompactionResult, ModelCycleDirection,
-    PromptBehavior, QueueMode, RawImageContent, RetryControlHandle, SessionNameHandle,
-    SessionReadHandle, ThinkingLevel, ThinkingSelection, parse_image_contents,
-    pi_events::PiJsonEventMapper,
+    AgentEvent, AgentQueueHandle, AgentSession, CancellationToken, InteractionClient,
+    InteractionIdAllocator, ManualCompactionResult, ModelCycleDirection, PromptBehavior, QueueMode,
+    RawImageContent, RetryControlHandle, SessionNameHandle, SessionReadHandle, ThinkingLevel,
+    ThinkingSelection, parse_image_contents, pi_events::PiJsonEventMapper,
 };
 use vanora_protocol::{
     CompactResult, InteractionReplyStatus, MessageAuthor, MessageIntent, RpcCommand,
     RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcThinkingLevel, SessionBashSummary, SessionRunOutcome, SessionRunSummary,
-    SessionSettingChange, StreamingBehavior,
+    RpcThinkingLevel, SessionRunOutcome, SessionRunSummary, SessionSettingChange,
+    StreamingBehavior,
 };
 
 use crate::compaction_activity::CompactionEvents;
@@ -37,11 +36,10 @@ use crate::sessions::{
 };
 use crate::sync::{mutex_lock, read_lock};
 
-use crate::active_bash;
-
 use anyhow::Context;
 
 mod interaction;
+mod operations;
 mod snapshot;
 
 pub(crate) use interaction::is_host_coordination_reply;
@@ -49,11 +47,11 @@ use interaction::{
     close_pending_interactions, forward_interactions, handle_host_coordination_reply,
     interaction_reply_response, resolve_interaction,
 };
+use operations::{RunBashParams, RunCompactParams, run_bash, run_compact};
 pub(crate) use snapshot::{capture_session_snapshot, session_is_busy};
 use snapshot::{queue_status_from_snapshot, session_read_response};
 
 const RPC_ACTIVITY_ID_BYTES: usize = 1024;
-const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
 const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 
 #[derive(Default)]
@@ -707,454 +705,11 @@ pub(crate) async fn run_worker(
     let _ = interaction_task.await;
 }
 
-struct RunBashParams<'a> {
-    agent: &'a mut AgentSession,
-    id: Option<String>,
-    command: String,
-    exclude_from_context: bool,
-    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    commands: &'a mut mpsc::Receiver<WorkerRequest>,
-    deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
-    pending: &'a PendingInteractions,
-    events: &'a SessionEventHub,
-    session_reader: Option<&'a SessionReadHandle>,
-    queue: &'a AgentQueueHandle,
-    bash_control: &'a BashControlHandle,
-    session_name: &'a SessionNameHandle,
-    shutdown: &'a mut watch::Receiver<bool>,
-    operation_gate: &'a Arc<Semaphore>,
-    model_snapshot: &'a RpcModelSnapshot,
-}
-
-async fn run_bash(params: RunBashParams<'_>) {
-    let RunBashParams {
-        agent,
-        id,
-        command,
-        exclude_from_context,
-        response,
-        commands,
-        deferred_runtime,
-        pending,
-        events,
-        session_reader,
-        queue,
-        bash_control,
-        session_name,
-        shutdown,
-        operation_gate,
-        model_snapshot,
-    } = params;
-    let subagent_control = agent.subagent_control();
-    let multi_user = agent.multi_user_context();
-    let _operation_guard = operation_gate
-        .acquire()
-        .await
-        .expect("operation gate is never closed");
-    let execution_id = Uuid::new_v4().to_string();
-    let activity_id = id
-        .as_ref()
-        .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
-        .cloned();
-    if let Err(error) = events.begin_bash(active_bash::start(
-        execution_id.clone(),
-        activity_id.clone(),
-        &command,
-        exclude_from_context,
-    )) {
-        send_failure(response, id, "bash", format!("{error:#}"));
-        return;
-    }
-    let permission_control = agent.begin_live_permissions();
-    let result = {
-        let mut sink = |event| emit(events, event);
-        let mut on_output = |chunk: &str| -> Result<()> {
-            let mut value = json!({
-                "type": "bash_execution_update",
-                "executionId": execution_id,
-                "delta": chunk,
-            });
-            if let Some(id) = &id {
-                value["id"] = json!(id);
-            }
-            events.publish_with_activity(
-                RpcOutputRecord::Event(value),
-                ActivityUpdate::BashOutput(chunk),
-            )
-        };
-        let bash_future =
-            agent.execute_bash_rpc(&command, exclude_from_context, &mut on_output, &mut sink);
-        tokio::pin!(bash_future);
-        let mut commands_open = true;
-        let mut shutdown_open = true;
-        loop {
-            if !commands_open {
-                break bash_future.await;
-            }
-            tokio::select! {
-                biased;
-                result = &mut bash_future => break result,
-                _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
-                    shutdown_open = false;
-                    commands_open = false;
-                    queue.clear_queue();
-                    queue.abort();
-                    bash_control.abort_bash();
-                }
-                request = commands.recv() => {
-                    let Some(request) = request else {
-                        commands_open = false;
-                        bash_control.abort_bash();
-                        continue;
-                    };
-                    let Some(request) = request.handle_snapshot(session_reader, queue, events)
-                        .and_then(|request| handle_host_coordination_reply(request, pending, events))
-                        .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
-                        .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
-                        continue;
-                    };
-                    let multi_user_privacy = multi_user.is_privacy_enforced();
-                    let caller_auth = request.auth;
-                    match request.record {
-                        RpcInputRecord::InteractionResponse(message) => {
-                            let _ = resolve_interaction(
-                                message.id,
-                                message.response,
-                                &caller_auth,
-                                multi_user_privacy,
-                                pending,
-                                events,
-                            );
-                            let _ = request.response.send(Ok(None));
-                        }
-                        RpcInputRecord::Command(RpcCommand::AbortBash { id }) => {
-                            bash_control.abort_bash();
-                            send_response(request.response, RpcResponse::success(id, "abort_bash", None));
-                        }
-                        RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
-                            request.response,
-                            interaction_reply_response(
-                                id,
-                                interaction_id,
-                                resolve_interaction(
-                                    interaction_id,
-                                    response,
-                                    &caller_auth,
-                                    multi_user_privacy,
-                                    pending,
-                                    events,
-                                ),
-                            ),
-                        ),
-                        RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
-                            match session_name.set(&name) {
-                                Ok(()) => {
-                                    emit_session_info_changed(events, session_name.get());
-                                    send_response(
-                                        request.response,
-                                        RpcResponse::success(id, "set_session_name", None),
-                                    );
-                                }
-                                Err(error) => send_failure(
-                                    request.response,
-                                    id,
-                                    "set_session_name",
-                                    format!("{error:#}"),
-                                ),
-                            }
-                        }
-                        RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }) => {
-                            send_export_html_response(
-                                request.response,
-                                id,
-                                output_path.as_deref(),
-                                session_reader,
-                                events.is_read_only(),
-                            );
-                        }
-                        RpcInputRecord::Command(command @ (
-                            RpcCommand::GetState { .. }
-                            | RpcCommand::GetMessages { .. }
-                            | RpcCommand::GetForkMessages { .. }
-                            | RpcCommand::GetEntries { .. }
-                            | RpcCommand::GetTree { .. }
-                            | RpcCommand::GetHtmlPreview { .. }
-                            | RpcCommand::GetLastAssistantText { .. }
-                            | RpcCommand::GetSessionStats { .. }
-                            | RpcCommand::GetCommands { .. }
-                            | RpcCommand::GetAvailableModels { .. }
-                            | RpcCommand::GetScopedModels { .. }
-                            | RpcCommand::GetAvailableThinkingLevels { .. }
-                        )) => send_response(
-                            request.response,
-                            model_read_response(&command, model_snapshot)
-                                .or_else(|| {
-                                    session_read_response(
-                                        &command,
-                                        session_reader,
-                                        queue,
-                                        events,
-                                        None,
-                                    )
-                                })
-                                .expect("matched session read command"),
-                        ),
-                        RpcInputRecord::Command(command) => send_failure(
-                            request.response,
-                            command.id().map(str::to_owned),
-                            command.command_name(),
-                            "cannot modify the session while direct bash is running; retry after it settles",
-                        ),
-                    }
-                }
-            }
-        }
-    };
-    agent.finish_live_permissions();
-    sync_agent_state(agent, events);
-    let (cancelled, exit_code) = result
-        .as_ref()
-        .map_or((false, None), |result| (result.cancelled, result.exit_code));
-    let reply = match result {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(data) => RpcResponse::success(id, "bash", Some(data)),
-            Err(error) => RpcResponse::failure(id, "bash", format!("serialize result: {error}")),
-        },
-        Err(error) => RpcResponse::failure(id, "bash", format!("{error:#}")),
-    };
-    let summary = SessionBashSummary {
-        execution_id,
-        id: activity_id,
-        success: reply.success,
-        cancelled,
-        exit_code,
-        error: reply
-            .error
-            .as_deref()
-            .map(|error| active_bash::bounded_prefix(error, BASH_ACTIVITY_ERROR_BYTES).to_owned()),
-    };
-    if let Err(error) = events.settle_bash(summary) {
-        eprintln!("vanora: publish direct Bash outcome: {error:#}");
-    }
-    send_response(response, reply);
-}
-
 fn send_response(
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
     value: RpcResponse,
 ) {
     let _ = response.send(Ok(Some(RpcOutputRecord::Response(value))));
-}
-
-struct RunCompactParams<'a> {
-    agent: &'a mut AgentSession,
-    queue: &'a AgentQueueHandle,
-    id: Option<String>,
-    custom_instructions: Option<String>,
-    response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
-    commands: &'a mut mpsc::Receiver<WorkerRequest>,
-    deferred_runtime: &'a mut VecDeque<WorkerRpcRequest>,
-    pending: &'a PendingInteractions,
-    events: &'a SessionEventHub,
-    session_reader: Option<&'a SessionReadHandle>,
-    session_name: &'a SessionNameHandle,
-    shutdown: &'a mut watch::Receiver<bool>,
-    operation_gate: &'a Arc<Semaphore>,
-    model_snapshot: &'a RpcModelSnapshot,
-}
-
-async fn run_compact(params: RunCompactParams<'_>) {
-    let RunCompactParams {
-        agent,
-        queue,
-        id,
-        custom_instructions,
-        response,
-        commands,
-        deferred_runtime,
-        pending,
-        events,
-        session_reader,
-        session_name,
-        shutdown,
-        operation_gate,
-        model_snapshot,
-    } = params;
-    let subagent_control = agent.subagent_control();
-    let multi_user = agent.multi_user_context();
-    let _operation_guard = operation_gate
-        .acquire()
-        .await
-        .expect("operation gate is never closed");
-    let command_id = id
-        .as_ref()
-        .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
-        .cloned();
-    let mut compaction = CompactionEvents::default();
-    let mut mapper = PiJsonEventMapper::default();
-    let mut sink = |event: AgentEvent| {
-        emit_compaction_event(
-            events,
-            command_id.as_deref(),
-            &mut compaction,
-            &mut mapper,
-            event,
-        )
-    };
-    let permission_control = agent.begin_live_permissions();
-    let mut compact_future =
-        Box::pin(agent.compact_with_events(custom_instructions.as_deref(), &mut sink));
-    let mut abort_responses = AbortResponses::new();
-    let mut commands_open = true;
-    let mut shutdown_open = true;
-    let result = loop {
-        tokio::select! {
-            biased;
-            result = &mut compact_future => break result,
-            _ = wait_for_worker_shutdown(shutdown), if shutdown_open => {
-                shutdown_open = false;
-                commands_open = false;
-                queue.clear_queue();
-                queue.abort();
-            }
-            request = commands.recv(), if commands_open => {
-                let Some(request) = request else {
-                    commands_open = false;
-                    queue.abort();
-                    continue;
-                };
-                let Some(request) = request.handle_snapshot(session_reader, queue, events)
-                        .and_then(|request| handle_host_coordination_reply(request, pending, events))
-                        .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
-                        .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
-                    continue;
-                };
-                let multi_user_privacy = multi_user.is_privacy_enforced();
-                let caller_auth = request.auth;
-                match request.record {
-                    RpcInputRecord::InteractionResponse(message) => {
-                        let _ = resolve_interaction(
-                            message.id,
-                            message.response,
-                            &caller_auth,
-                            multi_user_privacy,
-                            pending,
-                            events,
-                        );
-                        let _ = request.response.send(Ok(None));
-                    }
-                    RpcInputRecord::Command(RpcCommand::Compact { id, .. }) => send_failure(
-                        request.response,
-                        id,
-                        "compact",
-                        "cannot compact while the session is running; retry after it settles",
-                    ),
-                    RpcInputRecord::Command(RpcCommand::Abort { id }) => {
-                        queue.abort();
-                        abort_responses.push((id, request.response));
-                    }
-                    RpcInputRecord::Command(RpcCommand::AbortRetry { id }) => send_response(
-                        request.response,
-                        RpcResponse::success(id, "abort_retry", None),
-                    ),
-                    RpcInputRecord::Command(RpcCommand::AbortBash { id }) => send_response(
-                        request.response,
-                        RpcResponse::success(id, "abort_bash", None),
-                    ),
-                    RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
-                        request.response,
-                        interaction_reply_response(
-                            id,
-                            interaction_id,
-                            resolve_interaction(
-                                interaction_id,
-                                response,
-                                &caller_auth,
-                                multi_user_privacy,
-                                pending,
-                                events,
-                            ),
-                        ),
-                    ),
-                    RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }) => {
-                        match session_name.set(&name) {
-                            Ok(()) => {
-                                emit_session_info_changed(events, session_name.get());
-                                send_response(
-                                    request.response,
-                                    RpcResponse::success(id, "set_session_name", None),
-                                );
-                            }
-                            Err(error) => send_failure(
-                                request.response,
-                                id,
-                                "set_session_name",
-                                format!("{error:#}"),
-                            ),
-                        }
-                    }
-                    RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }) => {
-                        send_export_html_response(
-                            request.response,
-                            id,
-                            output_path.as_deref(),
-                            session_reader,
-                            events.is_read_only(),
-                        );
-                    }
-                    RpcInputRecord::Command(command @ (
-                        RpcCommand::GetState { .. }
-                        | RpcCommand::GetMessages { .. }
-                        | RpcCommand::GetForkMessages { .. }
-                        | RpcCommand::GetEntries { .. }
-                        | RpcCommand::GetTree { .. }
-                        | RpcCommand::GetHtmlPreview { .. }
-                        | RpcCommand::GetLastAssistantText { .. }
-                        | RpcCommand::GetSessionStats { .. }
-                        | RpcCommand::GetCommands { .. }
-                        | RpcCommand::GetAvailableModels { .. }
-                            | RpcCommand::GetScopedModels { .. }
-                        | RpcCommand::GetAvailableThinkingLevels { .. }
-                    )) => send_response(
-                        request.response,
-                        model_read_response(&command, model_snapshot)
-                            .or_else(|| {
-                                session_read_response(
-                                    &command,
-                                    session_reader,
-                                    queue,
-                                    events,
-                                    None,
-                                )
-                            })
-                            .expect("matched session read command"),
-                    ),
-                    RpcInputRecord::Command(command) => send_failure(
-                        request.response,
-                        command.id().map(str::to_owned),
-                        command.command_name(),
-                        "cannot modify the session while compaction is running; retry after it settles",
-                    ),
-                }
-            }
-        }
-    };
-    drop(compact_future);
-    agent.finish_live_permissions();
-    sync_agent_state(agent, events);
-
-    match result {
-        Ok(result) => match compact_result_value(result) {
-            Ok(data) => send_response(response, RpcResponse::success(id, "compact", Some(data))),
-            Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
-        },
-        Err(error) => send_failure(response, id, "compact", format!("{error:#}")),
-    }
-    for (id, response) in abort_responses {
-        send_response(response, RpcResponse::success(id, "abort", None));
-    }
 }
 
 pub(crate) fn compact_result_value(
