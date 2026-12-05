@@ -2841,6 +2841,19 @@ async fn run_with_args(
                             cycle_tui_model(&mut tabs[active_tab].app, &setting_tx, direction);
                         }
                         Action::OpenModelPicker => open_model_picker(&mut tabs[active_tab].app),
+                        Action::SaveFrameMargins(margins) => {
+                            let app = &mut tabs[active_tab].app;
+                            app.status = match preferences::set_frame_margins(margins) {
+                                Ok(()) => {
+                                    app.frame_margins_draft = None;
+                                    "TUI margins saved".to_owned()
+                                }
+                                Err(error) => format!(
+                                    "Could not save TUI margins: {}",
+                                    sanitize_terminal_text(&format!("{error:#}"))
+                                ),
+                            };
+                        }
                         Action::SaveCompactionThreshold(percent) => {
                             save_compaction_threshold(&mut tabs, active_tab, mode, percent);
                         }
@@ -2872,6 +2885,14 @@ async fn run_with_args(
                                                 sanitize_terminal_text(&format!("{error:#}"))
                                             ),
                                         };
+                                }
+                                SettingsRow::FrameMargins => {
+                                    let app = &mut tabs[active_tab].app;
+                                    app.frame_margins_draft = Some(FrameMarginsDraft {
+                                        margins: preferences::frame_margins(),
+                                        selected: 0,
+                                    });
+                                    app.status = "TUI margins".to_owned();
                                 }
                                 SettingsRow::FullscreenExitOutput => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
@@ -4158,7 +4179,7 @@ async fn run_with_args(
                         rows.caret = None;
                     }
                     if rows.feedback.is_some() {
-                        paint_flash(frame, app);
+                        paint_flash_in(frame, app, crate::draw::frame_viewport(frame.area()));
                     }
                     rows
                 },

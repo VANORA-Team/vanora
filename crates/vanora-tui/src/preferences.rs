@@ -58,6 +58,7 @@ const FULLSCREEN_WHEEL_SCROLL_LINES: &str = "fullscreenWheelScrollLines";
 const FULLSCREEN_EXIT_OUTPUT: &str = "fullscreenExitOutput";
 const DEFAULT_PROJECT_TRUST: &str = "defaultProjectTrust";
 const TUI_MODE: &str = "tuiMode";
+const TUI_MARGINS: &str = "tuiMargins";
 const MARKDOWN: &str = "markdown";
 const MERMAID: &str = "mermaid";
 const CODE_BLOCK_INDENT: &str = "codeBlockIndent";
@@ -295,6 +296,101 @@ impl DoubleEscapeAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MarginSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+impl MarginSide {
+    pub(crate) const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Right => "Right",
+            Self::Bottom => "Bottom",
+            Self::Left => "Left",
+        }
+    }
+}
+
+/// Each unset side uses the terminal-size-dependent default.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FrameMargins {
+    pub(crate) enabled: bool,
+    pub(crate) top: Option<u16>,
+    pub(crate) right: Option<u16>,
+    pub(crate) bottom: Option<u16>,
+    pub(crate) left: Option<u16>,
+}
+
+impl Default for FrameMargins {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+        }
+    }
+}
+
+impl FrameMargins {
+    const MAX_CELLS: u16 = 16;
+
+    fn from_json(value: &Value) -> Self {
+        let read = |side: MarginSide| {
+            value
+                .get(side.key())
+                .and_then(Value::as_u64)
+                .map(|cells| cells.min(u64::from(Self::MAX_CELLS)) as u16)
+        };
+        Self {
+            enabled: bool_setting(value.get("enabled"), true),
+            top: read(MarginSide::Top),
+            right: read(MarginSide::Right),
+            bottom: read(MarginSide::Bottom),
+            left: read(MarginSide::Left),
+        }
+    }
+
+    pub(crate) fn side(self, side: MarginSide) -> Option<u16> {
+        match side {
+            MarginSide::Top => self.top,
+            MarginSide::Right => self.right,
+            MarginSide::Bottom => self.bottom,
+            MarginSide::Left => self.left,
+        }
+    }
+
+    pub(crate) fn adjust_side(&mut self, side: MarginSide, increase: bool) {
+        let value = match side {
+            MarginSide::Top => &mut self.top,
+            MarginSide::Right => &mut self.right,
+            MarginSide::Bottom => &mut self.bottom,
+            MarginSide::Left => &mut self.left,
+        };
+        *value = if increase {
+            Some(value.map_or(0, |cells| (cells + 1).min(Self::MAX_CELLS)))
+        } else {
+            value.and_then(|cells| cells.checked_sub(1))
+        };
+    }
+}
+
 /// Rendering preferences that apply to every TUI tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TuiPreferences {
@@ -336,6 +432,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
     /// `tuiMode`: paint the TUI into the main screen or the alternate screen. Read once at startup.
     pub(crate) tui_mode: TuiMode,
+    /// `tuiMargins`: the outer margins shared by both screen modes.
+    pub(crate) frame_margins: FrameMargins,
     /// `fullscreenExitOutput`: what a fullscreen exit prints after the alternate screen is gone.
     pub(crate) fullscreen_exit_output: FullscreenExitOutput,
     /// `defaultProjectTrust`: ask, trust, or decline project plugins before startup.
@@ -374,6 +472,7 @@ impl Default for TuiPreferences {
             fullscreen_copy_on_select: true,
             fullscreen_wheel_scroll_lines: None,
             tui_mode: TuiMode::Fullscreen,
+            frame_margins: FrameMargins::default(),
             fullscreen_exit_output: FullscreenExitOutput::Banner,
             default_project_trust: ProjectTrustMode::Ask,
             markdown_mermaid: MarkdownMermaidMode::Streaming,
@@ -542,6 +641,9 @@ impl TuiPreferences {
             fullscreen_copy_on_select,
             fullscreen_wheel_scroll_lines,
             tui_mode,
+            frame_margins: value
+                .get(TUI_MARGINS)
+                .map_or_else(FrameMargins::default, FrameMargins::from_json),
             fullscreen_exit_output,
             default_project_trust,
             markdown_mermaid,
@@ -769,6 +871,18 @@ pub(crate) fn current() -> TuiPreferences {
         .unwrap_or_default()
 }
 
+pub(crate) fn frame_margins() -> FrameMargins {
+    CURRENT
+        .get()
+        .map(|preferences| {
+            preferences
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .frame_margins
+        })
+        .unwrap_or_default()
+}
+
 /// Persist one preference and update the process-wide value.
 fn persist(key: &str, value: Value, update: impl FnOnce(&mut TuiPreferences)) -> Result<()> {
     if let Some(preferences) = CURRENT.get() {
@@ -886,6 +1000,34 @@ pub(crate) fn set_output_pad(value: usize) -> Result<()> {
     persist(OUTPUT_PAD, json!(value), |preferences| {
         preferences.output_pad = value;
     })
+}
+
+fn persist_frame_margins(path: &Path, margins: FrameMargins) -> Result<()> {
+    edit_settings_value_at(path, TUI_MARGINS, |current| {
+        let section = current
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("Vanora settings tuiMargins must contain a JSON object")?;
+        section.insert("enabled".to_owned(), json!(margins.enabled));
+        for side in MarginSide::ALL {
+            section.insert(side.key().to_owned(), json!(margins.side(side)));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn set_frame_margins(margins: FrameMargins) -> Result<()> {
+    if let Some(path) = SETTINGS_PATH.get() {
+        persist_frame_margins(path, margins)?;
+    }
+    if let Some(preferences) = CURRENT.get() {
+        preferences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .frame_margins = margins;
+    }
+    note_change();
+    Ok(())
 }
 
 pub(crate) fn set_autocomplete_max_visible(value: usize) -> Result<()> {
@@ -1303,6 +1445,36 @@ mod tests {
         assert_eq!(low.image_width_cells, 1);
         assert_eq!(low.fullscreen_wheel_scroll_lines, Some(1));
         assert_eq!(low.markdown_code_block_indent, "");
+    }
+
+    #[test]
+    fn frame_margins_round_trip_independent_sides() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"theme":"light","tuiMargins":{"top":4,"right":5,"left":0}}"#,
+        )
+        .unwrap();
+        let mut margins = TuiPreferences::load_from(&path).frame_margins;
+        margins.enabled = false;
+        margins.adjust_side(MarginSide::Bottom, true);
+        margins.adjust_side(MarginSide::Bottom, true);
+        persist_frame_margins(&path, margins).unwrap();
+        assert_eq!(read_settings_value_at(&path).unwrap()["theme"], "light");
+        assert_eq!(
+            TuiPreferences::load_from(&path).frame_margins,
+            FrameMargins {
+                enabled: false,
+                top: Some(4),
+                right: Some(5),
+                bottom: Some(1),
+                left: Some(0),
+            }
+        );
+        margins.adjust_side(MarginSide::Left, false);
+        persist_frame_margins(&path, margins).unwrap();
+        assert_eq!(TuiPreferences::load_from(&path).frame_margins.left, None);
     }
 
     #[test]

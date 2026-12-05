@@ -40,6 +40,12 @@ panels keep their application state and Ratatui layout through the frame callbac
 The theme picker mounts a shared list and displays its selection in the dock.
 The plugin host renders frontend views with SDK popups.
 
+Open **TUI margins** in Vanora's `/settings` to adjust the outer margins in
+either screen mode. Use ↑ and ↓ to select the switch or an edge, and ← and →
+to adjust it. Each edge accepts **Auto** or a size from 0 to 16. The top and
+bottom use terminal rows, and the left and right use terminal columns. Press
+Enter to apply the settings across tabs.
+
 `Panel::focused_input` exposes the focused widget's text and mount address.
 The application uses that address to match asynchronous input to the same
 mounted widget and handles its own clipboard shortcuts and copy policy.

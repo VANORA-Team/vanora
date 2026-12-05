@@ -906,6 +906,7 @@ pub(crate) enum Action {
     CycleThinkingLevel,
     OpenModelPicker,
     Settings(SettingsRow),
+    SaveFrameMargins(preferences::FrameMargins),
     SaveCompactionThreshold(Option<u8>),
     SelectModel {
         value: String,

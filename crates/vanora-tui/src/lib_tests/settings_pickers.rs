@@ -195,6 +195,53 @@ fn remote_image_auto_resize_renders_the_connected_core_value() {
 }
 
 #[test]
+fn frame_margins_editor_saves_or_discards_the_group() {
+    let mut app = test_app();
+    open_settings_picker(&mut app);
+    let settings = app.settings_picker.as_mut().unwrap();
+    settings.selected = settings
+        .items
+        .iter()
+        .position(|row| *row == SettingsRow::FrameMargins)
+        .unwrap();
+    let settings_row = settings.selected;
+    let saved = preferences::FrameMargins {
+        top: Some(2),
+        right: Some(4),
+        bottom: Some(1),
+        left: Some(5),
+        ..preferences::FrameMargins::default()
+    };
+    app.frame_margins_draft = Some(FrameMarginsDraft {
+        margins: saved,
+        selected: 0,
+    });
+    let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+    for code in [
+        KeyCode::Left,
+        KeyCode::Down,
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Left,
+    ] {
+        assert!(matches!(press(&mut app, code), Action::None));
+    }
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Action::SaveFrameMargins(preferences::FrameMargins {
+            enabled: false,
+            top: Some(3),
+            right: Some(3),
+            bottom: Some(1),
+            left: Some(5),
+        })
+    ));
+    assert!(matches!(press(&mut app, KeyCode::Esc), Action::None));
+    assert!(app.frame_margins_draft.is_none());
+    assert_eq!(app.settings_picker.unwrap().selected, settings_row);
+}
+
+#[test]
 fn settings_rows_use_pis_labels() {
     assert_eq!(SettingsRow::AutoCompaction.label(), "Auto-compact");
     assert_eq!(SettingsRow::HideThinking.label(), "Hide thinking");
@@ -227,6 +274,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::ThinkingLevel,
             SettingsRow::Theme,
             SettingsRow::TuiMode,
+            SettingsRow::FrameMargins,
             SettingsRow::FullscreenExitOutput,
             SettingsRow::DefaultProjectTrust,
             SettingsRow::AutoCompaction,
@@ -267,7 +315,7 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
             SettingsRow::CodeIndent,
         ]
     );
-    assert_eq!(available_settings_rows(&app).len(), 42);
+    assert_eq!(available_settings_rows(&app).len(), 43);
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoCompaction),
         "true"

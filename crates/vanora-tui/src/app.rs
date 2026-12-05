@@ -454,6 +454,7 @@ pub(crate) struct App {
     /// The newest `/resume` listing; rows from a superseded request are dropped.
     pub(crate) session_picker_request_id: u64,
     pub(crate) settings_picker: Option<SettingsPicker>,
+    pub(crate) frame_margins_draft: Option<FrameMarginsDraft>,
     pub(crate) compaction_threshold_draft: Option<CompactionThresholdDraft>,
     pub(crate) warnings_picker: Option<WarningsPicker>,
     pub(crate) trust_picker: Option<TrustPicker>,
@@ -837,6 +838,7 @@ impl App {
             session_picker: None,
             session_picker_request_id: 0,
             settings_picker: None,
+            frame_margins_draft: None,
             compaction_threshold_draft: None,
             warnings_picker: None,
             trust_picker: None,

@@ -2101,7 +2101,10 @@ pub(crate) fn handle_picker_mouse(
                 return PickerMouseEvent::Ignored;
             };
             let already_selected = select_picker_row(app, *row).unwrap_or(false);
-            if already_selected && owner == row.target {
+            if already_selected
+                && owner == row.target
+                && !(row.target == PickerMouseTarget::Settings && app.frame_margins_draft.is_some())
+            {
                 return PickerMouseEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             }
             PickerMouseEvent::Handled
@@ -2247,10 +2250,13 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .branch_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
-        PickerMouseTarget::Settings => app
-            .settings_picker
-            .as_mut()
-            .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Settings => match &mut app.frame_margins_draft {
+            Some(draft) => Some(&mut draft.selected),
+            None => app
+                .settings_picker
+                .as_mut()
+                .map(|picker| &mut picker.selected),
+        },
         PickerMouseTarget::Trust => app.trust_picker.as_mut().map(|picker| &mut picker.selected),
         PickerMouseTarget::Model => {
             let picker = app.model_picker.as_mut()?;
@@ -2307,10 +2313,13 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
         PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
             app.branch_picker.as_ref().map(|picker| picker.items.len())
         }
-        PickerMouseTarget::Settings => app
-            .settings_picker
-            .as_ref()
-            .map(|picker| picker.items.len()),
+        PickerMouseTarget::Settings => match &app.frame_margins_draft {
+            Some(_) => Some(FrameMarginsDraft::ROW_COUNT),
+            None => app
+                .settings_picker
+                .as_ref()
+                .map(|picker| picker.items.len()),
+        },
         PickerMouseTarget::Trust => app
             .trust_picker
             .as_ref()
@@ -3624,6 +3633,24 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         && let Some(mut picker) = app.settings_picker.take()
     {
         let key = remap_selection_key(&keymap, &key);
+        if let Some(draft) = app.frame_margins_draft.as_mut() {
+            app.settings_picker = Some(picker);
+            match key.code {
+                KeyCode::Up => draft.selected = draft.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    draft.selected = (draft.selected + 1).min(FrameMarginsDraft::ROW_COUNT - 1);
+                }
+                KeyCode::Left => draft.adjust(false),
+                KeyCode::Right => draft.adjust(true),
+                KeyCode::Enter => return Action::SaveFrameMargins(draft.margins),
+                KeyCode::Esc => {
+                    app.frame_margins_draft = None;
+                    app.status = "Settings".to_owned();
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
         if let Some(draft) = app.compaction_threshold_draft.as_mut() {
             app.settings_picker = Some(picker);
             match key.code {

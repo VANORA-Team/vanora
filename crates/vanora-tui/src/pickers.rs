@@ -308,6 +308,23 @@ pub(crate) struct SettingsPicker {
     pub(crate) selected: usize,
 }
 
+pub(crate) struct FrameMarginsDraft {
+    pub(crate) margins: preferences::FrameMargins,
+    pub(crate) selected: usize,
+}
+
+impl FrameMarginsDraft {
+    pub(crate) const ROW_COUNT: usize = 1 + preferences::MarginSide::ALL.len();
+
+    pub(crate) fn adjust(&mut self, increase: bool) {
+        if self.selected == 0 {
+            self.margins.enabled = increase;
+        } else if let Some(&side) = preferences::MarginSide::ALL.get(self.selected - 1) {
+            self.margins.adjust_side(side, increase);
+        }
+    }
+}
+
 pub(crate) struct CompactionThresholdDraft {
     pub(crate) percent: Option<u8>,
 }
@@ -524,6 +541,7 @@ pub(crate) enum SettingsRow {
     ThinkingLevel,
     Theme,
     TuiMode,
+    FrameMargins,
     FullscreenExitOutput,
     DefaultProjectTrust,
     AutoCompaction,
@@ -571,6 +589,7 @@ impl SettingsRow {
             Self::ThinkingLevel => "Thinking level",
             Self::Theme => "Theme",
             Self::TuiMode => "TUI mode",
+            Self::FrameMargins => "TUI margins",
             Self::FullscreenExitOutput => "Fullscreen exit output",
             Self::DefaultProjectTrust => "Default project trust",
             Self::AutoCompaction => "Auto-compact",
@@ -620,6 +639,7 @@ impl SettingsRow {
             Self::TuiMode => {
                 "Paint in the main screen so finished frames stay in scrollback, or fullscreen; restart to apply"
             }
+            Self::FrameMargins => "Set the outer margins around the interface",
             Self::FullscreenExitOutput => {
                 "Fullscreen exit prints the Vanora banner with the resume command, the transcript, or only the resume hint"
             }

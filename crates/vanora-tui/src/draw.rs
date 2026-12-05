@@ -3,6 +3,13 @@ use super::*;
 /// The outer inset viewport inside `area` on all four sides, shrinking to zero on small terminals
 /// so tiny panes keep all of their rows and columns for content.
 pub(crate) fn frame_viewport(area: Rect) -> Rect {
+    viewport_with_margins(area, preferences::frame_margins())
+}
+
+pub(crate) fn viewport_with_margins(area: Rect, margins: preferences::FrameMargins) -> Rect {
+    if !margins.enabled || area.is_empty() {
+        return area;
+    }
     let pad_x = if area.width >= 48 {
         2
     } else if area.width >= 24 {
@@ -11,12 +18,33 @@ pub(crate) fn frame_viewport(area: Rect) -> Rect {
         0
     };
     let pad_y = if area.height >= 12 { 1 } else { 0 };
+    let (left, right) = fit_margins(
+        margins.left.unwrap_or(pad_x),
+        margins.right.unwrap_or(pad_x),
+        area.width.saturating_sub(22),
+    );
+    let (top, bottom) = fit_margins(
+        margins.top.unwrap_or(pad_y),
+        margins.bottom.unwrap_or(pad_y),
+        area.height.saturating_sub(10),
+    );
     Rect::new(
-        area.x.saturating_add(pad_x),
-        area.y.saturating_add(pad_y),
-        area.width.saturating_sub(pad_x * 2).max(1),
-        area.height.saturating_sub(pad_y * 2).max(1),
+        area.x.saturating_add(left),
+        area.y.saturating_add(top),
+        area.width - left - right,
+        area.height - top - bottom,
     )
+}
+
+/// When space is tight, share the available padding in proportion to the requested margins.
+fn fit_margins(first: u16, second: u16, available: u16) -> (u16, u16) {
+    let total = u32::from(first) + u32::from(second);
+    if total <= u32::from(available) {
+        (first, second)
+    } else {
+        let first = (u32::from(first) * u32::from(available) / total) as u16;
+        (first, available - first)
+    }
 }
 
 /// Translates an outer screen pointer coordinate into viewport-local coordinates when the frame is
@@ -82,11 +110,15 @@ pub(crate) fn paint_line_at(frame: &mut Frame, row: usize, column: usize, line: 
 /// The pinned tab strip keeps row 0, so the flash takes the row below it, over whatever an
 /// overlay painted there. Pi draws the message in reverse video with one blank cell on each side.
 pub(crate) fn paint_flash(frame: &mut Frame, app: &App) {
+    paint_flash_in(frame, app, frame.area());
+}
+
+pub(crate) fn paint_flash_in(frame: &mut Frame, app: &App, bounds: Rect) {
     let Some(flash) = app.flash.as_ref() else {
         return;
     };
-    let width = usize::from(frame.area().width);
-    if width == 0 || frame.area().height < 2 {
+    let width = usize::from(bounds.width);
+    if width == 0 || bounds.height < 2 {
         return;
     }
     let (text, text_width) = truncate_fragment_to_width(&format!(" {} ", flash.message), width);
@@ -97,7 +129,12 @@ pub(crate) fn paint_flash(frame: &mut Frame, app: &App) {
         Style::default().add_modifier(Modifier::REVERSED),
         text,
     )]);
-    paint_line_at(frame, 1, width.saturating_sub(text_width), &line);
+    paint_line_at(
+        frame,
+        usize::from(bounds.y) + 1,
+        usize::from(bounds.right()).saturating_sub(text_width),
+        &line,
+    );
 }
 
 /// Paints pi's jump-to-latest label over the last transcript row while the reader is scrolled away

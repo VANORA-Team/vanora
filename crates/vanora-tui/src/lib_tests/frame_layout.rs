@@ -2997,3 +2997,33 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
         "tiny terminal paints the tab strip on row 0: {tiny_rows:?}"
     );
 }
+
+#[test]
+fn frame_margins_fit_each_side_and_can_be_disabled() {
+    let margins = preferences::FrameMargins {
+        enabled: true,
+        top: Some(3),
+        right: Some(6),
+        bottom: Some(2),
+        left: Some(9),
+    };
+    let area = Rect::new(0, 0, 80, 24);
+    assert_eq!(
+        viewport_with_margins(area, margins),
+        Rect::new(9, 3, 65, 19)
+    );
+    assert_eq!(
+        viewport_with_margins(Rect::new(0, 0, 24, 12), margins),
+        Rect::new(1, 1, 22, 10)
+    );
+    assert_eq!(
+        viewport_with_margins(
+            area,
+            preferences::FrameMargins {
+                enabled: false,
+                ..margins
+            }
+        ),
+        area
+    );
+}

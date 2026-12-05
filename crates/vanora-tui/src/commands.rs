@@ -4375,6 +4375,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::ThinkingLevel,
         SettingsRow::Theme,
         SettingsRow::TuiMode,
+        SettingsRow::FrameMargins,
         SettingsRow::FullscreenExitOutput,
         SettingsRow::DefaultProjectTrust,
         SettingsRow::AutoCompaction,
@@ -4492,6 +4493,7 @@ pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         fullscreen_copy_on_select: app.copy_on_select,
         fullscreen_wheel_scroll_lines: app.wheel_scroll_lines,
         tui_mode: current.tui_mode,
+        frame_margins: current.frame_margins,
         fullscreen_exit_output: current.fullscreen_exit_output,
         default_project_trust: current.default_project_trust,
         markdown_mermaid: current.markdown_mermaid,
@@ -4563,6 +4565,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             None => "auto".to_owned(),
         },
         SettingsRow::TuiMode => preferences::current().tui_mode.as_str().to_owned(),
+        SettingsRow::FrameMargins => bool_value(preferences::frame_margins().enabled).to_owned(),
         SettingsRow::FullscreenExitOutput => preferences::current()
             .fullscreen_exit_output
             .as_str()
@@ -4582,6 +4585,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
 pub(crate) fn open_settings_picker(app: &mut App) {
     let items = available_settings_rows(app);
     app.settings_picker = Some(SettingsPicker { items, selected: 0 });
+    app.frame_margins_draft = None;
     app.compaction_threshold_draft = None;
     app.cancel_prompt_autocomplete();
     app.scroll_from_bottom = 0;

@@ -2797,6 +2797,35 @@ fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     {
         return PickerBlock::default();
     }
+    if let Some(draft) = &app.frame_margins_draft {
+        let mut rows = PickerBlock::new([header_row("TUI margins")]);
+        let mut add = |index, label, value: &str| {
+            let selected = index == draft.selected;
+            rows.push_item(
+                [settings_row(label, value, 7, selected, width)],
+                index,
+                selected,
+            );
+        };
+        add(0, "Enabled", crate::bool_value(draft.margins.enabled));
+        for (index, side) in crate::preferences::MarginSide::ALL.into_iter().enumerate() {
+            let value = draft
+                .margins
+                .side(side)
+                .map_or_else(|| "Auto".to_owned(), |cells| cells.to_string());
+            add(index + 1, side.label(), &value);
+        }
+        let keymap = app.keymap.current();
+        rows.push(dim_row(text::clip_text(
+            &format!(
+                "  ←/→ adjust · {} save · {} cancel",
+                primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
+                primary_display_keys(&keymap, keymap::SELECT_CANCEL),
+            ),
+            usize::from(width.max(1)),
+        )));
+        return rows;
+    }
     let mut rows = PickerBlock::new([header_row("Settings")]);
     let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
     const VISIBLE_PICKER_ITEMS: usize = 10;

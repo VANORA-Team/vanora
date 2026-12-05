@@ -103,7 +103,7 @@ pub(crate) fn draw(
         FeedbackMessage::Status(text) => (*text, app.feedback_focused),
     };
     let message = sanitize_terminal_text(message);
-    let bounds = frame.area();
+    let bounds = crate::draw::frame_viewport(frame.area());
     if message.trim().is_empty() {
         return None;
     }
