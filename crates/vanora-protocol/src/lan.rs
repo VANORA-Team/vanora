@@ -15,6 +15,25 @@ pub fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// A direct connection can also use the shared address space of a mesh VPN.
+pub fn is_direct_ip(ip: IpAddr) -> bool {
+    is_lan_ip(ip)
+        || matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_vpn_range_is_valid_for_direct_pairing() {
+        assert!(!is_direct_ip(IpAddr::from([100, 63, 255, 255])));
+        assert!(is_direct_ip(IpAddr::from([100, 64, 0, 1])));
+        assert!(is_direct_ip(IpAddr::from([100, 127, 255, 254])));
+        assert!(!is_direct_ip(IpAddr::from([100, 128, 0, 0])));
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingChallenge {

@@ -21,7 +21,7 @@ use vanora_client::{
     LanPairingInvitation, RemoteServerClient,
     relay::{RelayInvitation, RelaySettings},
 };
-use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_lan_ip};
+use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use vanora_tui::{HostTransport, RemoteOptions};
 
 #[derive(Debug, Parser)]
@@ -96,7 +96,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     match args.command {
         Command::Start(mut args) => {
             if args.lan && args.listen.is_none() {
-                args.listen = RemoteOptions::load()?.listen;
+                args.listen = RemoteOptions::load()?.listen_address()?;
             }
             start(&path, args, false).await?;
             super::daemon_status(&path)
@@ -150,7 +150,7 @@ pub(super) async fn start_tui_host(
     let options = RemoteOptions::load()?;
     match transport {
         HostTransport::Lan => {
-            let path = start_pairing_core(tool_dir, options.listen, transport).await?;
+            let path = start_pairing_core(tool_dir, options.listen_address()?, transport).await?;
             create_invitation(&path, options.hostname)
                 .await
                 .map(vanora_tui::PairingInvite::Lan)
@@ -171,7 +171,7 @@ async fn start_pairing_core(
     let relay = transport == HostTransport::Relay;
     if let Some(address) = requested {
         ensure!(
-            is_lan_ip(address.ip()) || (relay && address.ip().is_loopback()),
+            is_direct_ip(address.ip()) || (relay && address.ip().is_loopback()),
             "LAN pairing needs a private listen address; loopback is available for Relay hosting"
         );
     }
@@ -218,7 +218,8 @@ async fn start_relay_and_invite(
     if settings.uses_vanora_account() {
         vanora_core::resolve_vanora_relay_token().await?;
     }
-    let path = start_pairing_core(tool_dir, options.listen, HostTransport::Relay).await?;
+    let path =
+        start_pairing_core(tool_dir, options.listen_address()?, HostTransport::Relay).await?;
     let (url, certificate, client) = pairing_admin(&path)?;
     let name = match options.hostname {
         Some(name) => name,
@@ -238,7 +239,7 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
     };
     if args.lan {
         ensure!(
-            is_lan_ip(listen.ip()) || (allow_loopback_pairing && listen.ip().is_loopback()),
+            is_direct_ip(listen.ip()) || (allow_loopback_pairing && listen.ip().is_loopback()),
             "--lan needs a private IP address in --listen"
         );
         let identity = lan_identity(path, listen.ip())?;

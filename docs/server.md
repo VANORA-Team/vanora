@@ -48,11 +48,13 @@ issues one active invitation at a time and manages the paired devices for both
 paths. Use `/host` to reopen a paired host.
 
 Open **Advanced…** at the bottom of `/remote` to set the Relay URL, the
-hostname shown in invitations, or the Core's listen address. An IP address
-uses port `7717` by default. Enter `IP:port` to use a different port. Leave a
-field empty to use its default. A changed listen address applies at the next
-Core start. If Core is already running, stop it with `vanora remote-control stop`
-before hosting with the new address.
+hostname shown in invitations, or the Core's **Listen interface**. Choose
+**Automatic** or an active Wi-Fi, Ethernet, or VPN interface. Vanora shows each
+interface's current private IP and resolves it again at startup. The default
+port is `7717`. The CLI also accepts `remote-control start --lan --listen IP:PORT`.
+If Core is already running, stop it with `vanora remote-control stop` before
+hosting on a different interface. On a VPN without multicast discovery, use the
+LAN invitation QR code to pair by address.
 
 ### Pair through a public Relay
 

@@ -2100,6 +2100,7 @@ pub(crate) fn handle_picker_mouse(
                                 PickerMouseTarget::Login
                                     | PickerMouseTarget::Remote
                                     | PickerMouseTarget::RemoteAdvanced
+                                    | PickerMouseTarget::RemoteInterfaces
                             )
                         ) || Some(item.target) == owner)
                 }),
@@ -2161,8 +2162,11 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 /// `None` while something above the picker owns the keys: a login prompt, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
 fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget> {
-    match app.host_picker {
+    match &app.host_picker {
         Some(hosts::HostPicker::RemoteMenu { .. }) => return Some(PickerMouseTarget::Remote),
+        Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_some() => {
+            return Some(PickerMouseTarget::RemoteInterfaces);
+        }
         Some(hosts::HostPicker::Advanced(_)) => return Some(PickerMouseTarget::RemoteAdvanced),
         Some(_) => return None,
         None => {}
@@ -2251,7 +2255,15 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             _ => None,
         },
         PickerMouseTarget::RemoteAdvanced => match app.host_picker.as_mut()? {
-            hosts::HostPicker::Advanced(form) => Some(&mut form.selected),
+            hosts::HostPicker::Advanced(form) if form.interface_picker.is_none() => {
+                Some(&mut form.selected)
+            }
+            _ => None,
+        },
+        PickerMouseTarget::RemoteInterfaces => match app.host_picker.as_mut()? {
+            hosts::HostPicker::Advanced(form) => {
+                Some(&mut form.interface_picker.as_mut()?.selected)
+            }
             _ => None,
         },
         PickerMouseTarget::Login => app.login.as_mut()?.picker_selection(),
@@ -2326,6 +2338,12 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
     match target {
         PickerMouseTarget::Remote => Some(hosts::REMOTE_ADVANCED + 1),
         PickerMouseTarget::RemoteAdvanced => Some(hosts::Advanced::SAVE + 1),
+        PickerMouseTarget::RemoteInterfaces => match app.host_picker.as_ref()? {
+            hosts::HostPicker::Advanced(form) => {
+                Some(form.interface_picker.as_ref()?.interfaces.len() + 1)
+            }
+            _ => None,
+        },
         PickerMouseTarget::Login => app.login.as_ref()?.picker_len(),
         PickerMouseTarget::Thinking => app
             .thinking_picker

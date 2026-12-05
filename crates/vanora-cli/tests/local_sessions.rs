@@ -247,19 +247,22 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     .context("wait for Relay readiness")?;
 
     let core = Core(&project);
-    let private_ip = if_addrs::get_if_addrs()?
-        .into_iter()
-        .map(|interface| interface.ip())
-        .find(|ip| vanora_protocol::lan::is_lan_ip(*ip))
-        .context("test needs a private IP")?;
-    let listen = std::net::SocketAddr::new(private_ip, 0);
+    let interfaces = if_addrs::get_if_addrs()?;
+    let interface = interfaces
+        .iter()
+        .find(|item| item.is_oper_up() && vanora_protocol::lan::is_direct_ip(item.ip()))
+        .context("test needs an active interface with a private IP")?;
+    #[cfg(windows)]
+    let interface_id = &interface.adapter_name;
+    #[cfg(not(windows))]
+    let interface_id = &interface.name;
     let relay_url = format!("ws://{relay_address}");
     let config = project.1.join(".vanora");
     fs::create_dir_all(&config)?;
     fs::write(
         config.join("remote.json"),
         serde_json::to_vec(
-            &json!({"relay_url": relay_url, "hostname": CORE_HOSTNAME, "listen": listen}),
+            &json!({"relay_url": relay_url, "hostname": CORE_HOSTNAME, "listen": {"interface": interface_id, "port": 0}}),
         )?,
     )?;
     let output = core
@@ -275,9 +278,16 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     );
     let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
         .context("Core did not publish an endpoint")?;
-    assert_eq!(
-        reqwest::Url::parse(&endpoint.url)?.host(),
-        reqwest::Url::parse(&format!("https://{listen}"))?.host()
+    let url = reqwest::Url::parse(&endpoint.url)?;
+    let actual = match url.host() {
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+        _ => anyhow::bail!("Core did not publish a listen IP address"),
+    };
+    assert!(
+        interfaces
+            .iter()
+            .any(|item| item.name == interface.name && item.ip() == actual)
     );
     let settings = RelaySettings::new(&relay_url, RELAY_TOKEN.into())?;
     let issue = |route| -> anyhow::Result<String> {

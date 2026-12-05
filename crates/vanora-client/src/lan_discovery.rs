@@ -14,7 +14,7 @@ use ring::{
     aead, digest,
     rand::{SecureRandom, SystemRandom},
 };
-use vanora_protocol::lan::{MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, is_lan_ip};
+use vanora_protocol::lan::{MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, is_direct_ip};
 
 use crate::{LanInvitation, http_client_builder, lan::endpoint_address};
 
@@ -133,7 +133,7 @@ impl LanPairingCode {
                 if !service.get_fullname().eq_ignore_ascii_case(&fullname) {
                     continue;
                 }
-                for ip in service.get_addresses().iter().map(|address| address.to_ip_addr()).filter(|ip| is_lan_ip(*ip)) {
+                for ip in service.get_addresses().iter().map(|address| address.to_ip_addr()).filter(|ip| is_direct_ip(*ip)) {
                     let address = SocketAddr::new(ip, service.get_port());
                     if address.port() != 0 && let Ok(invite) = fetch_invitation(address, self).await {
                         return Ok(invite);
@@ -163,7 +163,7 @@ impl LanPairingLink {
             let ip: IpAddr = ip.parse().context("invalid LAN pairing address")?;
             let port = port.parse().context("invalid LAN pairing port")?;
             ensure!(
-                is_lan_ip(ip) && port != 0,
+                is_direct_ip(ip) && port != 0,
                 "LAN pairing requires a private address"
             );
             let code = LanPairingCode::parse(code)?;

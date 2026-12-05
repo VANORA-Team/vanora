@@ -472,6 +472,7 @@ pub(crate) fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
 pub(crate) enum PickerMouseTarget {
     Remote,
     RemoteAdvanced,
+    RemoteInterfaces,
     Login,
     Thinking,
     Theme,

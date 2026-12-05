@@ -284,7 +284,9 @@ async fn serve_inner(
         .local_addr()
         .context("read Vanora server listener address")?;
     anyhow::ensure!(
-        !lan_pairing || address.ip().is_loopback() || vanora_protocol::lan::is_lan_ip(address.ip()),
+        !lan_pairing
+            || address.ip().is_loopback()
+            || vanora_protocol::lan::is_direct_ip(address.ip()),
         "device pairing requires a private or loopback address"
     );
     if !address.ip().is_loopback() && tls.is_none() {

@@ -13,7 +13,7 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use vanora_protocol::lan::{
     PairedDevice, PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
-    is_lan_ip,
+    is_direct_ip,
 };
 
 use crate::{
@@ -137,7 +137,7 @@ pub(crate) fn endpoint_address(raw: &str) -> Result<SocketAddr> {
         _ => None,
     };
     let ip = ip
-        .filter(|ip| is_lan_ip(*ip) && url.scheme() == "https")
+        .filter(|ip| is_direct_ip(*ip) && url.scheme() == "https")
         .context("LAN pairing requires a private HTTPS address")?;
     let port = url
         .port_or_known_default()

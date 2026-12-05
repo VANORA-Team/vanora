@@ -1094,6 +1094,43 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
         ));
     }
     assert_eq!(focused_clipboard_text(&tab.app).unwrap().0, "Hostname");
+
+    let interface_row = form
+        .picker
+        .items
+        .iter()
+        .find(|(_, item)| {
+            item.target == PickerMouseTarget::RemoteAdvanced
+                && item.item == hosts::Advanced::INTERFACE
+        })
+        .unwrap()
+        .0;
+    let PickerMouseEvent::Key(key) =
+        handle_picker_mouse(&mut tab.app, &form.picker, click(interface_row))
+    else {
+        panic!("The interface chooser should open on the first click");
+    };
+    hosts::handle_picker_key(&mut tab.app, key);
+    let interfaces = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
+    let panels = frame_rows(frame.buffer_mut(), 80, 20);
+    assert!(panels.iter().any(|line| line.contains("Listen interface")));
+    let automatic = interfaces
+        .picker
+        .items
+        .iter()
+        .find(|(_, item)| item.target == PickerMouseTarget::RemoteInterfaces && item.item == 0)
+        .unwrap()
+        .0;
+    let PickerMouseEvent::Key(key) =
+        handle_picker_mouse(&mut tab.app, &interfaces.picker, click(automatic))
+    else {
+        panic!("An interface choice should apply on the first click");
+    };
+    hosts::handle_picker_key(&mut tab.app, key);
+    assert!(
+        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_none() && form.listen_label() == "Automatic")
+    );
+
     hosts::handle_picker_key(
         &mut tab.app,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),

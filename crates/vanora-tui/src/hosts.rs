@@ -133,7 +133,10 @@ pub(crate) enum HostWorkspaceAction {
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let picker = app.host_picker.as_mut()?;
     if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
-        if matches!(picker, HostPicker::Advanced(_)) {
+        if let HostPicker::Advanced(form) = picker {
+            if form.interface_picker.take().is_some() {
+                return Some(Action::None);
+            }
             app.host_picker = Some(HostPicker::RemoteMenu {
                 selected: REMOTE_ADVANCED,
             });
@@ -202,6 +205,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             _ => {}
         },
         HostPicker::Advanced(form) => match key.code {
+            _ if form.handle_interface_key(key.code) => {}
             _ if app
                 .keymap
                 .current()
@@ -215,6 +219,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             KeyCode::Down | KeyCode::Tab => {
                 form.selected = (form.selected + 1) % (Advanced::SAVE + 1)
             }
+            KeyCode::Enter if form.selected == Advanced::INTERFACE => form.open_interfaces(),
             KeyCode::Enter => match form.save() {
                 Ok(()) => {
                     app.host_picker = Some(HostPicker::RemoteMenu {
@@ -535,6 +540,41 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             }
             rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
         }
+        HostPicker::Advanced(form) if let Some(picker) = &form.interface_picker => {
+            rows[1] = row("accent", "── Listen interface ──");
+            let total = picker.interfaces.len() + 1;
+            let visible = max_rows.saturating_sub(rows.len() + 1).clamp(1, total);
+            let first = picker
+                .selected
+                .saturating_sub(visible - 1)
+                .min(total - visible);
+            let labels = std::iter::once("Automatic".to_owned()).chain(
+                picker.interfaces.iter().map(|item| {
+                    let address = item.address.map_or_else(
+                        || "No active private IP".to_owned(),
+                        |address| address.to_string(),
+                    );
+                    format!("{}  {address}", sanitize_single_line(&item.name))
+                }),
+            );
+            for (index, label) in labels.enumerate().skip(first).take(visible) {
+                mouse_rows.push((
+                    rows.len(),
+                    PickerMouseRow {
+                        target: PickerMouseTarget::RemoteInterfaces,
+                        item: index,
+                        activate: PickerMouseActivate::Immediate,
+                    },
+                ));
+                let (token, prefix) = if index == picker.selected {
+                    ("accent", "› ")
+                } else {
+                    ("text", "  ")
+                };
+                rows.push(row(token, &format!("{prefix}{label}")));
+            }
+            rows.push(row("dim", "↑/↓ select · Enter apply · Esc back"));
+        }
         HostPicker::Advanced(form) => {
             rows[1] = row("accent", "── Advanced ──");
             let form_rows = Advanced::SAVE + 1;
@@ -549,7 +589,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                     PickerMouseRow {
                         target: PickerMouseTarget::RemoteAdvanced,
                         item: index,
-                        activate: if index == Advanced::SAVE {
+                        activate: if index >= Advanced::INTERFACE {
                             PickerMouseActivate::Immediate
                         } else {
                             PickerMouseActivate::FocusField
@@ -588,6 +628,14 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                             &format!("{label}{}", sanitize_single_line(value)),
                         ));
                     }
+                } else if index == Advanced::INTERFACE {
+                    rows.push(row(
+                        if selected { "accent" } else { "text" },
+                        &format!(
+                            "{prefix}Listen interface  {}  ▸",
+                            sanitize_single_line(&form.listen_label())
+                        ),
+                    ));
                 } else {
                     rows.push(row(
                         if selected { "accent" } else { "text" },
@@ -604,7 +652,15 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 );
                 feedback_rows = Some(first..rows.len());
             } else {
-                rows.push(row("dim", "Tab next · Enter save · Esc cancel"));
+                let action = if form.selected == Advanced::INTERFACE {
+                    "choose interface"
+                } else {
+                    "save"
+                };
+                rows.push(row(
+                    "dim",
+                    &format!("Tab next · Enter {action} · Esc cancel"),
+                ));
             }
         }
         HostPicker::Invitation { transport, input } => {
