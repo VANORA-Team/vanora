@@ -33,6 +33,7 @@ mod responses_common;
 pub(crate) mod retry;
 mod sse;
 mod strict_tool_limits;
+mod transport;
 mod vanora_api;
 
 use std::{
