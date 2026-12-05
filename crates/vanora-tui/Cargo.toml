@@ -20,7 +20,7 @@ serde.workspace = true
 url.workspace = true
 if-addrs.workspace = true
 tempfile.workspace = true
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 vanora-core = { path = "../vanora-core", default-features = false }
 vanora-client = { path = "../vanora-client" }
 vanora-im = { path = "../vanora-im" }

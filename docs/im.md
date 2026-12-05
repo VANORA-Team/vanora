@@ -214,6 +214,9 @@ Create a bot via BotFather. In groups, disable privacy mode or mention the bot.
 Create a bot user and enable the **Message Content** privileged intent
 (required for the gateway connection).
 
+Discord REST requests and secure gateway connections use the operating system's
+trusted CAs and the bundled WebPKI roots.
+
 | Variable | Meaning |
 | --- | --- |
 | `DISCORD_BOT_TOKEN` | Required. |
