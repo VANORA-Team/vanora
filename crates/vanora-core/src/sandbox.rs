@@ -469,10 +469,10 @@ pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCo
     })
 }
 
-pub(crate) fn refuse_read_only_shell_on_macos() -> Arc<dyn ToolCommandExecutor> {
+pub(crate) fn refuse_restricted_shell_on_macos() -> Arc<dyn ToolCommandExecutor> {
     Arc::new(RefusedCommandExecutor {
         reason: format!(
-            "{MACOS_SANDBOX_DISABLED_MESSAGE}. Read-only sessions cannot run shell commands"
+            "{MACOS_SANDBOX_DISABLED_MESSAGE}. Restricted sessions cannot run shell commands"
         ),
         retry: false,
         notice_taken: AtomicBool::new(false),

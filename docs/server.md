@@ -574,7 +574,7 @@ cannot be combined with `--server`, `--server-token`, or the local provider and
 the WebSocket disconnects, so closing the TUI leaves the daemon's agent runs and
 goal continuation untouched; reopen it with `vanora --daemon` to attach again.
 Startup configuration, including the permission mode, comes from the daemon's
-environment and settings files. A macOS daemon defaults to `full-access`
+environment and settings files. A macOS daemon defaults to `read-only`
 while the OS sandbox is temporarily disabled. On other hosts, the daemon
 defaults to `--permission-mode ask`. Use `vanora serve --daemon-file <path>
 --permission-mode allow` when the goal needs full access without a frontend.
@@ -755,7 +755,7 @@ fails rather than assuming an answer. Calls the policy allows outright, such as
 a write confined to the workspace, still run. The server's `permission` axes
 apply here too, so an explicit sandbox mode, approval policy, or automatic
 review setting reaches the tool gate and the file access it derives.
-On macOS, `vanora serve` defaults to `full-access` while the OS sandbox is
+On macOS, `vanora serve` defaults to `read-only` while the OS sandbox is
 temporarily disabled. On other hosts its default is `ask`. Use
 `--permission-mode read-only` to restrict the server. Foreground
 `subagent` runs execute inside one at-least-once tool task; background

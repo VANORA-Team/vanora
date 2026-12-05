@@ -690,8 +690,8 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         _root: &Path,
         mode: crate::SandboxMode,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        if crate::sandbox::MACOS_SANDBOX_DISABLED && mode == crate::SandboxMode::ReadOnly {
-            return Ok(crate::sandbox::refuse_read_only_shell_on_macos());
+        if crate::sandbox::MACOS_SANDBOX_DISABLED && mode != crate::SandboxMode::DangerFullAccess {
+            return Ok(crate::sandbox::refuse_restricted_shell_on_macos());
         }
         let child = Self::default();
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));

@@ -14,12 +14,12 @@ inside the executable on Linux and Windows.
 | macOS | The OS sandbox is temporarily disabled. Shell commands in full-access sessions run locally. | None. |
 | Others | No OS sandbox backend. Restricted shell commands are refused. | |
 
-New macOS sessions default to `full-access`. The `ask-for-approval` and
-`approve-for-me` presets use `full-access` on a macOS host, including when a
-session is resumed. Plan mode and explicit read-only sessions still support
-read-only tools and block shell commands on macOS. `vanora sandbox status` and
-`/sandbox status` report the disabled state. macOS ignores the OS sandbox
-settings file during this period.
+New macOS sessions default to `read-only`. Workspace-write presets and saved
+workspace-write settings use read-only confinement while the host has no OS
+sandbox. These sessions support read-only tools and refuse shell commands.
+Select `full-access` explicitly to run local shell commands. `vanora sandbox
+status` and `/sandbox status` report the disabled state. macOS ignores the OS
+sandbox settings file during this period.
 
 When the sandbox is enabled but cannot start, Vanora refuses restricted
 shell commands rather than running them locally. `danger-full-access` and

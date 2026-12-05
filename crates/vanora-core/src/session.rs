@@ -475,11 +475,10 @@ pub(crate) fn build_command_executor(
 ) -> Arc<dyn ToolCommandExecutor> {
     match sandbox_mode {
         SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
-        SandboxMode::ReadOnly if crate::sandbox::MACOS_SANDBOX_DISABLED => {
-            crate::sandbox::refuse_read_only_shell_on_macos()
-        }
-        SandboxMode::WorkspaceWrite if crate::sandbox::MACOS_SANDBOX_DISABLED => {
-            Arc::new(LocalToolCommandExecutor::default())
+        SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
+            if crate::sandbox::MACOS_SANDBOX_DISABLED =>
+        {
+            crate::sandbox::refuse_restricted_shell_on_macos()
         }
         _ => command_executor_from_config(
             SandboxExecutorConfig::from_environment(tool_dir, workspace_trusted),

@@ -1060,22 +1060,19 @@ mod session_initialization_tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn macos_runs_shell_without_a_workspace_sandbox() -> Result<()> {
+    async fn macos_requires_explicit_full_access_for_local_shell() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.permission_mode = PermissionMode::startup_default();
         let mut session = AgentSession::new(config)?;
-        assert_eq!(
-            session.permission_axes(),
-            PermissionPreset::FullAccess.axes()
-        );
+        assert_eq!(session.permission_axes(), PermissionPreset::ReadOnly.axes());
 
         let approval = crate::permissions::ApprovalPolicy::UnlessTrusted;
         session.set_permission_axes(crate::permissions::PermissionAxes::new(
             SandboxMode::WorkspaceWrite,
             approval,
         ))?;
-        assert_eq!(session.sandbox_mode(), SandboxMode::DangerFullAccess);
+        assert_eq!(session.sandbox_mode(), SandboxMode::ReadOnly);
         assert_eq!(session.approval_policy(), approval);
 
         session.set_permission_preset(PermissionPreset::ReadOnly)?;
@@ -1084,10 +1081,13 @@ mod session_initialization_tests {
 
         let live = session.begin_live_permissions();
         let (preset, axes) = live.update(|_| PermissionPreset::ApproveForMe.axes())?;
-        assert_eq!(preset, PermissionPreset::FullAccess);
-        assert_eq!(axes, PermissionPreset::FullAccess.axes());
+        assert_eq!(preset, PermissionPreset::Custom);
+        assert_eq!(axes.sandbox_mode, SandboxMode::ReadOnly);
+        assert!(axes.auto_review);
         session.finish_live_permissions();
+        assert!(session.command_executor.sandbox_refusal().is_some());
 
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
         let output = session
             .rpc_bash_execution_handle()
             .start("printf 'macOS local shell'", false)

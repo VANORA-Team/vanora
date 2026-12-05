@@ -194,7 +194,7 @@ impl PermissionMode {
     /// Default for frontends starting a session on this host.
     pub const fn startup_default() -> Self {
         if crate::sandbox::MACOS_SANDBOX_DISABLED {
-            Self::Allow
+            Self::ReadOnly
         } else {
             Self::Ask
         }

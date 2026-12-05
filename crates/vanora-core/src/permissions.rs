@@ -331,21 +331,16 @@ impl PermissionAxes {
         }
     }
 
-    /// Use the host's temporary fallback for writable sandbox sessions.
+    /// Restrict writable sandbox sessions when the host cannot confine shell commands.
     pub(crate) fn for_host(self) -> Self {
         if !crate::sandbox::MACOS_SANDBOX_DISABLED
             || self.sandbox_mode != SandboxMode::WorkspaceWrite
         {
             return self;
         }
-        match self.matching_preset() {
-            PermissionPreset::AskForApproval | PermissionPreset::ApproveForMe => {
-                PermissionPreset::FullAccess.axes()
-            }
-            _ => Self {
-                sandbox_mode: SandboxMode::DangerFullAccess,
-                ..self
-            },
+        Self {
+            sandbox_mode: SandboxMode::ReadOnly,
+            ..self
         }
     }
 
