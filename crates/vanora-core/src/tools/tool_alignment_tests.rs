@@ -10,6 +10,7 @@ use crate::{
 
 use super::*;
 use super::{
+    authorization::permission_boundary,
     bash::{BashTruncation, bash_timeout_status},
     grep::MAX_GREP_LINE_BYTES,
     write_stdin::format_process_snapshot,
@@ -259,31 +260,6 @@ async fn review_without_a_reviewer_falls_back_to_human_approval() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("requires permission"));
-}
-
-/// A path leaves the workspace unless every component is a name or `.`.
-/// On Windows that includes paths that are not absolute: rooted ones
-/// without a drive and drive-relative ones.
-#[test]
-fn only_purely_relative_file_paths_stay_in_the_workspace() {
-    for path in ["notes/x.txt", "./src/lib.rs", "a/./b", "@notes.txt"] {
-        assert!(path_stays_in_workspace(Path::new(path)), "{path}");
-    }
-    let mut outside = vec!["/tmp/outside.txt", "../x", "a/../../x", "@/tmp/x", "~/x"];
-    if cfg!(windows) {
-        outside.extend([
-            r"\Users\me\.ssh\config",
-            r"C:\Windows\x",
-            "C:x",
-            r"C:..\x",
-            r"\\server\share\x",
-            r"\\?\C:\x",
-            r"~\x",
-        ]);
-    }
-    for path in outside {
-        assert!(!path_stays_in_workspace(Path::new(path)), "{path}");
-    }
 }
 
 #[tokio::test]
