@@ -3,7 +3,7 @@
 mod tls;
 mod transport;
 
-use std::{env, sync::Arc};
+use std::{env, future::Future, pin::Pin, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,21 +17,45 @@ pub use transport::{RelayHost, RelayHostIdentity};
 
 const PREFIX: &str = "VANORA-RELAY:";
 const MAX_LINK_BYTES: usize = 8192;
+const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 
-/// Relay access is provisioned on each machine. The token is excluded from invitations.
+/// Resolve the current Vanora account credential for an official Relay connection.
+pub type RelayAccountToken = fn() -> Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+
+/// The official Relay uses the local Vanora account. Custom Relays use a token
+/// provisioned on each machine. Neither credential is included in invitations.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RelaySettings {
     url: String,
-    token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
 }
 
 impl RelaySettings {
     pub fn from_env() -> Result<Self> {
-        Self::new(
-            &env::var("VANORA_RELAY_URL")
-                .context("set VANORA_RELAY_URL to the Relay service root")?,
-            env::var("VANORA_RELAY_ACCESS_TOKEN").context("set VANORA_RELAY_ACCESS_TOKEN")?,
-        )
+        let url = match env::var("VANORA_RELAY_URL") {
+            Ok(url) => url,
+            Err(env::VarError::NotPresent) => return Self::official(),
+            Err(error) => return Err(error).context("read VANORA_RELAY_URL"),
+        };
+        let url = service_url(&url)?;
+        let token = match env::var("VANORA_RELAY_ACCESS_TOKEN") {
+            Ok(token) => token,
+            Err(env::VarError::NotPresent) if url == service_url(OFFICIAL_RELAY_URL)? => {
+                return Self::official();
+            }
+            Err(error) => {
+                return Err(error).context("set VANORA_RELAY_ACCESS_TOKEN for this Relay");
+            }
+        };
+        Self::new(url.as_str(), token)
+    }
+
+    fn official() -> Result<Self> {
+        Ok(Self {
+            url: service_url(OFFICIAL_RELAY_URL)?.to_string(),
+            token: None,
+        })
     }
 
     pub fn new(url: &str, token: String) -> Result<Self> {
@@ -41,13 +65,24 @@ impl RelaySettings {
         );
         Ok(Self {
             url: service_url(url)?.to_string(),
-            token,
+            token: Some(token),
         })
+    }
+
+    pub fn uses_vanora_account(&self) -> bool {
+        self.token.is_none()
     }
 
     /// Recheck values from the owner API before using their credentials.
     pub fn validate(self) -> Result<Self> {
-        Self::new(&self.url, self.token)
+        if let Some(token) = self.token {
+            return Self::new(&self.url, token);
+        }
+        ensure!(
+            service_url(&self.url)? == service_url(OFFICIAL_RELAY_URL)?,
+            "Vanora account login requires the official Relay"
+        );
+        Self::official()
     }
 }
 
@@ -157,6 +192,7 @@ impl RelayInvitation {
         self,
         settings: &RelaySettings,
         device_name: String,
+        resolve_account_token: RelayAccountToken,
     ) -> Result<(String, RelayHostCredentials)> {
         self.validate()?;
         let device_seed = random_bytes()?;
@@ -167,7 +203,11 @@ impl RelayInvitation {
             &device_seed,
             &self.certificate,
             &self.challenge.code,
+            resolve_account_token,
         )?;
+        if settings.uses_vanora_account() {
+            resolve_account_token().await?;
+        }
         let response = client.redeem_pairing(device_name).await?;
         Ok((
             self.name,
@@ -190,13 +230,18 @@ pub struct RelayHostCredentials {
 }
 
 impl RelayHostCredentials {
-    pub fn client(&self, settings: &RelaySettings) -> Result<RemoteServerClient> {
+    pub fn client(
+        &self,
+        settings: &RelaySettings,
+        resolve_account_token: RelayAccountToken,
+    ) -> Result<RemoteServerClient> {
         relay_client(
             &self.route,
             settings,
             &self.device_seed,
             &self.certificate,
             &self.bearer_token,
+            resolve_account_token,
         )
     }
 
@@ -219,9 +264,10 @@ fn relay_client(
     device_seed: &[u8; 32],
     certificate: &str,
     token: &str,
+    resolve_account_token: RelayAccountToken,
 ) -> Result<RemoteServerClient> {
     let tls = tls::pinned_loopback_tls(certificate)?;
-    let (address, task) = client_listener(route, settings, device_seed)?;
+    let (address, task) = client_listener(route, settings, device_seed, resolve_account_token)?;
     let mut client =
         RemoteServerClient::with_pairing_tls(&format!("https://{address}"), token, tls)?;
     client.relay = Some(Arc::new(Forwarder {
@@ -249,5 +295,35 @@ impl RemoteServerClient {
             certificate,
             challenge,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_credentials_are_only_for_the_official_service_root() -> Result<()> {
+        let settings = RelaySettings::official()?;
+        assert!(settings.uses_vanora_account());
+        let payload = serde_json::to_value(settings)?;
+        assert_eq!(
+            payload,
+            serde_json::json!({"url": "wss://relay.vanora.dev/"})
+        );
+
+        for url in [
+            "wss://relay.vanora.dev.example.test/",
+            "wss://relay.vanora.dev:8443/",
+            "wss://relay.vanora.dev/custom",
+        ] {
+            let settings =
+                serde_json::from_value::<RelaySettings>(serde_json::json!({"url": url}))?;
+            assert!(
+                settings.validate().is_err(),
+                "accepted account login for {url}"
+            );
+        }
+        Ok(())
     }
 }

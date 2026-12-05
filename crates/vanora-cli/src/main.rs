@@ -1465,10 +1465,13 @@ async fn start_daemon(path: &Path, args: &[OsString], expected: Option<&str>) ->
 
     let executable = env::current_exe().context("locate the vanora executable")?;
     let mut command = Command::new(executable);
+    command.arg("serve");
+    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+        command.arg("--agent-dir").arg(agent_dir);
+    }
     command
         .env_remove(vanora_core::OSC7577_TOKEN_ENV)
         .env_remove("VANORA_RELAY_ACCESS_TOKEN")
-        .arg("serve")
         .args(args)
         .arg("--daemon-file")
         .arg(path)

@@ -210,7 +210,7 @@ pub use provider::{
     radius_gateway_image_models, radius_gateway_models, radius_models_store_entry,
     radius_typed_models_store_entry, resolve_pi_credential_auth_for_gateway,
     resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
-    select_configured_chat_model,
+    resolve_vanora_relay_token, select_configured_chat_model,
 };
 pub use provider::{configure_http_idle_timeout, http_client_builder, http_idle_timeout_ms};
 pub use queue::{AgentQueueHandle, BackgroundInput};

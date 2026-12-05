@@ -49,15 +49,18 @@ paths. Use `/host` to reopen a paired host.
 
 ### Pair through a public Relay
 
-Deploy a [Vanora Relay service](https://github.com/VANORA-Team/vanora-relay)
-that supports `vanora.relay.v1`. Set `VANORA_RELAY_URL` to the Relay service
-root and `VANORA_RELAY_ACCESS_TOKEN` to a configured static bearer token on
-both machines. Use HTTPS or WSS for a public Relay.
+Vanora uses the official Relay at `wss://relay.vanora.dev` by default. Use
+`/login` to sign in to the same Vanora account on both machines.
+
+To use a self-hosted [Vanora Relay service](https://github.com/VANORA-Team/vanora-relay)
+that supports `vanora.relay.v1`, set `VANORA_RELAY_URL` to its service root and
+`VANORA_RELAY_ACCESS_TOKEN` to its static bearer token on both machines. Use
+HTTPS or WSS for a public Relay.
 
 On the host, choose **Host this computer over Relay** and press **C** to copy
 the invitation link. On the client, choose **Pair with a Relay host**, paste
 the link and press **Enter**. The link expires after five minutes and works
-once. Each device supplies its Relay token from its local configuration.
+once. Each device authenticates to the Relay with its own local credentials.
 If Vanora cannot create an invitation, click the diagnostic or press
 `Ctrl+X` to copy the full message.
 

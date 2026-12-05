@@ -326,9 +326,11 @@ async fn relay_invite(
     {
         let path = pairing.relay_identity.clone();
         let identity = blocking(move || relay_host_identity(&path)).await?;
-        let host = RelayHost::start(settings, identity, pairing.address)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let host = RelayHost::start(settings, identity, pairing.address, || {
+            Box::pin(vanora_core::resolve_vanora_relay_token())
+        })
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
         *hosting = Some(host);
     }
     let host = hosting.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;

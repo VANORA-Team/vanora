@@ -79,6 +79,7 @@ pub use credentials::{
     PiCredentialAuth, ResolvedProviderAuth, apply_configured_model_auth, check_provider_auth,
     load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,
     resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
+    resolve_vanora_relay_token,
 };
 pub(crate) use credentials::{
     resolve_pi_credential_token_with_env, resolve_vanora_search_credential, stored_credential_type,

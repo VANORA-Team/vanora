@@ -697,6 +697,16 @@ pub async fn resolve_pi_credential_auth_for_gateway(
     }
 }
 
+/// Resolve the signed-in Vanora account through the shared credential refresh path.
+pub async fn resolve_vanora_relay_token() -> Result<String> {
+    let auth = resolve_pi_credential_auth_for_gateway(super::vanora_api::ID, None)
+        .await?
+        .filter(|auth| auth.credential_type.as_deref() == Some("oauth"));
+    auth.and_then(|auth| auth.api_key)
+        .filter(|token| super::vanora_api::oauth_session_id(token).is_some())
+        .context("sign in to your Vanora account with /login to use the official Relay")
+}
+
 async fn resolve_pi_credential_auth_resolution(
     provider_id: &str,
     gateway: Option<&str>,

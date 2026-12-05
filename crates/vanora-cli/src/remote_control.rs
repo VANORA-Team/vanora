@@ -177,6 +177,9 @@ pub(super) async fn start_relay_and_invite(
     name: Option<String>,
 ) -> Result<RelayInvitation> {
     let settings = RelaySettings::from_env()?;
+    if settings.uses_vanora_account() {
+        vanora_core::resolve_vanora_relay_token().await?;
+    }
     let path = vanora_core::daemon::daemon_file_path()?;
     if super::live_daemon_endpoint(&path)?.is_none() {
         let listen = default_lan_ip()

@@ -124,6 +124,25 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
     assert_eq!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
 }
 
+#[test]
+fn official_relay_requests_vanora_login_without_relay_environment() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let output = project
+        .binary_command()
+        .args(["remote-control", "pair", "--relay"])
+        .env_remove("VANORA_RELAY_URL")
+        .env_remove("VANORA_RELAY_ACCESS_TOKEN")
+        .output()?;
+
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8(output.stderr)?;
+    assert!(
+        diagnostic.contains("sign in to your Vanora account with /login"),
+        "{diagnostic}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires VANORA_TEST_RELAY_BIN and a private network interface"]
 async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
@@ -156,7 +175,11 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
                 )),
                 Self::Relay => Ok(Paired::Relay(
                     RelayInvitation::decode(link)?
-                        .pair(settings, device.into())
+                        .pair(settings, device.into(), || {
+                            Box::pin(async {
+                                anyhow::bail!("static Relay must not resolve an account token")
+                            })
+                        })
                         .await?
                         .1,
                 )),
@@ -167,7 +190,11 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
         fn client(&self, settings: &RelaySettings) -> anyhow::Result<RemoteServerClient> {
             match self {
                 Self::Direct(credentials) => credentials.client(),
-                Self::Relay(credentials) => credentials.client(settings),
+                Self::Relay(credentials) => credentials.client(settings, || {
+                    Box::pin(async {
+                        anyhow::bail!("static Relay must not resolve an account token")
+                    })
+                }),
             }
         }
     }

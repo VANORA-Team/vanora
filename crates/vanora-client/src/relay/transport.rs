@@ -38,7 +38,7 @@ use tokio_tungstenite::{
     },
 };
 
-use super::RelaySettings;
+use super::{OFFICIAL_RELAY_URL, RelayAccountToken, RelaySettings};
 use crate::{build_websocket_tls_config, lan_discovery::fill_random};
 
 const SUBPROTOCOL: &str = "vanora.relay.v1";
@@ -90,11 +90,13 @@ impl RelayHost {
         settings: RelaySettings,
         identity: RelayHostIdentity,
         local: SocketAddr,
+        resolve_account_token: RelayAccountToken,
     ) -> Result<Self> {
         let endpoint = Arc::new(Endpoint::new(
             &settings,
             &identity.device_seed,
             &identity.circle_seed,
+            resolve_account_token,
         )?);
         let host_id = fingerprint(&endpoint.device);
         let mut control = endpoint.connect(Role::Host, &host_id, "").await?;
@@ -143,12 +145,18 @@ pub(super) fn client_listener(
     route: &Route,
     settings: &RelaySettings,
     seed: &[u8; 32],
+    resolve_account_token: RelayAccountToken,
 ) -> Result<(SocketAddr, Task)> {
     validate_host_id(&route.host_id)?;
-    let endpoint = Arc::new(Endpoint::new(settings, seed, &route.circle_seed)?);
+    let endpoint = Arc::new(Endpoint::new(
+        settings,
+        seed,
+        &route.circle_seed,
+        resolve_account_token,
+    )?);
     ensure!(
         endpoint.url.as_str() == route.relay,
-        "invitation uses a different Relay than VANORA_RELAY_URL"
+        "invitation uses a different Relay than this Vanora instance"
     );
     tokio::runtime::Handle::try_current().context("Relay connections require an async runtime")?;
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -178,10 +186,25 @@ pub(super) fn client_listener(
 
 struct Endpoint {
     url: Url,
-    authorization: HeaderValue,
+    authorization: Authorization,
     device: Ed25519KeyPair,
     circle: Ed25519KeyPair,
     connector: Option<Connector>,
+}
+
+enum Authorization {
+    Account(RelayAccountToken),
+    Static(HeaderValue),
+}
+
+fn bearer_header(token: &str) -> Result<HeaderValue> {
+    ensure!(
+        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid Relay access token"
+    );
+    let mut header = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 #[derive(Clone, Copy)]
@@ -195,11 +218,18 @@ impl Endpoint {
         settings: &RelaySettings,
         device_seed: &[u8; 32],
         circle_seed: &[u8; 32],
+        resolve_account_token: RelayAccountToken,
     ) -> Result<Self> {
         let url = super::service_url(&settings.url)?;
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", settings.token))
-            .context("invalid Relay access token")?;
-        authorization.set_sensitive(true);
+        let authorization = if let Some(token) = &settings.token {
+            Authorization::Static(bearer_header(token)?)
+        } else {
+            ensure!(
+                url == super::service_url(OFFICIAL_RELAY_URL)?,
+                "Vanora account login requires the official Relay"
+            );
+            Authorization::Account(resolve_account_token)
+        };
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(circle_seed);
         let mut circle_key = [0; 32];
         prk.expand(&[b"vanora-circle-ed25519-v1"], hkdf::HKDF_SHA256)
@@ -243,7 +273,11 @@ impl Endpoint {
         }
         let mut request = url.as_str().into_client_request()?;
         let headers = request.headers_mut();
-        headers.insert(AUTHORIZATION, self.authorization.clone());
+        let bearer = match &self.authorization {
+            Authorization::Account(resolve) => bearer_header(&resolve().await?)?,
+            Authorization::Static(bearer) => bearer.clone(),
+        };
+        headers.insert(AUTHORIZATION, bearer);
         headers.insert(
             SEC_WEBSOCKET_PROTOCOL,
             HeaderValue::from_static(SUBPROTOCOL),

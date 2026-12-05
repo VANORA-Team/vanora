@@ -1119,7 +1119,9 @@ impl Hosts {
                     }
                     HostTransport::Relay => {
                         let (name, credentials) = RelayInvitation::decode(&link)?
-                            .pair(&RelaySettings::from_env()?, device)
+                            .pair(&RelaySettings::from_env()?, device, || {
+                                Box::pin(vanora_core::resolve_vanora_relay_token())
+                            })
                             .await?;
                         (name, PairedHost::Relay(credentials))
                     }
@@ -1214,7 +1216,9 @@ impl PairedHost {
     fn client(&self) -> Result<RemoteServerClient> {
         match self {
             Self::Lan(credentials) => credentials.client(),
-            Self::Relay(credentials) => credentials.client(&RelaySettings::from_env()?),
+            Self::Relay(credentials) => credentials.client(&RelaySettings::from_env()?, || {
+                Box::pin(vanora_core::resolve_vanora_relay_token())
+            }),
         }
     }
 
