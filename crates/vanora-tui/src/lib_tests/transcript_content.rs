@@ -1590,3 +1590,51 @@ fn a_replayed_run_of_tool_calls_keeps_one_blank_row_between_cards() {
         );
     }
 }
+
+#[test]
+fn runtime_notifications_suppress_internal_wakeups_and_dedup_interrupted_notice() {
+    let mut transcript = crate::Transcript::default();
+    assert!(!crate::append_runtime_notification(
+        &mut transcript,
+        "Background process finished:\n{\"sessionId\":\"cmd-1\",\"exitCode\":0}"
+    ));
+    assert!(!crate::append_runtime_notification(
+        &mut transcript,
+        "Background subagent task 1234 is completed. Use task_get to collect its result."
+    ));
+    assert!(!crate::append_runtime_notification(
+        &mut transcript,
+        "Workflow wf-1234 finished."
+    ));
+    assert!(transcript.text.is_empty());
+
+    assert!(crate::append_runtime_notification(
+        &mut transcript,
+        "[Team message from reviewer (550e8400-e29b-41d4-a716-446655440000)]\nLooks good!"
+    ));
+    assert!(
+        !transcript.text.contains("[runtime]"),
+        "{}",
+        transcript.text
+    );
+    assert!(
+        !transcript
+            .text
+            .contains("550e8400-e29b-41d4-a716-446655440000"),
+        "{}",
+        transcript.text
+    );
+    assert!(
+        transcript.text.contains("Team message from reviewer")
+            && transcript.text.contains("Looks good!"),
+        "{}",
+        transcript.text
+    );
+
+    assert!(crate::append_interrupted_notice(
+        &mut transcript,
+        Some("Operation aborted")
+    ));
+    assert!(!crate::append_interrupted_notice(&mut transcript, None));
+    assert_eq!(transcript.text.matches("■ Interrupted").count(), 1);
+}
