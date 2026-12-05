@@ -808,6 +808,7 @@ fn painted_lines(text: &str, width: usize) -> Vec<String> {
 
 #[test]
 fn markdown_latex_paints_the_rows_pi_paints() {
+    init_test_theme();
     for (document, narrow, wide) in PI_MARKDOWN {
         for (width, expected) in [(40, narrow), (80, wide)] {
             assert_eq!(
