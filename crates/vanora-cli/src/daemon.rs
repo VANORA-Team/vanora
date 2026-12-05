@@ -1,0 +1,289 @@
+//! Detached server lifecycle and discovery for CLI and remote control.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vanora daemon",
+    version,
+    about = "Run and control the user-level Vanora server that outlives the TUI",
+    after_help = "The server publishes its URL, owner token, and PID to $VANORA_DAEMON_FILE, \
+                  or ~/.vanora/daemon.json when that is unset. `vanora --daemon` starts it on \
+                  demand and attaches to a new session, so goal continuation keeps running \
+                  after the TUI exits."
+)]
+struct DaemonArgs {
+    #[command(subcommand)]
+    command: DaemonCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Start a detached server and wait for it to publish its endpoint.
+    Start,
+    /// Ask the running server to shut down.
+    Stop,
+    /// Report the running server's URL and PID.
+    Status,
+}
+
+/// How long `vanora daemon start` waits for the new server to publish its
+/// endpoint, and `stop` waits for it to exit after the stop request.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
+    let path = vanora_core::daemon::daemon_file_path()?;
+    match DaemonArgs::parse_from(argv).command {
+        DaemonCommand::Start => {
+            start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        DaemonCommand::Stop => stop_daemon(&path).await,
+        DaemonCommand::Status => daemon_status(&path),
+    }
+}
+
+/// Starts a detached server unless the endpoint already names a live process.
+///
+/// Logs go to a file. The daemon publishes its generated credential through
+/// the discovery file.
+pub(crate) async fn start_daemon(
+    path: &Path,
+    args: &[OsString],
+    expected: Option<&str>,
+) -> Result<()> {
+    let _lifecycle = lock_daemon_lifecycle(path).await?;
+    if let Some(endpoint) = live_daemon_endpoint(path)? {
+        if let Some(expected) = expected {
+            let actual = url::Url::parse(&endpoint.url)?;
+            let requested = url::Url::parse(expected)?;
+            let same = if requested.port() == Some(0) {
+                requested.scheme() == actual.scheme() && requested.host() == actual.host()
+            } else {
+                requested == actual
+            };
+            anyhow::ensure!(
+                same,
+                "Vanora is already running at {}; use `vanora remote-control stop` before changing its endpoint",
+                endpoint.url
+            );
+        }
+        return Ok(());
+    }
+    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    let log_path = daemon_log_path(path);
+    let parent = log_path
+        .parent()
+        .context("the Vanora daemon log has no parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create the Vanora daemon directory {}", parent.display()))?;
+    let log = daemon_log_file(&log_path)?;
+
+    let executable = env::current_exe().context("locate the vanora executable")?;
+    let mut command = Command::new(executable);
+    command.arg("serve");
+    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+        command.arg("--agent-dir").arg(agent_dir);
+    }
+    command
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove("VANORA_RELAY_ACCESS_TOKEN")
+        .args(args)
+        .arg("--daemon-file")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone().with_context(|| {
+            format!("duplicate the Vanora daemon log {}", log_path.display())
+        })?))
+        .stderr(Stdio::from(log));
+    let mut child = vanora_core::daemon::spawn_detached(&mut command)
+        .with_context(|| format!("start the Vanora daemon; its log is {}", log_path.display()))?;
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        if live_daemon_endpoint(path)?.is_some_and(|endpoint| endpoint.pid == child.id()) {
+            return Ok(());
+        }
+        if let Some(status) = child
+            .try_wait()
+            .context("check the Vanora daemon process")?
+        {
+            bail!(
+                "the Vanora daemon exited with {status} before publishing {}; see {}",
+                path.display(),
+                log_path.display()
+            );
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            if vanora_core::daemon::read_daemon_endpoint(path)?
+                .is_some_and(|endpoint| endpoint.pid == child.id())
+            {
+                vanora_core::daemon::remove_daemon_endpoint(path)?;
+            }
+            bail!(
+                "the Vanora daemon did not publish {} within {}s; see {}",
+                path.display(),
+                DAEMON_START_TIMEOUT.as_secs(),
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// Asks the running daemon to shut down and waits for it to exit.
+pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
+    let _lifecycle = lock_daemon_lifecycle(path).await?;
+    let Some(endpoint) = live_daemon_endpoint(path)? else {
+        vanora_core::daemon::remove_daemon_endpoint(path)?;
+        eprintln!("Vanora daemon is not running");
+        return Ok(ExitCode::SUCCESS);
+    };
+    vanora_core::daemon::terminate_process(endpoint.pid)?;
+    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+    while vanora_core::daemon::endpoint_is_live(endpoint.pid) && path.try_exists()? {
+        if Instant::now() >= deadline {
+            bail!(
+                "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
+                endpoint.pid,
+                DAEMON_STOP_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn lock_daemon_lifecycle(path: &Path) -> Result<File> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    tokio::task::spawn_blocking(move || {
+        let parent = lock_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock.lock()
+            .with_context(|| format!("lock daemon lifecycle at {}", lock_path.display()))?;
+        Ok(lock)
+    })
+    .await?
+}
+
+/// Reports the daemon's URL and PID without printing its owner token.
+pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
+    match live_daemon_endpoint(path)? {
+        Some(endpoint) => {
+            println!("url: {}", endpoint.url);
+            println!("pid: {}", endpoint.pid);
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("Vanora daemon is not running");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Reads a published endpoint that still names a running process.
+///
+/// A corrupt file is reported and then treated as absent, so `start` can
+/// replace it and the read-only commands degrade to "not running".
+pub(crate) fn live_daemon_endpoint(
+    path: &Path,
+) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
+    match vanora_core::daemon::read_daemon_endpoint(path) {
+        Ok(Some(endpoint)) if vanora_core::daemon::endpoint_is_live(endpoint.pid) => {
+            Ok(Some(endpoint))
+        }
+        Ok(_) => Ok(None),
+        Err(error) => {
+            eprintln!("vanora: ignoring the Vanora daemon file: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// The daemon's standard output and standard error, next to its endpoint.
+fn daemon_log_path(path: &Path) -> PathBuf {
+    path.with_file_name("daemon.log")
+}
+
+fn daemon_log_file(path: &Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let log = options
+        .open(path)
+        .with_context(|| format!("open the Vanora daemon log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Older installations may have a log containing a generated token.
+        let permissions = log.metadata()?.permissions();
+        if permissions.mode() & 0o777 != 0o600 {
+            log.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restrict the Vanora daemon log {}", path.display()))?;
+        }
+    }
+    Ok(log)
+}
+
+/// Publishes this server's endpoint for `vanora daemon` and the TUI, removing
+/// the discovery file when the server exits.
+pub(crate) struct DaemonEndpointFile {
+    path: PathBuf,
+}
+
+impl DaemonEndpointFile {
+    pub(crate) fn publish(path: &Path, url: String, token: &str) -> Result<Self> {
+        vanora_core::daemon::write_daemon_endpoint(
+            path,
+            &vanora_core::daemon::DaemonEndpoint {
+                url,
+                token: token.to_owned(),
+                pid: std::process::id(),
+            },
+        )?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for DaemonEndpointFile {
+    fn drop(&mut self) {
+        if let Err(error) = vanora_core::daemon::remove_daemon_endpoint(&self.path) {
+            eprintln!(
+                "vanora: could not remove the Vanora daemon file {}: {error:#}",
+                self.path.display()
+            );
+        }
+    }
+}

@@ -105,10 +105,10 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
                 args.listen = RemoteOptions::load()?.listen_address()?;
             }
             start(&path, args, false).await?;
-            super::daemon_status(&path)
+            crate::daemon::daemon_status(&path)
         }
-        Command::Status => super::daemon_status(&path),
-        Command::Stop => super::stop_daemon(&path).await,
+        Command::Status => crate::daemon::daemon_status(&path),
+        Command::Stop => crate::daemon::stop_daemon(&path).await,
         Command::Pair { relay: true, name } => {
             let mut options = RemoteOptions::load()?;
             options.hostname = name.or(options.hostname);
@@ -199,7 +199,7 @@ async fn start_pairing_core(
             "LAN pairing needs a private listen address; loopback is available for Relay hosting"
         );
     }
-    if let Some(endpoint) = super::live_daemon_endpoint(&path)? {
+    if let Some(endpoint) = crate::daemon::live_daemon_endpoint(&path)? {
         if let Some(address) = requested {
             let actual = Url::parse(&endpoint.url)?;
             ensure!(
@@ -318,7 +318,7 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
             forwarded.extend([flag.into(), value]);
         }
     }
-    super::start_daemon(path, &forwarded, Some(&expected)).await?;
+    crate::daemon::start_daemon(path, &forwarded, Some(&expected)).await?;
     if args.lan {
         let (_, _, client) = pairing_admin(path)?;
         client
@@ -469,7 +469,7 @@ pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
 }
 
 fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
-    let endpoint = super::live_daemon_endpoint(path)?
+    let endpoint = crate::daemon::live_daemon_endpoint(path)?
         .context("start the host with `vanora remote-control start --lan`")?;
     let ip = host_ip(&Url::parse(&endpoint.url)?)?;
     let pem = fs::read_to_string(identity_path(path, ip))

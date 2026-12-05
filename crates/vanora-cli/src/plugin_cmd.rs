@@ -21,7 +21,7 @@ use vanora_core::plugins::{
     remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes, write_plugins_lock,
 };
 
-use crate::{live_daemon_endpoint, load_workspace_settings, user_config_dir};
+use crate::{daemon::live_daemon_endpoint, load_workspace_settings, user_config_dir};
 
 /// Magic header prefix identifying a v1 `.vpkg` plugin archive.
 pub const VPKG_MAGIC: &[u8; 5] = b"VPKG\x01";
