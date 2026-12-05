@@ -24,6 +24,9 @@ One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a 
 
 ## Build & Run
 
+The three submodules are public. For an existing checkout, initialize them with
+`git submodule update --init --recursive`.
+
 ```sh
 git clone --recurse-submodules https://github.com/VANORA-Team/vanora.git
 cd vanora

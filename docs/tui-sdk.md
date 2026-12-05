@@ -15,7 +15,8 @@ Initialize pinned submodules from the repository root:
 git submodule update --init --recursive
 ```
 
-To fetch from a local checkout instead of the URL in `.gitmodules`:
+The SDK URL in `.gitmodules` points to the public GitHub repository over HTTPS.
+Use a per-command override when the SDK commit is available from a local repository.
 
 ```sh
 git -c protocol.file.allow=always \

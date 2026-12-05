@@ -24,6 +24,8 @@
 
 ## 构建与运行
 
+三个子模块均公开。已有检出可运行 `git submodule update --init --recursive` 初始化子模块。
+
 ```sh
 git clone --recurse-submodules https://github.com/VANORA-Team/vanora.git
 cd vanora
