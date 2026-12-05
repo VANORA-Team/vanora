@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     future::{Future, pending, ready},
-    io::{self, BufRead, Write},
+    io,
     path::Path,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
@@ -20,34 +20,33 @@ use vanora_core::session_rpc::{
 };
 use vanora_core::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
-    BrowserControl, BrowserStatus, CancellationToken, ComputerUseControl, InteractionEvent,
+    BrowserControl, CancellationToken, ComputerUseControl, InteractionEvent,
     InteractionIdAllocator, InteractionReceiver, InteractionRequest, ManualCompactionResult,
     ModelCycleDirection, PromptBehavior, PromptTemplates, QueueMode, RawImageContent,
     RetryControlHandle, RpcBashExecutionHandle, RunConfig, ScopedModel, ScopedModelDefaults,
-    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionStore, SideAnswer,
-    SideQuestionRecord, SideQuestionSource, SkillCatalog, TaskCompletionNotificationMode,
-    ThinkingLevel, ThinkingSelection, VanoraSettings, parse_image_contents,
+    SessionForkPosition, SessionId, SessionNameHandle, SessionReadHandle, SessionStore,
+    SideQuestionSource, SkillCatalog, TaskCompletionNotificationMode, ThinkingLevel,
+    ThinkingSelection, VanoraSettings, parse_image_contents,
 };
-use vanora_protocol::commands::{is_known_stdio_record_type, unknown_record_correlation};
 use vanora_protocol::{
-    BrowserControlRequest, CompactResult, ComputerUseControlRequest, EVENT_SIDE_QUESTION_DELTA,
-    EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START, InteractionReplyStatus,
-    InteractionRequestMessage, InteractionRequestType, InteractionResolvedMessage,
-    InteractionResolvedType, InteractionResponse, PermissionPreset as RpcPermissionPreset,
-    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcResponse, RpcScopedModel, RpcStdioInput, RpcThinkingLevel,
-    SideQuestionControlRequest, StreamingBehavior, SwitchSessionResult, parse_stdio_input,
-    serialize_jsonl_record,
+    CompactResult, ComputerUseControlRequest, InteractionReplyStatus, InteractionRequestMessage,
+    InteractionRequestType, InteractionResolvedMessage, InteractionResolvedType,
+    InteractionResponse, PermissionPreset as RpcPermissionPreset, PermissionSettings, RpcCommand,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcScopedModel,
+    RpcThinkingLevel, StreamingBehavior, SwitchSessionResult,
 };
 
 use crate::TaskNotificationTracker;
 use crate::json_events::{PiJsonEventMapper, pi_usage};
 
-// A 16 MiB source-image budget can expand to about 21.34 MiB of base64; leave
-// the remaining space for JSON fields and line framing.
-const MAX_RPC_RECORD_BYTES: usize = 24 * 1024 * 1024;
+mod browser;
+mod side_question;
+mod stdio;
 
-type Output = Arc<Mutex<io::Stdout>>;
+use browser::handle_browser_request;
+use side_question::SideQuestionManager;
+use stdio::{InputRecord, Output, spawn_input_reader, write_failure, write_record, write_response};
+
 type PendingInteractions = Arc<Mutex<PendingInteractionState>>;
 
 #[derive(Serialize)]
@@ -86,37 +85,6 @@ struct JsonlRpcSessionState {
 #[derive(Default)]
 struct PendingInteractionState {
     requests: HashMap<u64, InteractionRequest>,
-}
-
-enum InputRecord {
-    Record(RpcInputRecord),
-    ComputerUse(ComputerUseControlRequest),
-    Browser(BrowserControlRequest),
-    SideQuestion(SideQuestionControlRequest),
-    SideQuestionFinished {
-        question_id: String,
-        generation: u64,
-        cancelled_flag: bool,
-        result: std::result::Result<Option<SideAnswer>, String>,
-    },
-    /// A syntactically valid command object whose `type` is not supported.
-    UnknownCommand {
-        id: Option<String>,
-        command: String,
-    },
-    BashFinished {
-        id: Option<String>,
-        result: std::result::Result<BashExecutionResult, String>,
-    },
-    ParseError(String),
-    ReadError(String),
-    Eof,
-}
-
-enum LimitedLine {
-    Eof,
-    Complete,
-    TooLarge,
 }
 
 struct PendingNewSession {
@@ -256,20 +224,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn write_record<T: Serialize>(output: &Output, record: &T) -> Result<()> {
-    let line = serialize_jsonl_record(record).context("serialize JSONL output record")?;
-    let mut stdout = lock(output);
-    stdout
-        .write_all(&line)
-        .context("write JSONL output record")?;
-    stdout.flush().context("flush JSONL output record")?;
-    Ok(())
-}
-
-fn write_response(output: &Output, response: RpcResponse) -> Result<()> {
-    write_record(output, &RpcOutputRecord::Response(response))
-}
-
 struct PendingModelScope {
     id: Option<String>,
     models: Vec<RpcScopedModel>,
@@ -385,15 +339,6 @@ fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Opt
     }
 }
 
-fn write_failure(
-    output: &Output,
-    id: Option<String>,
-    command: impl Into<String>,
-    error: impl Into<String>,
-) -> Result<()> {
-    write_response(output, RpcResponse::failure(id, command, error))
-}
-
 #[derive(Default)]
 struct DesktopRequests {
     transition: Option<Pin<Box<dyn Future<Output = RpcResponse> + Send>>>,
@@ -468,311 +413,6 @@ impl DesktopRequests {
         let response = transition.await;
         self.transition = None;
         response
-    }
-}
-
-fn browser_status_json(status: BrowserStatus) -> serde_json::Value {
-    json!({
-        "running": status.running,
-        "engine": status.engine.map(vanora_protocol::browser::Engine::as_str),
-        "headless": status.headless,
-        "version": status.version,
-    })
-}
-
-fn handle_browser_request(
-    control: &BrowserControl,
-    request: BrowserControlRequest,
-    output: &Output,
-) -> Result<()> {
-    let id = request.id().map(str::to_owned);
-    let command = request.command_name();
-    let control = control.clone();
-    let output = Arc::clone(output);
-    tokio::spawn(async move {
-        let response = match request {
-            BrowserControlRequest::Start {
-                engine,
-                headless,
-                browser_path,
-                driver_path,
-                ..
-            } => {
-                let options = vanora_protocol::browser::LaunchOptions {
-                    engine: engine.unwrap_or(vanora_protocol::browser::Engine::Chromium),
-                    headless,
-                    browser_path: browser_path
-                        .filter(|path| !path.trim().is_empty())
-                        .map(Into::into),
-                    driver_path: driver_path
-                        .filter(|path| !path.trim().is_empty())
-                        .map(Into::into),
-                };
-                match control.start(options).await {
-                    Ok(status) => {
-                        RpcResponse::success(id, command, Some(browser_status_json(status)))
-                    }
-                    Err(error) => RpcResponse::failure(id, command, error.message),
-                }
-            }
-            BrowserControlRequest::Status { .. } => {
-                let status = control.status().await;
-                RpcResponse::success(id, command, Some(browser_status_json(status)))
-            }
-            BrowserControlRequest::Stop { .. } => match control.stop().await {
-                Ok(()) => RpcResponse::success(id, command, Some(json!({ "stopped": true }))),
-                Err(error) => RpcResponse::failure(id, command, error.message),
-            },
-        };
-        let _ = write_response(&output, response);
-    });
-    Ok(())
-}
-
-#[derive(Default)]
-struct SideQuestionManager {
-    active: HashMap<String, (u64, CancellationToken)>,
-    counter: u64,
-    pending_to_persist: Vec<SideAnswer>,
-    unrecorded: Vec<SideQuestionRecord>,
-}
-
-impl SideQuestionManager {
-    fn handle(
-        &mut self,
-        request: SideQuestionControlRequest,
-        source: Result<SideQuestionSource>,
-        session_reader: Option<&SessionReadHandle>,
-        input_sender: &mpsc::UnboundedSender<InputRecord>,
-        output: &Output,
-    ) -> Result<()> {
-        match request {
-            SideQuestionControlRequest::Ask {
-                id,
-                question,
-                question_id,
-            } => {
-                let trimmed = question.trim().to_owned();
-                if trimmed.is_empty() {
-                    return write_failure(
-                        output,
-                        id,
-                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
-                        "a side question needs a question",
-                    );
-                }
-                let source = match source {
-                    Ok(source) => source,
-                    Err(error) => {
-                        return write_failure(
-                            output,
-                            id,
-                            vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
-                            format!("{error:#}"),
-                        );
-                    }
-                };
-                self.counter = self.counter.wrapping_add(1).max(1);
-                let generation = self.counter;
-                let qid = question_id
-                    .filter(|value| !value.trim().is_empty())
-                    .map(|value| value.trim().to_owned())
-                    .unwrap_or_else(|| format!("sq-{generation}"));
-                let token = CancellationToken::new();
-                if let Some((_, previous)) =
-                    self.active.insert(qid.clone(), (generation, token.clone()))
-                {
-                    previous.cancel();
-                }
-                write_response(
-                    output,
-                    RpcResponse::success(
-                        id,
-                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
-                        Some(json!({ "questionId": qid })),
-                    ),
-                )?;
-                write_record(
-                    output,
-                    &RpcOutputRecord::Event(json!({
-                        "type": EVENT_SIDE_QUESTION_START,
-                        "questionId": qid,
-                        "question": trimmed,
-                    })),
-                )?;
-                let output_clone = Arc::clone(output);
-                let sender = input_sender.clone();
-                let qid_task = qid.clone();
-                tokio::spawn(async move {
-                    let delta_output = Arc::clone(&output_clone);
-                    let delta_qid = qid_task.clone();
-                    let mut on_text = |delta: &str| {
-                        if !delta.is_empty() {
-                            let _ = write_record(
-                                &delta_output,
-                                &RpcOutputRecord::Event(json!({
-                                    "type": EVENT_SIDE_QUESTION_DELTA,
-                                    "questionId": delta_qid,
-                                    "delta": delta,
-                                })),
-                            );
-                        }
-                    };
-                    let result = source
-                        .ask(&trimmed, &token, &mut on_text)
-                        .await
-                        .map_err(|error| format!("{error:#}"));
-                    let _ = sender.send(InputRecord::SideQuestionFinished {
-                        question_id: qid_task,
-                        generation,
-                        cancelled_flag: token.is_cancelled(),
-                        result,
-                    });
-                });
-                Ok(())
-            }
-            SideQuestionControlRequest::Cancel { id, question_id } => {
-                let cancelled = if let Some(qid) = question_id.filter(|v| !v.trim().is_empty()) {
-                    if let Some((_, token)) = self.active.remove(qid.trim()) {
-                        token.cancel();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    self.cancel_all()
-                };
-                write_response(
-                    output,
-                    RpcResponse::success(
-                        id,
-                        vanora_protocol::COMMAND_CANCEL_SIDE_QUESTION,
-                        Some(json!({ "cancelled": cancelled })),
-                    ),
-                )
-            }
-            SideQuestionControlRequest::GetHistory { id } => {
-                let mut records = match session_reader.map(SessionReadHandle::side_question_history)
-                {
-                    Some(Ok(items)) => items,
-                    Some(Err(error)) => {
-                        return write_failure(
-                            output,
-                            id,
-                            vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
-                            format!("{error:#}"),
-                        );
-                    }
-                    None => Vec::new(),
-                };
-                records.extend(self.unrecorded.iter().cloned());
-                let items = records
-                    .into_iter()
-                    .map(|item| {
-                        let mut entry = json!({
-                            "question": item.question,
-                            "answer": item.answer,
-                            "recordedAtMs": item.recorded_at_ms,
-                        });
-                        if let Some(usage) = item.usage.as_ref() {
-                            entry["usage"] = pi_usage(usage);
-                        }
-                        entry
-                    })
-                    .collect::<Vec<_>>();
-                write_response(
-                    output,
-                    RpcResponse::success(
-                        id,
-                        vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
-                        Some(json!({ "items": items })),
-                    ),
-                )
-            }
-        }
-    }
-
-    fn finish(
-        &mut self,
-        question_id: String,
-        generation: u64,
-        cancelled_flag: bool,
-        result: std::result::Result<Option<SideAnswer>, String>,
-        output: &Output,
-    ) -> Result<()> {
-        if self
-            .active
-            .get(&question_id)
-            .is_some_and(|(active_gen, _)| *active_gen == generation)
-        {
-            self.active.remove(&question_id);
-        }
-        match result {
-            Ok(Some(answer)) => {
-                let recorded_at_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_millis() as u64)
-                    .unwrap_or(0);
-                let mut event = json!({
-                    "type": EVENT_SIDE_QUESTION_END,
-                    "questionId": question_id,
-                    "answer": answer.text,
-                    "cancelled": false,
-                    "provider": answer.provider,
-                    "model": answer.model,
-                });
-                if let Some(usage) = answer.usage.as_ref() {
-                    event["usage"] = pi_usage(usage);
-                }
-                write_record(output, &RpcOutputRecord::Event(event))?;
-                self.unrecorded.push(SideQuestionRecord {
-                    question: answer.question.clone(),
-                    answer: answer.text.clone(),
-                    usage: answer.usage.clone(),
-                    recorded_at_ms,
-                });
-                self.pending_to_persist.push(answer);
-            }
-            Ok(None) => {
-                write_record(
-                    output,
-                    &RpcOutputRecord::Event(json!({
-                        "type": EVENT_SIDE_QUESTION_END,
-                        "questionId": question_id,
-                        "cancelled": true,
-                    })),
-                )?;
-            }
-            Err(error) => {
-                write_record(
-                    output,
-                    &RpcOutputRecord::Event(json!({
-                        "type": EVENT_SIDE_QUESTION_END,
-                        "questionId": question_id,
-                        "cancelled": cancelled_flag,
-                        "error": error,
-                    })),
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_to_agent(&mut self, agent: &mut AgentSession) {
-        for answer in self.pending_to_persist.drain(..) {
-            let _ = agent.record_side_question(&answer);
-        }
-        self.unrecorded.clear();
-    }
-
-    fn cancel_all(&mut self) -> bool {
-        if self.active.is_empty() {
-            return false;
-        }
-        for (_, (_, token)) in self.active.drain() {
-            token.cancel();
-        }
-        true
     }
 }
 
@@ -962,121 +602,6 @@ fn write_export_html_response(
             ),
         ),
         Err(error) => write_failure(output, id, "export_html", format!("{error:#}")),
-    }
-}
-
-fn spawn_input_reader(sender: mpsc::UnboundedSender<InputRecord>) {
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        let mut line = Vec::new();
-        loop {
-            match read_limited_line(&mut input, &mut line) {
-                Ok(LimitedLine::Eof) => {
-                    let _ = sender.send(InputRecord::Eof);
-                    return;
-                }
-                Ok(LimitedLine::TooLarge) => {
-                    let error =
-                        format!("JSONL record exceeds the {MAX_RPC_RECORD_BYTES}-byte limit");
-                    if sender.send(InputRecord::ParseError(error)).is_err() {
-                        return;
-                    }
-                }
-                Ok(LimitedLine::Complete) => match parse_stdio_input(&line) {
-                    Ok(RpcStdioInput::Record(record)) => {
-                        if sender.send(InputRecord::Record(record)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(RpcStdioInput::ComputerUse(request)) => {
-                        if sender.send(InputRecord::ComputerUse(request)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(RpcStdioInput::Browser(request)) => {
-                        if sender.send(InputRecord::Browser(request)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(RpcStdioInput::SideQuestion(request)) => {
-                        if sender.send(InputRecord::SideQuestion(request)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        if let Some((id, command)) = unknown_command_record(&line) {
-                            if sender
-                                .send(InputRecord::UnknownCommand { id, command })
-                                .is_err()
-                            {
-                                return;
-                            }
-                            continue;
-                        }
-                        if sender
-                            .send(InputRecord::ParseError(error.to_string()))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                },
-                Err(error) => {
-                    let _ = sender.send(InputRecord::ReadError(error.to_string()));
-                    return;
-                }
-            }
-        }
-    });
-}
-
-/// Recover the correlation ID and command name from an unknown command object.
-/// This lets every well-formed request receive a correlated failure response;
-/// a known command that fails to decode keeps the generic parse error.
-fn unknown_command_record(line: &[u8]) -> Option<(Option<String>, String)> {
-    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-    unknown_record_correlation(&value, is_known_stdio_record_type)
-}
-
-fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<LimitedLine> {
-    line.clear();
-    let mut too_large = false;
-    loop {
-        let (bytes_to_consume, has_newline) = {
-            let available = input.fill_buf()?;
-            if available.is_empty() {
-                return Ok(if too_large {
-                    LimitedLine::TooLarge
-                } else if line.is_empty() {
-                    LimitedLine::Eof
-                } else {
-                    LimitedLine::Complete
-                });
-            }
-
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let bytes_to_consume = newline.map_or(available.len(), |index| index + 1);
-            if !too_large {
-                let remaining = MAX_RPC_RECORD_BYTES.saturating_sub(line.len());
-                if bytes_to_consume <= remaining {
-                    line.extend_from_slice(&available[..bytes_to_consume]);
-                } else {
-                    too_large = true;
-                    line.clear();
-                }
-            }
-            (bytes_to_consume, newline.is_some())
-        };
-
-        input.consume(bytes_to_consume);
-        if has_newline {
-            return Ok(if too_large {
-                LimitedLine::TooLarge
-            } else {
-                LimitedLine::Complete
-            });
-        }
     }
 }
 
@@ -3574,30 +3099,6 @@ mod tests {
         assert_eq!(value["usage"]["cacheWrite"], 2);
         assert_eq!(value["usage"]["totalTokens"], 110);
         assert!(value["usage"].get("inputTokens").is_none());
-    }
-
-    #[test]
-    fn unknown_commands_keep_their_request_id_and_name() {
-        let line = br#"{"type": "set_theme", "id": "req-1"}"#;
-        assert!(parse_input_record(line).is_err());
-        assert_eq!(
-            unknown_command_record(line),
-            Some((Some("req-1".to_owned()), "set_theme".to_owned()))
-        );
-        assert!(!is_known_stdio_record_type("set_theme"));
-        assert!(is_known_stdio_record_type("switch_session"));
-        assert!(is_known_stdio_record_type("get_state"));
-        assert!(is_known_stdio_record_type("computer_use_stop"));
-        assert_eq!(
-            unknown_command_record(br#"{"type": "switch_session", "id": "req-2"}"#),
-            None,
-            "a known command that fails to decode keeps the parse error"
-        );
-        assert_eq!(
-            unknown_command_record(br#"{"type":"computer_use_stop","id":7}"#),
-            None
-        );
-        assert_eq!(unknown_command_record(b"not json"), None);
     }
 
     #[test]
