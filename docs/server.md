@@ -345,7 +345,7 @@ Vanora loads and validates them before binding the socket. Set
 
 ```sh
 VANORA_PROVIDER=anthropic \
-VANORA_SERVER_TOKEN='change-me' \
+VANORA_SERVER_TOKEN="$(openssl rand -hex 32)" \
 vanora serve --model <model-id> --tool-dir /srv/vanora \
   --listen 0.0.0.0:7717 \
   --tls-cert /etc/letsencrypt/live/vanora.example/fullchain.pem \
@@ -498,7 +498,9 @@ including reconnects.
 
 Set `VANORA_SERVER_TOKEN` to choose the owner bearer token. It must contain at
 least 32 visible ASCII characters. If it is unset, the server generates a
-random token and prints it once to stderr. Send the token as
+random token. A daemon publishes it in its discovery file. A foreground server
+prints it once when stderr is a terminal. Set `VANORA_SERVER_TOKEN` for an
+unattended server that has no discovery file. Send the token as
 `Authorization: Bearer <token>` on owner-authenticated requests.
 
 Pass `--session <session-id>` to resume that persisted session when the server

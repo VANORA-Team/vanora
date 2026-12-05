@@ -1408,8 +1408,8 @@ async fn run_daemon(command: DaemonCommand) -> Result<ExitCode> {
 
 /// Starts a detached server unless the endpoint already names a live process.
 ///
-/// Its output goes to a log file instead of this terminal, because the server
-/// prints a generated owner token to stderr.
+/// Logs go to a file. The daemon publishes its generated credential through
+/// the discovery file.
 async fn start_daemon(path: &Path, args: &[OsString], expected: Option<&str>) -> Result<()> {
     let _lifecycle = lock_daemon_lifecycle(path).await?;
     if let Some(endpoint) = live_daemon_endpoint(path)? {
@@ -1584,12 +1584,22 @@ fn daemon_log_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // The log holds the owner token when the server generates one.
         options.mode(0o600);
     }
-    options
+    let log = options
         .open(path)
-        .with_context(|| format!("open the Vanora daemon log {}", path.display()))
+        .with_context(|| format!("open the Vanora daemon log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Older installations may have a log containing a generated token.
+        let permissions = log.metadata()?.permissions();
+        if permissions.mode() & 0o777 != 0o600 {
+            log.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restrict the Vanora daemon log {}", path.display()))?;
+        }
+    }
+    Ok(log)
 }
 
 /// Publishes this server's endpoint for `vanora daemon` and the TUI, removing
@@ -1821,10 +1831,14 @@ async fn run_server(mut args: ServeArgs) -> Result<()> {
     let scheme = if tls.is_some() { "https" } else { "http" };
     eprintln!("Vanora server listening at {scheme}://{address}");
     eprintln!("session: {session_id}");
-    if generated_token {
+    if !generated_token {
+        eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
+    } else if args.daemon_file.is_some() {
+        eprintln!("owner bearer token: available in the daemon discovery file");
+    } else if io::stderr().is_terminal() {
         eprintln!("owner bearer token (shown once): {owner_token}");
     } else {
-        eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
+        eprintln!("owner bearer token: set VANORA_SERVER_TOKEN for unattended clients");
     }
 
     // The endpoint is published only once the bound port and the owner token

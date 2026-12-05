@@ -37,6 +37,14 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
 
     let project = TestProject::new();
     let daemon = Daemon(&project);
+    let log_path = project.0.join("daemon.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&log_path, "Existing daemon log\n").expect("write daemon log");
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644))
+            .expect("set the old daemon log permissions");
+    }
     let rejected = daemon
         .command()
         .args([
@@ -75,6 +83,17 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
     let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
         .expect("read endpoint")
         .expect("published endpoint");
+    let log = fs::read_to_string(&log_path).expect("read daemon log");
+    assert!(
+        !log.contains(&endpoint.token),
+        "the daemon log must not contain its owner token"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     let owner =
         RemoteServerClient::new(&endpoint.url, endpoint.token).expect("configure Core client");
 
