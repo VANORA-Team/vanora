@@ -153,6 +153,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     };
 
     const RELAY_TOKEN: &str = "relay-fixture-only-0123456789abcdef0123456789abcdef";
+    const CORE_HOSTNAME: &str = "fixture-core";
     #[derive(Clone, Copy)]
     enum Route {
         Direct,
@@ -170,19 +171,23 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             device: &str,
         ) -> anyhow::Result<Paired> {
             match self {
-                Self::Direct => Ok(Paired::Direct(
-                    LanInvitation::decode(link)?.pair(device.into()).await?,
-                )),
-                Self::Relay => Ok(Paired::Relay(
-                    RelayInvitation::decode(link)?
+                Self::Direct => {
+                    let invite = LanInvitation::decode(link)?;
+                    assert_eq!(invite.name, CORE_HOSTNAME);
+                    Ok(Paired::Direct(invite.pair(device.into()).await?))
+                }
+                Self::Relay => {
+                    let invite = RelayInvitation::decode(link)?;
+                    assert_eq!(invite.name(), CORE_HOSTNAME);
+                    let (_, paired) = invite
                         .pair(settings, device.into(), || {
                             Box::pin(async {
                                 anyhow::bail!("static Relay must not resolve an account token")
                             })
                         })
-                        .await?
-                        .1,
-                )),
+                        .await?;
+                    Ok(Paired::Relay(paired))
+                }
             }
         }
     }
@@ -247,10 +252,19 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
         .map(|interface| interface.ip())
         .find(|ip| vanora_protocol::lan::is_lan_ip(*ip))
         .context("test needs a private IP")?;
+    let listen = std::net::SocketAddr::new(private_ip, 0);
+    let relay_url = format!("ws://{relay_address}");
+    let config = project.1.join(".vanora");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("remote.json"),
+        serde_json::to_vec(
+            &json!({"relay_url": relay_url, "hostname": CORE_HOSTNAME, "listen": listen}),
+        )?,
+    )?;
     let output = core
         .command()
-        .args(["remote-control", "start", "--lan", "--listen"])
-        .arg(std::net::SocketAddr::new(private_ip, 0).to_string())
+        .args(["remote-control", "start", "--lan"])
         .arg("--tool-dir")
         .arg(&project.0)
         .output()?;
@@ -261,15 +275,17 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     );
     let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
         .context("Core did not publish an endpoint")?;
-    let relay_url = format!("ws://{relay_address}");
+    assert_eq!(
+        reqwest::Url::parse(&endpoint.url)?.host(),
+        reqwest::Url::parse(&format!("https://{listen}"))?.host()
+    );
     let settings = RelaySettings::new(&relay_url, RELAY_TOKEN.into())?;
     let issue = |route| -> anyhow::Result<String> {
         let mut command = core.command();
-        command.args(["remote-control", "pair", "--name", "fixture-core"]);
+        command.args(["remote-control", "pair"]);
         if matches!(route, Route::Relay) {
             command
                 .arg("--relay")
-                .env("VANORA_RELAY_URL", &relay_url)
                 .env("VANORA_RELAY_ACCESS_TOKEN", RELAY_TOKEN);
         }
         let output = command.output()?;

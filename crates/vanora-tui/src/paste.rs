@@ -21,6 +21,7 @@ pub(crate) enum BracketedPasteTarget {
     PluginInput(vanora_tui_sdk::ComponentAddress),
     HostPath,
     HostInvitation,
+    HostAdvanced(usize),
     HostTaskDirectory,
     Prompt,
     Interaction,
@@ -53,6 +54,9 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         return match picker {
             hosts::HostPicker::WorkspacePath { .. } => Target::HostPath,
             hosts::HostPicker::Invitation { .. } => Target::HostInvitation,
+            hosts::HostPicker::Advanced(form) if form.input().is_some() => {
+                Target::HostAdvanced(form.selected)
+            }
             _ => Target::Ignored,
         };
     }
@@ -257,7 +261,9 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             tui_plugins::dispatch(app, &Event::Paste(text.to_owned()));
             false
         }
-        BracketedPasteTarget::HostPath | BracketedPasteTarget::HostInvitation => {
+        BracketedPasteTarget::HostPath
+        | BracketedPasteTarget::HostInvitation
+        | BracketedPasteTarget::HostAdvanced(_) => {
             hosts::handle_picker_paste(app, text);
             false
         }
@@ -327,6 +333,12 @@ pub(crate) fn focused_clipboard_text(
                 return None;
             };
             ("workspace path", input)
+        }
+        Target::HostAdvanced(_) => {
+            let hosts::HostPicker::Advanced(form) = app.host_picker.as_ref()? else {
+                return None;
+            };
+            form.input()?
         }
         Target::HostTaskDirectory => ("directory", host_tasks::clipboard_directory(app)?),
         Target::Interaction => ("answer text", &app.interaction_input),

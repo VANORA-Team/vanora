@@ -13,6 +13,10 @@ use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 
 use super::{trust_prompt::WorkspaceTrustMode, *};
 
+mod advanced;
+pub(crate) use advanced::Advanced;
+pub use advanced::RemoteOptions;
+
 pub(crate) type HostProfiles = BTreeMap<String, HostProfile>;
 pub type StartHost = fn(
     HostTransport,
@@ -52,6 +56,7 @@ const REMOTE_MENU: [(HostTransport, bool, &str); 4] = [
     (HostTransport::Lan, true, "Host this computer on LAN"),
     (HostTransport::Lan, false, "Pair with a LAN host"),
 ];
+pub(crate) const REMOTE_ADVANCED: usize = REMOTE_MENU.len();
 
 pub(crate) struct HostInvitation {
     transport: HostTransport,
@@ -69,6 +74,7 @@ pub(crate) enum HostPicker {
     RemoteMenu {
         selected: usize,
     },
+    Advanced(Box<Advanced>),
     Invitation {
         transport: HostTransport,
         input: String,
@@ -127,7 +133,11 @@ pub(crate) enum HostWorkspaceAction {
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let picker = app.host_picker.as_mut()?;
     if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
-        if !matches!(
+        if matches!(picker, HostPicker::Advanced(_)) {
+            app.host_picker = Some(HostPicker::RemoteMenu {
+                selected: REMOTE_ADVANCED,
+            });
+        } else if !matches!(
             picker,
             HostPicker::Pairing(_)
                 | HostPicker::StartingHost(_)
@@ -141,7 +151,9 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && !matches!(
             picker,
-            HostPicker::WorkspacePath { .. } | HostPicker::WorkspaceTrust { .. }
+            HostPicker::Advanced(_)
+                | HostPicker::WorkspacePath { .. }
+                | HostPicker::WorkspaceTrust { .. }
         )
     {
         return None;
@@ -171,7 +183,11 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         },
         HostPicker::RemoteMenu { selected } => match key.code {
             KeyCode::Up => *selected = selected.saturating_sub(1),
-            KeyCode::Down => *selected = (*selected + 1).min(REMOTE_MENU.len() - 1),
+            KeyCode::Down => *selected = (*selected + 1).min(REMOTE_ADVANCED),
+            KeyCode::Enter if *selected == REMOTE_ADVANCED => {
+                app.host_picker = Some(HostPicker::Advanced(Box::new(Advanced::open())));
+                app.feedback_focused = false;
+            }
             KeyCode::Enter => {
                 let (transport, host, _) = REMOTE_MENU[*selected];
                 if host {
@@ -182,6 +198,41 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                     input: String::new(),
                 });
                 app.status = transport.invitation_prompt().to_owned();
+            }
+            _ => {}
+        },
+        HostPicker::Advanced(form) => match key.code {
+            _ if app
+                .keymap
+                .current()
+                .matches(&key, keymap::CLIPBOARD_PASTE_IMAGE) =>
+            {
+                return Some(Action::PasteClipboard);
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                form.selected = form.selected.checked_sub(1).unwrap_or(Advanced::SAVE);
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.selected = (form.selected + 1) % (Advanced::SAVE + 1)
+            }
+            KeyCode::Enter => match form.save() {
+                Ok(()) => {
+                    app.host_picker = Some(HostPicker::RemoteMenu {
+                        selected: REMOTE_ADVANCED,
+                    });
+                    app.status = "Remote settings saved".into();
+                }
+                Err(error) => form.error = Some(format!("{error:#}")),
+            },
+            _ if let Some(editor) = form.editor()
+                && edit_query_line(
+                    editor,
+                    &mut app.prompt_kill_ring,
+                    &app.keymap.current(),
+                    &key,
+                ) =>
+            {
+                form.error = None;
             }
             _ => {}
         },
@@ -385,6 +436,18 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
         } else {
             app.status = "Pairing input is too large".to_owned();
         }
+    } else if let HostPicker::Advanced(form) = picker
+        && let Some(editor) = form.editor()
+    {
+        let pasted = pasted.trim();
+        if editor.as_str().len().saturating_add(pasted.len()) <= 8192
+            && !pasted.chars().any(char::is_control)
+        {
+            editor.insert(pasted);
+            form.error = None;
+        } else {
+            form.error = Some("Paste a single line of up to 8192 bytes".into());
+        }
     }
     true
 }
@@ -393,6 +456,7 @@ pub(crate) fn handle_picker_paste(app: &mut App, pasted: &str) -> bool {
 pub(crate) struct HostPickerRows {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) feedback_rows: Option<std::ops::Range<usize>>,
+    pub(crate) mouse_rows: Vec<(usize, PickerMouseRow)>,
 }
 
 pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPickerRows {
@@ -406,6 +470,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
     };
     let mut rows = vec![Line::default(), row("accent", "── Hosts ──")];
     let mut feedback_rows = None;
+    let mut mouse_rows = Vec::new();
     match picker {
         HostPicker::List {
             names,
@@ -439,13 +504,18 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
         }
         HostPicker::RemoteMenu { selected } => {
             rows[1] = row("accent", "── Remote connections ──");
-            let visible = max_rows
-                .saturating_sub(rows.len())
-                .clamp(1, REMOTE_MENU.len());
-            for (index, (_, _, label)) in REMOTE_MENU
+            let menu_rows = REMOTE_MENU.len() + 1;
+            let visible = max_rows.saturating_sub(rows.len() + 1).clamp(1, menu_rows);
+            for (index, label) in REMOTE_MENU
                 .into_iter()
+                .map(|(_, _, label)| label)
+                .chain(["Advanced…"])
                 .enumerate()
-                .skip(selected.saturating_sub(visible - 1))
+                .skip(
+                    selected
+                        .saturating_sub(visible - 1)
+                        .min(menu_rows - visible),
+                )
                 .take(visible)
             {
                 let (token, prefix) = if index == *selected {
@@ -453,9 +523,89 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 } else {
                     ("text", "  ")
                 };
+                mouse_rows.push((
+                    rows.len(),
+                    PickerMouseRow {
+                        target: PickerMouseTarget::Remote,
+                        item: index,
+                        activate: PickerMouseActivate::Immediate,
+                    },
+                ));
                 rows.push(row(token, &format!("{prefix}{label}")));
             }
             rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
+        }
+        HostPicker::Advanced(form) => {
+            rows[1] = row("accent", "── Advanced ──");
+            let form_rows = Advanced::SAVE + 1;
+            let visible = max_rows.saturating_sub(rows.len() + 1).clamp(1, form_rows);
+            let first = form
+                .selected
+                .saturating_sub(visible - 1)
+                .min(form_rows - visible);
+            for index in first..first + visible {
+                mouse_rows.push((
+                    rows.len(),
+                    PickerMouseRow {
+                        target: PickerMouseTarget::RemoteAdvanced,
+                        item: index,
+                        activate: if index == Advanced::SAVE {
+                            PickerMouseActivate::Immediate
+                        } else {
+                            PickerMouseActivate::FocusField
+                        },
+                    },
+                ));
+                let selected = index == form.selected;
+                let prefix = if selected { "› " } else { "  " };
+                if let Some((label, placeholder, input)) = form.field(index) {
+                    let label = format!("{prefix}{label:<15} ");
+                    let available = width.saturating_sub(display_width(&label));
+                    if selected && available > 0 {
+                        let (before, cursor, after) =
+                            crate::widgets::overlays::query_line_window(input, available);
+                        let mut spans = vec![
+                            text::span(theme::fg("accent"), label),
+                            text::span(theme::fg("text"), before),
+                            text::span(theme::fg("text").add_modifier(Modifier::REVERSED), cursor),
+                            text::span(theme::fg("text"), after),
+                        ];
+                        if input.is_empty() {
+                            spans.push(text::span(
+                                theme::fg("dim"),
+                                text::clip_text(placeholder, available.saturating_sub(1)),
+                            ));
+                        }
+                        rows.push(Line::from(spans));
+                    } else {
+                        let value = if input.is_empty() {
+                            placeholder
+                        } else {
+                            input.as_str()
+                        };
+                        rows.push(row(
+                            "text",
+                            &format!("{label}{}", sanitize_single_line(value)),
+                        ));
+                    }
+                } else {
+                    rows.push(row(
+                        if selected { "accent" } else { "text" },
+                        &format!("{prefix}Save"),
+                    ));
+                }
+            }
+            if let Some(error) = &form.error {
+                let first = rows.len();
+                rows.extend(
+                    text::wrap_lines(&[Line::raw(sanitize_single_line(error))], width)
+                        .into_iter()
+                        .take(max_rows.saturating_sub(rows.len()).max(1)),
+                );
+                feedback_rows = Some(first..rows.len());
+            } else {
+                rows.push(row("dim", "Tab next · Enter save · Esc cancel"));
+            }
         }
         HostPicker::Invitation { transport, input } => {
             if input.is_empty() {
@@ -564,6 +714,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
     HostPickerRows {
         lines: rows,
         feedback_rows,
+        mouse_rows,
     }
 }
 
@@ -1118,8 +1269,11 @@ impl Hosts {
                         (name, PairedHost::Lan(invitation.pair(device).await?))
                     }
                     HostTransport::Relay => {
+                        let options = RemoteOptions::load()?;
+                        let settings =
+                            RelaySettings::from_configured_url(options.relay_url.as_deref())?;
                         let (name, credentials) = RelayInvitation::decode(&link)?
-                            .pair(&RelaySettings::from_env()?, device, || {
+                            .pair(&settings, device, || {
                                 Box::pin(vanora_core::resolve_vanora_relay_token())
                             })
                             .await?;
@@ -1216,9 +1370,13 @@ impl PairedHost {
     fn client(&self) -> Result<RemoteServerClient> {
         match self {
             Self::Lan(credentials) => credentials.client(),
-            Self::Relay(credentials) => credentials.client(&RelaySettings::from_env()?, || {
-                Box::pin(vanora_core::resolve_vanora_relay_token())
-            }),
+            Self::Relay(credentials) => {
+                let options = RemoteOptions::load()?;
+                let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
+                credentials.client(&settings, || {
+                    Box::pin(vanora_core::resolve_vanora_relay_token())
+                })
+            }
         }
     }
 

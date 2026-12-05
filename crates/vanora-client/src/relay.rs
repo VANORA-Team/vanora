@@ -33,12 +33,19 @@ pub struct RelaySettings {
 
 impl RelaySettings {
     pub fn from_env() -> Result<Self> {
-        let url = match env::var("VANORA_RELAY_URL") {
-            Ok(url) => url,
-            Err(env::VarError::NotPresent) => return Self::official(),
-            Err(error) => return Err(error).context("read VANORA_RELAY_URL"),
+        Self::from_configured_url(None)
+    }
+
+    /// Prefer a saved Relay URL and fall back to environment configuration.
+    pub fn from_configured_url(url: Option<&str>) -> Result<Self> {
+        let url = match url {
+            Some(url) => service_url(url)?,
+            None => match env::var("VANORA_RELAY_URL") {
+                Ok(url) => service_url(&url)?,
+                Err(env::VarError::NotPresent) => return Self::official(),
+                Err(error) => return Err(error).context("read VANORA_RELAY_URL"),
+            },
         };
-        let url = service_url(&url)?;
         let token = match env::var("VANORA_RELAY_ACCESS_TOKEN") {
             Ok(token) => token,
             Err(env::VarError::NotPresent) if url == service_url(OFFICIAL_RELAY_URL)? => {
@@ -86,7 +93,8 @@ impl RelaySettings {
     }
 }
 
-fn service_url(raw: &str) -> Result<Url> {
+/// Normalize a Relay service root before storing or comparing it.
+pub fn service_url(raw: &str) -> Result<Url> {
     let mut url = Url::parse(raw).context("parse Relay service URL")?;
     let (scheme, location) = raw.split_once("://").context("invalid Relay service URL")?;
     let authority = location.split(['/', '?', '#']).next().unwrap_or_default();

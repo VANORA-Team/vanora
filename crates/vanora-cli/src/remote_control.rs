@@ -22,6 +22,7 @@ use vanora_client::{
     relay::{RelayInvitation, RelaySettings},
 };
 use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_lan_ip};
+use vanora_tui::{HostTransport, RemoteOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -93,19 +94,24 @@ struct StartArgs {
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     let path = vanora_core::daemon::daemon_file_path()?;
     match args.command {
-        Command::Start(args) => {
+        Command::Start(mut args) => {
+            if args.lan && args.listen.is_none() {
+                args.listen = RemoteOptions::load()?.listen;
+            }
             start(&path, args, false).await?;
             super::daemon_status(&path)
         }
         Command::Status => super::daemon_status(&path),
         Command::Stop => super::stop_daemon(&path).await,
         Command::Pair { relay: true, name } => {
-            let invite = start_relay_and_invite(None, name).await?;
+            let mut options = RemoteOptions::load()?;
+            options.hostname = name.or(options.hostname);
+            let invite = start_relay_and_invite(None, options).await?;
             println!("{}", invite.encode()?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Pair { relay: false, name } => {
-            let invite = create_invitation(&path, name).await?;
+            let invite = create_invitation(&path, name.or(RemoteOptions::load()?.hostname)).await?;
             print_invitation(&invite)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -138,67 +144,83 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
 }
 
 pub(super) async fn start_tui_host(
-    transport: vanora_tui::HostTransport,
+    transport: HostTransport,
     tool_dir: Option<PathBuf>,
 ) -> Result<vanora_tui::PairingInvite> {
+    let options = RemoteOptions::load()?;
     match transport {
-        vanora_tui::HostTransport::Lan => start_lan_and_invite(tool_dir)
-            .await
-            .map(vanora_tui::PairingInvite::Lan),
-        vanora_tui::HostTransport::Relay => start_relay_and_invite(tool_dir, None)
+        HostTransport::Lan => {
+            let path = start_pairing_core(tool_dir, options.listen, transport).await?;
+            create_invitation(&path, options.hostname)
+                .await
+                .map(vanora_tui::PairingInvite::Lan)
+        }
+        HostTransport::Relay => start_relay_and_invite(tool_dir, options)
             .await
             .map(vanora_tui::PairingInvite::Relay),
     }
 }
 
-/// Start the same detached LAN host used by the CLI, or invite to the one already running.
-pub(super) async fn start_lan_and_invite(
+/// Use the same detached Core for Relay and LAN pairing.
+async fn start_pairing_core(
     tool_dir: Option<PathBuf>,
-) -> Result<LanPairingInvitation> {
+    requested: Option<SocketAddr>,
+    transport: HostTransport,
+) -> Result<PathBuf> {
     let path = vanora_core::daemon::daemon_file_path()?;
-    if super::live_daemon_endpoint(&path)?.is_none() {
+    let relay = transport == HostTransport::Relay;
+    if let Some(address) = requested {
+        ensure!(
+            is_lan_ip(address.ip()) || (relay && address.ip().is_loopback()),
+            "LAN pairing needs a private listen address; loopback is available for Relay hosting"
+        );
+    }
+    if let Some(endpoint) = super::live_daemon_endpoint(&path)? {
+        if let Some(address) = requested {
+            let actual = Url::parse(&endpoint.url)?;
+            ensure!(
+                host_ip(&actual)? == address.ip()
+                    && (address.port() == 0
+                        || actual.port_or_known_default() == Some(address.port())),
+                "Core is already listening at {}; use `vanora remote-control stop` before changing the listen address",
+                endpoint.url
+            );
+        }
+    } else {
+        let listen = requested.or_else(|| {
+            relay.then(|| {
+                default_lan_ip()
+                    .map(|ip| SocketAddr::new(ip, 7717))
+                    .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
+            })
+        });
         start(
             &path,
             StartArgs {
                 lan: true,
+                listen,
                 tool_dir,
                 ..StartArgs::default()
             },
-            false,
+            relay,
         )
         .await?;
     }
-    create_invitation(&path, None).await
+    Ok(path)
 }
 
 /// Register the same detached Core used for LAN pairing with a remote Relay.
-pub(super) async fn start_relay_and_invite(
+async fn start_relay_and_invite(
     tool_dir: Option<PathBuf>,
-    name: Option<String>,
+    options: RemoteOptions,
 ) -> Result<RelayInvitation> {
-    let settings = RelaySettings::from_env()?;
+    let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
     if settings.uses_vanora_account() {
         vanora_core::resolve_vanora_relay_token().await?;
     }
-    let path = vanora_core::daemon::daemon_file_path()?;
-    if super::live_daemon_endpoint(&path)?.is_none() {
-        let listen = default_lan_ip()
-            .map(|ip| SocketAddr::new(ip, 7717))
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)));
-        start(
-            &path,
-            StartArgs {
-                lan: true,
-                listen: Some(listen),
-                tool_dir,
-                ..StartArgs::default()
-            },
-            true,
-        )
-        .await?;
-    }
+    let path = start_pairing_core(tool_dir, options.listen, HostTransport::Relay).await?;
     let (url, certificate, client) = pairing_admin(&path)?;
-    let name = match name {
+    let name = match options.hostname {
         Some(name) => name,
         None => default_pair_name(host_ip(&Url::parse(&url)?)?),
     };

@@ -470,6 +470,8 @@ pub(crate) fn saved_decision(plugins: &[TrustPlugin]) -> TrustSavedDecision {
 /// The docked picker a mouse row belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PickerMouseTarget {
+    Remote,
+    RemoteAdvanced,
     Login,
     Thinking,
     Theme,
@@ -495,6 +497,10 @@ pub(crate) enum PickerMouseTarget {
 /// What a press on a picker's already-selected row does, which is what its confirm key does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PickerMouseActivate {
+    /// Activate a menu command on the first press.
+    Immediate,
+    /// Move focus to a field without submitting its form.
+    FocusField,
     /// Apply the row and close: the model, session, theme and thinking pickers.
     Select,
     /// Open the entry the row stands for: the `/tree` and `/fork` lists.

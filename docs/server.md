@@ -47,15 +47,22 @@ Both paths pair with the same Core and open its workspace picker. The Core
 issues one active invitation at a time and manages the paired devices for both
 paths. Use `/host` to reopen a paired host.
 
+Open **Advanced…** at the bottom of `/remote` to set the Relay URL, the
+hostname shown in invitations, or the Core's listen address. An IP address
+uses port `7717` by default. Enter `IP:port` to use a different port. Leave a
+field empty to use its default. A changed listen address applies at the next
+Core start. If Core is already running, stop it with `vanora remote-control stop`
+before hosting with the new address.
+
 ### Pair through a public Relay
 
 Vanora uses the official Relay at `wss://relay.vanora.dev` by default. Use
 `/login` to sign in to the same Vanora account on both machines.
 
 To use a self-hosted [Vanora Relay service](https://github.com/VANORA-Team/vanora-relay)
-that supports `vanora.relay.v1`, set `VANORA_RELAY_URL` to its service root and
-`VANORA_RELAY_ACCESS_TOKEN` to its static bearer token on both machines. Use
-HTTPS or WSS for a public Relay.
+that supports `vanora.relay.v1`, set its service root in **Advanced…** or use
+`VANORA_RELAY_URL`. Set `VANORA_RELAY_ACCESS_TOKEN` to its static bearer token on
+both machines. Use HTTPS or WSS for a public Relay.
 
 On the host, choose **Host this computer over Relay** and press **C** to copy
 the invitation link. On the client, choose **Pair with a Relay host**, paste

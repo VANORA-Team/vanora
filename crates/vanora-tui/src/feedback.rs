@@ -61,6 +61,10 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
         }
     } else if let Some(hosts::HostPicker::HostError(_, error)) = &app.host_picker {
         return Some(FeedbackMessage::InlineDiagnostic(error));
+    } else if let Some(hosts::HostPicker::Advanced(form)) = &app.host_picker
+        && let Some(error) = &form.error
+    {
+        return Some(FeedbackMessage::InlineDiagnostic(error));
     } else if app.host_picker.is_none() {
         if app.login.is_some() {
             if let Some(message) = join_messages(login::diagnostics(app)) {

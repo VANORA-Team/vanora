@@ -116,7 +116,8 @@ impl LanHostCredentials {
     }
 }
 
-pub(crate) fn validate_pairing_name(name: &str) -> Result<()> {
+/// Validate the name displayed and saved by a paired device.
+pub fn validate_pairing_name(name: &str) -> Result<()> {
     ensure!(
         (1..=48).contains(&name.len())
             && name != "local"

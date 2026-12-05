@@ -1051,6 +1051,62 @@ fn focused_feedback_is_a_read_only_clipboard_target() {
 }
 
 #[test]
+fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
+    crate::widgets::init_test_theme();
+    let mut tab = test_tab(1);
+    tab.app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+    let mut frame = terminal.get_frame();
+    let menu = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
+    let click = |row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 4,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let advanced_row = menu
+        .picker
+        .items
+        .iter()
+        .find(|(_, item)| {
+            item.target == PickerMouseTarget::Remote && item.item == hosts::REMOTE_ADVANCED
+        })
+        .unwrap()
+        .0;
+    let PickerMouseEvent::Key(key) =
+        handle_picker_mouse(&mut tab.app, &menu.picker, click(advanced_row))
+    else {
+        panic!("Advanced should activate on the first click");
+    };
+    hosts::handle_picker_key(&mut tab.app, key);
+    let form = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
+    let hostname_row = form
+        .picker
+        .items
+        .iter()
+        .find(|(_, item)| item.target == PickerMouseTarget::RemoteAdvanced && item.item == 1)
+        .unwrap()
+        .0;
+    for _ in 0..2 {
+        assert!(matches!(
+            handle_picker_mouse(&mut tab.app, &form.picker, click(hostname_row)),
+            PickerMouseEvent::Handled
+        ));
+    }
+    assert_eq!(focused_clipboard_text(&tab.app).unwrap().0, "Hostname");
+    hosts::handle_picker_key(
+        &mut tab.app,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    assert!(matches!(
+        tab.app.host_picker,
+        Some(hosts::HostPicker::RemoteMenu {
+            selected: hosts::REMOTE_ADVANCED
+        })
+    ));
+}
+
+#[test]
 fn relay_diagnostic_is_copyable_where_the_picker_draws_it() {
     crate::widgets::init_test_theme();
     let mut tab = test_tab(1);

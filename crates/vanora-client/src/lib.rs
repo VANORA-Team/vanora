@@ -38,6 +38,7 @@ mod history;
 mod host_capacity;
 mod host_task;
 mod lan;
+pub use lan::validate_pairing_name;
 mod lan_discovery;
 mod provider_auth;
 pub mod relay;

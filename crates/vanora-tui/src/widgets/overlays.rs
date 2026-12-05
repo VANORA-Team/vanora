@@ -458,6 +458,18 @@ fn push_dock_blocks(
     rows.feedback = hosts
         .feedback_rows
         .map(|range| host_start + range.start..host_start + range.end);
+    if let Some((_, item)) = hosts.mouse_rows.first() {
+        rows.panels.push((
+            host_start + 1..host_start + hosts.lines.len() - 1,
+            item.target,
+        ));
+    }
+    rows.items.extend(
+        hosts
+            .mouse_rows
+            .into_iter()
+            .map(|(row, item)| (host_start + row, item)),
+    );
     push_block(lines, hosts.lines);
     let host_task_start = lines.len();
     let tasks = crate::host_tasks::render(app, width, panel_rows_left(lines));
@@ -1380,7 +1392,7 @@ const QUERY_PROMPT: &str = "> ";
 
 /// The visible window of a query line: the text before the cursor, the grapheme under it (or the
 /// space past the end), and the text after it, panned so the cursor stays inside `width`.
-fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String) {
+pub(crate) fn query_line_window(line: &LineEditor, width: usize) -> (String, String, String) {
     // Sanitise grapheme by grapheme so the query's grapheme cursor still indexes the painted text.
     let graphemes = line
         .query

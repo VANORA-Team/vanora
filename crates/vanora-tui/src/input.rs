@@ -2094,14 +2094,23 @@ pub(crate) fn handle_picker_mouse(
                 owner,
                 hits.items.iter().find(|(row, item)| {
                     *row == mouse.row
-                        && (owner != Some(PickerMouseTarget::Login)
-                            || item.target == PickerMouseTarget::Login)
+                        && (!matches!(
+                            owner,
+                            Some(
+                                PickerMouseTarget::Login
+                                    | PickerMouseTarget::Remote
+                                    | PickerMouseTarget::RemoteAdvanced
+                            )
+                        ) || Some(item.target) == owner)
                 }),
             ) else {
                 return PickerMouseEvent::Ignored;
             };
-            let already_selected = select_picker_row(app, *row).unwrap_or(false);
-            if already_selected
+            let Some(already_selected) = select_picker_row(app, *row) else {
+                return PickerMouseEvent::Handled;
+            };
+            if (row.activate == PickerMouseActivate::Immediate
+                || (already_selected && row.activate != PickerMouseActivate::FocusField))
                 && owner == row.target
                 && !(row.target == PickerMouseTarget::Settings && app.frame_margins_draft.is_some())
             {
@@ -2152,6 +2161,12 @@ fn preview_theme_selection(app: &mut App, setting: &str) {
 /// `None` while something above the picker owns the keys: a login prompt, a tree label edit, or
 /// the session picker's rename and delete-confirmation editors, whose Enter saves or deletes.
 fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget> {
+    match app.host_picker {
+        Some(hosts::HostPicker::RemoteMenu { .. }) => return Some(PickerMouseTarget::Remote),
+        Some(hosts::HostPicker::Advanced(_)) => return Some(PickerMouseTarget::RemoteAdvanced),
+        Some(_) => return None,
+        None => {}
+    }
     if let Some(login) = &app.login {
         return (login.picker_len().is_some() || hits.login_scroll.is_some())
             .then_some(PickerMouseTarget::Login);
@@ -2231,6 +2246,14 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
 /// The row the picker selects, `None` when it is not open.
 fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usize> {
     match target {
+        PickerMouseTarget::Remote => match app.host_picker.as_mut()? {
+            hosts::HostPicker::RemoteMenu { selected } => Some(selected),
+            _ => None,
+        },
+        PickerMouseTarget::RemoteAdvanced => match app.host_picker.as_mut()? {
+            hosts::HostPicker::Advanced(form) => Some(&mut form.selected),
+            _ => None,
+        },
         PickerMouseTarget::Login => app.login.as_mut()?.picker_selection(),
         PickerMouseTarget::Thinking => app
             .thinking_picker
@@ -2301,6 +2324,8 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
 /// How many rows the picker's `selected` index counts, `None` when it is not open.
 fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
     match target {
+        PickerMouseTarget::Remote => Some(hosts::REMOTE_ADVANCED + 1),
+        PickerMouseTarget::RemoteAdvanced => Some(hosts::Advanced::SAVE + 1),
         PickerMouseTarget::Login => app.login.as_ref()?.picker_len(),
         PickerMouseTarget::Thinking => app
             .thinking_picker
