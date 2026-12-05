@@ -20,7 +20,7 @@
 
 One shared Rust runtime powering an interactive TUI, scriptable CLI/JSON/RPC, a multi-session server, and a chat IM bridge.
 
-**40+** providers · **10** streaming APIs · **13** Rust crates · **OS sandbox** · **Embedded JS CodeMode** · **Browser &amp; Computer Use** · **IM bridge**.
+**40+** providers · **10** streaming APIs · **OS sandbox** · **Embedded JS CodeMode** · **Browser &amp; Computer Use** · **IM bridge**.
 
 ## Build & Run
 
@@ -85,7 +85,7 @@ _[Embedded CodeMode](docs/codemode.md)_
 
 ### 05 · OS-level shell sandbox & flexible permissions
 
-Both agent `bash` calls and manual `!` commands run inside a host-level OS sandbox. Linux uses fresh namespaces per command. Windows uses a per-user AppContainer. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
+Linux uses fresh namespaces per command for agent `bash` calls and manual `!` commands. Windows uses a per-user AppContainer. macOS defaults to read-only while its OS sandbox is unavailable. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
 
 ![Inline shell permission prompt asking for confirmation before running a command inside the OS sandbox.](assets/screenshots/tui-permissions.gif)
 
@@ -143,7 +143,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-All 13 crates (`11` workspace members + `2` submodules) use exact dependency pins, a unified `ring` TLS stack, and `--locked` builds for reproducibility — keeping the TUI, CLI, server, and IM bridge thin front ends over `vanora-core`.
+The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins direct dependency versions and uses `ring` for TLS. Builds use `Cargo.lock` and three pinned Git submodules.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -157,6 +157,7 @@ All 13 crates (`11` workspace members + `2` submodules) use exact dependency pin
 | **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **Server, Client & IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *(submodule)* |
 
 ## Docs & License
 

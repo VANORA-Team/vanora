@@ -13,14 +13,14 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-3B82F6?style=flat&colorA=222222" alt="Linux, macOS, Windows" />
-  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Win%20Broker-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
+  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Windows%20AppContainer-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
   <img src="https://img.shields.io/badge/codemode-rquickjs-A855F7?style=flat&colorA=222222" alt="Embedded QuickJS CodeMode" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
 
 一套共享 Rust 运行时，统一驱动交互式 TUI、脚本化 CLI / JSON / RPC、多会话服务端、WebRTC 远程中继和聊天 IM 桥接。
 
-**40+** 模型供应商 · **10** 种流式协议 · **13** 个 Rust crate · **系统级沙箱** · **嵌入式 JS CodeMode** · **浏览器与桌面控制** · **IM 桥接**。
+**40+** 模型供应商 · **10** 种流式协议 · **系统级沙箱** · **嵌入式 JS CodeMode** · **浏览器与桌面控制** · **IM 桥接**。
 
 ## 构建与运行
 
@@ -30,7 +30,7 @@ cd vanora
 cargo build --release --locked --package vanora-cli
 ```
 
-在 Linux 与 Windows 上，单文件 `vanora` / `vanora.exe` 均直接内置沙箱运行时（详见[沙箱构建说明](docs/sandbox.md#building-from-source)）；Windows 首次启用运行一次 `vanora sandbox install` 即可。
+在 Linux 与 Windows 上，`vanora` / `vanora.exe` 内置沙箱运行时。Windows 按需以当前用户启动 AppContainer。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 输入 `/exit` 或 `/quit` 即可退出 TUI。
@@ -83,7 +83,7 @@ _[嵌入式 CodeMode](docs/codemode.md)_
 
 ### 05 · 系统级 Shell 沙箱与细粒度权限控制
 
-不管是 Agent 跑的 `bash` 命令，还是你自己敲的 `!` 命令，默认都关在系统沙箱里跑：Linux 每条命令自带独立命名空间（零配置），Windows 用受限本地账户和沙箱代理隔离开。沙箱隔离级别（`--sandbox-mode`）和确认策略（`--approval-policy`）可以分开调，随时用 `/permissions` 切预设，陌生仓库的配置也会先经目录信任（Workspace Trust）把关。
+Linux 上，Agent 的 `bash` 和手动输入的 `!` 命令使用独立命名空间。Windows 使用 AppContainer。macOS 暂无系统沙箱，新会话默认只读。用 `--sandbox-mode` 和 `--approval-policy` 分别设置隔离级别和确认策略，也可以用 `/permissions` 切换预设。Workspace Trust 管理仓库配置的信任。
 
 ![跑 Shell 命令前先弹出权限确认，放行后在系统沙箱里安全执行。](assets/screenshots/tui-permissions.gif)
 
@@ -141,7 +141,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-全部 13 个 crate（`11` 个工作区包 + `2` 个子模块）都做了精确版本锁定，并统一使用 `ring` 的 TLS 实现，构建可复现；TUI、CLI、服务端、中继和 IM 桥接都是轻薄前端，底层共用同一套 `vanora-core` 运行时。
+TUI、CLI、服务端和 IM 桥接共用 `vanora-core`。工作区锁定直接依赖版本，TLS 使用 `ring`。构建使用 `Cargo.lock` 和三个固定版本的 Git 子模块。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -155,6 +155,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 | **终端界面** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **服务端、客户端与 IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议
 
