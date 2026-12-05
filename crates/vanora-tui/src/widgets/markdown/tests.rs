@@ -771,6 +771,32 @@ fn latex_renderer_matches_pi() {
     }
 }
 
+#[test]
+fn latex_renderer_falls_back_quickly_instead_of_recursing_without_bound() {
+    // Group nesting, command arguments, and nested environments each recurse
+    // while rendering untrusted model output. A formula nested far deeper
+    // than any real expression must fall back to its source quickly instead
+    // of exhausting the thread's stack or burning CPU on discarded work.
+    let started = std::time::Instant::now();
+    let braces = format!("{}x{}", "{".repeat(10_000), "}".repeat(10_000));
+    assert_eq!(render_latex(&braces, false), None);
+    let negations = "\\not".repeat(10_000);
+    assert_eq!(render_latex(&negations, false), None);
+    let environments = format!(
+        "{}1 & 2\\\\ 3 & 4{}",
+        "\\begin{cases}".repeat(10_000),
+        "\\end{cases}"
+    );
+    assert_eq!(render_latex(&environments, true), None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "pathological formulas took {:?}",
+        started.elapsed()
+    );
+    // Nesting within the supported bound keeps rendering.
+    assert!(render_latex("\\frac{\\frac{1}{2}}{\\sqrt{x^2}}", true).is_some());
+}
+
 /// The rows the transcript paints for a segment, as plain text.
 fn painted_lines(text: &str, width: usize) -> Vec<String> {
     let rows = shown_rows(text, width);

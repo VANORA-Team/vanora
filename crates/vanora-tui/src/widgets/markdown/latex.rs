@@ -13,6 +13,11 @@ const LATEX_NAMED_OPERATOR_START: char = '\u{f0004}';
 const LATEX_NAMED_OPERATOR_END: char = '\u{f0005}';
 /// The marker a negative spacing command leaves behind for the caller to trim.
 const LATEX_NEGATIVE_SPACE: &str = "\u{0}";
+/// The deepest group, command-argument, script, and environment nesting the
+/// renderer supports. Real formulas nest far less than this bound, which
+/// keeps a pathological expression in untrusted model output from exhausting
+/// the thread's stack while the transcript renders it.
+const LATEX_MAX_DEPTH: usize = 64;
 
 /// A node pi stacks into rows when the expression does not fit on one line.
 enum LatexLayoutNode {
@@ -54,7 +59,8 @@ enum LatexLowerStyle {
 pub(super) fn render_latex(source: &str, display: bool) -> Option<String> {
     let characters = source.chars().collect::<Vec<_>>();
     let mut nodes = Vec::new();
-    let mut parser = LatexParser::new(&characters, &mut nodes, display);
+    let mut depth = LATEX_MAX_DEPTH;
+    let mut parser = LatexParser::new(&characters, &mut nodes, display, &mut depth);
     let rendered = parser.render()?;
     if nodes.is_empty() {
         return Some(rendered.replace(LATEX_PROTECTED_SPACE, " "));
@@ -98,6 +104,9 @@ struct LatexParser<'source, 'nodes> {
     supported: bool,
     stack_fractions: bool,
     script_depth: usize,
+    /// Remaining recursion budget, shared with nested environment parsers so
+    /// that nesting through `\begin{...}` bodies cannot reset it.
+    depth: &'nodes mut usize,
 }
 
 impl<'source, 'nodes> LatexParser<'source, 'nodes> {
@@ -105,6 +114,7 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
         source: &'source [char],
         nodes: &'nodes mut Vec<LatexLayoutNode>,
         display: bool,
+        depth: &'nodes mut usize,
     ) -> Self {
         Self {
             source,
@@ -114,7 +124,22 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
             supported: true,
             stack_fractions: true,
             script_depth: 0,
+            depth,
         }
+    }
+
+    /// Take one unit of recursion budget, reporting exhaustion by taking the
+    /// unsupported path: the caller then keeps the formula's source text.
+    fn enter_nested(&mut self) -> bool {
+        if *self.depth == 0 {
+            return false;
+        }
+        *self.depth -= 1;
+        true
+    }
+
+    fn leave_nested(&mut self) {
+        *self.depth += 1;
     }
 
     fn render(&mut self) -> Option<String> {
@@ -132,6 +157,13 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
     fn parse_sequence(&mut self, end_character: Option<char>) -> String {
         let mut result = String::new();
         while self.position < self.source.len() {
+            // An unsupported construct poisons the whole render, so stop
+            // instead of burning CPU on a result `render` will discard. This
+            // also keeps a budget-exhausted formula from being re-entered
+            // for every remaining token.
+            if !self.supported {
+                return result;
+            }
             let character = self.source[self.position];
             if end_character == Some(character) {
                 self.position += 1;
@@ -143,7 +175,12 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
             }
             if character == '{' {
                 self.position += 1;
+                if !self.enter_nested() {
+                    self.supported = false;
+                    return result;
+                }
                 let inner = self.parse_sequence(Some('}'));
+                self.leave_nested();
                 result.push_str(&inner);
                 continue;
             }
@@ -597,7 +634,12 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
     fn parse_required_argument(&mut self, stack_fractions: bool) -> String {
         let previous = self.stack_fractions;
         self.stack_fractions = previous && stack_fractions;
+        if !self.enter_nested() {
+            self.supported = false;
+            return String::new();
+        }
         let value = self.parse_required_argument_value();
+        self.leave_nested();
         self.stack_fractions = previous;
         value
     }
@@ -683,8 +725,14 @@ impl<'source, 'nodes> LatexParser<'source, 'nodes> {
     fn render_nested(&mut self, source: &str, stack_fractions: bool) -> String {
         let display = self.display && stack_fractions;
         let characters = source.chars().collect::<Vec<_>>();
-        let mut nested = LatexParser::new(&characters, &mut *self.nodes, display);
-        match nested.render() {
+        if !self.enter_nested() {
+            self.supported = false;
+            return source.to_owned();
+        }
+        let mut nested = LatexParser::new(&characters, &mut *self.nodes, display, &mut *self.depth);
+        let rendered = nested.render();
+        self.leave_nested();
+        match rendered {
             Some(rendered) => rendered,
             None => {
                 self.supported = false;
