@@ -1,12 +1,15 @@
 # Computer Use
 
-Vanora's `computer_use` tool lets an image-capable model inspect and operate a graphical test desktop or a desktop source selected by the user. It can verify the actual rendering of a native app, browser page, simulator, or terminal running a TUI. The desktop helper runs on the machine that owns the graphical session. [Design](computer-use-design.md)
+`computer_use` lets an image-capable model inspect and operate a configured
+test desktop or a user-selected local desktop source (native apps, web pages,
+simulators, or terminal TUIs). The helper runs on the machine owning the
+graphical session. See [Design](computer-use-design.md).
 
 ## Enable a test desktop
 
-Create `~/.vanora/computer-use.json` on the execution host. The user's configuration lists which test desktops are available to a workspace. The helper path, workspace, and any authority file are absolute paths. This example assumes an existing dedicated X11 display `:91` with a valid Xauthority file.
-
-Set `VANORA_COMPUTER_USE_CONFIG` to an absolute configuration file path when launching a Vanora process with its own desktop settings.
+Create `~/.vanora/computer-use.json` on the execution host (or set
+`VANORA_COMPUTER_USE_CONFIG` to an absolute file path). All file and directory
+paths must be absolute:
 
 ```json
 {
@@ -26,31 +29,46 @@ Set `VANORA_COMPUTER_USE_CONFIG` to an absolute configuration file path when lau
 }
 ```
 
-`control` defaults to `false`. With control enabled, the model can open the desktop, use `bash` with its returned `desktopSessionId`, and navigate the application by taking screenshots and sending actions. The helper and subprocess use the same configured X11 display and authority. On a dedicated macOS or Windows graphical test login, use `"launch": {"kind": "current_session"}` to launch the app in that login.
+- `control` defaults to `false` (observation only). When `true`, the model can
+  pass the returned `desktopSessionId` to `bash` to launch apps on that display
+  and send screenshots/actions. Omit `desktopSessionId` (or pass `null`) for
+  ordinary commands.
+- On a dedicated macOS or Windows graphical test login, use
+  `"launch": {"kind": "current_session"}`.
+- Add `"clipboardWrite": true` alongside `"control": true` (and request it on
+  `open`) to enable `{"type":"type","method":"paste","text":"..."}` (up to
+  4 KiB printable UTF-8; replaces the desktop clipboard and sends the platform
+  paste shortcut; requires helper protocol v7).
+- For a dedicated X11 AT-SPI bus, set `launch.accessibilityBus` (e.g.
+  `unix:path=/path/to/test-display/at-spi-bus`); Vanora forwards it to the
+  helper and sets `AT_SPI_BUS_ADDRESS` for launched apps.
 
-For ordinary shell commands, omit `desktopSessionId` or pass `null`.
-
-To allow clipboard writes, add `"clipboardWrite": true` alongside `"control": true`. The model requests the same flag when opening a control grant. Paste is available when the resulting session reports `capabilities.clipboardWrite`. An `act` with `{"type":"type","method":"paste","text":"Example"}` replaces the desktop clipboard with that text and sends the platform paste shortcut to the verified target. It accepts up to 4 KiB of printable UTF-8. This requires helper protocol v7 and a backend with clipboard support.
-
-If the dedicated X11 desktop has its own AT-SPI bus, set `launch.accessibilityBus` to its single local Unix address, such as `unix:path=/path/to/test-display/at-spi-bus`. Vanora passes the address to the helper and sets `AT_SPI_BUS_ADDRESS` for applications launched through that desktop grant. Configure a bus belonging to the dedicated test session.
-
-A `bash` launch still goes through command permission checks. If the configured shell sandbox keeps the test display socket or desktop out of reach, the launch requires an explicitly authorized command outside that shell sandbox. Run untrusted test projects in a dedicated test account or VM so this access remains within the test environment. When a grant ends, Vanora releases input and terminates still-running process sessions it started through that grant. [Shell sandbox](sandbox.md)
+`bash` launches still obey command permissions; if the shell sandbox blocks the
+display socket, launching requires an authorized out-of-sandbox command. Run
+untrusted projects inside a dedicated test account or VM. Ending a grant
+releases input and terminates process sessions launched under it (see
+[Shell sandbox](sandbox.md)).
 
 ### Verify a delegated Host task
 
-On the destination Host, set the test desktop's `workspace` to the execution directory selected for the task. A task submitted with the destination's owner credentials can use the matching test desktop during its foreground run. The desktop settings come from the destination Host's user configuration. The model runs project commands from the selected directory, with the destination's command policy in effect.
-
-Open the task details through `/host-task` and press Enter to attach to its session. The task run owns the grant; completing or cancelling the run closes it. [Host tasks](server.md#delegate-work-to-another-host)
+On the destination Host, set the test desktop's `workspace` to the task's
+execution directory. Tasks submitted with owner credentials can open that test
+desktop for the duration of their foreground run. Use `/host-task` (`Enter` to
+attach) to inspect or manage the grant; completing or cancelling the run closes
+it (see [Host tasks](server.md#delegate-work-to-another-host)).
 
 ## Connect a Windows service to a test desktop
 
-Start the helper listener from an unlocked, dedicated graphical login using the unpacked Windows build. Set `$runtimeSid` to the account SID of the service runtime or the enabled SID of that service. A Windows service ordinarily runs in session 0. Set `--runtime-session` for a runtime in a different Windows session.
+In an unlocked dedicated graphical login, start the helper listener with the
+service runtime's account SID (use `--runtime-session` if the runtime is not in
+session `0`):
 
 ```powershell
 .\vanora.exe computer-use listen --name gui-tests --runtime-sid $runtimeSid --allow-control
 ```
 
-The listener prints the helper account SID and session ID. In the runtime account's `.vanora/computer-use.json`, use a `windowsPipe` entry for each registered test desktop. Replace the workspace, helper SID and session ID below with the values for the actual deployment.
+The listener prints the helper SID and session ID. Reference them in the
+runtime account's `.vanora/computer-use.json`:
 
 ```json
 {
@@ -68,107 +86,145 @@ The listener prints the helper account SID and session ID. In the runtime accoun
 }
 ```
 
-The listener grants pipe access to the configured runtime SID and accepts the configured Windows runtime session. The runtime checks the pipe owner's SID and the helper's Windows session before exchanging desktop messages. The endpoint is local to that machine. Keep the listener running in the test login and update the runtime configuration if that login's session ID changes. [Windows named pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+Both sides verify peer SID and Windows session ID over the local named pipe
+([Windows named pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)).
+Update `sessionId` if the login session changes. When the runtime disconnects,
+the listener waits for the helper to confirm input release before accepting
+another connection (exiting with an error if release fails).
 
-When the runtime disconnects, the listener closes the helper's input and waits for the helper to release desktop input before accepting another connection. The listener exits with an error if the helper cannot confirm release.
-
-Observation is the default. Enable control with `--allow-control` in the graphical login and `control: true` in the runtime configuration. Clipboard writes also require `--allow-clipboard-write` and `clipboardWrite: true`. Start test applications in the graphical login. With an active registered Windows control grant, calling `bash` with its `desktopSessionId` returns `capability_unavailable` because the service has no verified launcher in that login.
+Pass `--allow-clipboard-write` with `clipboardWrite: true` to enable paste.
+Start test applications directly in the graphical login; `bash` with
+`desktopSessionId` returns `capability_unavailable` from a service runtime.
 
 ## Expose a test desktop over MCP
 
-An MCP 2025-11-25 client can launch this command as a local stdio server.
+Launch as a local stdio MCP `2025-11-25` server:
 
 ```sh
 vanora computer-use mcp --workspace /path/to/project --environment gui-tests
 ```
 
-The command exposes the `computer_use` tool for that configured test desktop. The default grants observation. To allow input, start the server with `--allow-control` and enable `control` for the named environment. Use the same `open`, `select`, `observe`, and `accessibility` calls as in Vanora. The MCP response includes the image and any live accessibility data returned by the selected source. A `close` for the active desktop session interrupts an in-flight input call. The close succeeds after the helper confirms input release. The interrupted call retains its own request ID and omits the frame. Closing the client connection ends the desktop grant. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+Defaults to observation; pass `--allow-control` (with `control: true`) for
+input and `--allow-clipboard-write` (with `clipboardWrite: true`) for paste.
+`close` interrupts any in-flight input call (which keeps its request ID without
+a frame) and succeeds once input is released. Closing the client connection
+ends the grant.
 
-For paste, also pass `--allow-clipboard-write` and enable `clipboardWrite` in the environment configuration. The client requests clipboard access when opening a control grant.
-
-A successful `computer_use` `status` call includes `executionHost` alongside the session state. This is the operating system hostname of the Vanora process running the desktop grant, including when a registered Host runs a remote task. MCP includes the same field in `structuredContent`.
-
-When an input batch stops partway through, `completedActions` counts the finished actions.
-The `delivery` field describes the action at `failedActionIndex`. A cancellation between two
-actions reports `not_sent` for the next action.
+`status` (and MCP `structuredContent`) includes `executionHost`, the OS
+hostname running the grant. Partial input batches report `completedActions`,
+`failedActionIndex`, and `delivery` for the failed action (`not_sent` if
+cancelled between actions).
 
 ## Share a local desktop source
 
-In the local TUI, add a `personalDesktop` entry to the same user configuration. Set its `helper`, `args`, `workspace`, and optional `control` fields as above. When the model requests the source, Vanora asks the user to authorize observation or control, then prompts for a target. Screen images are sent to the current model service. A single window can be shared for observation. Sending global mouse or keyboard input requires selecting a display.
+Add a `personalDesktop` entry (`helper`, `args`, `workspace`, optional
+`control` and `clipboardWrite`) to `~/.vanora/computer-use.json`. When
+requested, Vanora prompts for authorization before target selection and sends
+captured images to the active model service. Windows can be shared for
+observation; global input requires selecting a display. Clipboard write
+permission prompts separately per grant; if clipboard text changed before the
+paste shortcut could be confirmed, the call returns `clipboard_changed`.
 
-With `clipboardWrite` enabled for the personal desktop, giving the model control and letting it replace clipboard text are two separate prompts. The clipboard write permission applies to that desktop grant. An action may report `clipboard_changed` if the clipboard was modified but the paste shortcut could not be confirmed. Check the new screenshot before retrying.
+- **macOS:** source-scoped observation uses the system sharing picker
+  (`Vanora.app` + helper protocol v8) without requiring a global Screen
+  Recording grant. Stop sharing from the menu bar. Control and configured test
+  desktops require Screen Recording (and Accessibility for input) in System
+  Settings.
+- **Windows:** opens the Windows Graphics Capture picker (helper protocol v5).
+  Control requires a display whose identity Windows exposes; windows and opaque
+  sources are observation-only.
 
-On macOS, approve observation in Vanora and choose one window or display in the system sharing picker. Desktop helper protocol v8 and the helper built into `Vanora.app` support capturing the chosen source without a separate Screen Recording grant. Dismiss the picker to cancel, or use the macOS menu bar sharing control to end sharing. For control and configured test desktops, grant Screen Recording in System Settings. Mouse and keyboard input also require Accessibility. [Apple ScreenCaptureKit source selection](https://developer.apple.com/videos/play/wwdc2023/10053/?time=345)
+If a grant is paused or revoked before a model response begins, pending desktop
+observations are stripped from the request. Requests carrying desktop
+observations use SSE on Codex and disable provider continuation where supported.
 
-On Windows, approve the request in Vanora and choose the source in the system's Windows Graphics Capture dialog. This requires desktop helper protocol v5. Control requires a display whose identity the system provides to Vanora. A picked window or a source with an opaque identity supports observation. Dismissing the dialog cancels the request. A configured test desktop uses its existing authorization and can open without the interactive dialog. [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
-
-When a desktop grant is paused or revoked before the model starts responding, Vanora rebuilds the pending model request without those desktop observations. Requests that carry desktop observations use SSE with Codex and skip provider continuation when the provider supports that option.
-
-In an interactive session with file writes enabled, ask Vanora to save the latest screenshot to a new workspace-relative `.png` path. Confirm the frame and destination when prompted. The file is created in the execution host's workspace and remains after the desktop grant closes. The tool result records the path. If the screenshot is replaced or the desktop grant closes before the save, request a new screenshot.
+To save the latest frame to a new workspace-relative `.png` in an interactive
+session with file writes enabled, ask Vanora to export it and confirm the
+prompt.
 
 ## Platform setup
 
+Run `vanora computer-use status` on the execution host (`--display :91` on X11)
+to verify backend capabilities.
+
 | Platform | Requirements |
 | --- | --- |
-| Linux X11 | A reachable local X11 display with Composite and XTEST. Xvfb can provide a dedicated test display. Run `vanora computer-use --display :91 status` to check capabilities in that display. |
-| Linux Wayland | A desktop with the XDG ScreenCast portal and, for control, the RemoteDesktop portal. The chooser grants access to the selected source. Paste also requires clipboard access from the portal. Install `gst-launch-1.0` and the GStreamer `pipewiresrc`, `videoconvert`, `videoflip`, `pngenc`, and `fdsink` elements for image capture. The helper uses the portal's input interface and reports unsupported targets or actions. |
-| macOS | An unlocked graphical login on macOS 14 or later. Install the package for your architecture and run `vanora` from Terminal. Grant **Vanora** Screen Recording for configured test desktops and local control. For input, also grant Vanora Accessibility. |
-| Windows | An unlocked, interactive Windows desktop with Windows Graphics Capture. Input requires the target to permit normal input at the helper's integrity level. Run the helper in the same login session as the test application. |
+| Linux X11 | Reachable local X11 display with Composite and XTEST (e.g. Xvfb). |
+| Linux Wayland | XDG ScreenCast portal (plus RemoteDesktop portal for control and clipboard access for paste), `gst-launch-1.0`, and GStreamer plugins `pipewiresrc`, `videoconvert`, `videoflip`, `pngenc`, `fdsink` (`gst-inspect-1.0` reports missing elements). |
+| macOS | Unlocked graphical login on macOS 14+. Grant `/Applications/Vanora.app` Screen Recording for test desktops/control and Accessibility for input. |
+| Windows | Unlocked interactive desktop with Windows Graphics Capture. Helper must run in the same login session and integrity level as the target. |
 
-On Windows, keyboard input, paste, and wheel input that may follow focus require the foreground window to fit entirely within the shared display.
+### Platform notes
 
-On Wayland, Vanora applies PipeWire stream orientation metadata before displaying the frame and mapping pointer coordinates. Some KWin virtual outputs return upside-down images without reporting a transform. For a capture you have confirmed is affected, launch Vanora on the desktop host with `VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION=vert` to flip the frames vertically. The default `auto` uses the stream metadata.
+- **Wayland:** PipeWire orientation metadata is applied automatically; set
+  `VANORA_COMPUTER_USE_WAYLAND_VIDEO_DIRECTION=vert` (default `auto`) if a KWin
+  virtual output sends unflagged inverted frames. Output layout changes (rotate,
+  scale, move, add/remove) end active control grants and release held keys.
+  Multi-output setups support pointer input on the selected stream; keyboard
+  and paste require a single output. On KDE, small wheel steps may be delivered
+  as smooth axis events and ignored by discrete-step controls.
+- **macOS:** lock, sleep, session switch, target close/disconnect, or revoked
+  permissions end the grant (checked on idle helpers too). Keyboard/paste
+  verifies focus via Accessibility and dispatches directly to that app; for
+  display grants, the focused window must fit inside the display (otherwise
+  `target_unsafe`).
+- **Windows:** keyboard, paste, and focus-following wheel input require the
+  foreground window to fit inside the shared display.
 
-Wayland control also requires access to the compositor's public output metadata from the helper's graphical session. When an output is rotated, scaled, moved, added, or removed, Vanora ends the control grant. The helper checks this layout before each keyboard press, including modifier keys, and during a hold. If it detects a change during a hold, it stops the action and releases the held keys. Open a new grant to obtain current pointer coordinates from the portal.
+### Accessibility snapshots and `invoke`
 
-On a Wayland desktop with multiple outputs, Vanora provides pointer control on the chosen stream. Keyboard input and clipboard paste require a single output because the portal routes keyboard events through the desktop session's focus. [Remote Desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
-
-KDE's RemoteDesktop portal can deliver wheel steps as smooth pointer-axis movement. A small scroll may produce no visible change in a control that waits for a whole wheel step. [KDE portal implementation](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.7.5/src/waylandintegration.cpp#L281-L292)
-
-On macOS, the current desktop grant ends when the helper detects a lock, login-session switch, or sleep. Closing the selected window or disconnecting the selected display ends its scoped grant. Losing Screen Recording closes grants that use that permission. Losing Accessibility closes a control grant. Open a new grant after unlocking or restoring permissions. `computer-use status` checks the graphical login and reports available input capabilities. Vanora checks idle helpers for revocation and clears the preview and any desktop-bound process sessions while the model is waiting.
-
-The macOS helper verifies the focused window through Accessibility before sending keyboard input or pasting. It dispatches keyboard events to the application it verified and releases a held key in that same application. For a display grant, the focused window must fit entirely within the selected display. If the helper cannot confirm the focus or its scope, it returns `target_unsafe`. [Quartz events](https://developer.apple.com/documentation/coregraphics/cgevent)
-
-On macOS and Windows, the `accessibility` action reads control roles, labels, and visible static text in the authorized window. For a display grant, the focused window must fit entirely within the selected display. The model receives the result for the live grant, and tool history keeps the node count and truncation status. Password fields are skipped. Screenshots provide the pixels and coordinate frame for visual verification and pointer input. On macOS, grant Vanora Accessibility to enable this action. [Apple Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement_h)
-
-When a control grant returns an `invokable` list in its accessibility snapshot, use `invoke` with the `desktopSessionId`, `snapshotId`, and an `elementId` from that list. The reference expires after 60 seconds or when a new snapshot, input operation, target change, or failed full screenshot invalidates it. A failed full screenshot also clears the previous accessibility tree from the next model request. The model can request a fresh tree from an accessible source. An invocation consumes the snapshot and returns a fresh screenshot when available. On macOS, the current bundled helper supports the default press action for eligible buttons, checkboxes, and radio buttons in the focused authorized window. On Windows, eligible visible controls in the foreground window use the native UI Automation Invoke pattern. [Windows UI Automation Invoke](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke)
-
-On Linux X11, select a window whose X11 process ID, title, and bounds uniquely match an AT-SPI window. For a dedicated desktop, set `launch.accessibilityBus` as shown above. For a personal desktop, set `VANORA_COMPUTER_USE_X11_A11Y_BUS` on the execution host to the trusted local AT-SPI bus for that session. Ambiguous windows and toolkits that report different coordinates can still be observed by screenshot. Wayland portal sources currently support screenshot observation. [AT-SPI Accessible interface](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html)
-
-On an X11 test desktop, a focused GTK 3 window can also offer `invoke` for visible, enabled buttons whose AT-SPI bridge supplies a stable identity and a single default click action. Other toolkits can provide read-only snapshots when their window identity matches.
-
-Run `vanora computer-use status` on the execution host to check the selected backend. On Wayland it checks whether the ScreenCast portal advertises display or window capture and verifies that `gst-launch-1.0` runs. When `gst-inspect-1.0` is installed, it also reports which required capture element is missing. Input capabilities stay disabled until a portal grant is opened. For a controlled test, ask the model to open `gui-tests`, launch a fixture app, take a screenshot, exercise a visible control, then confirm what changed in a new screenshot.
+- **macOS & Windows:** `accessibility` reads control roles, labels, and visible
+  static text (skipping password fields; display grants require the focused
+  window inside the display; macOS requires Accessibility permission).
+- **Linux X11:** matches windows whose PID, title, and bounds uniquely match an
+  AT-SPI window. Set `launch.accessibilityBus` for test desktops or
+  `VANORA_COMPUTER_USE_X11_A11Y_BUS` for personal desktops. Wayland portal
+  sources currently support screenshot observation only.
+- **`invoke`:** when a control snapshot returns `invokable`, pass
+  `desktopSessionId`, `snapshotId`, and `elementId`. References expire after
+  60 s or on any new snapshot, input call, target change, or failed full
+  screenshot (which also drops the prior tree from model context). Supported on
+  macOS (buttons, checkboxes, radio buttons), Windows (UI Automation Invoke),
+  and X11 test desktops (focused GTK 3 buttons with a single default click).
 
 ### macOS packaging and signing
 
-Open `vanora-aarch64-apple-darwin.pkg` on Apple Silicon or `vanora-x86_64-apple-darwin.pkg` on Intel. The installer places `Vanora.app` in `/Applications` and links `/usr/local/bin/vanora` to the CLI inside it. Run `vanora` in Terminal.
+Install `vanora-aarch64-apple-darwin.pkg` (Apple Silicon) or
+`vanora-x86_64-apple-darwin.pkg` (Intel). The installer places `Vanora.app` in
+`/Applications` and symlinks `/usr/local/bin/vanora` (move any existing manual
+binary aside first). Point `helper` at `/usr/local/bin/vanora` with
+`["computer-use", "helper"]`. In System Settings → Privacy & Security, grant
+permissions to `/Applications/Vanora.app`.
 
-If a previous manual installation occupies `/usr/local/bin/vanora`, move that entry aside before installing. In `computer-use.json`, use `/usr/local/bin/vanora` as the absolute `helper` path with `["computer-use", "helper"]` as its arguments.
-
-The CLI starts a private executable inside `Vanora.app` when it needs desktop access. To grant permissions manually, open System Settings → Privacy & Security, choose the permission, and select `/Applications/Vanora.app`.
-
-Pull requests and branch pushes run public source checks on GitHub-hosted
-Linux. The default branch runs macOS, Linux, and Windows checks before
-packaging release artifacts. A manual run on that branch can select
-`windows_hosted` to use GitHub-hosted Windows. Native graphical acceptance
-uses the resulting package in a dedicated graphical login.
-
-To build the installer locally, run the following commands on a Mac from the repository root.
+Build the installer locally from the repository root:
 
 ```bash
 bash scripts/build-release.sh
 bash crates/vanora-computer-use/src/macos/build-installer.sh target/release/vanora target/Vanora.pkg
 ```
 
-Local and CI builds default to an ad hoc app signature and an unsigned installer. For signed builds, set `VANORA_MACOS_HELPER_SIGNING_IDENTITY` to a Developer ID Application identity for the app and `VANORA_MACOS_INSTALLER_SIGNING_IDENTITY` to a Developer ID Installer identity for the package. CI reads these values from Actions variables. Install the corresponding certificates and private keys in the build Mac's keychain. Keep the app's bundle identifier and signing identity consistent across releases so macOS can recognize it when checking permissions.
-
-For public distribution, submit the signed package to Apple's notary service. Gatekeeper checks downloaded installers for a Developer ID signature and notarization. [Apple's macOS distribution guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+Builds default to an ad hoc app signature and unsigned installer. For signed
+releases, install the certificates in the keychain and set
+`VANORA_MACOS_HELPER_SIGNING_IDENTITY` (Developer ID Application) and
+`VANORA_MACOS_INSTALLER_SIGNING_IDENTITY` (Developer ID Installer). Keep the
+bundle ID and signing identity stable across releases so macOS preserves
+permissions. For public distribution, notarize the package with Apple
+([notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)).
 
 ## Verification
 
-`cargo test -p vanora-protocol -p vanora-computer-use --locked` runs the protocol, session, framing, capture pipeline, and cancellation tests. The ignored Xvfb tests create private displays and exercise window capture and input, including scaled and cropped frame coordinates and rejection of an old frame after resizing.
+Unit, protocol, capture pipeline, and cancellation tests (add `-- --ignored`
+for private Xvfb integration tests):
 
-From a dedicated graphical test login, run the smoke script against the installed release. On macOS, grant **Vanora** Screen Recording and Accessibility for the capture and input tests. The macOS script verifies signing and checks the CLI's diagnostic for a missing helper. Both scripts run packaged observation and invocation tests before running the platform's native capture, input, and accessibility fixtures.
+```sh
+cargo test -p vanora-protocol -p vanora-computer-use --locked
+```
+
+### Platform smoke scripts
+
+Run from a dedicated graphical login against an installed package (Python 3 +
+Tk required for loopback provider/input modes; use separate evidence directories
+when combining them):
 
 ```sh
 bash crates/vanora-computer-use/src/macos/smoke.sh /Applications/Vanora.app
@@ -178,81 +234,28 @@ bash crates/vanora-computer-use/src/macos/smoke.sh /Applications/Vanora.app
 powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
 ```
 
-Add `--verify-provider /path/to/evidence` on macOS or `-VerifyProvider C:\path\to\evidence` on Windows to save the fixture screenshot that reaches the model and its verification receipt. Python 3 runs the loopback provider check with a temporary observation-only desktop configuration.
+| macOS flag | Windows flag | Checks |
+| --- | --- | --- |
+| `--verify-provider <dir>` | `-VerifyProvider <dir>` | Saves model-delivered PNG and receipt via loopback provider. |
+| `--verify-input <dir>` | `-VerifyInput <dir>` | End-to-end click, drag, move, scroll, F5, and text entry. |
+| `--verify-clipboard` | `-VerifyClipboard` | Unicode paste into a native editor (overwrites clipboard). |
+| `--verify-revocation` | `-VerifySessionLock` | Interactive screen lock (plus Accessibility / Screen Recording toggle on macOS). |
+| `--verify-native-picker` | `-NativePicker` | System source picker cancel, observation, and input rejection (`-NativePickerDisplayControl` adds monitor control on Windows; run macOS with Screen Recording off). |
+| `--verify-negative-origin` | *(arrange secondary monitor left/above)* | Negative-origin display coordinate mapping and crop clicks. |
+| — | `-VerifyMixedDpi` | Cross-DPI window move, stale-frame rejection, and fresh crop clicks. |
 
-Add `--verify-input /path/to/input-evidence` on macOS or `-VerifyInput C:\path\to\input-evidence` on Windows to run the model-driven input scenario. Python 3 with Tk launches a native window in the dedicated graphical login. The loopback provider finds the controls in the actual PNG and issues a click, a held drag, pointer movement, scrolling, F5, and text entry. The fixture records native input, and the provider verifies the repaint and the closed grant. Use separate evidence directories when enabling both provider checks.
+For the Windows service pipe path, run
+[`windows_service_bridge_smoke.py`](../crates/vanora-core/src/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
+(`fixture --help` in the interactive login; `verify --help` from an elevated
+console against a session-0 service).
 
-The macOS smoke cancels a native key hold after the fixture reports key-down, checks for key-up, and verifies that the fixture can receive another key. The Windows smoke pauses the installed helper during a native key hold, verifies key-up, and checks that resume requires a fresh frame for input. It also minimizes and restores a scoped window, checks that its target ID stays the same, and verifies that destroying the window closes the grant while it is idle.
+### Targeted ignored tests
 
-Add `--verify-clipboard` to the macOS script or `-VerifyClipboard` to the Windows script to verify that the unpacked CLI and helper paste exact Unicode into a native editor and capture its repaint. This opt-in test replaces the test desktop's current clipboard with fixture text.
-
-On macOS, add `--verify-revocation` for the interactive lock and permission tests. When prompted, lock the screen for at least five seconds, then unlock it. The original control grant must stay closed and a new grant must work. Next, turn off Accessibility for Vanora. Its control grant must close while the observation grant still captures the fixture. At the next prompt, turn off Screen Recording and check that the observation grant closes. Restore both permissions after the run.
-
-To verify macOS source-scoped observation, turn off Screen Recording for Vanora and run the macOS smoke script with `--verify-native-picker` by itself. Dismiss the first picker, share the fixture window, and stop sharing from the menu bar. Share the same window again when prompted. The test checks the fixture pixels and input rejection, then closes the fixture window while keeping its application running and checks that the installed CLI revokes the grant.
-
-For a negative-origin macOS display, arrange a display to the left of or above the primary display and add `--verify-negative-origin`. The fixture verifies its Quartz origin and actual backing scale, then checks input coordinates against the scaled screenshot and a crop.
-
-On the dedicated Windows test desktop, add `-NativePicker` to exercise a cancelled chooser, a rejected window control request, and a successful window capture. The script identifies the fixture window at each prompt. On a host where Windows exposes the monitor identity, also add `-NativePickerDisplayControl` and choose the display showing the fixture. The fixture checks that it receives pointer input at the location found in the screenshot.
-
-Add `-VerifySessionLock` to exercise actual Windows session notifications. When prompted, press Win+L, keep the desktop locked for at least two seconds, then unlock the same session. The old control grant must remain closed after unlock, and a new grant must capture the display.
-
-To exercise negative screen coordinates on Windows, arrange a second display to the left of or above the primary display before running the smoke script. The coordinate fixture prefers a suitable display with a negative origin and prints its actual screen origin.
-
-On Windows, add `-VerifyMixedDpi` to move the coordinate fixture between displays with different effective DPI. The test verifies that the old frame cannot send input and checks clicks in a fresh screenshot and crop on the destination display.
-
-For the Windows service path, run the bridge smoke script with Python and Tk on a dedicated test VM. Its `fixture` mode runs from the unlocked graphical login. Its `verify` mode uses an administrator console and a disposable Windows service whose SCM-aware launcher runs the unpacked `vanora serve` in session 0. Point the runtime's OpenAI Responses base URL at the smoke script's loopback provider port, configure the registered test desktop and use the script's fixture credential. When prompted, bring the fixture window to the foreground and keep it focused through the F2 test. The script checks both process identities, rejects an ordinary interactive caller, and saves the model's native window PNG. It terminates the verified disposable runtime during an F2 hold to check early release in the interactive fixture. The `fixture --help` and `verify --help` commands list their arguments. [Windows service smoke script](../crates/vanora-core/src/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
-
-To exercise the unpacked CLI and its private helper connection on X11, macOS, or Windows, open a visible test window with a unique title and contrasting content on a dedicated desktop. Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed `vanora` or `vanora.exe` path and `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title. For a private X11 display, set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` to its display number, such as `:91`. On macOS, leave `VANORA_MACOS_DESKTOP_HELPER` unset so the installed CLI finds its bundled helper.
-
-```sh
-cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored
-```
-
-The test checks the installed diagnostics, captures and decodes a PNG of the selected window, verifies the observation grant refuses an action batch, and waits for the helper to release the desktop so another process can acquire it. Wayland uses the portal's native source picker for window selection.
-
-On a dedicated test desktop with a focused button fixture, set `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` to its exact accessible name and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL` to its name after one invocation. The corresponding test opens a control grant, verifies that the button changes both its accessible name and captured pixels, and checks that replaying the operation ID or submitting the consumed reference again causes no new invocation.
-
-```sh
-cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored
-```
-
-On Linux, `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` verifies the X11 accessibility scope on a private Xvfb display and AT-SPI bus. The fixture requires `dbus-run-session`, the AT-SPI bus service, and Python 3 with D-Bus and GTK 3 bindings.
-
-On a dedicated Wayland desktop with GTK 4 and PyGObject, run the installed helper's first-input regression and select the fullscreen green fixture's display in the native portal chooser. Use the GNOME Activities overview to bring the chooser forward if the fixture covers it. Allow remote interaction, then let the test send the first drag. The fixture reports the actual start and end coordinates. A headless GNOME session without an existing pointer exercises virtual pointer creation.
-
-```sh
-VANORA_DESKTOP_SMOKE_BINARY=/path/to/install/vanora \
-  cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture
-```
-
-### Screenshot delivery to the model
-
-On a dedicated graphical test login, configure a test desktop that uses the unpacked Vanora executable as its helper. Open a visible native test window with a unique title. From the repository root, run the following with Python 3, substituting the installation path, configured workspace, environment ID and window title.
-
-```sh
-python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py --vanora /path/to/install/vanora --workspace /path/to/project --environment gui-tests --window "Native test window" --evidence-dir /path/to/evidence
-```
-
-The installed CLI opens an observation grant and sends the selected window's image to a loopback Responses fixture. The fixture checks the PNG dimensions against the frame metadata and verifies that subsequent model input contains no images once the grant closes. The evidence directory receives `provider-frame.png` and `provider-receipt.json` with the executable and image hashes.
-
-To run the input scenario directly on a private X11 display, pass an absolute path to the unpacked executable.
-
-```sh
-python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py --ephemeral --verify-input --vanora /path/to/install/vanora --display :91 --evidence-dir /path/to/input-evidence
-```
-
-The input scenario also saves `provider-after.png` and `native-input-events.jsonl` with the repaint and the verified event order.
-
-### Native terminal preview
-
-Use a dedicated graphical login with a true-color terminal, such as Windows Terminal, iTerm2, or Kitty. Run the preview source in a separate graphical session from the terminal window so both desktop grants can stay open. On a configured Linux test desktop with GTK 4 and PyGObject, use `bash` with the desktop grant's `desktopSessionId` to run `python3 crates/vanora-core/src/computer_use_transport/fixtures/terminal_preview.py`. Select **Vanora Terminal Preview Fixture** and observe it. Keep the desktop grant active and attach the installed Vanora TUI to the same server session with owner access.
-
-Give the terminal window a unique title and launch the unpacked Vanora there. On macOS and Linux, write the shell PID (`$$`) to a file before using `exec` to launch Vanora. In Windows Terminal, start Vanora with PowerShell's `Start-Process -NoNewWindow -PassThru`, save the returned object's `Id`, and call `WaitForExit()` on that object so Vanora owns terminal input. Close the preview before starting the test.
-
-Set `VANORA_DESKTOP_SMOKE_BINARY` to the absolute installed executable path, `VANORA_DESKTOP_SMOKE_WINDOW` to the exact window title, and `VANORA_TERMINAL_SMOKE_TUI_PID` to the recorded process ID. Set `VANORA_DESKTOP_SMOKE_X11_DISPLAY` when capturing a private X11 display. Set `VANORA_TERMINAL_SMOKE_ARTIFACTS` to an existing empty directory to save the captured terminal PNGs.
-
-```sh
-cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture
-```
-
-Follow the prompts in the test output. The test checks the live process's executable path at every capture stage, verifies all four colors after resizing, and checks that Escape dismisses the preview. It then reopens the preview and checks that pressing `S` clears the desktop image while the preview remains open.
+| Test / script | Required environment / setup |
+| --- | --- |
+| `cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
+| `cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
+| `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` | Linux: `dbus-run-session`, AT-SPI bus service, Python 3 with D-Bus and GTK 3. |
+| `cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
+| `python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |
+| `cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture` | True-color terminal in a separate graphical session from the preview fixture (`terminal_preview.py`); set `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, `VANORA_TERMINAL_SMOKE_TUI_PID`, `VANORA_TERMINAL_SMOKE_ARTIFACTS` (empty dir), and optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY`. |

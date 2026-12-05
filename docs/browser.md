@@ -1,56 +1,49 @@
 # Managed browser control
 
-The `browser` tool operates a managed browser owned by its session. A browser
-must already be running; the tool does not launch one, and the TUI no longer
-provides a launcher. Managed Chromium and Firefox instances use temporary
-profiles, separate from your everyday browser profile. On Unix, a Firefox
-controller that exits releases a pipe to stop its browser process group.
-A separate process then removes the private profile. The next Firefox
-launch also reclaims abandoned profiles from interrupted startups.
+The `browser` tool operates an already-running managed browser owned by the
+session; it does not launch a browser process itself. Managed Chromium and
+Firefox instances use isolated temporary profiles that are removed on shutdown
+(and reclaimed on the next Firefox launch after an interrupted startup).
 
 ## Agent workflow
 
-With a running managed browser, the `browser` tool supports listing and opening tabs,
-navigation and closing, snapshots, clicks, filling, key presses, scrolling,
-and viewport screenshots.
+Supported actions are listing, opening, navigating, and closing tabs, snapshots,
+clicks, filling inputs, key presses, scrolling, and viewport screenshots.
 
-Actions address explicit tab IDs. Click and fill use the element references
-from a snapshot. Take another snapshot after navigation, reload, or a stale
-reference error. After a delivery error of `unknown`, inspect the page before
-choosing what to do next. Vanora does not replay a write after losing its
-acknowledgement.
+Actions require an explicit tab ID; `click` and `fill` use element references
+from the latest snapshot. Re-snapshot after navigation, reload, or a stale
+reference error. If a write returns delivery error `unknown`, inspect the page
+before retrying; Vanora never replays unacknowledged writes. Cancelling a
+command while awaiting a reply retires the connection before sending another
+command.
 
-If a browser command is cancelled while awaiting its reply, Vanora retires
-that connection before sending another command.
-
-Screenshots reach an image-capable model as image input. Browser snapshots
-and pixels are temporary observations. The persisted tool results contain
-operation metadata.
+Screenshots are passed directly to image-capable models. Snapshots and pixel
+buffers are transient observations; persisted tool results keep only operation
+metadata.
 
 ## Permissions and transport
 
-Browser control is local to its owning TUI session. The model uses the existing
-tool rules and outside-sandbox approval policy. Plan mode and read-only
-sessions prohibit browser tool execution.
+Browser control is scoped to its owning local session and governed by tool
+rules and the outside-sandbox approval policy. Plan mode and `read-only`
+sessions disallow browser calls.
 
-Chromium uses [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
-over a private process pipe. Firefox uses
-[WebDriver BiDi](https://w3c.github.io/webdriver-bidi/) on loopback through the
-managed geckodriver session. Model-facing tool parameters do not expose driver
-endpoints or arbitrary protocol commands.
+Chromium connects via
+[Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
+over a private process pipe. Firefox connects via
+[WebDriver BiDi](https://w3c.github.io/webdriver-bidi/) on loopback through a
+managed `geckodriver` session.
 
-On Linux, Chromium uses its default temporary directory for internal sockets
-when `TMPDIR` is too long for a Unix socket address. The managed profile remains
-in Vanora's temporary directory.
+On Linux, if `TMPDIR` is too long for a Unix socket address, Chromium places
+internal sockets in its default temp directory while keeping the profile in
+Vanora's temp directory.
 
 ## Run native verification
 
-Install Chromium or Chrome, or install Firefox and geckodriver. Run the native
-test in the intended platform environment.
+With Chromium/Chrome or Firefox + `geckodriver` installed:
 
 ```sh
 cargo test --locked -p vanora-browser --test native -- --ignored
 ```
 
-The native test checks rendered pixels, input, reference invalidation, and
-clean shutdown.
+This verifies rendered pixels, input, reference invalidation, and clean
+shutdown.

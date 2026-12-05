@@ -1,11 +1,11 @@
 # Use Vanora in Zed and other ACP clients
 
-Vanora speaks stable Agent Client Protocol (ACP v1) over stdio. Configure your
-editor to launch `vanora --mode acp` as a subprocess. The subprocess uses your
-Vanora model configuration, credentials, and session history.
+Vanora implements Agent Client Protocol (ACP v1) over stdio. Configure your
+editor to launch `vanora --mode acp` as a subprocess; it reuses your Vanora
+model configuration, credentials, and session history.
 
-In Zed, open **Agent Settings**, select **External Agents**, and choose
-**Add Custom Agent**. Add this entry to your Zed settings:
+In Zed, open **Agent Settings** → **External Agents** → **Add Custom Agent**,
+and add:
 
 ```json
 {
@@ -19,52 +19,50 @@ In Zed, open **Agent Settings**, select **External Agents**, and choose
 }
 ```
 
-Choose **Vanora** in the Agent Panel. If Zed cannot find it, set `command` to
-the full path of the Vanora executable. Use the path on the machine that
-launches the agent. See [Zed's External Agents documentation](https://zed.dev/docs/ai/external-agents#custom-agents).
+Select **Vanora** in the Agent Panel. If `vanora` is not on `PATH`, set
+`command` to the full executable path on the machine running the agent. See
+[Zed's External Agents documentation](https://zed.dev/docs/ai/external-agents#custom-agents).
 
 ## Sign in and choose a model
 
-Vanora uses the provider credentials saved by `/login` and its normal provider
-environment variables. When Zed offers **Sign in to Vanora**, it opens a
-terminal for Vanora's interactive provider login and reconnects when sign-in
-finishes. A client without terminal sign-in can use credentials already saved
-by Vanora's `/login`.
+Vanora reads credentials saved by `/login` and standard provider environment
+variables. In Zed, **Sign in to Vanora** opens a terminal for interactive login
+and reconnects afterward. Clients without terminal sign-in use credentials
+previously saved via `/login`.
 
-Choose the model, thinking level, or Code/Plan mode in the editor's session
-options. Launch arguments such as `--provider`, `--model`, `--sandbox-mode`,
-and `--approval-policy` are available in the Agent configuration's `args`.
-Code and Plan use the same permission settings as the Vanora CLI.
+Select the model, thinking level, or Code/Plan mode from the editor's session
+options. You can also pass `--provider`, `--model`, `--sandbox-mode`, and
+`--approval-policy` in `args`. Code and Plan modes follow the CLI permission
+settings.
 
 ## Sessions, files, and tools
 
-- The editor supplies the session's primary working directory. Relative paths
-  and the shell use that directory. Additional project folders are available
-  by absolute path through Vanora's file tools. The shell uses the primary
+- **Workspace paths:** The editor provides the primary working directory for
+  relative paths and shell commands. Additional folders are accessible by
+  absolute path through file tools. Shell commands follow the primary
   workspace's [sandbox and approval settings](sandbox.md).
-- Vanora streams replies, tool output, and file locations. For text files,
-  clients that support editor-buffer reads can return unsaved text. If the
-  editor buffer and disk differ, Vanora asks you to save or resolve the
-  conflict before it edits the file. Applied text edits can show a diff in Zed.
-- Workspaces use Vanora's saved trust decisions. Trust a project with
-  `vanora workspace-trust trust /absolute/path/to/project` when you want it to
-  load project instructions, plugins, or MCP configuration. Editors can
-  forward stdio and Streamable HTTP MCP servers for a trusted session. The
-  session applies Vanora's MCP approval policy to those servers.
-- Saved history uses Vanora's session IDs. Zed can list and reopen saved threads
-  for the workspace. Closing a thread releases its live resources. An explicit
-  delete removes its stored history. A saved session has one active ACP writer.
-- Stop a turn from the Agent Panel to cancel it and withdraw pending approval
-  requests. Changes already written to disk remain visible in the project.
+- **Files and diffs:** Replies, tool output, and file locations stream live.
+  When the client supports editor-buffer reads, Vanora reads unsaved text and
+  prompts you to save or resolve conflicts if buffer and disk diverge before
+  editing. Applied edits can display diffs in Zed.
+- **Trust and MCP:** Workspaces follow saved trust decisions. Run
+  `vanora workspace-trust trust /absolute/path/to/project` to load project
+  instructions, plugins, or MCP configuration. Editors may forward stdio and
+  Streamable HTTP MCP servers for trusted sessions, subject to Vanora's MCP
+  approval policy.
+- **History:** Saved threads use Vanora session IDs and can be listed and
+  reopened for the workspace. Closing a thread detaches it; deleting a thread
+  removes its stored history. Each saved session allows one active ACP writer.
+- **Cancellation:** Stopping a turn from the Agent Panel cancels active work
+  and withdraws pending approval requests.
 
 ## Troubleshooting
 
-- **Vanora is missing from the Agent Panel.** Check that Zed loaded the
-  `agent_servers` entry and that it can run the configured binary.
-- **Sign-in is required.** Use the login action or run `vanora` in a terminal
-  and use `/login`. Run the login on the same machine and under the same user
-  as the agent process.
-- **A project tool or MCP server is missing.** Check `vanora workspace-trust
-  status /absolute/path/to/project` and inspect any approval prompt in Zed.
-- **A connection or protocol request failed.** Run `dev: open acp logs` in Zed.
-  Vanora writes diagnostics to stderr and protocol frames to stdout.
+- **Missing from the Agent Panel:** Verify the `agent_servers` entry and that
+  `command` points to an executable binary.
+- **Sign-in required:** Use the editor login action or run `/login` inside
+  `vanora` on the same machine and under the same OS user as the agent process.
+- **Missing project tool or MCP server:** Check `vanora workspace-trust status
+  /absolute/path/to/project` and any pending approval prompt in Zed.
+- **Connection or protocol error:** Run `dev: open acp logs` in Zed. Vanora
+  writes diagnostics to stderr and protocol frames to stdout.

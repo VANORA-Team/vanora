@@ -2,47 +2,42 @@
 
 ## Configure servers in the TUI
 
-In a local Vanora session, enter `/mcp` to open the server picker. Use
-`Tab` to switch between User and Project, or open a scope directly with
-`/mcp user` or `/mcp project`. Use `a` to add, `Enter` to edit,
-`Space` to enable or disable, and `Delete` to open the removal confirmation.
+In a local session, run `/mcp` (`/mcp user` or `/mcp project` to jump directly
+to a scope). Press `Tab` to switch scopes, `a` to add, `Enter` to edit, `Space`
+to toggle, and `Delete` to remove.
 
-Use `Tab` to move between fields and the left and right arrow keys to choose
-a transport. HTTP takes a URL. Stdio takes a command and an optional JSON
-array of argument strings. Use **More (JSON)** for fields such as `headers`,
-`env`, `exposure`, and `toolExposure`. The Project scope also offers an
-Override option for setting `enabled`, `exposure`, and `toolExposure` on
-an inherited server. Press `Ctrl+S` to validate and save or `Esc` to cancel.
+Inside the form:
 
-Press `Ctrl+X` to copy the focused text field and `Ctrl+V` to paste at its
-cursor. The terminal's own paste shortcut also works, including
-`Ctrl+Shift+V` or `Shift+Insert` in Konsole. You can paste formatted JSON
-into **Args (JSON)** or **More (JSON)**.
+- `Tab` moves between fields; `←`/`→` picks the transport (`http` takes a URL;
+  `stdio` takes a command and optional JSON args array).
+- **More (JSON)** configures fields such as `headers`, `env`, `exposure`, and
+  `toolExposure`. Project scope also supports overriding `enabled`, `exposure`,
+  and `toolExposure` on an inherited server (**Inherited** reflects the user
+  entry's state).
+- `Ctrl+S` validates and saves; `Esc` cancels.
+- `Ctrl+X` copies and `Ctrl+V` pastes in the focused field (terminal paste
+  shortcuts such as `Ctrl+Shift+V` / `Shift+Insert` also work).
+- `Alt+C` (or clicking **focus message**) then `Ctrl+X` copies a full
+  validation error; `Esc` returns to the form.
 
-To copy an error from the editor, click **focus message** or press
-`Alt+C`, then press `Ctrl+X`. Vanora copies the full error even if the
-panel only has room to show its first few lines. Press `Esc` to return to
-the form.
-
-The picker shows each entry's configured enablement. An override marked
-**Inherited** gets its enablement from the underlying server. Open a new local
-session with `/new` to load saved changes. Project entries go through
-workspace trust and the session's project MCP permission rules. Use
-`/workspace-trust status` to check the workspace's saved trust decision.
+Start a new local session (`/new`) to apply saved changes. Project entries
+require workspace trust (`/workspace-trust status`) and pass project MCP
+permission rules.
 
 ## Configuration files
 
-Vanora loads user-level MCP servers from `~/.vanora/mcp.json`. A missing file
-disables MCP. A project may add or override servers in
-`<working-directory>/.vanora/mcp.json`. The session's effective permissions
-govern the overlay. Workspace-write sessions require consent under
-`on-request` unless a rule authorizes it, and refuse the overlay under
-`never`. Read-only sessions, including active plan mode, refuse overlays
-that start or enable a server.
-Full-access sessions can apply the overlay subject to explicit permission
-rules. When the overlay is denied, the session continues with user-level MCP
-servers and their original settings. Start a new session to reconsider the
-overlay. Each server can use stdio or Streamable HTTP:
+User-level servers live in `~/.vanora/mcp.json` (absent disables MCP). Projects
+may add or override entries in `<working-directory>/.vanora/mcp.json`, gated by
+effective session permissions:
+
+- `workspace-write`: prompts under `on-request` unless covered by a rule;
+  refused under `never`.
+- `read-only` (including plan mode): refuses overlays that start or enable a
+  server.
+- `danger-full-access`: applies overlays subject to explicit permission rules.
+
+If an overlay is denied, the session continues with user-level servers until a
+new session starts.
 
 ```json
 {
@@ -70,123 +65,91 @@ overlay. Each server can use stdio or Streamable HTTP:
 }
 ```
 
-`type` may be omitted: a `command` selects stdio and a `url` selects HTTP.
-HTTP URLs must use `http` or `https`. Header values expand `${NAME}` from the
-Vanora process environment. Header values are not included in diagnostics.
-HTTP redirects are rejected; configure the final endpoint URL so configured
-credentials are never forwarded to another origin. `timeout` is a positive
-number of seconds per request and defaults to 60.
+If `type` is omitted, `command` selects stdio and `url` selects Streamable HTTP.
+`timeout` sets per-request timeout in seconds (default `60`). Invalid server
+configs, failed initializations, or malformed tool schemas are skipped with a
+warning so other servers continue loading. Transient startup failures (network,
+408, 429, 5xx) are retried once at startup; later server failures are not
+retried automatically. MCP servers are not inherited by subagents, and remote
+TUI tabs use the Core host's configuration.
 
-HTTP servers can authenticate with static headers, including values expanded
-from environment variables, or with `auth.provider`. `auth.provider` reads the
-same provider credential store as model requests, so an API key or an OAuth
-access token from the provider login is used as a bearer token (or as the
-provider-specific headers). The provider entry must resolve at least one
-credential. `auth.provider` is accepted only for HTTPS URLs, or HTTP URLs on
-`localhost`, `127.0.0.1`, or `[::1]`. Vanora rejects an `oauth` configuration
-object because interactive OAuth discovery and login are unsupported.
+### Transports and authentication
 
-On first use, Vanora posts `initialize`, adopts the server's supported protocol
-version and optional `Mcp-Session-Id`, then posts
-`notifications/initialized`. The client advertises `roots` support. Subsequent
-POST requests carry the negotiated `MCP-Protocol-Version` and session ID.
-Vanora follows `tools/list` cursors and exposes tools as
-`mcp__<server>__<tool>`. Calls use `tools/call`.
+**Stdio** launches commands directly without a shell. Relative `cwd` resolves
+against the session working directory, and `env` expands `${NAME}` from the
+Vanora environment. Child stdout carries JSON-RPC; stderr is discarded. A
+timed-out or cancelled stdio call resets its connection, and a later call
+reconnects if needed. Child processes exit when the session ends.
 
-Streamable HTTP POST responses may use `application/json` or
-`text/event-stream`. For SSE, Vanora parses events until it receives the
-matching JSON-RPC response. HTTP response bodies are capped at 16 MiB and
-individual SSE events at 16 MiB. Non-success HTTP status codes and JSON-RPC
-errors become tool or startup errors.
+**Streamable HTTP** accepts `http` or `https` URLs, rejects redirects (so
+credentials stay on the configured origin), and expands `${NAME}` in `headers`
+(omitted from diagnostics). Responses may be `application/json` or
+`text/event-stream`, capped at 16 MiB per body or SSE event. On first use,
+Vanora runs `initialize`, adopts the server's protocol version and optional
+`Mcp-Session-Id`, sends `notifications/initialized`, follows `tools/list`
+cursors, and registers tools as `mcp__<server>__<tool>`.
 
-A 401 or 403 sets the server's `needs-auth` state. The error keeps the server's
-`WWW-Authenticate` challenge and an excerpt of the response, and its message
-names the supported credential sources: static `headers` (for example
-`headers.Authorization`), a provider credential through `auth.provider`, or a
-header value expanded from an environment variable such as
-`${INTERNAL_MCP_TOKEN}`. With `auth.provider`, Vanora re-resolves the provider
-credential once and retries the POST; re-resolution refreshes an expired OAuth
-access token in the provider store and writes the rotated credential back.
-Static-header servers are not retried because Vanora has no refresh hook for
-them.
+- **Session recovery:** a `404` on a `POST` carrying `Mcp-Session-Id` clears
+  the session, re-initializes, and retries that `POST` once. Session IDs must
+  be non-empty visible ASCII.
+- **Auth:** configure static `headers` (with optional `${NAME}` expansion) or
+  `auth.provider` to reuse API keys or OAuth tokens from Vanora's provider
+  credential store (`auth.provider` requires `https`, or `http` on loopback).
+  Interactive `oauth` blocks are unsupported and rejected.
+- **401 / 403:** marks the server `needs-auth`, preserving `WWW-Authenticate`
+  and a response excerpt. With `auth.provider`, Vanora refreshes and rotates
+  expired OAuth tokens once and retries the request; static-header servers are
+  not retried.
+- **Cancellation:** dropping an HTTP request frees it without affecting later
+  requests to the same server.
 
-In-flight requests have a per-server timeout. Cancelling the Rust future drops
-the active HTTP request; timeout, cancellation, and connection failure do not
-poison later HTTP requests to the same server. A timed-out or cancelled stdio
-request does poison its connection because its byte stream may be incomplete.
+### Server-initiated messages and reconnects
 
-## Server-initiated messages and reconnects
+After initialization, Vanora opens a `GET` `text/event-stream` for HTTP servers
+and reconnects on drop with `Last-Event-ID` and exponential backoff (preserving
+the `POST` session). `405` disables the stream without retry; `401`/`403` uses
+the same `auth.provider` refresh path. A best-effort `DELETE` is sent on close.
 
-After initialization, HTTP servers may expose a separate GET
-`text/event-stream` connection. Vanora opens it and keeps it for server
-notifications and server-initiated requests. The stream records SSE event IDs
-and `retry` hints. If it drops, Vanora reconnects with `Last-Event-ID` and
-exponential backoff, without invalidating the POST session or its
-`Mcp-Session-Id`. A GET that returns 405 means the server does not support the
-stream and is not retried. A GET that returns 401 or 403 uses the same
-provider-token refresh and retry path as POST requests. DELETE is sent
-best-effort when the client closes an HTTP session.
+Server-initiated requests on both transports:
 
-Both transports answer these server-initiated JSON-RPC requests:
+- `ping` → `{}`
+- `roots/list` → `{"roots":[]}`
+- Other methods → JSON-RPC `-32601` (method not found)
 
-- `ping` returns `{}`.
-- `roots/list` returns `{"roots":[]}`. Vanora does not expose configured
-  filesystem roots.
-- Any other method returns JSON-RPC error `-32601` (method not found), so a
-  server never waits forever for an unsupported request.
+Server notifications:
 
-Server notifications are dispatched without being mistaken for responses:
-
-- `notifications/message` is recorded in the server log and surfaced in MCP
-  diagnostics.
-- `notifications/tools/list_changed` refreshes `tools/list` and rebuilds the
-  exposed tool routes.
+- `notifications/message`: logged and shown in MCP diagnostics.
+- `notifications/tools/list_changed`: refreshes `tools/list` and tool routes.
 - `notifications/resources/list_changed` and
-  `notifications/prompts/list_changed` are recorded. Resource listings are
-  fetched on demand when the resource tools run; MCP prompts are not exposed.
+  `notifications/prompts/list_changed`: recorded (resources are fetched on
+  demand; MCP prompts are not exposed).
 
-Stdio commands are launched directly without a shell. `args` are passed
-separately, relative `cwd` values resolve against the session working
-directory, and `env` values support `${NAME}` expansion. Stdio stdout is
-reserved for MCP JSON-RPC; child stderr is discarded to protect the TUI.
-Children are killed when the session ends.
+### Permissions
 
-MCP tool calls are not sandbox-gated. They do not run inside the shell
-sandbox, so there is no confinement for them to leave and they run without an
-approval prompt in every sandbox mode. The permission rules and plan mode still
-govern them: a `deny` rule or an active plan refuses an MCP call, an `ask` rule
-prompts for it, and an `allow` rule grants it. Deny and ask rules run before the
-plan-mode check, and an `allow` rule cannot reopen a call that plan mode refuses.
-MCP tool annotations are not yet mapped to Vanora permissions.
+MCP tool calls run outside the shell sandbox and follow tool permission rules
+and plan mode: `deny` and `ask` rules evaluate before plan mode, and `allow`
+rules cannot override a plan-mode refusal.
 
 ## Tool exposure
 
-Normal CLI, TUI, and server sessions start with seven direct built-in tools:
-`read`, `bash`, `edit`, `write`, `grep`, `find`, and `tool_search`.
-Use `tool_search` to find tools by exact name or action. Results include
-tools already available as well as deferred matches. Searching by exact name
-returns just that tool. A deferred match becomes callable on the next model
-request and follows the active conversation branch when resumed or forked.
+Sessions default to `"toolExposure": "compact"`, exposing seven direct
+built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`)
+and loading others via `tool_search` (by exact name or BM25 query over names,
+descriptions, and parameter schemas). `write_stdin` (active `bash` session),
+`exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.
+The `tool_search` description summarizes available deferred capabilities and
+connected MCP servers; LSP tools appear in trusted local workspaces with LSP
+enabled.
 
-The search tool description lists available advanced capabilities by name
-with short examples of when to use them. It also lists connected MCP sources
-that can be searched, so the model can choose a tool before seeing its full
-schema. Language-server tools are discoverable when the session has a trusted
-local workspace with language servers enabled.
+Loaded tools become callable starting on the next model request (not in the
+same tool-call batch) and persist in the `tool_search` result details across
+resume, fork, and compaction. Set `"toolExposure": "full"` in user or project
+settings to expose all built-in tools immediately (explicit allowlists and
+`codemode.mode: "only"` still apply).
 
-Vanora automatically offers `write_stdin` when a `bash` session has output to
-collect, `exit_plan_mode` in plan mode, and `goal` while a goal is active.
-Tool discovery changes the model's tool list. Calls still go through the usual
-permission checks.
-
-Set `"toolExposure": "full"` in user or project settings to show all available
-built-in tools. Set it to `"compact"` to restore the default. Explicit tool
-allowlists and CodeMode-only sessions continue to select their own tools.
-
-The server-level `exposure` field sets the default for how MCP tool schemas
-reach the model. `toolExposure` can override it for individual tools, keyed by
-the tool name returned by that MCP server or a `*` wildcard pattern. An exact
-name wins over patterns; among patterns, the first match in the object wins:
+For MCP servers, `exposure` sets the server default (default `codemode`), and
+`toolExposure` overrides individual tools by exact name first, then first
+matching `*` wildcard in declaration order:
 
 ```json
 {
@@ -203,82 +166,36 @@ name wins over patterns; among patterns, the first match in the object wins:
 }
 ```
 
-Each `toolExposure` value uses the same modes as `exposure`:
+| Mode | Behavior |
+| --- | --- |
+| `codemode` (default) | Callable inside CodeMode (`searchTools()`, `describeTool()`, `tools.<name>()`); schemas omitted from direct model requests. Also discoverable via `tool_search` when any connected MCP tool uses `deferred`. |
+| `deferred` | Omitted until loaded via `tool_search`, then kept on the active branch. |
+| `direct` | Declared in every model request. |
+| `hidden` | Excluded from model requests, discovery, CodeMode, and call routing. |
 
-- `codemode` (default): tools are callable inside CodeMode scripts through
-  `searchTools()`, `describeTool()`, and `tools.<name>()`; their schemas are
-  omitted from ordinary model requests.
-- `deferred`: tools stay out of requests until the model calls `tool_search`.
-  Matching schemas are added for the next model call and remain available on
-  that session branch.
-- `direct`: tools are declared to the model on every request.
-- `hidden`: tools are not made available to the model or CodeMode.
-
-Each tool uses its exact `toolExposure` entry when present, then the first
-matching wildcard pattern, otherwise it inherits the server's `exposure`; if
-that field is omitted, the default is `codemode`.
-Hidden tools are omitted from model definitions, CodeMode discovery, and call
-routing. Tools with effective `direct` exposure are included in each model
-request. MCP tool discovery through `tool_search` activates when a connected
-tool uses `deferred` exposure. It can then load tools with `deferred` or
-`codemode` exposure.
-
-Compact sessions can find `codemode` through `tool_search`. Full exposure and
-`codemode.mode: "only"` declare it immediately. Use MCP exposure settings to
-control which MCP tools scripts can reach.
-
-CodeMode and tool search use the same BM25 search over tool names,
-descriptions, and JSON Schema property names/descriptions. Loaded tool names
-are persisted in the `tool_search`
-result details so resume, fork, and compaction retain the loadout on the active
-branch. A tool loaded during a response cannot be called in that same
-tool-call batch; it is available starting with the next model request.
-Change exposure in `/mcp` or by editing `mcp.json`, then start a new session.
+Start a new session after editing exposure settings.
 
 ## Resources
 
-When an enabled, non-hidden MCP server advertises resource support, Vanora
-registers these read-only tools:
+When an enabled, non-hidden MCP server advertises resources, Vanora registers
+three read-only tools:
 
-- `list_mcp_resources` returns resource metadata as JSON. With `server`, it
-  returns one page and its optional `nextCursor`; without `server`, it follows
-  all pages from every visible resource server.
-- `list_mcp_resource_templates` lists URI templates with the same server and
-  pagination behavior.
-- `read_mcp_resource` reads by the exact MCP server name and URI. Text is
-  returned as text, images as image attachments, and other binary contents are
-  saved to a temporary file whose path is returned to the model.
+- `list_mcp_resources`: returns resource metadata JSON (`server` returns one
+  page + optional `nextCursor`; omitted paginates across all visible servers).
+- `list_mcp_resource_templates`: lists URI templates with the same pagination.
+- `read_mcp_resource`: reads by exact server name and URI (text as text, images
+  as attachments, other binary saved to a temp file whose path is returned).
 
-The three tools use the widest server-level exposure among visible resource
-servers: `direct` takes precedence over `codemode`, which takes precedence over
-`deferred`. CodeMode scripts receive the raw structured result for resource
-calls. Resource icons and MCP App resources (`ui://` or
-`text/html;profile=mcp-app`) are omitted. A resource list/read request retries
-once after HTTP 408, 429, or 5xx responses; MCP tool calls are not retried.
-
-Current boundaries:
-
-- A 404 for a POST that carried `Mcp-Session-Id` clears the old session,
-  negotiates a fresh session and protocol version without the old headers,
-  sends `notifications/initialized`, then retries the original POST once. A
-  404 without a session header is not retried; a failed recovery or retry is
-  returned as an error. Session IDs must be non-empty visible ASCII.
-- Connection diagnostics appear at session startup. A later stdio tool call
-  reconnects when it finds the connection unusable.
-- MCP servers are not inherited by subagents. A remote TUI does not load its
-  local MCP config; the Vanora server loads config for sessions it hosts.
-- A server with invalid configuration, failed initialization, or malformed
-  tool definitions is skipped with a structured warning; other servers
-  continue. Startup connection failures are retried for transient network,
-  408, 429, and 5xx errors; a failure after startup is not retried during that
-  session.
+These tools adopt the widest server-level exposure among visible resource
+servers (`direct` > `codemode` > `deferred`). CodeMode scripts receive raw
+structured results. Resource icons and MCP App resources (`ui://`,
+`text/html;profile=mcp-app`) are omitted. Resource reads/lists retry once on
+HTTP `408`, `429`, or `5xx`; MCP tool calls are not retried.
 
 ## Expose Vanora as an MCP server
 
-Launch `vanora --mode mcp` to expose Vanora itself over stdio Model Context
-Protocol (`2025-11-25`, with backward negotiation down to `2024-11-05`) so
-external orchestrators and MCP hosts such as Claude Code, Codex, or Claude
-Desktop can delegate multi-turn coding tasks to Vanora:
+Run `vanora --mode mcp` to expose Vanora over stdio MCP (`2025-11-25`,
+negotiating down to `2024-11-05`) for external MCP hosts:
 
 ```json
 {
@@ -291,59 +208,45 @@ Desktop can delegate multi-turn coding tasks to Vanora:
 }
 ```
 
-Runtime options such as `--provider`, `--model`, `--thinking`,
-`--sandbox-mode`, `--approval-policy`, `--permission-preset`, `--no-session`,
-and `--trust-project` apply to sessions opened by the server. Model credentials
-are resolved when a session is opened rather than during `initialize`, so hosts
-can complete MCP handshake and `tools/list` discovery before sign-in.
+Flags such as `--provider`, `--model`, `--thinking`, `--sandbox-mode`,
+`--approval-policy`, `--permission-preset`, `--no-session`, and
+`--trust-project` apply to spawned sessions. Provider credentials resolve when
+a session opens rather than during `initialize`, so hosts can finish handshake
+and `tools/list` before sign-in.
 
 ### Exposed tools
 
-`vanora --mode mcp` advertises two session-level tools:
-
-- `vanora` starts a new Vanora session and runs one agent turn.
+- **`vanora`**: start a session and run one turn.
   - `prompt` (required string): task instructions.
-  - `cwd` (optional string): working directory for file and shell tools
-    (relative to `--tool-dir` or absolute; must resolve within `--tool-dir`).
-  - `sandbox` (optional `"read-only" | "workspace-write" | "danger-full-access"`):
-    per-session confinement; may narrow the server's startup sandbox ceiling
-    but never widen it.
-  - `mode` (optional `"code" | "plan"`): defaults to `"code"`; `"plan"` runs in
-    read-only planning mode.
-  - `model` (optional string): model override (`provider/model` or model ID).
-  - `developerInstructions` (optional string): extra instructions appended to
-    the session system prompt.
-- `vanora_reply` continues an existing session.
-  - `sessionId` (required string): identifier returned by `vanora` or a prior
-    `vanora_reply` call.
-  - `prompt` (required string): follow-up instruction or feedback.
+  - `cwd` (optional string): working directory inside `--tool-dir`.
+  - `sandbox` (optional `"read-only" | "workspace-write" | "danger-full-access"`): may narrow, never widen, the startup ceiling.
+  - `mode` (optional `"code" | "plan"`): default `"code"`.
+  - `model` (optional string): `provider/model` or model ID override.
+  - `developerInstructions` (optional string): appended to the system prompt.
+- **`vanora_reply`**: continue an existing session.
+  - `sessionId` (required string): ID returned by a prior call.
+  - `prompt` (required string): follow-up instruction.
 
 Both tools return `structuredContent` (`{ sessionId, content, stopReason, cwd }`)
-and append `[vanora sessionId: <id>]` to the text block so hosts that strip
-`structuredContent` still pass the session ID back to their model.
+and append `[vanora sessionId: <id>]` to the text output.
 
 ### Permissions, progress, and session lifecycle
 
-- **Startup ceiling**: `--sandbox-mode` / `--permission-preset` / `--tool-dir`
-  set the upper bound for the server process. Requests that ask for a broader
-  sandbox or a `cwd` outside `--tool-dir` return `isError: true`.
-- **Unattended approvals**: when neither `--approval-policy` nor
-  `--permission-preset` is supplied on the command line, `--mode mcp` defaults
-  `approval-policy` to `never` so confined workspace calls run unattended and
-  calls requiring interactive approval fail immediately with a clear error.
-- **Progress and cancellation**: calls carrying `_meta.progressToken` receive
-  `notifications/progress` updates on tool boundaries and periodic heartbeats.
-  Tool start/end summaries are emitted via `notifications/message` (filtered by
-  `logging/setLevel`). `ping` completes immediately during active runs, and
-  `notifications/cancelled` aborts the matching turn without sending a stale
-  response.
-- **Hot pool and disk rehydration**: active sessions stay warm in memory across
-  `vanora_reply` turns (up to 4 concurrent turns across distinct sessions;
-  concurrent calls to the same `sessionId` are rejected). Unless `--no-session`
-  is set, sessions are persisted to `SessionStore` with an exclusive writer
-  lock and automatically rehydrated on `vanora_reply` after a subprocess
-  restart.
-- **Recursion guard**: self-referential `vanora --mode mcp` entries in
-  `mcp.json` are stripped and child stdio MCP servers receive
-  `VANORA_MCP_SERVER_DEPTH=1` so nested sessions do not recursively spawn MCP
-  server trees.
+- **Startup ceiling:** `--sandbox-mode`, `--permission-preset`, and
+  `--tool-dir` set the upper bound; requests exceeding them return
+  `isError: true`.
+- **Unattended approvals:** without `--approval-policy` or
+  `--permission-preset`, `--mode mcp` defaults to `approval-policy=never` so
+  calls needing interactive approval fail immediately.
+- **Progress and cancellation:** `_meta.progressToken` enables
+  `notifications/progress` updates and heartbeats. Tool summaries stream via
+  `notifications/message` (filtered by `logging/setLevel`). `ping` stays
+  responsive during active runs, and `notifications/cancelled` aborts the
+  matching turn.
+- **Session pool and persistence:** up to 4 distinct sessions can run
+  concurrently in memory (concurrent calls to the same `sessionId` are
+  rejected). Unless `--no-session` is set, sessions persist to `SessionStore`
+  with an exclusive writer lock and rehydrate on `vanora_reply` after restart.
+- **Recursion guard:** self-referential `vanora --mode mcp` entries in
+  `mcp.json` are stripped, and child stdio MCP servers receive
+  `VANORA_MCP_SERVER_DEPTH=1`.

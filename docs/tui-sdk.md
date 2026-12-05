@@ -1,25 +1,21 @@
 # Vanora TUI SDK
 
-Vanora pins the independent Rust SDK repository as a Git submodule at
-`crates/vanora-tui-sdk`. The SDK has its own Cargo manifest, lockfile, Rust
-examples, and tests. The Vanora TUI uses a Cargo path dependency to the pinned
-checkout.
+`crates/vanora-tui-sdk` is a pinned Git submodule with its own Cargo manifest,
+lockfile, examples, and tests, consumed by `vanora-tui` via a path dependency.
 
-The SDK owns terminal I/O, frame scheduling, rendering, and reusable widgets.
-The Vanora TUI owns session state, the transcript and composer, slash commands,
-and the frontend plugin host. Plugin API documentation and examples belong in
-the Vanora repository. See [TUI plugins](tui-plugins.md) for the host contract.
+The SDK provides terminal I/O, frame scheduling, rendering, and reusable
+widgets. `vanora-tui` holds session state, transcript/composer logic, slash
+commands, and the plugin host (see [TUI plugins](tui-plugins.md)).
 
-## Check out the SDK
+## Check out and test
 
-From the Vanora checkout, initialize the pinned submodules.
+Initialize pinned submodules from the repository root:
 
 ```sh
 git submodule update --init --recursive
 ```
 
-The SDK URL in `.gitmodules` resolves next to Vanora's Git remote. Use a
-per-command override when the SDK commit is available from a local repository.
+To fetch from a local checkout instead of the URL in `.gitmodules`:
 
 ```sh
 git -c protocol.file.allow=always \
@@ -27,26 +23,19 @@ git -c protocol.file.allow=always \
     submodule update --init -- crates/vanora-tui-sdk
 ```
 
-Run the SDK example and tests using its manifest.
+Run the example and tests using the SDK manifest:
 
 ```sh
 cargo run --locked --manifest-path crates/vanora-tui-sdk/Cargo.toml --example log_viewer
 cargo test --locked --manifest-path crates/vanora-tui-sdk/Cargo.toml
 ```
 
-The running Vanora TUI uses this runtime for both screen modes. The transcript,
-composer, command completion, host and session management, login, and permission
-panels keep their application state and Ratatui layout through the frame callback.
-The theme picker mounts a shared list.
-The plugin host renders frontend views with SDK popups.
+## Integration and settings
 
-Open **TUI margins** in Vanora's `/settings` to adjust the outer margins in
-either screen mode. Use ← and → on **Size** to set all four edges together to
-a value from 0 to 16. The default is **1**, and **0** removes the margin. The
-TUI reduces the size equally on all edges when the terminal is small. Press
-Enter to apply the setting across tabs. `tuiMargins` stores the numeric size in
-`settings.json`.
+Vanora's TUI uses the SDK runtime in both screen modes, delegating custom panel
+layout through the frame callback, mounting a shared list for the theme picker,
+and rendering plugin views as SDK popups.
 
-`Panel::focused_input` exposes the focused widget's text and mount address.
-The application uses that address to match asynchronous input to the same
-mounted widget and handles its own clipboard shortcuts and copy policy.
+Outer margins are controlled by **TUI margins** in `/settings` (or `tuiMargins`
+in `settings.json`): `0–16`, default `1`, applied equally to all four edges and
+automatically shrunk on small terminals.

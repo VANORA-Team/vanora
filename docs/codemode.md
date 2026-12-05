@@ -1,12 +1,12 @@
 # CodeMode
 
-The `codemode` tool runs model-written JavaScript against built-in and MCP
-tools. It takes `{ code }` and waits for the QuickJS script to finish. Nested
-tool results stay inside the script. Only the script's output and return value
-become the outer tool result. This matches [Pi CodeMode's inline call shape](https://github.com/earendil-works/pi/blob/v1.7.0/packages/codemode/README.md).
+The `codemode` tool executes model-written JavaScript against built-in and MCP
+tools inside QuickJS. It accepts `{ code }` and waits for completion. Nested
+tool results stay inside the script; only emitted output and the return value
+become the outer tool result.
 
-In a compact session, load `codemode` with `tool_search` before calling it.
-Use `"toolExposure": "full"` or `codemode.mode: "only"` to expose it immediately.
+In a compact session, load `codemode` with `tool_search` first, or expose it
+immediately via `"toolExposure": "full"` or `codemode.mode: "only"`.
 
 ```js
 const source = await tools.read({ path: "Cargo.toml" });
@@ -14,69 +14,60 @@ text(source.slice(0, 300));
 return { bytes: source.length };
 ```
 
-Use [`workflow`](subagents.md#workflow-and-web-tools) for subagent orchestration
-helpers such as `agent`, `parallel`, `pipeline`, and `phase`.
+For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
+`phase`), use [`workflow`](subagents.md#workflow-and-web-tools).
 
-`ALL_TOOLS` lists tools callable from the script and their descriptions.
-`searchTools()`, `describeTool()`, and `describeNamespace()` use that same
-list. `codemode.inlineBudget` caps the estimated tokens used to inline nested
-tool schemas in the model-facing CodeMode description. It defaults to 3,000.
-Use the model's tool list or `tool_search` to find top-level delegation tools
-such as `agent` or `workflow`.
-Tool names that are not JavaScript identifiers are available with underscores,
-and the original name remains available with bracket syntax. `text(value)`
-adds text output. `image(dataUrlOrImageBlock)` emits an image and reports the
-path of a temporary copy.
-`console.log()` through `console.debug()` are collected after text/return output
-in a `<console_output>` block. `return value` adds a final value, and `exit()`
-ends a script successfully. Nested tool errors reject their promises, so
-JavaScript `try`/`catch` and `Promise.allSettled()` can handle them.
+### Script globals
 
-`store(key, value)` and `load(key)` keep JSON-compatible values between
-successful CodeMode calls in the same conversation. Keys must be strings;
-`store(key, undefined)` deletes a key. `load()` returns a copy, so changing a
-loaded object does not write it back. A serialized value is limited to 256 Ki
-characters and the complete serialized store to 1 Mi characters. Writes from a
-failed script are discarded. Persistent sessions save changes on the active
-session branch and restore them when resumed or forked. Store writes are
-authorized separately: `read-only` rejects them, and `ask` prompts unless the
-session already allowed store updates.
+- `tools`: callable built-in and MCP tools. Non-identifier names are exposed
+  with underscores and via bracket notation. Rejected promises represent tool
+  errors and can be handled with `try`/`catch` or `Promise.allSettled()`.
+- `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
+  inspect callable tools and descriptions. `codemode.inlineBudget` (default
+  `3000`) caps estimated tokens of nested schemas inlined into the tool
+  description. Use top-level `tool_search` for delegation tools such as `agent`
+  or `workflow`.
+- `text(value)` / `image(dataUrlOrImageBlock)`: emit text or an image (saved to
+  a temporary copy whose path is reported).
+- `console.log()` through `console.debug()`: collected after text/return output
+  in a `<console_output>` block.
+- `return value` / `exit()`: return a final value or end the script cleanly.
+- `store(key, value)` / `load(key)`: persist JSON-compatible values across
+  successful CodeMode calls in the same conversation (`store(key, undefined)`
+  deletes a key; `load()` returns a deep copy). Limits are 256 Ki characters
+  per serialized value and 1 Mi characters total. Writes from failed scripts
+  are discarded. Persistent sessions save store state on the active branch for
+  resume and fork. Store writes are authorized separately (`read-only` rejects;
+  `ask` prompts once per session).
 
 ## Sandbox and limits
 
-The runtime is embedded with `rquickjs` and is created without QuickJS's module
-loader, the `std`/`os` host libraries, or Node APIs. It exposes no filesystem,
-network, module loading, timers, or general Rust host functions. `WebAssembly`
-is removed before the script runs. The host exposes four bridges: console/text
-output, nested tool dispatch, tool discovery, and the `models` namespace.
-Nested tool calls use the same authorization, workspace, cancellation, and
-output-limit paths as direct model calls; stateless tools run through the
-parallel dispatcher. `goal` and `todo` persist their changes when the script
-completes, using the same session entries as direct calls.
-`models.classify()` and `models.generateImages()` are authorized before they
-run: `ask` prompts and remembers an `AllowSession` decision, `read-only`
-rejects them, and `allow` runs them. Catalog and discovery calls do not consume
-provider APIs.
+Scripts run in embedded QuickJS (`rquickjs`) exposing only four host bridges:
+console/text output, nested tool dispatch, tool discovery, and `models`.
+Filesystem access, networking, timers, module loading, Node APIs, QuickJS
+`std`/`os`, and `WebAssembly` are unavailable.
 
-Each execution has a 256 MiB QuickJS heap limit and a 512 KiB stack limit. A
-script may produce at most 100,000 text/image/console items or 16 Mi characters
-of output; the final tool result is bounded by `max_output_tokens` (default
-10,000), with longer text saved to a temp file. CodeMode and Workflow each
-have their own independent process-wide pool, with 2 workers by default and a
-range of 1–16. Configure CodeMode with `codemode.workers` or
-`VANORA_CODEMODE_WORKERS`. Configure Workflow with `workflow.workers` or
-`VANORA_WORKFLOW_WORKERS`. A value in `settings.json` overrides its environment
-variable. A script waits up to 60 seconds for a worker in its pool. If the wait
-ends before admission, the result says the script did not start and includes
-`failureStage: "worker_admission"`.
-The default deadline is unset; the first-line
-`// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}` directive may
-set a deadline up to 2,147,483,647 ms. Continuous synchronous JavaScript
-execution without yielding to a host call is capped at 30 seconds so tight
-loops cannot hang indefinitely. A script waiting on a promise with no pending
-host call fails instead of waiting indefinitely.
+Nested tool calls follow the same authorization, workspace, cancellation, and
+output-limit rules as direct calls; stateless tools run concurrently. `goal`
+and `todo` mutations persist on script completion using normal session entries.
+`models.classify()` and `models.generateImages()` require authorization before
+running (`ask` prompts and remembers an `AllowSession` decision, `read-only`
+rejects, `allow` executes).
 
-Cancellation requests an interrupt in QuickJS and drops any nested tool future
-currently being awaited. Nested tools retain their own existing cancellation
-behavior; a side effect already accepted by a tool follows that tool's normal
-lifecycle.
+- **Memory:** 256 MiB heap, 512 KiB stack.
+- **Output:** up to 100,000 text/image/console items or 16 Mi characters. The
+  outer tool result is capped by `max_output_tokens` (default `10000`), saving
+  overflow text to a temporary file.
+- **Worker pools:** CodeMode and Workflow each have a process-wide pool
+  (default `2`, range `1–16`), configured via `codemode.workers` /
+  `VANORA_CODEMODE_WORKERS` and `workflow.workers` / `VANORA_WORKFLOW_WORKERS`
+  (`settings.json` overrides env vars). Admission waits up to 60 seconds; on
+  timeout, the call fails without starting and reports
+  `failureStage: "worker_admission"`.
+- **Timeouts:** no default deadline. A first-line directive
+  `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}` sets a
+  deadline up to `2,147,483,647` ms. Continuous synchronous JS without yielding
+  to a host call is capped at 30 seconds, and awaiting a promise with no
+  pending host call fails immediately.
+- **Cancellation:** interrupts QuickJS and drops the awaited nested tool
+  future, using each nested tool's own cancellation behavior.

@@ -1,69 +1,55 @@
 # Side questions (`/btw`)
 
-`/btw <question>` asks the session's model a quick question about the
-conversation without adding anything to it. Use it to check what the agent is
-doing, what a file it read said, or why it chose an approach, without
-interrupting the turn in progress or putting the exchange in the history.
+`/btw <question>` asks the session's model a question about the current
+conversation without interrupting an active turn or adding the exchange to the
+conversation history.
 
-```
+```text
 /btw why did you skip the integration tests?
 ```
 
-`/btw` on its own lists the side questions asked so far, so an earlier answer
-can be reopened.
+Run `/btw` with no arguments to list and reopen earlier side questions.
 
 ## Behavior
 
-- **Works while the agent runs.** The question is answered beside the running
-  turn. The turn keeps going, and its queued steering and follow-ups are
-  unaffected.
-- **Reads the conversation as it stands.** That includes the current turn's
-  finished tool calls. A tool call still running reads to the model as
-  "still running".
-- **Answers from context only.** The model may not call tools for the answer.
-  When the conversation does not show what the question needs, the answer says
-  what would have to be checked.
-- **Stays out of the conversation.** Neither the question nor the answer is
-  sent with later requests. The session keeps them beside the conversation, in
-  a `model_usage` entry with reason `side_question`, together with the
-  request's token usage. That entry feeds the token and spend totals on the
-  `/session` page and in the status band, and lets the `/btw` list show the
-  question after a restart or `/resume`. The entry is written once the running turn finishes.
-- **Reuses the prompt cache.** The request carries the same system prompt and
-  tools as the conversation's own requests, with tool choice set to none, so
-  providers with prompt caching serve most of it from the cache. It uses no
-  provider-side continuation state: Codex requests go over SSE, and Anthropic
-  requests set `disable_continuation`.
+- **Non-interrupting:** runs alongside an active turn without affecting queued
+  steering or follow-ups.
+- **Current context snapshot:** sees the conversation and completed tool calls
+  so far; in-flight tool calls appear as `"still running"`.
+- **No tools:** answered strictly from context (tool choice set to `none`).
+- **Excluded from future prompts:** saved outside the conversation as a
+  `model_usage` entry (`reason: "side_question"`) once the active turn finishes,
+  counting toward `/session` and status-band token/spend totals and remaining
+  readable after restart or `/resume`.
+- **Prompt cache reuse:** reuses the conversation's system prompt and tool
+  declarations without provider-side continuation state (Codex uses SSE;
+  Anthropic sets `disable_continuation`).
 
 ## The card
 
-The answer appears in a separate card while the transcript continues to scroll.
+Answers stream into a separate card while the transcript keeps scrolling:
 
-```
+```text
 ── btw 3/3 · which files did you change so far? ──────────── esc close ─
    So far I changed three files:
    - src/loader.rs: reads config.toml before the defaults
    ↳ ↓ 4 more · pageup/pagedown or wheel to scroll
 ```
 
-- A failed question shows its error in the card.
-- An answer taller than two fifths of the screen scrolls:
-  - **PageUp/PageDown** move it a page at a time. They do this only while the
-    card has more to show; otherwise they keep paging the transcript.
-  - The **mouse wheel** over the card moves it three rows at a time.
-  - While the answer streams, the card follows its newest rows. Scrolling to
-    the bottom follows them again.
-- **Esc**, or a click on the rule, closes the card. While the card is open,
-  the first Esc closes it and the next one interrupts the agent.
-- A full-screen panel (`/session`, `/todos`, a picker) hides the card until the
-  panel closes.
+- Failed questions display their error in the card.
+- Answers taller than 40% of the viewport scroll with `PageUp`/`PageDown`
+  (falling through to the transcript at the card edges) or mouse wheel (three
+  rows per step). Streaming auto-follows when scrolled to the bottom.
+- `Esc` or clicking the header rule closes the card (the next `Esc` interrupts
+  an active agent turn).
+- Full-screen panels (`/session`, `/todos`, pickers) hide the card until closed.
 
 ## Earlier questions
 
-`/btw` without a question opens the **Side questions** list. It shows newest
-first, with each question, when it was asked, and the first line of its answer.
+`/btw` opens the **Side questions** list (newest first, focused on the active
+card or newest entry):
 
-```
+```text
 ╭──────────────────────────────────────────────────────────────────────╮
 │ Side questions · 3                                                   │
 │ → which files did you change so far?                         just now │
@@ -74,40 +60,26 @@ first, with each question, when it was asked, and the first line of its answer.
 ╰──────────────────────────────────────────────────────────────────────╯
 ```
 
-- ↑/↓ (or PageUp/PageDown, Home/End) walk the list.
-- Enter, or a click on the selected row, reopens that question's answer in the
-  card, from the top.
-- Esc closes the list.
-- The list opens on the question the card shows, or on the newest one.
-- With no questions yet, `/btw` alone says what it takes.
+Navigate with `↑`/`↓`, `PageUp`/`PageDown`, or `Home`/`End`; press `Enter` (or
+click a row) to reopen an answer; press `Esc` to close.
 
-The tab keeps every question asked in it, including failed ones; failed ones
-are not saved with the session. A question whose answer is still being written
-leaves the history when you close its card, because closing stops it, or when
-you ask another question. A tab that opens or resumes a session starts from the
-questions that session kept.
+Tabs retain all questions from the current session in memory, including failed
+ones, though failed entries are not persisted. Closing a card or asking a new
+question while an answer is streaming cancels it and drops it from history.
 
 ## Limits
 
-- Local sessions only. A remote session reports that `/btw` is available in
-  local sessions.
-- One question is answered at a time per tab.
-- The answer cannot be copied with the transcript selection.
+- Local sessions only.
+- One active side question per tab at a time.
+- Card text is not included in transcript selection copy.
 
 ## Automatic session titles
 
-A request of the same kind names a session. When you send the first message of
-a session you have not named, the TUI asks the session's model for a short
-title of that message, beside the turn the message starts, so the turn does not
-wait for it. The request carries only the message (its first 2,000 characters)
-and a few instructions: no tools, no conversation, and no reasoning effort. The
-tab reads the start of your message as its title until the answer arrives, then
-takes the model's title, and the session keeps it as its name, as if you had
-set it with `/rename`. The title belongs to the conversation that requested it.
-If the tab starts another conversation first, the new conversation keeps its
-own name and usage totals. A name you set before the answer arrives stays, and a
-request that fails or takes longer than a minute leaves the session unnamed.
-Vanora counts the title request's tokens and spend when the original session is
-idle. If you switch conversations or close the tab, a saved session still
-receives its pending usage after its current writer finishes. Closing an unsaved
-draft leaves it unsaved. Like `/btw`, automatic titles run in local sessions only.
+When you send the first message in an unnamed local session, the TUI sends a
+parallel request with the first 2,000 characters (no tools, history, or
+reasoning effort) to generate a short title. Until it arrives, the tab shows
+the start of your message; once returned, the title is saved as if set with
+`/rename`. A manual rename takes precedence, and requests that fail or exceed
+one minute leave the session unnamed. Title and usage always attach to the
+originating session (even if you switch conversations or close a saved tab;
+closing an unsaved draft discards it).
