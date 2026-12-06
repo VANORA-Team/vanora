@@ -267,8 +267,28 @@ impl Drop for Member {
         if let Some(heartbeat) = self.heartbeat.take() {
             heartbeat.abort();
         }
-        let _ = fs::remove_file(sessions_dir(&self.root).join(format!("{}.json", self.id)));
-        let _ = release_member_tasks(&self.root, &self.id);
+        // Only take the registration and its tasks away while they still
+        // name this process: another live process can represent the same
+        // session id in this team, and deleting its registration or releasing
+        // its tasks would corrupt its standing on the board.
+        if member_registration_is_ours(&self.root, &self.id) {
+            let _ = fs::remove_file(sessions_dir(&self.root).join(format!("{}.json", self.id)));
+            let _ = release_member_tasks(&self.root, &self.id);
+        }
+    }
+}
+
+/// Whether the session's registration on this team board still belongs to this
+/// process, or no longer exists. A record naming another process, or one that
+/// fails to decode, is left alone: protecting a live peer outweighs cleaning
+/// up an unreadable file.
+fn member_registration_is_ours(root: &Path, id: &str) -> bool {
+    let Ok(bytes) = fs::read(sessions_dir(root).join(format!("{id}.json"))) else {
+        return true;
+    };
+    match serde_json::from_slice::<StoredTeamSession>(&bytes) {
+        Ok(stored) => stored.pid == Some(std::process::id()),
+        Err(_) => false,
     }
 }
 
@@ -1180,6 +1200,45 @@ mod tests {
         let task = create_task(directory.path(), "lead", "recovered", "", &[])?;
         assert_eq!(task.title, "recovered");
         assert!(lock_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_membership_keeps_a_registration_taken_over_by_another_process() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let base = data.path().join("team");
+        let workspace = data.path().join("workspace");
+        fs::create_dir_all(&workspace)?;
+        let member = TeamMembership::for_test(&base, &workspace);
+        let (_, root) = member.join("session-a", None)?;
+
+        // Another process registered the same session id on this board.
+        write_registration(
+            &root,
+            &TeamSession {
+                id: "session-a".to_owned(),
+                name: None,
+                title: None,
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                status: TeamSessionStatus::Idle,
+                updated_at: now(),
+            },
+            Some(std::process::id().wrapping_add(1)),
+            false,
+        )?;
+        let registration = sessions_dir(&root).join("session-a.json");
+
+        drop(member);
+        assert!(
+            registration.exists(),
+            "a registration owned by another process must survive this exit"
+        );
+
+        // With the board back in this process's name, the exit cleans it up.
+        let member = TeamMembership::for_test(&base, &workspace);
+        let (_, root) = member.join("session-a", None)?;
+        drop(member);
+        assert!(!sessions_dir(&root).join("session-a.json").exists());
         Ok(())
     }
 
