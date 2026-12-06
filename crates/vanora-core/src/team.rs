@@ -17,10 +17,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -1174,14 +1171,15 @@ mod tests {
     }
 
     #[test]
-    fn stale_task_lock_from_old_timestamp_or_dead_pid_is_recovered() -> Result<()> {
+    fn stale_task_lock_from_a_crashed_holder_is_recovered() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let lock_path = directory.path().join("tasks.lock");
-        // Write an old timestamp lock file simulating a crashed holder.
+        // A leftover lock file from a crashed holder holds no kernel lock, so
+        // the board stays usable and the advisory lock is taken through it.
         fs::write(&lock_path, "999999:1\n")?;
         let task = create_task(directory.path(), "lead", "recovered", "", &[])?;
         assert_eq!(task.title, "recovered");
-        assert!(!lock_path.exists());
+        assert!(lock_path.exists());
         Ok(())
     }
 
@@ -1625,16 +1623,19 @@ fn tasks_path(root: &Path) -> PathBuf {
     root.join("tasks.json")
 }
 
-/// Age after which an abandoned `tasks.lock` file is considered stale even if
-/// its creator PID cannot be verified.
-const TASK_LOCK_STALE_SECS: u64 = 30;
+/// Retry cadence for the advisory task-board lock.
 const TASK_LOCK_RETRY_MS: u64 = 20;
 const TASK_LOCK_MAX_ATTEMPTS: usize = 100;
 
-static STALE_LOCK_SEQ: AtomicU64 = AtomicU64::new(1);
-
+/// Mutual exclusion for the shared task board, held through an OS advisory
+/// lock on the open `tasks.lock` file. The kernel releases the lock when the
+/// holder's file descriptor closes, including after a crash, so a stale lock
+/// can never be stolen from a live owner and a released lock can never be
+/// deleted by a returning one. The lock file itself stays in place; removing
+/// it on release would race a concurrent opener the same way the previous
+/// create-and-delete scheme did.
 struct TaskLock {
-    path: PathBuf,
+    file: File,
 }
 
 impl TaskLock {
@@ -1642,28 +1643,16 @@ impl TaskLock {
         fs::create_dir_all(root)
             .with_context(|| format!("create team directory {}", root.display()))?;
         let path = root.join("tasks.lock");
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}:{}", std::process::id(), now());
-                let _ = file.flush();
-                Ok(Some(Self { path }))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if try_reclaim_stale_task_lock(&path) {
-                    return match OpenOptions::new().write(true).create_new(true).open(&path) {
-                        Ok(mut file) => {
-                            let _ = writeln!(file, "{}:{}", std::process::id(), now());
-                            let _ = file.flush();
-                            Ok(Some(Self { path }))
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
-                        Err(err) => {
-                            Err(err).with_context(|| format!("lock team tasks {}", path.display()))
-                        }
-                    };
-                }
-                Ok(None)
-            }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open team tasks lock {}", path.display()))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error).with_context(|| format!("lock team tasks {}", path.display())),
         }
     }
@@ -1701,72 +1690,12 @@ impl TaskLock {
     }
 }
 
-fn try_reclaim_stale_task_lock(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    let expired_by_mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age >= Duration::from_secs(TASK_LOCK_STALE_SECS));
-    let expired_by_owner = if expired_by_mtime {
-        true
-    } else {
-        fs::read_to_string(path)
-            .ok()
-            .filter(|contents| contents.ends_with('\n'))
-            .is_some_and(|contents| {
-                let mut parts = contents.trim().split(':');
-                let pid = parts.next().and_then(|value| value.parse::<u32>().ok());
-                let created_at = parts.next().and_then(|value| value.parse::<u64>().ok());
-                let old_timestamp =
-                    created_at.is_some_and(|ts| now().saturating_sub(ts) >= TASK_LOCK_STALE_SECS);
-                old_timestamp || pid.is_some_and(process_is_dead)
-            })
-    };
-    if !expired_by_owner {
-        return false;
-    }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let seq = STALE_LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let reclaimed = parent.join(format!("tasks.lock.stale.{}.{seq}", std::process::id()));
-    match fs::rename(path, &reclaimed) {
-        Ok(()) => {
-            let _ = fs::remove_file(&reclaimed);
-            true
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
-}
-
-fn process_is_dead(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(raw) = i32::try_from(pid) else {
-            return false;
-        };
-        let Some(pid) = rustix::process::Pid::from_raw(raw) else {
-            return false;
-        };
-        matches!(
-            rustix::process::test_kill_process(pid),
-            Err(rustix::io::Errno::SRCH)
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
 impl Drop for TaskLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Release the advisory lock explicitly; closing the file would do it,
+        // but unlocking here keeps the release point obvious and reads the
+        // held descriptor.
+        let _ = self.file.unlock();
     }
 }
 
