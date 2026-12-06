@@ -198,6 +198,7 @@ fn ensure_public_ip(ip: IpAddr) -> Result<()> {
         IpAddr::V4(ip) => is_private_v4(ip),
         IpAddr::V6(ip) => ip
             .to_ipv4_mapped()
+            .or_else(|| nat64_embedded_ipv4(ip))
             .map_or_else(|| is_private_v6(ip), is_private_v4),
     };
     if private {
@@ -226,6 +227,21 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         || ip.is_unique_local()
         || ip.is_unicast_link_local()
         || ip.is_multicast()
+}
+
+/// The IPv4 address embedded in a well-known-prefix NAT64 address
+/// (64:ff9b::/96, RFC 6052). A host with a NAT64 route translates such an
+/// address to the embedded IPv4, so the private-address check has to see it.
+fn nat64_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = ip.segments();
+    (segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]).then(|| {
+        Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        )
+    })
 }
 
 fn html_to_text(html: &str) -> String {
@@ -1362,11 +1378,17 @@ mod tests {
             "::1",
             "fd00::1",
             "::ffff:127.0.0.1",
+            // Well-known-prefix NAT64 addresses embed the IPv4 address a
+            // host with a NAT64 route would translate them to.
+            "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
         ] {
             let ip: IpAddr = host.parse().expect("ip");
             assert!(ensure_public_ip(ip).is_err(), "{host}");
         }
         assert!(ensure_public_ip("93.184.216.34".parse().expect("ip")).is_ok());
+        // A NAT64 address embedding a public IPv4 stays public.
+        assert!(ensure_public_ip("64:ff9b::5db8:85a3".parse().expect("ip")).is_ok());
     }
 
     #[test]
