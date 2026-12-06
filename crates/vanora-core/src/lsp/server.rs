@@ -507,7 +507,10 @@ impl ServerHandle {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, sender);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, sender);
         let _pending = PendingRequest { server: self, id };
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.send_value(message, deadline, Some(cancellation)).await {
@@ -547,7 +550,10 @@ impl ServerHandle {
     }
 
     async fn abandon_request(&self, id: i64, method: &str) {
-        self.pending.lock().unwrap().remove(&id);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         if let Err(error) = self
             .notify(
                 "$/cancelRequest",
@@ -672,7 +678,12 @@ impl ServerHandle {
                 let Some(id) = id.as_i64() else {
                     return;
                 };
-                let Some(sender) = self.pending.lock().unwrap().remove(&id) else {
+                let Some(sender) = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id)
+                else {
                     return;
                 };
                 let result = if let Some(error) = message.get("error") {
@@ -756,14 +767,17 @@ impl ServerHandle {
                 let uri = uri_to_path(&params.uri)
                     .and_then(|path| path_to_uri(&path))
                     .unwrap_or(params.uri);
-                self.published.lock().unwrap().insert(
-                    uri,
-                    PublishedDiagnostics {
-                        version: params.version,
-                        items: params.diagnostics,
-                        updated: Instant::now(),
-                    },
-                );
+                self.published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        uri,
+                        PublishedDiagnostics {
+                            version: params.version,
+                            items: params.diagnostics,
+                            updated: Instant::now(),
+                        },
+                    );
             }
             "$/progress" => {
                 let Some(params) = params else {
@@ -926,7 +940,10 @@ impl ServerHandle {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let ready_at = {
-                let progress = self.progress.lock().unwrap();
+                let progress = self
+                    .progress
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if progress.is_blocking() {
                     None
                 } else {
@@ -957,7 +974,10 @@ impl ServerHandle {
     }
 
     fn is_warming_up(&self) -> bool {
-        let progress = self.progress.lock().unwrap();
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (progress.last_blocking_end.is_none() || progress.is_blocking())
             && self.started_at.elapsed() < Duration::from_secs(15)
     }
@@ -1020,13 +1040,16 @@ impl ServerHandle {
             .get("resultId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        self.pulled.lock().unwrap().insert(
-            uri.to_owned(),
-            PulledDiagnostics {
-                result_id,
-                items: items.clone(),
-            },
-        );
+        self.pulled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uri.to_owned(),
+                PulledDiagnostics {
+                    result_id,
+                    items: items.clone(),
+                },
+            );
         Ok(items)
     }
 
@@ -1042,7 +1065,13 @@ impl ServerHandle {
             if cancellation.is_cancelled() {
                 bail!("Operation aborted");
             }
-            if let Some(published) = self.published.lock().unwrap().get(uri).cloned() {
+            if let Some(published) = self
+                .published
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(uri)
+                .cloned()
+            {
                 let version_matches = published
                     .version
                     .map(|version| version >= minimum_version)
