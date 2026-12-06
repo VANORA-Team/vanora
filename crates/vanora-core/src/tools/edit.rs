@@ -105,7 +105,7 @@ pub(super) async fn edit_file(
                     "Could not find edits[{edit_index}] in {path_arg}. The oldText must match exactly including all whitespace and newlines."
                 );
             };
-            let occurrences = fuzzy.text.match_indices(&fuzzy_old_text).count();
+            let occurrences = count_overlapping_occurrences(&fuzzy.text, &fuzzy_old_text);
             if occurrences > 1 {
                 if edits.len() == 1 {
                     bail!(
@@ -988,7 +988,28 @@ fn count_fuzzy_occurrences(content: &str, old_text: &str) -> usize {
     if fuzzy_old_text.is_empty() {
         return fuzzy_content.encode_utf16().count().saturating_sub(1);
     }
-    fuzzy_content.match_indices(&fuzzy_old_text).count()
+    count_overlapping_occurrences(&fuzzy_content, &fuzzy_old_text)
+}
+
+/// Count matches including overlapping ones, so an `oldText` like "aa" in
+/// content "aaa" reads as the two candidate positions it really has; the
+/// non-overlapping scan would report one and let an ambiguous edit through.
+fn count_overlapping_occurrences(haystack: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(found) = haystack[start..].find(needle) {
+        count += 1;
+        // Advance one character past the match start so overlaps are seen.
+        let advance = haystack[start + found..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start += found + advance;
+    }
+    count
 }
 
 fn apply_text_replacements(content: &str, replacements: &[EditReplacement]) -> String {
@@ -1255,6 +1276,36 @@ mod tests {
             updated,
             "Keep “smart quotes” — and replace \"updated\" here.\nAnother line with “quotes” — untouched.\n"
         );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn overlapping_occurrences_of_old_text_are_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "aaa\n")?;
+        let workspace = ToolWorkspace::local(dir.path())?;
+        let cancellation = CancellationToken::new();
+
+        // "aa" matches at two overlapping positions in "aaa", which is just
+        // as ambiguous as two separate matches.
+        let error = match edit_file(
+            &json!({
+                "path": "doc.txt",
+                "oldText": "aa",
+                "newText": "X",
+            }),
+            "edit-overlap",
+            &workspace,
+            &cancellation,
+            &mut |_| Ok(()),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an overlapping oldText is ambiguous"),
+        };
+        assert!(error.to_string().contains("must be unique"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&file)?, "aaa\n");
         Ok(())
     }
 }
