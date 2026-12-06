@@ -35,9 +35,11 @@ const STDERR_DRAIN: Duration = Duration::from_secs(1);
 /// How long to wait for the adapter to confirm delivery of a pairing reply
 /// before stopping the probe.
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
-/// Brief grace period after a paired match for the caller to send a
-/// confirmation message before stopping polling automatically.
-const MATCHED_POST_GRACE: Duration = Duration::from_millis(250);
+/// How long the probe keeps polling after a pairing match for the caller to
+/// queue its confirmation post. Match the delivery confirmation timeout:
+/// under load the UI can take seconds to process the matched message, and a
+/// window shorter than the confirmation path loses the post entirely.
+const MATCHED_POST_GRACE: Duration = Duration::from_secs(5);
 /// Cap total unverified messages forwarded by a probe without an embedded code.
 const MAX_UNSCOPED_PROBE_MESSAGES: usize = 10;
 
