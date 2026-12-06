@@ -1517,7 +1517,15 @@ impl BindingActor {
             self.interactions
                 .retain(|_, message| message.resolved_note.is_none());
             if self.interactions.len() >= MAX_TRACKED_INTERACTIONS {
+                // Drop the whole table, and forget the button tokens and
+                // numbered pending entries with it the way resolution does, so
+                // stale inputs cannot half-resolve against dropped records.
+                let overflow_ids: Vec<u64> = self.interactions.keys().copied().collect();
                 self.clear_all_dm_tokens();
+                for id in overflow_ids {
+                    self.tokens.forget_interaction(id);
+                    self.pending.remove(id);
+                }
                 self.interactions.clear();
             }
         }
