@@ -279,11 +279,66 @@ impl DaemonEndpointFile {
 
 impl Drop for DaemonEndpointFile {
     fn drop(&mut self) {
+        // Only take the file away while it still names this process. A
+        // successor that already judged this endpoint dead and published its
+        // own must not have its discovery file deleted by this exit.
+        let still_ours = vanora_core::daemon::read_daemon_endpoint(&self.path)
+            .ok()
+            .flatten()
+            .is_none_or(|endpoint| endpoint.pid == std::process::id());
+        if !still_ours {
+            return;
+        }
         if let Err(error) = vanora_core::daemon::remove_daemon_endpoint(&self.path) {
             eprintln!(
                 "vanora: could not remove the Vanora daemon file {}: {error:#}",
                 self.path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guard_never_deletes_a_successors_endpoint_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let guard = DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one")
+            .expect("publish our endpoint");
+        assert!(path.exists());
+
+        // A successor judged this endpoint dead and published its own.
+        vanora_core::daemon::write_daemon_endpoint(
+            &path,
+            &vanora_core::daemon::DaemonEndpoint {
+                url: "https://127.0.0.1:2".to_owned(),
+                token: "two".to_owned(),
+                pid: std::process::id().wrapping_add(1),
+            },
+        )
+        .expect("publish successor endpoint");
+
+        drop(guard);
+        assert!(
+            path.exists(),
+            "the exiting server must not delete the successor's discovery file"
+        );
+        let endpoint = vanora_core::daemon::read_daemon_endpoint(&path)
+            .expect("read successor endpoint")
+            .expect("file present");
+        assert_eq!(endpoint.token, "two");
+    }
+
+    #[test]
+    fn a_guard_removes_its_own_endpoint_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let guard = DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one")
+            .expect("publish our endpoint");
+        drop(guard);
+        assert!(!path.exists(), "our own discovery file is cleaned up");
     }
 }
