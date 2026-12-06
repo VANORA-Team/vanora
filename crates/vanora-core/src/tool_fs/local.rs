@@ -437,6 +437,19 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn open_read<'a>(&'a self, path: &'a ToolPath) -> ToolFileSystemFuture<'a, ToolReadFile> {
         Box::pin(async move {
             let path = self.check_read_target(local_path(path))?;
+            // Opening a named pipe for reading blocks until a writer appears,
+            // which would wedge this tool call and its blocking-pool thread.
+            // Refuse the pipe up front; character devices such as /dev/null
+            // and /proc files keep their usual non-blocking read behavior.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt as _;
+                if let Ok(metadata) = fs::metadata(&path).await
+                    && metadata.file_type().is_fifo()
+                {
+                    bail!("read target is a named pipe: {}", path.display());
+                }
+            }
             let file = fs::File::open(&path)
                 .await
                 .with_context(|| format!("open {} as UTF-8 text", path.display()))?;

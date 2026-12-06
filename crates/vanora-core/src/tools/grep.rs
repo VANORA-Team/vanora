@@ -457,6 +457,21 @@ impl GrepSearch {
 
         // Match the errors of the local backend's `open_read`, which this
         // replaces for native paths.
+        // Opening a named pipe blocks until a writer appears, so refuse it
+        // before the open the same way the local backend does.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            if let Ok(metadata) = std::fs::metadata(path)
+                && metadata.file_type().is_fifo()
+            {
+                return Err(anyhow::anyhow!(
+                    "read target is a named pipe: {}",
+                    path.display()
+                ))
+                .with_context(|| format!("read {display_path}"));
+            }
+        }
         let file = std::fs::File::open(path)
             .with_context(|| format!("open {} as UTF-8 text", path.display()))
             .with_context(|| format!("read {display_path}"))?;

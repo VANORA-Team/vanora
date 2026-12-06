@@ -250,3 +250,29 @@ async fn symlink_into_project_config_is_rejected_by_resolve_for_write() -> Resul
     );
     Ok(())
 }
+
+/// A named pipe must be refused before the open, because opening one for
+/// reading blocks until a writer appears.
+#[cfg(unix)]
+#[tokio::test]
+async fn reading_a_named_pipe_is_refused_without_waiting_for_a_writer() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let fifo = root.join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .with_context(|| "create test pipe")?;
+    anyhow::ensure!(status.success(), "mkfifo {} failed", fifo.display());
+    let workspace = ToolWorkspace::local(&root)?;
+    let result = workspace
+        .file_system
+        .open_read(&ToolPath::new(fifo.to_string_lossy().into_owned()))
+        .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("a named pipe must be refused"),
+    };
+    assert!(error.to_string().contains("named pipe"), "{error:#}");
+    Ok(())
+}
