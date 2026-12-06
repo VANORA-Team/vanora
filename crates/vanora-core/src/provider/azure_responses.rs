@@ -1085,7 +1085,10 @@ fn azure_retry_delay(
         let max_delay_ms = options
             .max_retry_delay_ms
             .unwrap_or(DEFAULT_MAX_RETRY_DELAY_MS);
-        if max_delay_ms > 0 && requested_ms > max_delay_ms as f64 {
+        // An infinite delay is unusable even when the caller disabled the
+        // delay cap: the float-to-milliseconds cast would saturate to a wait
+        // of centuries. Treat it as a server asking for more than any cap.
+        if !requested_ms.is_finite() || (max_delay_ms > 0 && requested_ms > max_delay_ms as f64) {
             let requested_seconds = (requested_ms / 1000.0).ceil();
             let requested_seconds = if requested_seconds.is_infinite() {
                 "Infinity".to_owned()
@@ -1891,4 +1894,52 @@ fn response_error(response: &Value) -> String {
     }
 
     "Unknown error (no error details in response)".to_owned()
+}
+
+#[cfg(test)]
+mod retry_delay_tests {
+    use super::*;
+    use crate::provider::transport::ProviderResponseBody;
+
+    fn injected(headers: &[(&str, &str)]) -> AzureResponsesResponse {
+        let (_, body) = ProviderResponseBody::channel(1);
+        AzureResponsesResponse::Injected {
+            response: ProviderHttpResponse {
+                metadata: ProviderResponse {
+                    status: 429,
+                    status_text: Some("Too Many Requests".to_owned()),
+                    headers: headers
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                },
+                body,
+            },
+            deadline: None,
+        }
+    }
+
+    #[test]
+    fn an_infinite_retry_after_is_rejected_even_without_a_delay_cap() {
+        let response = injected(&[("retry-after", "Infinity")]);
+        let options = ProviderRequestOptions {
+            max_retry_delay_ms: Some(0),
+            ..ProviderRequestOptions::default()
+        };
+        let error = azure_retry_delay(&response, 0, &options, "rate limited")
+            .expect_err("an infinite delay must be rejected");
+        assert!(error.to_string().contains("Infinity"), "{error:#}");
+    }
+
+    #[test]
+    fn a_finite_retry_after_without_a_cap_is_honored() {
+        let response = injected(&[("retry-after", "2")]);
+        let options = ProviderRequestOptions {
+            max_retry_delay_ms: Some(0),
+            ..ProviderRequestOptions::default()
+        };
+        let delay = azure_retry_delay(&response, 0, &options, "rate limited")
+            .expect("a finite delay is usable");
+        assert_eq!(delay, Duration::from_secs(2));
+    }
 }
