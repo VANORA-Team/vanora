@@ -734,7 +734,12 @@ pub(super) fn poll(app: &mut App) {
                     }
                 }
                 Ok(LoginEvent::Notice(notice)) => {
-                    if let Phase::Running { notices, .. } = &mut login.phase {
+                    if let Phase::Running {
+                        prompt,
+                        notices,
+                        status,
+                    } = &mut login.phase
+                    {
                         if matches!(
                             notice,
                             LoginNotice::AuthUrl { .. }
@@ -742,6 +747,13 @@ pub(super) fn poll(app: &mut App) {
                                 | LoginNotice::Info { .. }
                         ) {
                             login.details_offset = 0;
+                        }
+                        if matches!(notice, LoginNotice::DeviceCode { .. }) && prompt.is_none() {
+                            // The device notice now owns the progress message in the panel.
+                            if app.status.strip_suffix(" · Esc cancels") == Some(status.as_str()) {
+                                app.status = "Esc cancels".to_owned();
+                            }
+                            status.clear();
                         }
                         push_notice(notices, &mut login.sign_in, notice);
                     }
@@ -1630,7 +1642,9 @@ pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<L
                 let row = styled_row(notice.token, label.as_deref().unwrap_or(&notice.text));
                 lines.extend(text::wrap_lines(&[row], width));
             }
-            lines.extend(text::wrap_lines(&[muted_row(status.as_str())], width));
+            if !status.is_empty() || login.sign_in.is_none() {
+                lines.extend(text::wrap_lines(&[muted_row(status.as_str())], width));
+            }
             if let Some(active) = prompt {
                 let message = text_row(sanitize_single_line(active.prompt.message()));
                 lines.extend(text::wrap_lines(&[message], width));
@@ -1681,18 +1695,17 @@ pub(super) fn render_panel(app: &App, width: usize, max_rows: usize) -> Option<L
                     }
                 });
                 let fixed_rows = code_rows.len() + usize::from(input.is_some());
-                // Let the details and the editor share the last few rows on very short terminals.
+                // Drop the frame before sacrificing rows for the device code or the editor.
                 framed = framed_rows >= fixed_rows + 2;
                 let room = if framed { framed_rows } else { max_rows };
+                let input = input.filter(|_| room > 0);
+                // Keep one row of scrollable details when there is room alongside the controls.
+                let reserved = usize::from(input.is_some()) + usize::from(room > 1);
                 let mut fixed = Vec::new();
-                if room > fixed_rows {
+                if code_rows.len() <= room.saturating_sub(reserved) {
                     fixed.extend(lines.drain(code_rows));
                 }
-                if room > 1 {
-                    fixed.extend(input);
-                } else {
-                    lines.extend(input);
-                }
+                fixed.extend(input);
                 let details = lines.split_off(details_start);
                 lines.truncate(1);
                 let (window, hit) = login_details_window(
@@ -1728,14 +1741,14 @@ fn append_sign_in_rows(
     lines.extend(text::wrap_lines(&[heading], width));
     let url_start = lines.len();
     let label = sanitize_single_line(&sign_in.url);
+    let indent = crate::display_width(&label).saturating_add(2) <= width;
     let link = crate::hyperlinks::osc8_label(&sign_in.url, &label).unwrap_or(label);
-    // Indent single-line URLs without consuming cells that a wrapped URL can use.
-    let link = if crate::display_width(&sign_in.url).saturating_add(2) <= width {
-        format!("  {link}")
-    } else {
-        link
-    };
-    lines.extend(text::wrap_lines(&[styled_row("accent", link)], width));
+    let mut row = styled_row("accent", link);
+    // The wrapper recognizes an OSC 8 link only when it occupies its own span.
+    if indent {
+        row.spans.insert(0, text::plain("  "));
+    }
+    lines.extend(text::wrap_lines(&[row], width));
     let code_start = lines.len();
     if let Some(code) = &sign_in.code {
         let label = format!("Code: {code}");
@@ -3651,6 +3664,79 @@ mod tests {
             }
         ));
         assert_eq!(app.status, "Copied verification URL");
+    }
+
+    #[tokio::test]
+    async fn a_compact_device_login_keeps_the_link_and_frame_intact() {
+        init_theme();
+        let url = "https://auth.vanora.dev/realms/vanora/device";
+        let code = "ABCD-EFGH";
+        let mut app = App::new("Vanora API", None, "model", String::new(), None);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        spawn_worker(
+            &mut app,
+            "Vanora API",
+            AuthOperation::Login,
+            "Starting login…",
+            move |events, _, _| async move {
+                let _ = events.send(LoginEvent::Notice(LoginNotice::DeviceCode {
+                    user_code: code.to_owned(),
+                    verification_uri: url.to_owned(),
+                    expires_in_seconds: Some(600),
+                }));
+                let _ = sent.send(());
+                std::future::pending().await
+            },
+        );
+        received.await.unwrap();
+        poll(&mut app);
+
+        for (width, height, framed) in [
+            (80, 18, true),
+            (58, 14, true),
+            (58, 8, false),
+            (58, 7, false),
+        ] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let mut frame = terminal.get_frame();
+            let drawn = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+            let buffer = frame.buffer_mut();
+            let row_text = |row| {
+                (0..width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            };
+            let screen = (0..height).map(row_text).collect::<Vec<_>>().join("\n");
+            assert!(screen.contains(code), "{width}×{height}\n{screen}");
+            assert!(!screen.contains("Starting login"), "{screen}");
+            if height > 7 {
+                let [link] = drawn.hyperlinks.as_slice() else {
+                    panic!("expected one link at {width}×{height}\n{screen}");
+                };
+                assert_eq!(link.url, url);
+                assert_eq!(usize::from(link.end_col - link.start_col + 1), url.len());
+            }
+            let panel = drawn
+                .picker
+                .panels
+                .iter()
+                .find(|panel| panel.target == PickerMouseTarget::Login)
+                .unwrap();
+            if framed {
+                assert!(row_text(panel.first).trim().starts_with('╭'), "{screen}");
+                assert!(row_text(panel.last).trim().ends_with('╯'), "{screen}");
+                for row in panel.first + 1..panel.last {
+                    let rail = row_text(row);
+                    assert!(
+                        rail.trim().starts_with('│') && rail.trim().ends_with('│'),
+                        "{screen}"
+                    );
+                }
+            } else {
+                assert!(!row_text(panel.first).trim().starts_with('╭'), "{screen}");
+            }
+        }
     }
 
     #[test]
