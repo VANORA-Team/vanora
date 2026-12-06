@@ -21,6 +21,12 @@ the TUI), which runs the readiness probe without registering or opening a
 workspace. The CLI exits with status `1` when the sandbox is unavailable. A
 session whose sandbox failed to start retries before each prompt.
 
+On Linux, failed `unshare` calls report the process, the requested namespaces,
+and the OS error. The readiness check runs in a child of Vanora, and each
+command sets up its namespaces in the runner. AppArmor and container policies
+must allow the corresponding requests in both contexts. `ENOSPC` points to a
+namespace quota or nesting limit.
+
 A session reuses its sandbox across commands (including a private temp folder
 on Windows; large directory trees take longer to grant AppContainer access).
 Concurrent commands use separate sandbox sessions. Each command gets a fresh
