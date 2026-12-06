@@ -997,32 +997,28 @@ fn create_worktree_snapshot_with_scope(
         return Err(error).context("restrict permissions on isolated Git worktree");
     }
     if let Err(error) = copy_included_files(&repo_root, &worktree_root) {
-        let _ = write_manifest(
-            &container,
+        return Err(abandon_failed_setup(
             &repo_root,
             &parent_root,
             &worktree_root,
+            &container,
             &branch,
             &snapshot_commit,
-            "setup_failed",
-            None,
-            Some(&format!("{error:#}")),
-        );
-        return Err(error).context("copy .worktreeinclude files into the isolated worktree");
+            error,
+        ))
+        .context("copy .worktreeinclude files into the isolated worktree");
     }
     if let Err(error) = copy_submodule_contents(&repo_root, &worktree_root) {
-        let _ = write_manifest(
-            &container,
+        return Err(abandon_failed_setup(
             &repo_root,
             &parent_root,
             &worktree_root,
+            &container,
             &branch,
             &snapshot_commit,
-            "setup_failed",
-            None,
-            Some(&format!("{error:#}")),
-        );
-        return Err(error).context("copy Git submodule contents into the isolated worktree");
+            error,
+        ))
+        .context("copy Git submodule contents into the isolated worktree");
     }
     if let Err(error) = write_manifest(
         &container,
@@ -2129,6 +2125,39 @@ async fn discard_prepared_worktree(
     }
 }
 
+/// Roll back a worktree whose setup failed partway through. A `setup_failed`
+/// manifest is only recorded when the cleanup itself fails, because the
+/// manifest exists to make a retained worktree recoverable; a fully cleaned
+/// attempt leaves nothing behind to recover.
+fn abandon_failed_setup(
+    repo_root: &Path,
+    parent_root: &Path,
+    worktree_root: &Path,
+    container: &Path,
+    branch: &str,
+    snapshot_commit: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if let Err(cleanup_error) = cleanup_worktree(repo_root, worktree_root, container, branch) {
+        let _ = write_manifest(
+            container,
+            repo_root,
+            parent_root,
+            worktree_root,
+            branch,
+            snapshot_commit,
+            "setup_failed",
+            None,
+            Some(&format!("{error:#}; cleanup failed: {cleanup_error:#}")),
+        );
+        return error.context(format!(
+            "record worktree state; retained at {}",
+            worktree_root.display()
+        ));
+    }
+    error
+}
+
 fn cleanup_worktree(
     repo_root: &Path,
     worktree_root: &Path,
@@ -2892,6 +2921,34 @@ mod tests {
             .unwrap()
             .flat_map(|entry| fs::read_dir(entry.unwrap().path()).into_iter().flatten())
             .count()
+    }
+
+    #[tokio::test]
+    async fn a_setup_failure_after_checkout_cleans_up_the_worktree_and_branch() {
+        let Some(scratch) = ScratchDirectory::new() else {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return;
+        };
+        let repo = committed_repository(&scratch.0);
+        // A traversal entry fails the include copy after the checkout, branch,
+        // and container already exist.
+        fs::write(repo.join(".worktreeinclude"), "../outside.txt\n").unwrap();
+        let managed = scratch.0.join("managed");
+
+        let (executor, _) = recording_executor(false);
+        let workspace = ToolWorkspace::local(&repo).unwrap();
+        let result =
+            IsolatedSubagentWorkspace::prepare(&repo, &workspace, &executor, &managed).await;
+
+        assert!(result.is_err(), "a traversal entry must fail the setup");
+        // Neither the isolated worktree nor the parent's branch leaks.
+        assert_eq!(
+            managed_containers(&managed),
+            0,
+            "no isolated worktree remains"
+        );
+        let branches = run_git(&repo, &["branch", "--format=%(refname:short)"]);
+        assert!(!branches.contains("vanora/subagent/"), "{branches}");
     }
 
     #[tokio::test]
