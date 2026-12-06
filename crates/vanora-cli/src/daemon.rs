@@ -155,7 +155,7 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     };
     vanora_core::daemon::terminate_process(endpoint.pid)?;
     let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-    while vanora_core::daemon::endpoint_is_live(endpoint.pid) && path.try_exists()? {
+    while vanora_core::daemon::endpoint_owner_is_live(&endpoint) && path.try_exists()? {
         if Instant::now() >= deadline {
             bail!(
                 "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
@@ -215,7 +215,7 @@ pub(crate) fn live_daemon_endpoint(
     path: &Path,
 ) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
     match vanora_core::daemon::read_daemon_endpoint(path) {
-        Ok(Some(endpoint)) if vanora_core::daemon::endpoint_is_live(endpoint.pid) => {
+        Ok(Some(endpoint)) if vanora_core::daemon::endpoint_owner_is_live(&endpoint) => {
             Ok(Some(endpoint))
         }
         Ok(_) => Ok(None),
@@ -269,6 +269,7 @@ impl DaemonEndpointFile {
                 url,
                 token: token.to_owned(),
                 pid: std::process::id(),
+                pid_start_ticks: vanora_core::daemon::process_start_ticks(std::process::id()),
             },
         )?;
         Ok(Self {
@@ -317,6 +318,7 @@ mod tests {
                 url: "https://127.0.0.1:2".to_owned(),
                 token: "two".to_owned(),
                 pid: std::process::id().wrapping_add(1),
+                pid_start_ticks: None,
             },
         )
         .expect("publish successor endpoint");

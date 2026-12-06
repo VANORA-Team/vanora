@@ -28,6 +28,12 @@ pub struct DaemonEndpoint {
     pub token: String,
     /// Process ID that published the file.
     pub pid: u32,
+    /// When the publishing process started, in Linux clock ticks since boot.
+    /// `None` where the platform cannot read it or in files written before
+    /// the field existed; it lets the liveness check reject a PID the kernel
+    /// has since recycled for an unrelated process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_ticks: Option<u64>,
 }
 
 /// The discovery file: `VANORA_DAEMON_FILE`, else `~/.vanora/daemon.json`.
@@ -133,7 +139,7 @@ pub fn remove_daemon_endpoint(path: &Path) -> Result<()> {
     }
 }
 
-/// Whether `pid` still identifies a running process.
+/// Whether the process `pid` still identifies a running process.
 ///
 /// Unix checks without signaling. Windows also requires the process to run
 /// a program of this one's name, because it hands an exited process's ID to
@@ -166,6 +172,39 @@ pub fn endpoint_is_live(pid: u32) -> bool {
         let _ = pid;
         true
     }
+}
+
+/// When the process `pid` started, in Linux clock ticks since boot. `None`
+/// where the platform cannot read it.
+pub fn process_start_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The comm field can contain spaces and parentheses, so the fields
+        // after the last ')' are the ones to count: starttime is field 22
+        // overall, the 20th field counting from `state` right after it.
+        let after_comm = stat.rfind(')')? + 2;
+        stat[after_comm..].split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the endpoint still names the live process that published it: the
+/// PID exists, and on platforms that record a start time, the process now
+/// running under that PID started at the recorded moment. A recycled PID
+/// fails the second check, so a stale discovery file cannot name - or stop -
+/// an unrelated process.
+pub fn endpoint_owner_is_live(endpoint: &DaemonEndpoint) -> bool {
+    if !endpoint_is_live(endpoint.pid) {
+        return false;
+    }
+    endpoint
+        .pid_start_ticks
+        .is_none_or(|recorded| process_start_ticks(endpoint.pid) == Some(recorded))
 }
 
 /// Starts `command` detached from the terminal, so the daemon outlives the
@@ -414,6 +453,7 @@ mod tests {
             url: "http://127.0.0.1:41234".to_owned(),
             token: "owner-token-with-at-least-32-visible-ascii-chars".to_owned(),
             pid: std::process::id(),
+            pid_start_ticks: process_start_ticks(std::process::id()),
         }
     }
 
@@ -484,6 +524,29 @@ mod tests {
         write_daemon_endpoint(&path, &endpoint()).unwrap();
         remove_daemon_endpoint(&path).unwrap();
         assert_eq!(read_daemon_endpoint(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn a_recycled_pid_fails_the_recorded_start_time_check() {
+        let Some(start_ticks) = process_start_ticks(std::process::id()) else {
+            // Platforms without a readable start time keep the pid-only check.
+            return;
+        };
+        let mut endpoint = endpoint();
+        assert!(
+            endpoint_owner_is_live(&endpoint),
+            "the recorded owner is live"
+        );
+        endpoint.pid_start_ticks = Some(start_ticks.wrapping_add(1));
+        assert!(
+            !endpoint_owner_is_live(&endpoint),
+            "a pid that started at another moment is not the recorded daemon"
+        );
+        endpoint.pid_start_ticks = None;
+        assert!(
+            endpoint_owner_is_live(&endpoint),
+            "endpoints written before the field existed keep the old check"
+        );
     }
 
     #[test]
