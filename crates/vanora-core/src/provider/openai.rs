@@ -1480,7 +1480,7 @@ impl OpenAiResponsesSseReader {
                     .and_then(|frame| responses_sse_frame_data(&frame)));
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.framer.push(&chunk),
+                Some(chunk) => self.framer.push(&chunk)?,
                 None => self.framer.finish(),
             }
         }

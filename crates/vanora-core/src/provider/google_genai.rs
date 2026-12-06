@@ -1489,7 +1489,7 @@ impl GoogleSseReader {
             }
             // @google/genai splits events at any pair of CRLF, CR, or LF line
             // endings, which is the eager-CR framing.
-            self.framer.push(&chunk);
+            self.framer.push(&chunk)?;
         }
     }
 }

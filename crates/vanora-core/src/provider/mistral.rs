@@ -713,7 +713,7 @@ impl MistralSseReader {
                     .take_remaining()
                     .and_then(|frame| mistral_frame_data(&frame)));
             };
-            self.framer.push(&chunk);
+            self.framer.push(&chunk)?;
         }
     }
 }

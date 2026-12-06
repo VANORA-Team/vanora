@@ -1707,7 +1707,7 @@ impl CodexSseReader {
                     .take_remaining()
                     .and_then(|frame| codex_frame_data(&frame)));
             };
-            self.framer.push(&chunk);
+            self.framer.push(&chunk)?;
         }
     }
 }

@@ -1567,7 +1567,7 @@ impl CompletionsSseReader {
                     .and_then(|frame| completions_sse_frame_data(&frame)));
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.framer.push(&chunk),
+                Some(chunk) => self.framer.push(&chunk)?,
                 None => self.framer.finish(),
             }
         }

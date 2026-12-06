@@ -30,6 +30,12 @@ pub(super) enum SseFraming {
     BlankLine,
 }
 
+/// The largest amount of undelimited bytes the framer buffers. Provider events
+/// are JSON lines measured in kilobytes; a stream that never reaches a
+/// delimiter is broken or hostile, and buffering it without a bound would
+/// exhaust memory.
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
 /// The furthest a delimiter starting at index `i` looks ahead (`i + 3`), so a
 /// failed search only needs to revisit this many bytes once more arrive.
 const MAX_DELIMITER_LOOKAHEAD: usize = 3;
@@ -73,8 +79,10 @@ impl SseFramer {
         self
     }
 
-    /// Append received bytes.
-    pub(super) fn push(&mut self, chunk: &[u8]) {
+    /// Append received bytes. Errors once a single event grows past
+    /// [`MAX_PENDING_BYTES`] without a delimiter, so a broken or hostile
+    /// stream cannot buffer without bound.
+    pub(super) fn push(&mut self, chunk: &[u8]) -> std::io::Result<()> {
         if self.start == self.buffer.len() {
             self.buffer.clear();
             self.start = 0;
@@ -86,7 +94,18 @@ impl SseFramer {
             self.scan_from -= self.start;
             self.start = 0;
         }
+        let pending = self.buffer.len() - self.start;
+        if pending + chunk.len() > MAX_PENDING_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "SSE event exceeded {} bytes without a delimiter",
+                    MAX_PENDING_BYTES
+                ),
+            ));
+        }
         self.buffer.extend_from_slice(chunk);
+        Ok(())
     }
 
     /// Mark the end of the stream. With
@@ -266,7 +285,7 @@ mod tests {
         }
         let mut frames = Vec::new();
         for chunk in chunks {
-            framer.push(chunk);
+            framer.push(chunk).unwrap();
             while let Some(frame) = framer.next_frame() {
                 frames.push(frame.into_owned());
             }
@@ -416,11 +435,11 @@ mod tests {
     #[test]
     fn pending_bytes_are_kept_until_their_frame_completes() {
         let mut framer = SseFramer::new(SseFraming::AnyLineEnding);
-        framer.push(b"data: a\n\ndata: b");
+        framer.push(b"data: a\n\ndata: b").unwrap();
         assert_eq!(framer.next_frame().as_deref(), Some("data: a"));
         assert!(framer.next_frame().is_none());
         assert_eq!(framer.pending(), b"data: b");
-        framer.push(b"c\n\n");
+        framer.push(b"c\n\n").unwrap();
         assert_eq!(framer.next_frame().as_deref(), Some("data: bc"));
         assert!(framer.pending().is_empty());
         assert!(framer.take_remaining().is_none());
@@ -455,5 +474,20 @@ mod tests {
         assert_eq!(field("data"), Some(("data", "")));
         assert_eq!(field(": comment"), None);
         assert_eq!(field(""), None);
+    }
+    #[test]
+    fn an_undelimited_event_stops_growing_at_the_cap() {
+        let mut framer = SseFramer::new(SseFraming::LfOrCrlf);
+        let chunk = vec![b'x'; 1024];
+        for _ in 0..(MAX_PENDING_BYTES / 1024) {
+            framer
+                .push(&chunk)
+                .expect("frames under the cap keep buffering");
+        }
+        let error = framer
+            .push(&chunk)
+            .expect_err("an event without a delimiter is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("without a delimiter"));
     }
 }

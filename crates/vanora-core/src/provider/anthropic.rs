@@ -3614,7 +3614,7 @@ where
             break;
         }
         match response.next_chunk(signal).await? {
-            Some(chunk) => framer.push(&chunk),
+            Some(chunk) => framer.push(&chunk)?,
             None => framer.finish(),
         }
     }

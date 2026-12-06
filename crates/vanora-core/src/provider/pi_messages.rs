@@ -812,7 +812,7 @@ impl PiMessagesSseReader {
                 continue;
             }
             match self.response.next_chunk(signal).await? {
-                Some(chunk) => self.framer.push(&chunk),
+                Some(chunk) => self.framer.push(&chunk)?,
                 None => {
                     self.framer.finish();
                     // A final event may arrive without its closing blank line.
