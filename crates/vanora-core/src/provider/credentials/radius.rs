@@ -59,7 +59,9 @@ pub(super) async fn request_refresh(
             (Some(error), Some(description)) => format!("{error}: {description}"),
             (Some(error), None) => error.to_owned(),
             (None, Some(description)) => description.to_owned(),
-            (None, None) if parsed_body.is_none() && !body.is_empty() => body,
+            (None, None) if parsed_body.is_none() && !body.is_empty() => {
+                super::error_body_excerpt(&body)
+            }
             (None, None) => status.as_u16().to_string(),
         };
         bail!("Radius OAuth token request failed: {detail}");

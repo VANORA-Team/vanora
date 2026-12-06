@@ -35,6 +35,22 @@ mod kimi_coding;
 mod meta;
 mod openai_chatgpt;
 mod radius;
+
+/// A bounded excerpt of a non-success response body for an error message.
+/// Auth endpoints occasionally echo submitted token material or return
+/// large diagnostics, and neither belongs in full in an error that travels
+/// through logs and UIs.
+pub(super) fn error_body_excerpt(body: &str) -> String {
+    let mut end = body.len().min(2_000);
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < body.len() {
+        format!("{}... [truncated {} bytes]", &body[..end], body.len() - end)
+    } else {
+        body.to_owned()
+    }
+}
 mod xai;
 
 const OAUTH_REFRESH_WINDOW_MS: u128 = 5 * 60 * 1000;

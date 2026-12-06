@@ -117,7 +117,7 @@ async fn read_json(response: reqwest::Response, operation: &str) -> Result<Value
         .await
         .with_context(|| format!("read Pi GitHub Copilot {operation} response"))?;
     if !status.is_success() {
-        bail!("{status} {reason}: {body}");
+        bail!("{status} {reason}: {}", super::error_body_excerpt(&body));
     }
     serde_json::from_str(&body)
         .with_context(|| format!("parse Pi GitHub Copilot {operation} response"))

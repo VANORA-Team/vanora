@@ -46,7 +46,7 @@ pub(super) async fn request_refresh(
         let detail = if body.is_empty() {
             status.to_string()
         } else {
-            format!("{status}: {body}")
+            format!("{status}: {}", super::error_body_excerpt(&body))
         };
         bail!("OpenAI OAuth token request failed ({detail})");
     }
