@@ -5323,7 +5323,9 @@ pub(crate) fn send_tui_queued_input(
     match queue_tx.send(request.clone()) {
         Ok(()) => {
             app.pending_queue_inputs.push(request);
-            app.add_prompt_history(&command);
+            if !command.is_empty() {
+                app.add_prompt_history(&command);
+            }
             app.clear_prompt_text();
             app.cursor = 0;
             app.pending_images.clear();
@@ -5348,8 +5350,8 @@ pub(crate) fn queue_follow_up_prompt(
         return false;
     }
     let message = app.expanded_prompt().trim().to_owned();
-    if message.is_empty() {
-        app.status = "Type a follow-up message before queueing".to_owned();
+    if message.is_empty() && app.pending_images.is_empty() {
+        app.status = "Type a follow-up message or attach an image before queueing".to_owned();
         return true;
     }
     send_tui_queued_input(
@@ -5373,8 +5375,8 @@ pub(crate) fn queue_steer_prompt(
         return false;
     }
     let message = app.expanded_prompt().trim().to_owned();
-    if message.is_empty() {
-        app.status = "Type a steering message before queueing".to_owned();
+    if message.is_empty() && app.pending_images.is_empty() {
+        app.status = "Type a steering message or attach an image before queueing".to_owned();
         return true;
     }
     send_tui_queued_input(
@@ -5420,6 +5422,38 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn test_pending_image() -> RawImageContent {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .expect("encode 1x1 png");
+        RawImageContent::from_image_bytes(&png).expect("valid png image")
+    }
+
+    #[test]
+    fn image_only_steer_and_follow_up_are_queued() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.state = RunState::Running;
+        app.pending_images.push(test_pending_image());
+        app.pending_image_source_bytes = app.pending_images[0].as_bytes().len();
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel();
+        assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+        let steer = queue_rx.try_recv().expect("image-only steer is queued");
+        assert!(matches!(steer.mode, QueueInputMode::Steer));
+        assert!(steer.message.is_empty());
+        assert_eq!(steer.images.len(), 1);
+        assert!(app.pending_images.is_empty());
+
+        app.pending_images.push(test_pending_image());
+        app.pending_image_source_bytes = app.pending_images[0].as_bytes().len();
+        let (queue_tx, mut queue_rx) = mpsc::unbounded_channel();
+        assert!(queue_follow_up_prompt(&mut app, &queue_tx, false));
+        let follow_up = queue_rx.try_recv().expect("image-only follow-up is queued");
+        assert!(matches!(follow_up.mode, QueueInputMode::FollowUp));
+        assert!(follow_up.message.is_empty());
+        assert_eq!(follow_up.images.len(), 1);
     }
 
     #[test]

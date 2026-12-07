@@ -5617,6 +5617,32 @@ mod modal_ctrl_c_and_paste_tests {
     }
 
     #[test]
+    fn backspace_removes_pending_images_before_text() {
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.pending_images.push(test_image());
+        app.pending_image_source_bytes = app.pending_images[0].as_bytes().len();
+        app.delete_before_cursor();
+        assert!(app.pending_images.is_empty());
+        assert_eq!(app.pending_image_source_bytes, 0);
+        assert!(app.status.contains("Removed image"));
+
+        // At the start of a draft the attachments sit before the cursor.
+        app.set_prompt("hello".to_owned());
+        app.cursor = 0;
+        app.pending_images.push(test_image());
+        app.delete_before_cursor();
+        assert!(app.pending_images.is_empty());
+        assert_eq!(app.prompt, "hello", "the text is untouched");
+
+        // Inside the draft Backspace still edits text.
+        app.cursor = 1;
+        app.pending_images.push(test_image());
+        app.delete_before_cursor();
+        assert_eq!(app.prompt, "ello");
+        assert_eq!(app.pending_images.len(), 1);
+    }
+
+    #[test]
     fn ctrl_c_in_modal_overlays_closes_modal_and_preserves_prompt_and_images() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
 

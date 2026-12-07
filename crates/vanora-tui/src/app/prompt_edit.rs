@@ -689,6 +689,9 @@ impl App {
         self.exit_prompt_history_browsing();
         self.reset_prompt_action();
         if self.cursor == 0 {
+            // Attachments sit before the text in the composer, so Backspace at
+            // the start of the prompt removes the newest one.
+            self.remove_last_pending_image();
             return;
         }
         let byte_cursor = self.prompt_cursor_byte();
@@ -718,6 +721,26 @@ impl App {
             .unwrap_or(self.prompt.len());
         self.prompt.replace_range(start..end, "");
         self.cursor = self.prompt[..start].graphemes(true).count();
+    }
+
+    /// Removes the newest pending image. The composer shows attachments before
+    /// the text, so Backspace at the start of the prompt is the delete gesture.
+    pub(crate) fn remove_last_pending_image(&mut self) -> bool {
+        let Some(image) = self.pending_images.pop() else {
+            return false;
+        };
+        self.pending_image_source_bytes = self
+            .pending_image_source_bytes
+            .saturating_sub(image.as_bytes().len());
+        self.status = if self.pending_images.is_empty() {
+            "Removed image".to_owned()
+        } else {
+            format!(
+                "Removed image · {} image(s) ready for the next prompt",
+                self.pending_images.len()
+            )
+        };
+        true
     }
 
     pub(crate) fn delete_at_cursor(&mut self) {
