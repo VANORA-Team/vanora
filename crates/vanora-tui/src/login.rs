@@ -1093,6 +1093,7 @@ pub(super) fn paste_focus(app: &App) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn clipboard_query(app: &App) -> Option<&str> {
     match &app.login.as_ref()?.phase {
         Phase::Providers { query, .. } => Some(query),
@@ -1233,7 +1234,6 @@ fn handle_key_with_actions(
     open_url: impl FnOnce(&str),
 ) -> bool {
     // Ctrl+C belongs to the app: the login panel must not make the exit gesture unreachable.
-    // Ctrl+Shift+C is the explicit copy shortcut (`INPUT_COPY`), so keep it inside `/login`.
     if key.code == KeyCode::Char('c')
         && key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::SHIFT)
@@ -1253,8 +1253,7 @@ fn handle_key_with_actions(
     };
     let worker_inputs = login.worker.as_ref().map(|worker| worker.inputs.clone());
     let current_keymap = app.keymap.current();
-    let matches_copy_key = current_keymap.matches(&key, keymap::MESSAGE_COPY)
-        || current_keymap.matches(&key, keymap::INPUT_COPY);
+    let matches_copy_key = current_keymap.matches(&key, keymap::MESSAGE_COPY);
     let mut keep = true;
     match &mut login.phase {
         Phase::AuthType {
@@ -3845,11 +3844,11 @@ mod tests {
             &PickerMouseHits::default(),
             |text| {
                 copied = Some(text.to_owned());
-                "Copied sign-in URL to the system clipboard".to_owned()
+                "Copied sign-in URL".to_owned()
             }
         ));
         assert_eq!(copied.as_deref(), Some(url));
-        assert_eq!(app.status, "Copied sign-in URL to the system clipboard");
+        assert_eq!(app.status, "Copied sign-in URL");
         assert!(app.login.is_some(), "copying the URL keeps login open");
 
         // Also works while a manual-code prompt is visible below the OAuth URL.
@@ -3898,9 +3897,9 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_shift_c_copies_the_oauth_url_and_renders_inline_feedback() {
+    fn ctrl_x_copies_the_oauth_url_and_renders_inline_feedback() {
         init_theme();
-        let url = "https://example.com/oauth/authorize?state=shift-c";
+        let url = "https://example.com/oauth/authorize?state=copy";
         let mut app = login_app_with_notice(
             None,
             LoginNotice::AuthUrl {
@@ -3908,22 +3907,19 @@ mod tests {
                 instructions: None,
             },
         );
-        let ctrl_shift_c = KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-        );
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
         let mut copied = None;
         assert!(handle_key_with_copier(
             &mut app,
-            ctrl_shift_c,
+            ctrl_x,
             &PickerMouseHits::default(),
             |text| {
                 copied = Some(text.to_owned());
-                "Sent sign-in URL to the terminal clipboard (OSC 52)".to_owned()
+                "Copied sign-in URL".to_owned()
             }
         ));
         assert_eq!(copied.as_deref(), Some(url));
-        assert!(app.login.is_some(), "Ctrl+Shift+C must not cancel login");
+        assert!(app.login.is_some(), "Ctrl+X must not cancel login");
 
         let panel = render_panel(&app, 80, usize::MAX).expect("login panel");
         let feedback = panel

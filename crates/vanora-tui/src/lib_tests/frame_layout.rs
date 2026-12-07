@@ -565,18 +565,15 @@ fn a_failed_copy_flashes_copy_failed_and_the_flash_expires() {
 }
 
 #[test]
-fn a_terminal_copy_flashes_sent_to_terminal() {
+fn a_copy_flashes_copied() {
     let mut app = test_app();
     app.report_clipboard_copy(
-        "Sent transcript selection to the terminal clipboard (OSC 52)".to_owned(),
-        ClipboardCopyDelivery::Terminal,
+        "Copied transcript selection".to_owned(),
+        ClipboardCopyDelivery::Copied,
     );
     assert_eq!(
-        app.flash
-            .as_ref()
-            .expect("the terminal send flashes")
-            .message,
-        "Sent to terminal"
+        app.flash.as_ref().expect("the copy flashes").message,
+        "Copied!"
     );
 }
 

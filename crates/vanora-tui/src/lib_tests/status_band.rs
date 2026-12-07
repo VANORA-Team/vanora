@@ -176,7 +176,7 @@ async fn the_path_is_selected_whole_and_copied_the_way_a_selection_is() {
             .as_ref()
             .map(|copy| copy.text.as_str()),
         Some(full.as_str()),
-        "copy on select copies the full path once it settles"
+        "copy on select copies the full path on release"
     );
 
     tabs[0].app.copy_on_select = false;

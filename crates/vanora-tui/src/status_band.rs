@@ -101,7 +101,7 @@ fn select_band_path(tab: &mut Tab, now: Instant) {
         let key = app
             .keymap
             .current()
-            .display_keys(keymap::INPUT_COPY)
+            .display_keys(keymap::MESSAGE_COPY)
             .to_lowercase();
         app.status = format!("Path selected · {key} or a right click copies it");
     }

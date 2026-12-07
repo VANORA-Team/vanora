@@ -2514,7 +2514,7 @@ async fn run_with_args(
                         }
                         Action::CopyTranscriptSelection => {
                             let tab_id = tabs[active_tab].id;
-                            // The explicit copy supersedes a copy still waiting to settle.
+                            // The explicit copy supersedes a copy still queued by the release.
                             tabs[active_tab].app.pending_selection_copy = None;
                             let text = tabs[active_tab]
                                 .app
@@ -2625,10 +2625,6 @@ async fn run_with_args(
                                     );
                                 }
                             }
-                        }
-                        Action::CopyPromptInput => {
-                            let tab_id = tabs[active_tab].id;
-                            handle_prompt_input_copy(&mut tabs[active_tab].app, tab_id, &event_tx);
                         }
                         Action::SaveRemoteProjectPluginTrust(update) => {
                             if let SessionMode::Remote(remote) = &*mode {
@@ -3481,7 +3477,7 @@ async fn run_with_args(
                                         .next_fullscreen_copy_on_select();
                                     let app = &mut tabs[active_tab].app;
                                     app.copy_on_select = value;
-                                    // A copy still waiting to settle belongs to the behavior that
+                                    // A copy still queued by the release belongs to the behavior that
                                     // was just left.
                                     app.pending_selection_copy = None;
                                     let label = copy_behavior_value(value);
@@ -3999,9 +3995,8 @@ async fn run_with_args(
                     MouseEventKind::Up(MouseButton::Left) => {
                         let released_at = Instant::now();
                         let app = &mut tabs[active_tab].app;
-                        // With copy on select, the selection a drag made is copied once it settles
-                        // (see `SELECTION_COPY_SETTLE`), and stays highlighted. The explicit
-                        // behavior leaves it for a right click or the copy key.
+                        // With copy on select, the selection a drag made is copied on release and
+                        // stays highlighted. The explicit behavior leaves it for the copy key.
                         let conversation_copy = conversation::release(app, &last_rows, released_at);
                         let prompt_copy = app
                             .apply_prompt_selection_release()
@@ -4124,7 +4119,7 @@ async fn run_with_args(
             if tab.app.expire_flash(flash_now) {
                 changed = true;
             }
-            // A copy-on-select copy whose selection settled goes to the clipboard now.
+            // A copy-on-select copy queued by this iteration's release goes out now.
             if let Some(copy) = take_due_selection_copy(&mut tab.app, flash_now) {
                 tab.app.status = copy.status.to_owned();
                 spawn_clipboard_copy(
@@ -4289,7 +4284,7 @@ async fn run_with_args(
         // A held layout is laid out again once the resize settles, even when nothing else wakes
         // the loop.
         let wake_at = resize_hold_until.map_or(wake_at, |until| wake_at.min(until));
-        // A copy-on-select copy goes out when its selection settles, even on an idle loop.
+        // A copy-on-select copy goes out immediately after its release, even on an idle loop.
         let wake_at = tabs
             .iter()
             .filter_map(|tab| tab.app.pending_selection_copy.as_ref())

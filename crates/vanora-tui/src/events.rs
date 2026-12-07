@@ -890,7 +890,6 @@ pub(crate) enum Action {
     CopyPromptSelection,
     /// Copies the working directory selected on the status band.
     CopyPathSelection,
-    CopyPromptInput,
     /// Runs a slash command the way a submitted one runs, without adding it to the prompt
     /// history: a control that stands for a command (the band's compaction icon) answers the way
     /// the command does.

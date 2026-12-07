@@ -2580,22 +2580,11 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
-    // Legacy terminals can send Ctrl+C for Ctrl+Shift+C. Let a selection in the base editor
-    // handle that byte before it reaches the draft-clear or double-press exit gestures.
-    if key.code == KeyCode::Char('c')
-        && key.modifiers == KeyModifiers::CONTROL
-        && prompt_editor_active(app)
-        && let Some(action) = selection_copy_action(app)
-    {
-        app.last_ctrl_c = None;
-        return action;
-    }
-
-    // Edits and navigation clear the prompt highlight. Explicit copy keys need it to read
+    // Edits and navigation clear the prompt highlight. The explicit copy key needs it to read
     // the selected range, regardless of whether the mouse release already copied it.
     let copies_prompt_selection = app.prompt_selection.is_some()
         && prompt_editor_active(app)
-        && (keymap.matches(&key, keymap::INPUT_COPY) || keymap.matches(&key, keymap::MESSAGE_COPY));
+        && keymap.matches(&key, keymap::MESSAGE_COPY);
     if !copies_prompt_selection {
         app.prompt_selection = None;
     }
@@ -4510,10 +4499,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::PasteClipboard;
         }
         if keymap.matches(&key, keymap::MESSAGE_COPY) {
-            return selection_copy_action(app).unwrap_or(Action::CopyLastMessage);
-        }
-        if keymap.matches(&key, keymap::INPUT_COPY) {
-            return selection_copy_action(app).unwrap_or(Action::CopyPromptInput);
+            if !app.copy_on_select
+                && let Some(action) = selection_copy_action(app)
+            {
+                return action;
+            }
+            return Action::CopyLastMessage;
         }
         if keymap.matches(&key, keymap::THINKING_SAVE) {
             return Action::SaveThinkingLevel(app.thinking_selection);

@@ -100,13 +100,7 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
 }
 
 fn copy_binding(app: &App) -> String {
-    let keymap = app.keymap.current();
-    let binding = keymap.display_keys(keymap::MESSAGE_COPY);
-    if binding.is_empty() {
-        keymap.display_keys(keymap::INPUT_COPY)
-    } else {
-        binding
-    }
+    app.keymap.current().display_keys(keymap::MESSAGE_COPY)
 }
 
 pub(crate) fn inline_selection_hint(app: &App) -> String {

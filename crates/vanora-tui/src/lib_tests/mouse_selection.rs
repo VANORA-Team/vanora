@@ -262,32 +262,13 @@ fn a_drag_that_repeats_the_selection_cell_repaints_nothing() {
 }
 
 #[test]
-fn a_copy_on_select_copy_waits_for_its_selection_to_settle() {
+fn a_copy_on_select_copy_is_due_as_soon_as_it_is_scheduled() {
     let mut app = test_app();
     let released = Instant::now();
     schedule_selection_copy(&mut app, "word".to_owned(), "Copying…", released);
-    assert_eq!(
-        take_due_selection_copy(&mut app, released + SELECTION_COPY_SETTLE / 2),
-        None,
-        "a selection another click could still extend is not copied yet"
-    );
-
-    // The click after it widened the selection before it settled: one copy, of the last one.
-    let widened = released + SELECTION_COPY_SETTLE / 2;
-    schedule_selection_copy(&mut app, "the whole row".to_owned(), "Copying…", widened);
-    assert_eq!(
-        take_due_selection_copy(&mut app, released + SELECTION_COPY_SETTLE),
-        None,
-        "the wait starts over from the last release"
-    );
-    let copy = take_due_selection_copy(&mut app, widened + SELECTION_COPY_SETTLE)
-        .expect("the settled selection is copied");
-    assert_eq!(copy.text, "the whole row");
-    assert_eq!(
-        take_due_selection_copy(&mut app, widened + SELECTION_COPY_SETTLE * 2),
-        None,
-        "a copy goes to the clipboard once"
-    );
+    let copy = take_due_selection_copy(&mut app, released).expect("the release is copied");
+    assert_eq!(copy.text, "word");
+    assert_eq!(take_due_selection_copy(&mut app, released), None);
 }
 
 #[test]
@@ -1557,7 +1538,7 @@ fn prompt_selection_stays_highlighted_when_copy_on_select_is_off() {
 }
 
 #[test]
-fn copy_keys_keep_the_prompt_selection_in_both_copy_modes() {
+fn ctrl_x_copies_the_prompt_selection_only_when_copy_on_select_is_off() {
     let mut app = test_app();
     app.state = RunState::Editing;
     app.set_prompt("hello world".to_owned());
@@ -1566,26 +1547,26 @@ fn copy_keys_keep_the_prompt_selection_in_both_copy_modes() {
         cursor: 5,
         dragged: true,
     };
-    for copy_on_select in [false, true] {
-        app.copy_on_select = copy_on_select;
-        for key in [
-            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-            KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            app.prompt_selection = Some(selection);
-            assert!(matches!(
-                handle_key(&mut app, key, 80),
-                Action::CopyPromptSelection
-            ));
-            assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
-            assert_eq!(app.prompt, "hello world");
-            assert_eq!(app.last_ctrl_c, None);
-        }
-    }
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+    app.copy_on_select = false;
+    app.prompt_selection = Some(selection);
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyPromptSelection
+    ));
+    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
+    assert_eq!(app.prompt, "hello world");
+    assert_eq!(app.last_ctrl_c, None);
+
+    app.copy_on_select = true;
+    app.prompt_selection = Some(selection);
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyLastMessage
+    ));
+    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
+    assert_eq!(app.prompt, "hello world");
 }
 
 // Mouse tracking sequences are written on Unix only; Windows reads the console's mouse input.

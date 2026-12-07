@@ -258,6 +258,7 @@ impl Browser {
     pub(crate) fn diagnostic(&self) -> Option<&str> {
         self.page.diagnostic()
     }
+    #[cfg(test)]
     pub(crate) fn query(&self) -> &str {
         &self.page.query
     }

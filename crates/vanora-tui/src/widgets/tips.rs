@@ -388,15 +388,6 @@ static TIPS: &[TipSpec] = &[
         pool: General,
         filter: TipFilter::WRITE,
         segments: &[
-            Text("Press "),
-            Key(keymap::INPUT_COPY),
-            Text(" to copy your entire current prompt draft."),
-        ],
-    },
-    TipSpec {
-        pool: General,
-        filter: TipFilter::WRITE,
-        segments: &[
             Text("After "),
             Code("ctrl+w"),
             Text("/"),
@@ -839,7 +830,7 @@ mod tests {
     #[test]
     fn catalog_contains_sixty_tips_and_every_tip_fits_eighty_columns() {
         init_test_theme();
-        assert_eq!(TIPS.len(), 60);
+        assert_eq!(TIPS.len(), 59);
         let app = test_app();
         let keymap = app.keymap.current();
         for (index, spec) in TIPS.iter().enumerate() {

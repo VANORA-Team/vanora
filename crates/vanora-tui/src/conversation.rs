@@ -373,7 +373,7 @@ pub(crate) fn release(
 
 /// The selection a right click or an explicit copy copies, with the status the copy shows.
 ///
-/// The copy supersedes one still waiting to settle, and every selection's highlight goes with it.
+/// The copy supersedes one still queued by the release, and every selection's highlight goes with it.
 pub(crate) fn take_selection_copy(
     app: &mut App,
     rows: &DrawnRows,

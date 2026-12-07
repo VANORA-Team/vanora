@@ -287,6 +287,7 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
 }
 
 /// Only visible, ordinary text fields offer a whole-field copy.
+#[cfg(test)]
 pub(crate) fn focused_clipboard_text(
     app: &App,
 ) -> Option<(&'static str, std::borrow::Cow<'_, str>)> {

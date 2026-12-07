@@ -328,7 +328,7 @@ pub(crate) struct App {
     /// A selection drag held past a card viewport's edge: the card, the direction it scrolls, and
     /// when it last scrolled.
     pub(crate) card_autoscroll: Option<(u64, i8, Instant)>,
-    /// A copy-on-select copy waiting for the selection that made it to settle.
+    /// A copy-on-select copy queued by the release that made the selection.
     pub(crate) pending_selection_copy: Option<PendingSelectionCopy>,
     /// What `/btw` asks with; `None` until the session worker offers it, and always for a remote
     /// session.

@@ -144,22 +144,49 @@ fn shift_backspace_and_shift_delete_remove_a_prompt_character() {
 }
 
 #[test]
-fn ctrl_x_prefers_the_transcript_selection_in_both_copy_modes() {
+fn ctrl_shift_c_has_no_app_copy_binding() {
+    let app = test_app();
+    assert!(
+        app.keymap
+            .current()
+            .action_keys("tui.input.copy")
+            .is_empty(),
+        "Pi has no Ctrl+Shift+C input-copy action"
+    );
+    let ctrl_shift_c = KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(
+        !app.keymap
+            .current()
+            .matches(&ctrl_shift_c, keymap::MESSAGE_COPY)
+    );
+}
+
+#[test]
+fn ctrl_x_copies_the_selection_only_when_copy_on_select_is_off() {
     let mut app = test_app();
     let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-    for copy_on_select in [false, true] {
-        app.copy_on_select = copy_on_select;
-        app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
-        assert!(matches!(
-            handle_key(&mut app, ctrl_x, 80),
-            Action::CopyTranscriptSelection
-        ));
-        app.transcript_selection = None;
-        assert!(matches!(
-            handle_key(&mut app, ctrl_x, 80),
-            Action::CopyLastMessage
-        ));
-    }
+
+    app.copy_on_select = false;
+    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyTranscriptSelection
+    ));
+    app.transcript_selection = None;
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyLastMessage
+    ));
+
+    app.copy_on_select = true;
+    app.transcript_selection = Some(drag_selection((0, 1), (1, 2)));
+    assert!(matches!(
+        handle_key(&mut app, ctrl_x, 80),
+        Action::CopyLastMessage
+    ));
 }
 
 #[test]
@@ -1297,10 +1324,7 @@ fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection()
     ));
     request_clipboard_paste(&mut app, 7, &event_tx);
 
-    assert!(matches!(
-        app.status.as_str(),
-        "Reading clipboard…" | TERMINAL_PASTE_HINT
-    ));
+    assert_eq!(app.status, "Reading clipboard…");
     assert_eq!(
         app.transcript_selection,
         Some(selection),
@@ -1459,22 +1483,6 @@ fn prompt_up_moves_between_lines_of_a_multiline_draft() {
         "a multi-line draft keeps its text when Up moves the cursor"
     );
     assert_eq!(app.cursor, "first".graphemes(true).count());
-}
-
-#[test]
-fn prompt_input_copy_status_names_the_whole_prompt() {
-    let mut app = test_app();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    handle_prompt_input_copy(&mut app, 1, &event_tx);
-    assert!(app.status.contains("Prompt input is empty"));
-
-    app.handle_worker_event(UiEvent::ClipboardCopyFinished {
-        text: "prompt".to_owned(),
-        truncated: false,
-        attempt: ClipboardCopyAttempt::SystemWritten,
-        source: ClipboardCopySource::PromptInput,
-    });
-    assert!(app.status.contains("whole prompt input"));
 }
 
 #[test]

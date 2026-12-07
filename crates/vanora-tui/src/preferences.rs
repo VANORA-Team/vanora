@@ -364,8 +364,8 @@ pub(crate) struct TuiPreferences {
     /// `fullscreenScrollbar`: draw the transcript scrollbar automatically, always, or never.
     pub(crate) fullscreen_scrollbar: ScrollbarMode,
     /// `fullscreenCopyOnSelect`, the copy behavior: on by default, a mouse selection is copied to
-    /// the clipboard once it settles after the drag ends. Off, the explicit behavior, a selection
-    /// stays highlighted until a right click or the copy key copies it.
+    /// the clipboard on release. Off, the explicit behavior, a selection stays highlighted until
+    /// the copy key copies it.
     pub(crate) fullscreen_copy_on_select: bool,
     /// `fullscreenWheelScrollLines`: transcript rows per wheel notch; `None` means automatic.
     pub(crate) fullscreen_wheel_scroll_lines: Option<usize>,
@@ -1222,7 +1222,7 @@ mod tests {
         assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
         assert!(
             defaults.fullscreen_copy_on_select,
-            "a selection copies itself once it settles"
+            "a selection copies itself on release"
         );
         assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
         assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);

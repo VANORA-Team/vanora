@@ -701,7 +701,7 @@ impl SettingsRow {
                 "Fullscreen transcript scrollbar: auto shows it briefly after scrolling, always, or hidden"
             }
             Self::CopyBehavior => {
-                "Mouse selection copy: on select copies it once the drag settles, explicit waits for a right click or the copy key"
+                "Mouse selection copy: on select copies it on release, explicit waits for a right click or the copy key"
             }
             Self::WheelScroll => {
                 "Transcript rows per mouse wheel notch: auto, or a value from 1 to 100"

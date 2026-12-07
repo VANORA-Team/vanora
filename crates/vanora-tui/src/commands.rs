@@ -1133,13 +1133,11 @@ pub(crate) fn install_fork_targets(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardCopySource {
     AssistantMessage,
-    PromptInput,
     TranscriptSelection,
     LanPairingCode,
     RelayInvitation,
     SessionShare,
     BugReport,
-    Editor(&'static str),
     Feedback,
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
@@ -1149,7 +1147,6 @@ pub(crate) enum ClipboardCopySource {
 enum ClipboardMode {
     SystemWithTerminalFallback,
     System,
-    Terminal,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1161,8 +1158,7 @@ pub(crate) enum ClipboardCopyAttempt {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardCopyDelivery {
-    System,
-    Terminal,
+    Copied,
     Failed,
 }
 
@@ -1187,42 +1183,12 @@ pub(crate) enum ClipboardPayload {
     Error(String),
 }
 
-/// The most bytes one clipboard copy hands to a backend. A terminal drops an
-/// OSC 52 sequence past roughly 100 KB, and the local helpers are no faster with
-/// more text, so every copy source clips here before any write starts.
-const MAX_CLIPBOARD_BYTES: usize = 100_000;
-
 /// The longest base64 payload an OSC 52 sequence may carry, matching pi's
 /// `MAX_OSC52_ENCODED_LENGTH`. The sequence wrapper itself is not counted.
 const MAX_OSC52_ENCODED_BYTES: usize = 100_000;
 
 /// The raw text bytes that encode to [`MAX_OSC52_ENCODED_BYTES`] of base64.
 const MAX_OSC52_TEXT_BYTES: usize = MAX_OSC52_ENCODED_BYTES / 4 * 3;
-
-/// The offset `MAX_CLIPBOARD_BYTES` falls back to so it never splits a UTF-8
-/// character, or `None` when `text` already fits.
-fn clipboard_byte_limit(text: &str) -> Option<usize> {
-    if text.len() <= MAX_CLIPBOARD_BYTES {
-        return None;
-    }
-    let mut end = MAX_CLIPBOARD_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(end)
-}
-
-/// Truncates `text` in place to `MAX_CLIPBOARD_BYTES` on a character boundary
-/// and reports whether it dropped bytes.
-fn truncate_clipboard_text(text: &mut String) -> bool {
-    match clipboard_byte_limit(text) {
-        Some(end) => {
-            text.truncate(end);
-            true
-        }
-        None => false,
-    }
-}
 
 /// One local executable that copies stdin into the system clipboard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1235,10 +1201,7 @@ struct ClipboardTool {
 /// clipboard.
 #[cfg(target_os = "linux")]
 fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
-    let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-        || env::var_os("XDG_SESSION_TYPE")
-            .and_then(|value| value.to_str().map(str::to_owned))
-            .is_some_and(|value| value.eq_ignore_ascii_case("wayland"));
+    let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
     let x11 = env::var_os("DISPLAY").is_some_and(|value| !value.is_empty());
     let termux = env::var_os("TERMUX_VERSION").is_some_and(|value| !value.is_empty());
     linux_clipboard_tools(wayland, x11, termux)
@@ -1251,6 +1214,12 @@ fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
 #[cfg(target_os = "linux")]
 fn linux_clipboard_tools(wayland: bool, x11: bool, termux: bool) -> Vec<ClipboardTool> {
     let mut tools = Vec::new();
+    if termux {
+        tools.push(ClipboardTool {
+            program: "termux-clipboard-set",
+            args: &[],
+        });
+    }
     if wayland {
         tools.push(ClipboardTool {
             program: "wl-copy",
@@ -1265,12 +1234,6 @@ fn linux_clipboard_tools(wayland: bool, x11: bool, termux: bool) -> Vec<Clipboar
         tools.push(ClipboardTool {
             program: "xsel",
             args: &["--clipboard", "--input"],
-        });
-    }
-    if termux {
-        tools.push(ClipboardTool {
-            program: "termux-clipboard-set",
-            args: &[],
         });
     }
     tools
@@ -1348,35 +1311,15 @@ fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(
     written.map_err(|error| format!("could not write the payload: {error}"))
 }
 
-pub(crate) struct SystemClipboard {
-    #[cfg(target_os = "linux")]
-    native: Arc<Mutex<Option<arboard::Clipboard>>>,
-}
+pub(crate) struct SystemClipboard;
 
 impl SystemClipboard {
     pub(crate) fn acquire() -> Self {
-        #[cfg(target_os = "linux")]
-        let native = {
-            // The TUI and its blocking copy tasks share ownership. The weak reference lets
-            // the last holder drop the handle and hand the contents to a clipboard manager.
-            static CURRENT: Mutex<std::sync::Weak<Mutex<Option<arboard::Clipboard>>>> =
-                Mutex::new(std::sync::Weak::new());
-            let mut current = CURRENT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            current.upgrade().unwrap_or_else(|| {
-                let native = Arc::new(Mutex::new(None));
-                *current = Arc::downgrade(&native);
-                native
-            })
-        };
-        Self {
-            #[cfg(target_os = "linux")]
-            native,
-        }
+        Self
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn open_and_write_clipboard(text: &str) -> std::result::Result<arboard::Clipboard, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     clipboard
@@ -1393,78 +1336,39 @@ fn clipboard_mode_for_platform(
     read_env: impl Fn(&str) -> Option<OsString>,
     is_linux: bool,
 ) -> ClipboardMode {
-    match read_env("VANORA_CLIPBOARD")
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        Some("system") => ClipboardMode::System,
-        Some("terminal") => ClipboardMode::Terminal,
-        _ => {
-            let osc52_override = read_env("PI_CLIPBOARD_OSC52")
-                .as_deref()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-            if osc52_override || uses_terminal_clipboard(&read_env, is_linux) {
-                ClipboardMode::Terminal
-            } else {
-                ClipboardMode::SystemWithTerminalFallback
-            }
-        }
+    if remote_or_headless(&read_env, is_linux) {
+        ClipboardMode::SystemWithTerminalFallback
+    } else {
+        ClipboardMode::System
     }
 }
 
-/// Detects remote shells, web/remote IDE terminals (`code-server`, VS Code
-/// Remote, Codespaces, Devcontainers), WezTerm remote mux domains, and headless
-/// Linux sessions where the host OS clipboard does not belong to the user's
-/// client terminal.
-fn uses_terminal_clipboard(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+/// Pi copies locally first and only falls back to OSC 52 for an SSH/mosh
+/// session, Windows Terminal on WSL, or a headless Linux session. WSL itself
+/// keeps the system path so the PowerShell fallback can run.
+fn remote_or_headless(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
     let has_non_empty = |name: &str| read_env(name).is_some_and(|value| !value.is_empty());
-    let remote_marker = [
-        "SSH_CONNECTION",
-        "SSH_CLIENT",
-        "SSH_TTY",
-        "MOSH_CONNECTION",
-        "VSCODE_IPC_HOOK_CLI",
-        "CODESPACES",
-        "REMOTE_CONTAINERS",
-    ]
-    .into_iter()
-    .any(has_non_empty);
-    if remote_marker {
-        return true;
-    }
-    if read_env("BROWSER").is_some_and(|value| {
-        let value = value.to_string_lossy();
-        value.contains("code-server") || value.contains("helpers/browser")
-    }) {
-        return true;
-    }
-    // Local GUI WezTerm binds `gui-sock-<pid>`, while `wezterm ssh` /
-    // `wezterm-mux-server` exposes a non-GUI mux socket (`sock`).
-    if read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| {
-        !value.is_empty()
-            && !std::path::Path::new(&value)
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|name| name.starts_with("gui-sock"))
-    }) {
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"]
+        .into_iter()
+        .any(has_non_empty)
+    {
         return true;
     }
     if is_linux {
-        let has_local_display = [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "TERMUX_VERSION",
-            "WSL_DISTRO_NAME",
-            "WSL_INTEROP",
-        ]
-        .into_iter()
-        .any(has_non_empty);
-        if !has_local_display {
-            return true;
+        if is_wsl(&read_env) {
+            return has_non_empty("WT_SESSION");
         }
+        return !["DISPLAY", "WAYLAND_DISPLAY", "TERMUX_VERSION"]
+            .into_iter()
+            .any(has_non_empty);
     }
     false
+}
+
+fn is_wsl(read_env: impl Fn(&str) -> Option<OsString>) -> bool {
+    ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
+        .into_iter()
+        .any(|name| read_env(name).is_some_and(|value| !value.is_empty()))
 }
 
 impl ClipboardMode {
@@ -1483,9 +1387,6 @@ fn try_system_clipboard_copy(
     mode: ClipboardMode,
     write: impl FnOnce() -> std::result::Result<(), String>,
 ) -> ClipboardCopyAttempt {
-    if mode == ClipboardMode::Terminal {
-        return ClipboardCopyAttempt::SendToTerminal { system_error: None };
-    }
     match write() {
         Ok(()) => ClipboardCopyAttempt::SystemWritten,
         Err(error) => mode.system_write_failed(error),
@@ -1499,26 +1400,80 @@ impl SystemClipboard {
         let tools = clipboard_fallback_tools();
         match write_clipboard_with_tools(&tools, text, run_clipboard_tool) {
             Ok(()) => Ok(()),
-            Err(helper_error) => self
-                .write_native(text)
-                .map_err(|arboard_error| format!("{helper_error}; {arboard_error}")),
+            Err(helper_error) if is_wsl_runtime() && !has_windows_terminal() => {
+                write_wsl_clipboard(text)
+                    .map_err(|windows_error| format!("{helper_error}; {windows_error}"))
+            }
+            Err(error) => Err(error),
         }
     }
+}
 
-    fn write_native(&self, text: &str) -> std::result::Result<(), String> {
-        let mut owner = self
-            .native
-            .lock()
-            .map_err(|_| "could not lock the native clipboard".to_owned())?;
-        if let Some(clipboard) = owner.as_mut() {
-            clipboard
-                .set_text(text.to_owned())
-                .map_err(|error| error.to_string())
-        } else {
-            *owner = Some(open_and_write_clipboard(text)?);
-            Ok(())
+#[cfg(target_os = "linux")]
+fn has_windows_terminal() -> bool {
+    env::var_os("WT_SESSION").is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn is_wsl_runtime() -> bool {
+    ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
+        .into_iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+        || std::fs::read_to_string("/proc/version")
+            .is_ok_and(|version| version.to_ascii_lowercase().contains("microsoft"))
+}
+
+/// WSL has no system clipboard of its own; Pi falls back to the Windows
+/// clipboard through PowerShell when no Linux helper can take the text.
+#[cfg(target_os = "linux")]
+fn write_wsl_clipboard(text: &str) -> std::result::Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let path = env::temp_dir().join(format!(
+        "vanora-clipboard-{}-{stamp}.txt",
+        std::process::id()
+    ));
+    let result = (|| {
+        std::fs::write(&path, text)
+            .map_err(|error| format!("could not write the WSL clipboard file: {error}"))?;
+        let mapped = Command::new("wslpath")
+            .arg("-w")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run wslpath: {error}"))?;
+        if !mapped.status.success() {
+            return Err(format!("wslpath exited with {}", mapped.status));
         }
-    }
+        let windows_path = String::from_utf8_lossy(&mapped.stdout).trim().to_owned();
+        if windows_path.is_empty() {
+            return Err("wslpath returned an empty path".to_owned());
+        }
+        let script = format!(
+            "Set-Clipboard -Value ([System.IO.File]::ReadAllText('{}', [System.Text.Encoding]::UTF8))",
+            windows_path.replace('\'', "''")
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run powershell.exe: {error}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(if stderr.is_empty() {
+                format!("powershell.exe exited with {}", output.status)
+            } else {
+                format!("powershell.exe failed: {stderr}")
+            })
+        }
+    })();
+    let _ = std::fs::remove_file(&path);
+    result
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1535,44 +1490,11 @@ impl SystemClipboard {
     }
 }
 
-/// How OSC 52 is framed so it reaches the outer terminal: GNU screen swallows a
-/// bare OSC 52 and expects a DCS passthrough payload, while tmux parses bare
-/// OSC 52 natively via its default `set-clipboard` (`external`) and drops DCS
-/// passthrough under tmux >= 3.3's default `allow-passthrough off`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Osc52Transport {
-    Terminal,
-    Tmux,
-    Screen,
-}
-
-/// Picks the OSC 52 transport from the `$TMUX` and `$STY` multiplexer markers.
-/// Keeping `Tmux` distinct ensures an inherited `$STY` inside tmux never wraps
-/// the payload in GNU screen's DCS passthrough.
-fn osc52_transport(in_tmux: bool, in_screen: bool) -> Osc52Transport {
-    if in_tmux {
-        Osc52Transport::Tmux
-    } else if in_screen {
-        Osc52Transport::Screen
-    } else {
-        Osc52Transport::Terminal
-    }
-}
-
-fn terminal_osc52_transport() -> Osc52Transport {
-    osc52_transport(env::var_os("TMUX").is_some(), env::var_os("STY").is_some())
-}
-
-/// Encodes `text` as an OSC 52 clipboard write in the framing `transport`
-/// needs. Both direct terminals and tmux take a bare OSC 52 sequence (handled
-/// by tmux's default `set-clipboard` without requiring `allow-passthrough on`),
-/// while GNU screen forwards a DCS passthrough payload verbatim.
-fn osc52_sequence(transport: Osc52Transport, text: &str) -> String {
+/// Pi writes one bare OSC 52 sequence and leaves multiplexer handling to the
+/// terminal; no DCS passthrough or tmux buffer is involved.
+fn osc52_sequence(text: &str) -> String {
     let encoded = STANDARD.encode(text.as_bytes());
-    match transport {
-        Osc52Transport::Terminal | Osc52Transport::Tmux => format!("\x1b]52;c;{encoded}\x07"),
-        Osc52Transport::Screen => format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\"),
-    }
+    format!("\x1b]52;c;{encoded}\x07")
 }
 
 /// The offset [`MAX_OSC52_TEXT_BYTES`] falls back to so it never splits a UTF-8
@@ -1592,17 +1514,13 @@ fn osc52_text_limit(text: &str) -> Option<usize> {
 /// before the next frame repaints. The text is clipped so its base64 payload
 /// stays within [`MAX_OSC52_ENCODED_BYTES`], because a terminal drops a longer
 /// sequence; the flag says whether that clipping happened.
-fn write_osc52_to(
-    writer: &mut impl Write,
-    transport: Osc52Transport,
-    text: &str,
-) -> std::result::Result<bool, String> {
+fn write_osc52_to(writer: &mut impl Write, text: &str) -> std::result::Result<bool, String> {
     let (text, truncated) = match osc52_text_limit(text) {
         Some(end) => (&text[..end], true),
         None => (text, false),
     };
     writer
-        .write_all(osc52_sequence(transport, text).as_bytes())
+        .write_all(osc52_sequence(text).as_bytes())
         .and_then(|()| writer.flush())
         .map(|()| truncated)
         .map_err(|error| format!("OSC 52 clipboard write failed: {error}"))
@@ -1611,7 +1529,7 @@ fn write_osc52_to(
 /// Sends a clipboard write to the terminal through OSC 52.
 /// The flag reports whether the encoded payload had to be clipped again.
 fn write_osc52_clipboard(text: &str) -> std::result::Result<bool, String> {
-    write_osc52_to(&mut io::stdout().lock(), terminal_osc52_transport(), text)
+    write_osc52_to(&mut io::stdout().lock(), text)
 }
 
 /// Plan approval choices in panel order, paired with their panel label.
@@ -1683,37 +1601,210 @@ pub(crate) fn choose_clipboard_payload(
     }
 }
 
-fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
-    let mut clipboard = match arboard::Clipboard::new() {
-        Ok(clipboard) => clipboard,
-        Err(error) => {
-            return ClipboardPayload::Error(format!(
-                "Could not open the system clipboard: {}",
-                sanitize_terminal_text(&error.to_string())
-            ));
+/// Linux clipboard reads follow Pi: the platform tools are tried before the
+/// native handle, so a Wayland session still works when arboard cannot open.
+#[cfg(target_os = "linux")]
+fn clipboard_text_read_tools() -> Vec<ClipboardTool> {
+    let has_non_empty = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+    let wayland = has_non_empty("WAYLAND_DISPLAY");
+    let x11 = has_non_empty("DISPLAY");
+    let mut tools = Vec::new();
+    if has_non_empty("TERMUX_VERSION") {
+        tools.push(ClipboardTool {
+            program: "termux-clipboard-get",
+            args: &[],
+        });
+    }
+    if wayland {
+        tools.push(ClipboardTool {
+            program: "wl-paste",
+            args: &["--no-newline", "--type", "text"],
+        });
+    }
+    if x11 {
+        tools.push(ClipboardTool {
+            program: "xclip",
+            args: &["-selection", "clipboard", "-out"],
+        });
+        tools.push(ClipboardTool {
+            program: "xsel",
+            args: &["--clipboard", "--output"],
+        });
+    }
+    tools
+}
+
+#[cfg(target_os = "linux")]
+fn read_clipboard_text_with_tools() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    for tool in clipboard_text_read_tools() {
+        let Ok(output) = Command::new(tool.program)
+            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .args(tool.args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
         }
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_clipboard_text_with_tools() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+const CLIPBOARD_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+#[cfg(target_os = "linux")]
+fn preferred_clipboard_image_type(list: &str) -> Option<String> {
+    let types: Vec<String> = list
+        .lines()
+        .map(|line| {
+            line.split(';')
+                .next()
+                .unwrap_or(line)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    CLIPBOARD_IMAGE_TYPES
+        .into_iter()
+        .find(|preferred| types.iter().any(|candidate| candidate == preferred))
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn run_clipboard_read_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    let output = Command::new(program)
+        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// Pi reads a clipboard image through the platform tools before asking the
+/// native handle, so a Wayland session can still paste when arboard cannot.
+#[cfg(target_os = "linux")]
+fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
+    let has_non_empty = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
+    let wayland = has_non_empty("WAYLAND_DISPLAY")
+        || env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"));
+    let x11 = has_non_empty("DISPLAY");
+
+    let read_type = |types: Vec<u8>, read: &dyn Fn(&str) -> Option<Vec<u8>>| {
+        let list = String::from_utf8_lossy(&types);
+        let mime = preferred_clipboard_image_type(&list)?;
+        let bytes = read(&mime)?;
+        image::load_from_memory(&bytes).ok().map(|_| bytes)
     };
+
+    if wayland
+        && let Some(types) = run_clipboard_read_command("wl-paste", &["--list-types"])
+        && let Some(bytes) = read_type(types, &|mime| {
+            run_clipboard_read_command("wl-paste", &["--type", mime, "--no-newline"])
+        })
+    {
+        return Some(bytes);
+    }
+    if x11
+        && let Some(types) =
+            run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
+        && let Some(bytes) = read_type(types, &|mime| {
+            run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", mime, "-o"])
+        })
+    {
+        return Some(bytes);
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
+    None
+}
+
+fn clipboard_file_paths_text(clipboard: &mut arboard::Clipboard) -> Option<String> {
+    let paths = clipboard.get().file_list().ok()?;
+    let paths: Vec<String> = paths
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
+        .collect();
+    (!paths.is_empty()).then(|| paths.join("\n"))
+}
+
+fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
+    let tool_text = read_clipboard_text_with_tools();
+    let (mut clipboard, open_error) = match arboard::Clipboard::new() {
+        Ok(clipboard) => (Some(clipboard), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+
+    // Pi gives a copied file precedence over its image preview and text.
+    if let Some(clipboard) = clipboard.as_mut()
+        && let Some(paths) = clipboard_file_paths_text(clipboard)
+    {
+        return ClipboardPayload::Text(paths);
+    }
+
     let image = if allow_image {
-        match clipboard.get_image() {
-            Ok(image) => match clipboard_image_png(image) {
-                Ok(png) => Some(png),
-                Err(error) => {
-                    return ClipboardPayload::Error(format!(
-                        "Could not read the clipboard image: {}",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    ));
-                }
-            },
-            Err(_) => None,
+        if let Some(bytes) = read_clipboard_image_with_tools() {
+            Some(bytes)
+        } else if let Some(clipboard) = clipboard.as_mut() {
+            match clipboard.get_image() {
+                Ok(image) => match clipboard_image_png(image) {
+                    Ok(png) => Some(png),
+                    Err(error) => {
+                        return ClipboardPayload::Error(format!(
+                            "Could not read the clipboard image: {}",
+                            sanitize_terminal_text(&format!("{error:#}"))
+                        ));
+                    }
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
         }
     } else {
         None
     };
-    let text = clipboard
-        .get_text()
-        .ok()
+
+    let text = tool_text
+        .or_else(|| {
+            clipboard
+                .as_mut()
+                .and_then(|clipboard| clipboard.get_text().ok())
+        })
         .filter(|text| !text.is_empty())
         .map(|text| normalize_bracketed_paste(&text));
+    if image.is_none()
+        && text.is_none()
+        && let Some(error) = open_error
+    {
+        return ClipboardPayload::Error(format!(
+            "Could not open the system clipboard: {}",
+            sanitize_terminal_text(&error)
+        ));
+    }
     choose_clipboard_payload(image, text)
 }
 
@@ -1792,19 +1883,9 @@ fn spawn_clipboard_paste(
     });
 }
 
-pub(crate) const TERMINAL_PASTE_HINT: &str =
-    "Use your terminal's Paste shortcut (Ctrl+Shift+V / Shift+Insert) to paste text";
-
 /// Resolves the paste target and reports the next step before any clipboard I/O.
-fn clipboard_paste_request(app: &mut App, mode: ClipboardMode) -> Option<ClipboardPasteTarget> {
+fn clipboard_paste_request(app: &mut App) -> Option<ClipboardPasteTarget> {
     match clipboard_paste_target(app) {
-        Some(_) if mode == ClipboardMode::Terminal => {
-            app.status = TERMINAL_PASTE_HINT.to_owned();
-            if app.history_search.is_some() || app.plugin_panel.is_some() {
-                app.set_flash(TERMINAL_PASTE_HINT, Duration::from_secs(4));
-            }
-            None
-        }
         Some(target) => {
             app.status = "Reading clipboard…".to_owned();
             Some(target)
@@ -1823,7 +1904,7 @@ pub(crate) fn request_clipboard_paste(
     tab_id: usize,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    if let Some(target) = clipboard_paste_request(app, clipboard_mode(|name| env::var_os(name))) {
+    if let Some(target) = clipboard_paste_request(app) {
         sync_clipboard_focus(app);
         app.clipboard_paste_focus = Some(target.clone());
         spawn_clipboard_paste(event_tx, tab_id, target, app.clipboard_focus_version);
@@ -1891,30 +1972,20 @@ pub(crate) fn handle_clipboard_event(
             if mouse.kind != MouseEventKind::Down(MouseButton::Right) {
                 return None;
             }
-            if clipboard_selection_available(app)
-                && let Some((text, status)) = conversation::take_selection_copy(app, rows)
-            {
-                app.status = status.to_owned();
-                spawn_clipboard_copy(
-                    event_tx,
-                    tab_id,
-                    text,
-                    false,
-                    ClipboardCopySource::TranscriptSelection,
-                );
-            } else if clipboard_paste_target(app).is_some() {
-                app.prompt_selection = None;
-                if std::env::var("TERM_PROGRAM")
+            // Pi only pastes on a Windows right click, and leaves the gesture to a
+            // VS Code terminal, which owns its own paste command.
+            if !cfg!(target_os = "windows")
+                || std::env::var("TERM_PROGRAM")
                     .is_ok_and(|value| value.eq_ignore_ascii_case("vscode"))
-                {
-                    app.status = TERMINAL_PASTE_HINT.to_owned();
-                } else {
-                    request_clipboard_paste(app, tab_id, event_tx);
-                }
-            } else {
+            {
                 return None;
             }
-            return Some(false);
+            if clipboard_paste_target(app).is_some() {
+                app.prompt_selection = None;
+                request_clipboard_paste(app, tab_id, event_tx);
+                return Some(false);
+            }
+            return None;
         }
         Event::Key(key)
             if key.kind != KeyEventKind::Release
@@ -1942,7 +2013,6 @@ fn handle_clipboard_key(
     {
         return false;
     }
-    let copy_input = keymap.matches(key, keymap::INPUT_COPY);
     let copy_message = keymap.matches(key, keymap::MESSAGE_COPY);
     let feedback = rows.feedback.as_ref().filter(|hit| hit.tab_id == tab_id);
     if keymap.matches(key, keymap::FOCUS_FEEDBACK) && feedback.is_some() {
@@ -1954,7 +2024,7 @@ fn handle_clipboard_key(
         return true;
     }
     if app.feedback_focused
-        && (copy_input || copy_message)
+        && copy_message
         && let Some(feedback) = feedback
     {
         copy_feedback(feedback, tab_id, event_tx);
@@ -1977,10 +2047,11 @@ fn handle_clipboard_key(
         request_clipboard_paste(app, tab_id, event_tx);
         return true;
     }
-    if !(copy_input || copy_message) {
+    if !copy_message {
         return false;
     }
-    if clipboard_selection_available(app)
+    if !app.copy_on_select
+        && clipboard_selection_available(app)
         && let Some((text, status)) = conversation::take_selection_copy(app, rows)
     {
         app.status = status.to_owned();
@@ -1993,15 +2064,8 @@ fn handle_clipboard_key(
         );
         return true;
     }
-    if copy_focused_input(app, tab_id, event_tx) {
-        return true;
-    }
     if prompt_editor_active(app) {
-        if copy_input {
-            handle_prompt_input_copy(app, tab_id, event_tx);
-        } else {
-            copy_tab_last_assistant(tab, "/copy", event_tx);
-        }
+        copy_tab_last_assistant(tab, "/copy", event_tx);
         return true;
     }
     false
@@ -2040,36 +2104,6 @@ fn copy_feedback(
     );
 }
 
-fn copy_focused_input(
-    app: &mut App,
-    tab_id: usize,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> bool {
-    if let Some((subject, value)) = focused_clipboard_text(app) {
-        if value.is_empty() {
-            app.status = "The field is empty · nothing to copy".to_owned();
-        } else {
-            spawn_clipboard_copy(
-                event_tx,
-                tab_id,
-                value.into_owned(),
-                false,
-                ClipboardCopySource::Editor(subject),
-            );
-        }
-        return true;
-    }
-    false
-}
-
-/// Applies the clipboard limit to one copy request. Every source — assistant
-/// message, prompt input, and transcript selection — passes through here, so no
-/// copy can hand a backend an unbounded payload.
-fn clipboard_copy_request(mut text: String, truncated: bool) -> (String, bool) {
-    let clipped = truncate_clipboard_text(&mut text);
-    (text, truncated || clipped)
-}
-
 /// Sends an OSC 52 write when the system clipboard was skipped or unavailable and reports the
 /// copy outcome. The terminal can accept or discard the sequence according to its settings.
 pub(crate) fn clipboard_copy_outcome(
@@ -2098,21 +2132,15 @@ fn finish_clipboard_copy(
     let error = match attempt {
         ClipboardCopyAttempt::SystemWritten => {
             return (
-                format!(
-                    "Copied {subject} to the system clipboard{}",
-                    truncation(false)
-                ),
-                ClipboardCopyDelivery::System,
+                format!("Copied {subject}{}", truncation(false)),
+                ClipboardCopyDelivery::Copied,
             );
         }
         ClipboardCopyAttempt::SendToTerminal { system_error } => match write_terminal(text) {
             Ok(clipped) => {
                 return (
-                    format!(
-                        "Sent {subject} to the terminal clipboard (OSC 52){}",
-                        truncation(clipped)
-                    ),
-                    ClipboardCopyDelivery::Terminal,
+                    format!("Copied {subject}{}", truncation(clipped)),
+                    ClipboardCopyDelivery::Copied,
                 );
             }
             Err(terminal_error) => match system_error {
@@ -2134,7 +2162,8 @@ pub(crate) fn copy_text_to_clipboard_with_delivery(
     subject: &str,
     text: &str,
 ) -> (String, ClipboardCopyDelivery) {
-    let (text, truncated) = clipboard_copy_request(text.to_owned(), false);
+    let text = text.to_owned();
+    let truncated = false;
     let mode = clipboard_mode(|name| env::var_os(name));
     let attempt = try_system_clipboard_copy(mode, || SystemClipboard::acquire().write_text(&text));
     clipboard_copy_outcome(subject, &text, truncated, attempt)
@@ -2147,23 +2176,18 @@ pub(crate) fn spawn_clipboard_copy(
     truncated: bool,
     source: ClipboardCopySource,
 ) {
-    let (text, truncated) = clipboard_copy_request(text, truncated);
     let event_tx = event_tx.clone();
     let mode = clipboard_mode(|name| env::var_os(name));
     let clipboard = SystemClipboard::acquire();
     tokio::spawn(async move {
-        let attempt = if mode == ClipboardMode::Terminal {
-            ClipboardCopyAttempt::SendToTerminal { system_error: None }
-        } else {
-            let write_text = text.clone();
-            tokio::task::spawn_blocking(move || {
-                try_system_clipboard_copy(mode, || clipboard.write_text(&write_text))
-            })
-            .await
-            .unwrap_or_else(|error| {
-                mode.system_write_failed(format!("Clipboard write task failed: {error}"))
-            })
-        };
+        let write_text = text.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
+            try_system_clipboard_copy(mode, || clipboard.write_text(&write_text))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            mode.system_write_failed(format!("Clipboard write task failed: {error}"))
+        });
         let _ = event_tx.send((
             tab_id,
             UiEvent::ClipboardCopyFinished {
@@ -2314,13 +2338,12 @@ pub(crate) fn finish_last_assistant_copy(
     result: std::result::Result<Option<String>, String>,
 ) {
     match result {
-        Ok(Some(mut text)) if !text.trim().is_empty() => {
-            let truncated = truncate_clipboard_text(&mut text);
+        Ok(Some(text)) if !text.trim().is_empty() => {
             spawn_clipboard_copy(
                 event_tx,
                 tab_id,
                 text,
-                truncated,
+                false,
                 ClipboardCopySource::AssistantMessage,
             );
         }
@@ -2333,27 +2356,6 @@ pub(crate) fn finish_last_assistant_copy(
             ));
         }
     }
-}
-
-pub(crate) fn handle_prompt_input_copy(
-    app: &mut App,
-    tab_id: usize,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    let mut text = app.expanded_prompt();
-    if text.is_empty() {
-        app.status = "Prompt input is empty · nothing to copy".to_owned();
-        return;
-    }
-    let truncated = truncate_clipboard_text(&mut text);
-    app.status = "Copying the whole prompt input…".to_owned();
-    spawn_clipboard_copy(
-        event_tx,
-        tab_id,
-        text,
-        truncated,
-        ClipboardCopySource::PromptInput,
-    );
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5421,7 +5423,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_mode_uses_the_tui_environment_and_accepts_explicit_overrides() {
+    fn clipboard_mode_follows_pis_remote_and_headless_rule() {
         let mode_for = |vars: &[(&str, &str)], is_linux: bool| {
             clipboard_mode_for_platform(
                 |name| {
@@ -5431,119 +5433,86 @@ mod tests {
                 is_linux,
             )
         };
-        assert_eq!(
-            mode_for(&[], false),
-            ClipboardMode::SystemWithTerminalFallback
-        );
+        assert_eq!(mode_for(&[], false), ClipboardMode::System);
         assert_eq!(
             mode_for(&[("SSH_CONNECTION", "")], false),
+            ClipboardMode::System
+        );
+        assert_eq!(
+            mode_for(&[], true),
             ClipboardMode::SystemWithTerminalFallback
         );
-        assert_eq!(mode_for(&[], true), ClipboardMode::Terminal);
         for display_marker in [
             ("DISPLAY", ":0"),
             ("WAYLAND_DISPLAY", "wayland-0"),
             ("TERMUX_VERSION", "0.118"),
-            ("WSL_DISTRO_NAME", "Ubuntu"),
         ] {
+            assert_eq!(mode_for(&[display_marker], true), ClipboardMode::System);
+        }
+        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
             assert_eq!(
-                mode_for(&[display_marker], true),
+                mode_for(&[(marker, "present"), ("DISPLAY", ":0")], true),
                 ClipboardMode::SystemWithTerminalFallback
             );
         }
-        for marker in [
-            "SSH_CONNECTION",
-            "SSH_CLIENT",
-            "SSH_TTY",
-            "MOSH_CONNECTION",
-            "VSCODE_IPC_HOOK_CLI",
-            "CODESPACES",
-            "REMOTE_CONTAINERS",
-        ] {
+        for marker in ["VSCODE_IPC_HOOK_CLI", "CODESPACES", "REMOTE_CONTAINERS"] {
             assert_eq!(
-                mode_for(
-                    &[
-                        (marker, "present"),
-                        ("DISPLAY", ":0"),
-                        ("VANORA_CLIPBOARD", "auto")
-                    ],
-                    true
-                ),
-                ClipboardMode::Terminal
+                mode_for(&[(marker, "present"), ("DISPLAY", ":0")], true),
+                ClipboardMode::System,
+                "{marker} is not a Pi remote marker"
             );
         }
-        assert_eq!(
-            mode_for(
-                &[
-                    (
-                        "BROWSER",
-                        "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
-                    ),
-                    ("DISPLAY", ":0"),
-                ],
-                true
-            ),
-            ClipboardMode::Terminal
-        );
-        assert_eq!(
-            mode_for(&[("PI_CLIPBOARD_OSC52", "1"), ("DISPLAY", ":0")], true),
-            ClipboardMode::Terminal
-        );
         assert_eq!(
             mode_for(
                 &[
                     ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/sock"),
-                    ("DISPLAY", ":0"),
-                ],
-                true
-            ),
-            ClipboardMode::Terminal
-        );
-        assert_eq!(
-            mode_for(
-                &[
-                    ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/gui-sock-42"),
-                    ("DISPLAY", ":0"),
-                ],
-                true
-            ),
-            ClipboardMode::SystemWithTerminalFallback
-        );
-        assert_eq!(
-            mode_for(
-                &[("TMUX", "present"), ("VANORA_CLIPBOARD", "terminal")],
-                false
-            ),
-            ClipboardMode::Terminal
-        );
-        assert_eq!(
-            mode_for(
-                &[
-                    ("SSH_TTY", "present"),
-                    ("PI_CLIPBOARD_OSC52", "1"),
-                    ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
-                    ("VANORA_CLIPBOARD", "system"),
+                    ("DISPLAY", ":0")
                 ],
                 true
             ),
             ClipboardMode::System
         );
+        assert_eq!(
+            mode_for(&[("TMUX", "present")], false),
+            ClipboardMode::System
+        );
+        assert_eq!(
+            mode_for(&[("WSL_DISTRO_NAME", "Ubuntu"), ("DISPLAY", ":0"),], true),
+            ClipboardMode::System
+        );
+        assert_eq!(
+            mode_for(
+                &[("WSL_DISTRO_NAME", "Ubuntu"), ("WT_SESSION", "present")],
+                true
+            ),
+            ClipboardMode::SystemWithTerminalFallback
+        );
+        assert_eq!(
+            mode_for(
+                &[
+                    ("SSH_TTY", "present"),
+                    ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
+                ],
+                true
+            ),
+            ClipboardMode::SystemWithTerminalFallback
+        );
     }
 
     #[test]
-    fn terminal_copy_skips_the_system_clipboard_and_reports_a_terminal_send() {
-        let attempt = try_system_clipboard_copy(ClipboardMode::Terminal, || {
-            panic!("terminal mode must not open the system clipboard")
+    fn remote_copy_falls_back_to_the_terminal_and_reports_the_send() {
+        let attempt = try_system_clipboard_copy(ClipboardMode::SystemWithTerminalFallback, || {
+            Err("X11 unavailable".to_owned())
         });
         let mut writer = RecordingWriter::default();
         let (status, delivery) =
             finish_clipboard_copy("selection", "你好", false, attempt, |text| {
-                write_osc52_to(&mut writer, Osc52Transport::Tmux, text)
+                write_osc52_to(&mut writer, text)
             });
         assert_eq!(writer.written, b"\x1b]52;c;5L2g5aW9\x07");
         assert_eq!(writer.flushes, 1);
-        assert_eq!(delivery, ClipboardCopyDelivery::Terminal);
-        assert_eq!(status, "Sent selection to the terminal clipboard (OSC 52)");
+        assert_eq!(delivery, ClipboardCopyDelivery::Copied);
+        assert_eq!(status, "Copied selection");
     }
 
     #[test]
@@ -5566,60 +5535,43 @@ mod tests {
     }
 
     #[test]
-    fn terminal_paste_uses_the_terminal_event_without_opening_the_system_clipboard() {
+    fn paste_reads_the_system_clipboard_directly() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         assert_eq!(
-            clipboard_paste_request(&mut app, ClipboardMode::System),
+            clipboard_paste_request(&mut app),
             Some(ClipboardPasteTarget::Prompt)
         );
-        assert_eq!(
-            clipboard_paste_request(&mut app, ClipboardMode::Terminal),
-            None
-        );
-        assert_eq!(app.status, TERMINAL_PASTE_HINT);
+        assert_eq!(app.status, "Reading clipboard…");
         assert!(route_bracketed_paste(&mut app, "你好\nworld"));
         assert_eq!(app.prompt, "你好\nworld");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_image_types_follow_pis_preference() {
+        assert_eq!(
+            preferred_clipboard_image_type("image/jpeg\nimage/png\nimage/webp"),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(
+            preferred_clipboard_image_type("image/gif\nimage/webp"),
+            Some("image/webp".to_owned())
+        );
+        assert_eq!(
+            preferred_clipboard_image_type("image/png;charset=binary\n"),
+            Some("image/png".to_owned())
+        );
+        assert_eq!(preferred_clipboard_image_type("text/plain\n"), None);
+    }
+
     #[test]
     fn osc52_payload_is_base64_of_the_selected_bytes() {
+        assert_eq!(osc52_sequence("hi"), "\x1b]52;c;aGk=\x07");
         assert_eq!(
-            osc52_sequence(Osc52Transport::Terminal, "hi"),
-            "\x1b]52;c;aGk=\x07"
-        );
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Terminal, "hé"),
+            osc52_sequence("hé"),
             format!("\x1b]52;c;{}\x07", STANDARD.encode("hé".as_bytes()))
         );
-    }
-
-    #[test]
-    fn osc52_sends_bare_sequence_for_tmux_set_clipboard() {
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Tmux, "hi"),
-            "\x1b]52;c;aGk=\x07"
-        );
-    }
-
-    #[test]
-    fn osc52_wraps_the_payload_for_screen() {
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Screen, "hi"),
-            "\x1bP\x1b]52;c;aGk=\x07\x1b\\"
-        );
-    }
-
-    #[test]
-    fn osc52_keeps_empty_text_a_single_well_formed_sequence() {
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Terminal, ""),
-            "\x1b]52;c;\x07"
-        );
-        assert_eq!(osc52_sequence(Osc52Transport::Tmux, ""), "\x1b]52;c;\x07");
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Screen, ""),
-            "\x1bP\x1b]52;c;\x07\x1b\\"
-        );
+        assert_eq!(osc52_sequence(""), "\x1b]52;c;\x07");
     }
 
     #[test]
@@ -5632,47 +5584,24 @@ mod tests {
             MAX_OSC52_ENCODED_BYTES
         );
         let encoded = STANDARD.encode(text.as_bytes());
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Terminal, &text),
-            format!("\x1b]52;c;{encoded}\x07")
-        );
+        assert_eq!(osc52_sequence(&text), format!("\x1b]52;c;{encoded}\x07"));
         assert!(!encoded.contains('\x1b') && !encoded.contains('\x07'));
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Tmux, &text),
-            format!("\x1b]52;c;{encoded}\x07")
-        );
-        assert_eq!(
-            osc52_sequence(Osc52Transport::Screen, &text),
-            format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
-        );
     }
 
     #[test]
-    fn osc52_transport_prefers_tmux_over_screen_and_defaults_to_the_terminal() {
-        assert_eq!(osc52_transport(true, false), Osc52Transport::Tmux);
-        assert_eq!(osc52_transport(false, true), Osc52Transport::Screen);
-        assert_eq!(osc52_transport(false, false), Osc52Transport::Terminal);
-        assert_eq!(
-            osc52_transport(true, true),
-            Osc52Transport::Tmux,
-            "an inherited $STY must not hide a tmux session"
-        );
-    }
-
-    #[test]
-    fn osc52_write_flushes_the_wrapped_sequence() {
+    fn osc52_write_flushes_the_sequence() {
         let mut writer = RecordingWriter::default();
         assert!(
-            !write_osc52_to(&mut writer, Osc52Transport::Screen, "hi").unwrap(),
+            !write_osc52_to(&mut writer, "hi").unwrap(),
             "a short payload is not truncated"
         );
-        assert_eq!(writer.written, b"\x1bP\x1b]52;c;aGk=\x07\x1b\\");
+        assert_eq!(writer.written, b"\x1b]52;c;aGk=\x07");
         assert_eq!(writer.flushes, 1);
     }
 
     #[test]
     fn osc52_write_reports_a_terminal_write_failure() {
-        let error = write_osc52_to(&mut BrokenWriter, Osc52Transport::Terminal, "hi").unwrap_err();
+        let error = write_osc52_to(&mut BrokenWriter, "hi").unwrap_err();
         assert!(
             error.starts_with("OSC 52 clipboard write failed"),
             "{error}"
@@ -5684,22 +5613,22 @@ mod tests {
         let text = "a".repeat(MAX_OSC52_TEXT_BYTES + 1);
         let mut writer = RecordingWriter::default();
         assert!(
-            write_osc52_to(&mut writer, Osc52Transport::Terminal, &text).unwrap(),
+            write_osc52_to(&mut writer, &text).unwrap(),
             "an oversized payload is reported as truncated"
         );
         assert_eq!(
             String::from_utf8(writer.written.clone()).unwrap(),
-            osc52_sequence(Osc52Transport::Terminal, &text[..MAX_OSC52_TEXT_BYTES])
+            osc52_sequence(&text[..MAX_OSC52_TEXT_BYTES])
         );
         assert!(STANDARD.encode(&text[..MAX_OSC52_TEXT_BYTES]).len() <= MAX_OSC52_ENCODED_BYTES);
         assert_eq!(writer.flushes, 1, "a clipped payload is still flushed once");
 
         let exact = "a".repeat(MAX_OSC52_TEXT_BYTES);
         let mut writer = RecordingWriter::default();
-        assert!(!write_osc52_to(&mut writer, Osc52Transport::Terminal, &exact).unwrap());
+        assert!(!write_osc52_to(&mut writer, &exact).unwrap());
         assert_eq!(
             String::from_utf8(writer.written).unwrap(),
-            osc52_sequence(Osc52Transport::Terminal, &exact)
+            osc52_sequence(&exact)
         );
     }
 
@@ -5710,7 +5639,7 @@ mod tests {
         assert_eq!(payload.len(), MAX_OSC52_TEXT_BYTES + 2);
 
         let mut writer = RecordingWriter::default();
-        assert!(write_osc52_to(&mut writer, Osc52Transport::Terminal, &payload).unwrap());
+        assert!(write_osc52_to(&mut writer, &payload).unwrap());
         let written = String::from_utf8(writer.written).unwrap();
         let encoded = written
             .strip_prefix("\x1b]52;c;")
@@ -5722,63 +5651,6 @@ mod tests {
             "a".repeat(MAX_OSC52_TEXT_BYTES - 1).into_bytes(),
             "the three-byte character must be dropped whole, not split"
         );
-    }
-
-    #[test]
-    fn osc52_keeps_the_tmux_and_screen_wrappers_around_a_clipped_payload() {
-        let payload = "a".repeat(MAX_OSC52_TEXT_BYTES + 16);
-        let clipped = &payload[..MAX_OSC52_TEXT_BYTES];
-
-        let mut writer = RecordingWriter::default();
-        write_osc52_to(&mut writer, Osc52Transport::Tmux, &payload).unwrap();
-        assert_eq!(
-            String::from_utf8(writer.written).unwrap(),
-            osc52_sequence(Osc52Transport::Tmux, clipped)
-        );
-        assert!(
-            osc52_sequence(Osc52Transport::Tmux, clipped).starts_with("\x1b]52;c;"),
-            "tmux receives bare OSC 52 so default set-clipboard forwards it without allow-passthrough"
-        );
-
-        let mut writer = RecordingWriter::default();
-        write_osc52_to(&mut writer, Osc52Transport::Screen, &payload).unwrap();
-        assert_eq!(
-            String::from_utf8(writer.written).unwrap(),
-            osc52_sequence(Osc52Transport::Screen, clipped)
-        );
-        assert!(
-            osc52_sequence(Osc52Transport::Screen, clipped).starts_with("\x1bP\x1b]52;c;"),
-            "screen still needs the passthrough for a clipped payload"
-        );
-    }
-
-    #[test]
-    fn clipboard_text_is_clipped_on_a_character_boundary() {
-        let mut text = "a".repeat(MAX_CLIPBOARD_BYTES - 1);
-        text.push('€');
-        assert!(truncate_clipboard_text(&mut text));
-        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES - 1);
-        assert!(text.ends_with('a'), "the split character is gone whole");
-
-        let mut exact = "a".repeat(MAX_CLIPBOARD_BYTES);
-        assert!(!truncate_clipboard_text(&mut exact));
-        assert_eq!(exact.len(), MAX_CLIPBOARD_BYTES);
-    }
-
-    #[test]
-    fn clipboard_copy_request_clips_every_source_to_the_limit() {
-        let exact = "ä".repeat(MAX_CLIPBOARD_BYTES / 2);
-        assert_eq!(clipboard_copy_request(exact.clone(), false), (exact, false));
-
-        // A transcript selection arrives with no limit of its own.
-        let long = "ä".repeat(MAX_CLIPBOARD_BYTES);
-        let (text, truncated) = clipboard_copy_request(long, false);
-        assert_eq!(text.len(), MAX_CLIPBOARD_BYTES);
-        assert_eq!(text.chars().count(), MAX_CLIPBOARD_BYTES / 2);
-        assert!(truncated, "an oversized selection is reported as truncated");
-
-        let (_, truncated) = clipboard_copy_request("hi".to_owned(), true);
-        assert!(truncated, "a truncation the caller reported stays reported");
     }
 
     fn clipboard_tool_programs(tools: &[ClipboardTool]) -> Vec<&'static str> {

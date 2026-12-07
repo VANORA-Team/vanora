@@ -1469,16 +1469,13 @@ impl App {
             } => {
                 let subject = match source {
                     ClipboardCopySource::AssistantMessage => "last assistant message",
-                    ClipboardCopySource::PromptInput => "whole prompt input",
                     ClipboardCopySource::TranscriptSelection => "transcript selection",
                     ClipboardCopySource::LanPairingCode => "LAN pairing code",
                     ClipboardCopySource::RelayInvitation => "Relay pairing code",
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::Feedback => "displayed message",
-                    ClipboardCopySource::ImSetup(label) | ClipboardCopySource::Editor(label) => {
-                        label
-                    }
+                    ClipboardCopySource::ImSetup(label) => label,
                 };
                 let (status, delivery) = clipboard_copy_outcome(subject, &text, truncated, attempt);
                 if source == ClipboardCopySource::Feedback {

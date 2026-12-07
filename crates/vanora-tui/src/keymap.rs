@@ -87,8 +87,6 @@ pub(crate) const EDITOR_REDO: &str = "tui.editor.redo";
 pub(crate) const INPUT_NEW_LINE: &str = "tui.input.newLine";
 pub(crate) const INPUT_SUBMIT: &str = "tui.input.submit";
 pub(crate) const INPUT_TAB: &str = "tui.input.tab";
-/// Explicitly copy the active selection or the whole prompt.
-pub(crate) const INPUT_COPY: &str = "tui.input.copy";
 pub(crate) const SELECT_UP: &str = "tui.select.up";
 pub(crate) const SELECT_DOWN: &str = "tui.select.down";
 pub(crate) const SELECT_PAGE_UP: &str = "tui.select.pageUp";
@@ -510,11 +508,6 @@ pub(crate) fn definitions_for(platform: KeybindingPlatform) -> Vec<KeyBindingDef
             default_keys: vec!["tab"],
         },
         KeyBindingDefinition {
-            action: INPUT_COPY,
-            description: "Copy the selection or the focused text input",
-            default_keys: vec!["ctrl+shift+c"],
-        },
-        KeyBindingDefinition {
             action: SELECT_UP,
             description: "Select the previous item",
             default_keys: vec!["up"],
@@ -813,7 +806,6 @@ fn legacy_action_alias(action: &str) -> Option<&'static str> {
         "treeUnfoldOrDown" => TREE_UNFOLD_OR_DOWN,
         "treeEditLabel" => TREE_EDIT_LABEL,
         "treeToggleLabelTimestamp" => TREE_TOGGLE_LABEL_TIMESTAMP,
-        "copy" => INPUT_COPY,
         _ => return None,
     })
 }
@@ -1565,7 +1557,6 @@ mod tests {
         assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["Shift+L"]);
         assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["Shift+T"]);
         assert_eq!(keymap.action_keys(SESSION_RENAME), ["Ctrl+R"]);
-        assert_eq!(keymap.action_keys(INPUT_COPY), ["Ctrl+Shift+C"]);
         assert!(keymap.diagnostics().is_empty());
     }
 

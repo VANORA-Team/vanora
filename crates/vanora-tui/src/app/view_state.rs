@@ -672,8 +672,7 @@ impl App {
         self.status = status;
         self.set_flash(
             match delivery {
-                ClipboardCopyDelivery::System => CLIPBOARD_COPIED_FLASH,
-                ClipboardCopyDelivery::Terminal => "Sent to terminal",
+                ClipboardCopyDelivery::Copied => CLIPBOARD_COPIED_FLASH,
                 ClipboardCopyDelivery::Failed => CLIPBOARD_COPY_FAILED_FLASH,
             },
             CLIPBOARD_FLASH_DURATION,
