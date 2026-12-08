@@ -611,21 +611,23 @@ impl Transcript {
             return;
         };
         let image_width_cells = self.image_width_cells;
-        detail.image_previews.clear();
-        detail.image_previews.push(render_image_preview_with_width(
+        detail.image_previews.push(ImagePreview::from_block(
             first_image,
             image_width_cells,
+            &mut self.image_rasters,
         ));
         let mut rendered_previews = 1usize;
         let per_result_limit = MAX_TOOL_IMAGE_PREVIEWS.min(available_previews);
         for image in images.by_ref().take(per_result_limit.saturating_sub(1)) {
-            detail
-                .image_previews
-                .push(render_image_preview_with_width(image, image_width_cells));
+            detail.image_previews.push(ImagePreview::from_block(
+                image,
+                image_width_cells,
+                &mut self.image_rasters,
+            ));
             rendered_previews = rendered_previews.saturating_add(1);
         }
         if images.next().is_some() {
-            detail.image_previews.push(widgets::text::raw_rows(&format!(
+            detail.image_previews.push(ImagePreview::notice(format!(
                 "[Additional image previews omitted (limit: {MAX_TOOL_IMAGE_PREVIEWS} per tool result, {MAX_TRANSCRIPT_IMAGE_PREVIEWS} per transcript).]"
             )));
         }
@@ -700,8 +702,11 @@ impl Transcript {
         let mut preview_count = 0usize;
         for image in images.by_ref().take(allowed) {
             let index = self.inline_previews.len();
-            self.inline_previews
-                .push(render_image_preview_with_width(image, image_width_cells));
+            self.inline_previews.push(ImagePreview::from_block(
+                image,
+                image_width_cells,
+                &mut self.image_rasters,
+            ));
             self.push_escaped_str(&transcript_image_marker(index));
             self.push_escaped_str("\n");
             preview_count = preview_count.saturating_add(1);
@@ -801,6 +806,20 @@ impl Transcript {
         }
         let insert_at = self.history_insert_offset();
         let history_image_preview_count = history.image_preview_count;
+        let raster_offset = self.image_rasters.len();
+        let kept_rasters = MAX_TRANSCRIPT_IMAGE_PREVIEWS
+            .saturating_sub(raster_offset)
+            .min(history.image_rasters.len());
+        self.image_rasters
+            .extend(history.image_rasters.into_iter().take(kept_rasters));
+        for preview in history.inline_previews.iter_mut().chain(
+            history
+                .tool_details
+                .values_mut()
+                .flat_map(|detail| &mut detail.image_previews),
+        ) {
+            preview.remap_raster(raster_offset, kept_rasters);
+        }
         let mut detail_ids = HashMap::new();
         for (old_id, detail) in history.tool_details {
             self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);

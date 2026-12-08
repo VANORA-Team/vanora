@@ -248,7 +248,7 @@ fn draw_transcript_window_with(
             start_row: 0,
             rows: output_rows,
             left_pad: output_pad,
-            image_protocol,
+            image_cell_size: image_protocol.is_enabled().then(ImageCellSize::default),
             selectable,
             outer_width: None,
             viewport_offset: (0, 0),

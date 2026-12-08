@@ -16,10 +16,8 @@ fn draft_images_have_previews_and_labels_above_the_editor() {
     let (rows, drawn) = draw_rows(&app, &[], 80, 20);
     let input_row = usize::from(drawn.editor_input.unwrap().first_row);
     assert!(rows[input_row].contains("[Image #1]"), "{rows:?}");
-    assert!(
-        rows[..input_row].iter().any(|row| row.contains("│▀")),
-        "{rows:?}"
-    );
+    assert!(drawn.images.is_empty());
+    assert!(rows.iter().all(|row| !row.contains("│▀")), "{rows:?}");
     assert!(!rows[input_row].contains(widgets::composer::PLACEHOLDER));
     assert!(app.expanded_prompt().is_empty());
 
@@ -45,7 +43,7 @@ fn draft_images_have_previews_and_labels_above_the_editor() {
             .iter()
             .all(|image| usize::from(image.area.bottom()) < input_row)
     );
-    let native_preview = image::load_from_memory(&drawn.images[0].png()).unwrap();
+    let native_preview = image::load_from_memory(&drawn.images[0].raster.png).unwrap();
     assert!(native_preview.width() >= 40 && native_preview.height() >= 10);
     assert_eq!(app.expanded_prompt(), "Compare the two images.");
 
@@ -254,7 +252,7 @@ fn draw_document_opening(
             start_row: 1,
             rows,
             left_pad: 0,
-            image_protocol: ImageProtocol::Off,
+            image_cell_size: None,
             selectable: true,
             outer_width: None,
             viewport_offset: (0, 0),
@@ -2344,7 +2342,11 @@ fn a_read_result_image_appears_inline_when_it_arrives() {
     let hit = drawn.tool_cards.first().expect("the read card is visible");
     let card = &rows[usize::from(hit.first_row)..=usize::from(hit.last_row)];
     assert!(card[0].contains("read shot.png"), "{card:?}");
-    assert!(card.iter().any(|row| row.contains('▀')), "{card:?}");
+    assert!(
+        card.iter()
+            .any(|row| row.contains("Image preview · image/png")),
+        "{card:?}"
+    );
     assert!(!hit.scrollable);
     let wheel = mouse_event(MouseEventKind::ScrollDown, hit.first_row + 1, 4);
     assert!(crate::conversation::card_wheel(&mut app, &drawn, wheel).is_none());

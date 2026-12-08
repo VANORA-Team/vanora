@@ -35,8 +35,10 @@ pub(crate) struct Transcript {
     /// Deduplicates `TurnEnd(aborted)` and `AgentCancelled` within the same interrupted turn.
     pub(crate) interrupted_notice_shown: bool,
     pub(crate) image_preview_count: usize,
-    /// The rendered inline image previews, indexed by the marker that places them in `text`.
-    pub(crate) inline_previews: Vec<Vec<Line<'static>>>,
+    /// Inline image previews, indexed by the marker that places them in `text`.
+    pub(crate) inline_previews: Vec<ImagePreview>,
+    /// Rasters shared by the cached inline and tool image rows.
+    pub(crate) image_rasters: Vec<Arc<ImageRaster>>,
     /// Whether new tool-result and message images become previews.
     pub(crate) image_previews_enabled: bool,
     /// The thumbnail width in terminal cells for new image previews.
@@ -81,6 +83,7 @@ impl Default for Transcript {
             interrupted_notice_shown: false,
             image_preview_count: 0,
             inline_previews: Vec::new(),
+            image_rasters: Vec::new(),
             image_previews_enabled: true,
             image_width_cells: TOOL_IMAGE_THUMBNAIL_WIDTH,
             tool_order: Vec::new(),
@@ -141,7 +144,6 @@ pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 16_384;
 pub(crate) const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
-pub(crate) const TOOL_IMAGE_THUMBNAIL_HEIGHT: u32 = 18;
 pub(crate) const MAX_PROMPT_IMAGES: usize = 3;
 const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
 pub(crate) const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;

@@ -58,7 +58,7 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
                 start_row: 0,
                 rows: 40,
                 left_pad: 0,
-                image_protocol: ImageProtocol::Off,
+                image_cell_size: None,
                 selectable: true,
                 outer_width: None,
                 viewport_offset: (0, 0),
@@ -938,7 +938,8 @@ fn legacy_render_transcript(
                     .ok()
                     .and_then(|index| transcript.inline_previews.get(index));
                 match preview {
-                    Some(preview) => rendered.push_str(&crate::widgets::text::to_ansi(preview)),
+                    Some(preview) => rendered
+                        .push_str(&crate::widgets::text::to_ansi(&preview.rows(width, None))),
                     None => rendered.push_str("[image preview unavailable]"),
                 }
                 rest = &marker_body[marker_end + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];

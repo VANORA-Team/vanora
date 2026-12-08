@@ -86,8 +86,12 @@ While a run is active, the working row displays the cumulative model turns
 since your last message (spanning automatic goal continuations), and the
 context gauge updates per turn and during streaming before settling to the
 session's recorded total. Replies starting with `<thinking>` render in a
-collapsible section with trailing text left visible, and images returned by
-`read` render inline in their tool cards.
+collapsible section with trailing text left visible. Images returned by `read`
+appear in their tool cards. Vanora uses Kitty graphics or iTerm2 inline images
+to display previews scaled to fit the conversation, including previews of
+message attachments. Terminals without either protocol show the image format
+and dimensions. In `/settings`, **Image width** controls the maximum preview
+width in terminal columns for new images.
 
 ### Commands while the agent works
 

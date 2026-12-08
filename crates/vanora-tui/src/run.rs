@@ -4204,6 +4204,13 @@ async fn run_with_args(
                     if rows.feedback.is_some() {
                         paint_flash_in(frame, app, crate::draw::frame_viewport(frame.area()));
                     }
+                    if image_protocol == ImageProtocol::Iterm2 {
+                        image_protocol::repaint_iterm2_cells(
+                            frame,
+                            &last_rows.images,
+                            &rows.images,
+                        );
+                    }
                     rows
                 },
                 |rows| {

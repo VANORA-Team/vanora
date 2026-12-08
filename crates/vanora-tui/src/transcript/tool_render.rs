@@ -14,7 +14,7 @@ pub(crate) struct ToolCallDetails {
     pub(crate) result_details: Option<Value>,
     pub(crate) finished: bool,
     pub(crate) output_truncated: bool,
-    pub(crate) image_previews: Vec<Vec<Line<'static>>>,
+    pub(crate) image_previews: Vec<ImagePreview>,
     pub(crate) is_error: bool,
     pub(crate) duration_ms: Option<u64>,
 }

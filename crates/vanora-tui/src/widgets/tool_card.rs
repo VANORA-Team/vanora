@@ -15,8 +15,8 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::{
-    ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme, tool_call_title,
-    widgets::text,
+    ImageCellSize, ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme,
+    tool_call_title, widgets::text,
 };
 
 mod details;
@@ -239,6 +239,7 @@ pub(crate) fn render_with_inset(
             focused,
             viewport: None,
             viewport_focused: false,
+            image_cell_size: None,
         },
         width,
         workspace_root,
@@ -259,6 +260,7 @@ pub(crate) struct CardView {
     /// Whether the viewport has the focus the wheel and Esc act on; it is framed in the accent
     /// color while it does.
     pub(crate) viewport_focused: bool,
+    pub(crate) image_cell_size: Option<ImageCellSize>,
 }
 
 /// Where a viewport's window sits in the card body it scrolls, as its render laid it out.
@@ -352,14 +354,14 @@ pub(crate) fn render_card(
         let lines = if inline_image {
             frame_card(
                 collapsed_title(detail, workspace_root, &card),
-                full_body(detail, &card),
+                full_body(detail, &card, width, view.image_cell_size),
                 None,
                 &card,
                 view.focused,
                 width,
             )
         } else {
-            expanded(detail, view.focused, &card, width)
+            expanded(detail, view, &card, width)
         };
         return CardRows {
             lines,
@@ -377,7 +379,7 @@ pub(crate) fn render_card(
         &card,
     );
     match view.viewport {
-        Some(offset) if scrollable => {
+        Some(_) if scrollable => {
             // The viewport keeps at least the collapsed card's height, so focusing it never
             // shrinks the card under the pointer.
             let collapsed_body = lines.len().saturating_sub(3);
@@ -386,9 +388,8 @@ pub(crate) fn render_card(
                 &card,
                 collapsed_title(detail, workspace_root, &card),
                 width,
-                offset,
+                view,
                 collapsed_body,
-                view.viewport_focused,
             );
             CardRows {
                 lines,
@@ -415,18 +416,20 @@ fn viewport(
     card: &CardStyle,
     title: Vec<Span<'static>>,
     inner: usize,
-    offset: Option<usize>,
+    view: CardView,
     collapsed_body: usize,
-    focused: bool,
 ) -> (Vec<Line<'static>>, ViewportGeometry, Vec<Line<'static>>) {
-    let rows = text::wrap_lines(&full_body(detail, card), inner);
+    let focused = view.viewport_focused;
+    let rows = text::wrap_lines(&full_body(detail, card, inner, view.image_cell_size), inner);
     let total = rows.len().max(1);
     let height = collapsed_body
         .clamp(VIEWPORT_MIN_ROWS, VIEWPORT_MAX_ROWS)
         .min(total);
     let max = total - height;
     // A command's output is read from its end, the way its collapsed preview showed it.
-    let start = offset
+    let start = view
+        .viewport
+        .flatten()
         .unwrap_or(if matches!(detail.name.as_str(), "bash" | "write_stdin") {
             max
         } else {
@@ -648,7 +651,7 @@ fn collapsed(
 
 fn expanded(
     detail: &ToolCallDetails,
-    focused: bool,
+    view: CardView,
     card: &CardStyle,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -667,13 +670,18 @@ fn expanded(
         text::decoration(card.row("muted")),
         " · − Hide details",
     ));
-    let body = full_body(detail, card);
-    frame_card(title, body, bash_timer(detail), card, focused, width)
+    let body = full_body(detail, card, width, view.image_cell_size);
+    frame_card(title, body, bash_timer(detail), card, view.focused, width)
 }
 
 /// The full card body: the call's result (or its input and result for a tool without a
 /// result renderer), its details, notices and image previews.
-fn full_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static>> {
+fn full_body(
+    detail: &ToolCallDetails,
+    card: &CardStyle,
+    width: usize,
+    image_cell_size: Option<ImageCellSize>,
+) -> Vec<Line<'static>> {
     let mut rows = Rows::new();
     let result_only = shows_result_only(&detail.name);
     if result_only {
@@ -732,13 +740,7 @@ fn full_body(detail: &ToolCallDetails, card: &CardStyle) -> Vec<Line<'static>> {
         if preview_index > 0 {
             rows.newline();
         }
-        rows.push_lines(image_preview.clone());
-        if image_preview
-            .last()
-            .is_none_or(|row| text::line_width(row) > 0)
-        {
-            rows.newline();
-        }
+        rows.push_lines(image_preview.rows(width, image_cell_size));
     }
     let mut body = rows.finish();
     while body.last().is_some_and(|row| text::line_width(row) == 0) {

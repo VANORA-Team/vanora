@@ -1028,166 +1028,83 @@ fn resumed_user_messages_fill_the_prompt_history_oldest_first() {
     );
 }
 
-/// A 40x10 RGBA PNG: the thumbnail fills 36 columns and 9 pixel rows, so the preview paints
-/// five rows of 36 half-block cells.
+/// A 40×10 RGBA PNG with varying colors and transparency.
 const PREVIEW_PNG: &[u8] = include_bytes!("../../tests/fixtures/preview.png");
 
-/// The ANSI an image tool result records for its thumbnail, around the fixture PNG.
-fn preview_body() -> Vec<Line<'static>> {
-    render_image_preview(&json!({
+fn preview_block() -> Value {
+    json!({
+        "type": "image",
         "mimeType": "image/png",
         "data": STANDARD.encode(PREVIEW_PNG),
-    }))
+    })
 }
 
 #[test]
-fn a_capable_terminal_gets_the_thumbnail_rectangle_as_an_image_placement() {
+fn a_capable_terminal_places_the_png_at_the_preview_size() {
     init_test_theme();
-    let app = test_app();
-    let body = preview_body();
+    let mut app = test_app();
+    let preview = ImagePreview::from_block(&preview_block(), 36, &mut app.transcript.image_rasters);
+    let body = preview.rows(38, Some(ImageCellSize::default()));
     let (buffer, hits) =
         draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Kitty);
-    let images = hits.images;
-
     assert_eq!(
         row_symbols(&buffer, 0),
         format!("{:<40}", " Image preview · image/png · 40×10")
     );
-    assert_eq!(images.len(), 1, "one preview is one placement");
-    let area = images[0].area;
-    assert_eq!(
-        area,
-        Rect {
-            x: 1,
-            y: 1,
-            width: 36,
-            height: 5
-        },
-        "the placement covers the rows and columns the thumbnail painted"
-    );
-    assert!(matches!(
-        &images[0].pixels,
-        crate::image_protocol::ImagePixels::Cells(cells) if cells.len() == 36 * 5
-    ));
-    for row in area.y..area.y + area.height {
-        assert_eq!(
-            row_symbols(&buffer, row),
-            " ".repeat(usize::from(buffer.area.width)),
-            "every thumbnail cell is blanked under the image"
-        );
+    assert_eq!(hits.images.len(), 1);
+    let image = &hits.images[0];
+    assert_eq!(image.area, Rect::new(1, 1, 36, 5));
+    assert_eq!(image.raster.png.as_ref(), PREVIEW_PNG);
+    for row in image.area.y..image.area.bottom() {
+        assert_eq!(row_symbols(&buffer, row), " ".repeat(40));
     }
 }
 
 #[test]
-fn an_off_terminal_keeps_the_thumbnail_cells() {
+fn an_off_terminal_shows_only_the_preview_label() {
     init_test_theme();
-    let app = test_app();
-    let body = preview_body();
+    let mut app = test_app();
+    let preview = ImagePreview::from_block(&preview_block(), 36, &mut app.transcript.image_rasters);
+    let body = preview.rows(38, None);
     let (buffer, hits) =
         draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Off);
-    let images = hits.images;
-
-    assert!(images.is_empty(), "no protocol means no placement");
-    for row in 1..6u16 {
-        assert_eq!(
-            row_symbols(&buffer, row).trim_end(),
-            format!(" {}", "▀".repeat(36)),
-            "row {row} keeps the half blocks it always painted"
-        );
-        assert!(
-            matches!(buffer[(1, row)].fg, Color::Rgb(..)),
-            "the cells keep the pixel colours"
-        );
-    }
+    assert!(hits.images.is_empty());
+    assert_eq!(body.len(), 2, "only a label and its trailing newline");
+    assert_eq!(
+        row_symbols(&buffer, 0).trim(),
+        "Image preview · image/png · 40×10"
+    );
+    assert_eq!(row_symbols(&buffer, 1), " ".repeat(40));
 }
 
 #[test]
-fn a_preview_cut_by_the_window_keeps_its_thumbnail() {
+fn a_preview_cut_by_the_window_does_not_cover_other_rows() {
     init_test_theme();
-    let app = test_app();
-    let body = preview_body();
-    // Three rows show the last two thumbnail rows and the empty row after them, so the
-    // preview's first three rows are scrolled out of the window.
+    let mut app = test_app();
+    let preview = ImagePreview::from_block(&preview_block(), 36, &mut app.transcript.image_rasters);
+    let body = preview.rows(38, Some(ImageCellSize::default()));
     let (buffer, hits) =
         draw_transcript_window_with(&app, &body, 40, 6, 3, 1, false, ImageProtocol::Kitty);
-    let images = hits.images;
-
-    assert!(
-        images.is_empty(),
-        "a placement needs the whole preview: the missing rows are unknown"
-    );
-    assert!(
-        row_symbols(&buffer, 0).starts_with(&format!(" {}", "▀".repeat(36))),
-        "the cut preview keeps the thumbnail cells it painted"
-    );
+    assert!(hits.images.is_empty());
+    assert_eq!(row_symbols(&buffer, 0), " ".repeat(40));
 }
 
 #[test]
-fn a_tool_card_preview_paints_thumbnail_cells_the_placement_can_read() {
+fn a_tool_card_preview_fits_the_card_and_retains_its_raster() {
     init_test_theme();
     let mut transcript = Transcript::default();
     transcript.begin_markdown();
     transcript.push_str("showing an image\n");
     transcript.end_markdown();
     push_tool_call(&mut transcript, "call", "screenshot", "saved\n");
-    transcript.record_tool_result_images(
-        "call",
-        &[json!({
-            "type": "image",
-            "mimeType": "image/png",
-            "data": test_png_base64(),
-        })],
-    );
+    transcript.record_tool_result_images("call", &[preview_block()]);
     let detail_id = transcript.call_detail_ids["call"];
-    // The card's own rows carry the thumbnail cells; the graphics protocol reads them from the
-    // frame the production pipeline paints.
-    let rows = transcript
-        .with_rendered(
-            &TranscriptRenderRequest {
-                expanded: &HashSet::from([detail_id]),
-                all_tool_details_expanded: false,
-                focused: None,
-                width: 38,
-                workspace_root: None,
-                hide_thinking: false,
-                toggled_thinking: &HashSet::new(),
-                summary_cards_expanded: false,
-                toggled_summary_cards: &HashSet::new(),
-                tool_details_key: "ctrl+o",
-            },
-            |rendered| {
-                (0..rendered.line_count())
-                    .map(|index| rendered.line(index).clone())
-                    .collect::<Vec<_>>()
-            },
-        )
-        .iter()
-        .filter_map(preview_row_cells)
-        .collect::<Vec<_>>();
-
-    assert!(!rows.is_empty(), "the expanded card paints the preview");
-    assert!(
-        rows.iter()
-            .all(|row| row.column == 2 && row.cells.len() == 27),
-        "every thumbnail row paints 27 half-block cells inside the card's frame"
-    );
-}
-
-#[test]
-fn an_inline_message_preview_paints_rows_the_placement_can_read() {
-    init_test_theme();
-    let mut transcript = Transcript::default();
-    transcript.record_inline_image_blocks(std::iter::once(&json!({
-        "type": "image",
-        "mimeType": "image/png",
-        "data": STANDARD.encode(PREVIEW_PNG),
-    })));
-    let body = transcript.with_rendered(
+    transcript.with_rendered_images(
         &TranscriptRenderRequest {
-            expanded: &HashSet::new(),
+            expanded: &HashSet::from([detail_id]),
             all_tool_details_expanded: false,
             focused: None,
-            width: 40,
+            width: 24,
             workspace_root: None,
             hide_thinking: false,
             toggled_thinking: &HashSet::new(),
@@ -1195,28 +1112,49 @@ fn an_inline_message_preview_paints_rows_the_placement_can_read() {
             toggled_summary_cards: &HashSet::new(),
             tool_details_key: "ctrl+o",
         },
+        Some(ImageCellSize::default()),
         |rendered| {
-            (0..rendered.line_count())
-                .map(|index| rendered.line(index).clone())
-                .collect::<Vec<_>>()
+            let rows = (0..rendered.line_count())
+                .filter_map(|index| image_preview_row(rendered.line(index)))
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 3);
+            for (offset, row) in rows.into_iter().enumerate() {
+                assert_eq!(row.offset, offset);
+                assert_eq!(row.column, 2);
+                assert_eq!(row.columns, 20);
+                assert_eq!(
+                    transcript.image_rasters[row.raster_index].png.as_ref(),
+                    PREVIEW_PNG
+                );
+            }
         },
     );
+}
 
-    let rows = body
-        .iter()
-        .filter_map(preview_row_cells)
-        .collect::<Vec<_>>();
+#[test]
+fn an_inline_message_preview_keeps_its_image_when_history_is_merged() {
+    init_test_theme();
+    let mut app = test_app();
+    let mut history = Transcript::default();
+    history.record_inline_image_blocks(std::iter::once(&preview_block()));
+    app.transcript.push_str("header\n\n");
+    app.transcript
+        .record_inline_image_blocks(std::iter::once(&preview_block()));
+    app.transcript.merge_history_after_header(history);
 
-    assert_eq!(
-        rows.len(),
-        5,
-        "the inline marker paints the five thumbnail rows"
-    );
-    assert!(
-        rows.iter()
-            .all(|row| row.column == 0 && row.cells.len() == 36),
-        "the inline preview paints 36 half-block cells from the first column"
-    );
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 40)).unwrap();
+    let mut frame = terminal.get_frame();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert_eq!(drawn.images.len(), 2);
+    assert!(Arc::ptr_eq(
+        &drawn.images[0].raster,
+        &app.transcript.image_rasters[1]
+    ));
+    assert!(Arc::ptr_eq(
+        &drawn.images[1].raster,
+        &app.transcript.image_rasters[0]
+    ));
+    assert!(drawn.images[0].area.bottom() <= drawn.images[1].area.y);
 }
 
 #[test]

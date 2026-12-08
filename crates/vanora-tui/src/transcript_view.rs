@@ -13,7 +13,7 @@ pub(crate) struct DrawnRows {
     pub(crate) thinking_runs: Vec<(usize, u16)>,
     /// Screen row of every visible summary-card row, with its entry id.
     pub(crate) summary_cards: Vec<(EntryId, u16)>,
-    /// The screen rectangle and painted cells of every visible image preview.
+    /// The screen rectangle and raster of every visible image preview.
     pub(crate) images: Vec<ImagePlacement>,
     pub(crate) tabs: Vec<TabHit>,
     /// The selectable transcript rows and their geometry, empty when nothing was selectable.
@@ -444,8 +444,8 @@ pub(crate) struct TranscriptWindow {
     pub(crate) rows: usize,
     /// Blank columns the transcript leaves on each side of its rows.
     pub(crate) left_pad: usize,
-    /// Whether an image preview keeps its thumbnail cells or is replaced by a placed image.
-    pub(crate) image_protocol: ImageProtocol,
+    /// Cell dimensions when terminal graphics are available.
+    pub(crate) image_cell_size: Option<ImageCellSize>,
     /// Whether the painted rows are selectable transcript text.
     pub(crate) selectable: bool,
     /// Outer terminal width when painting inside an inset viewport; `None` uses `frame.area().width`.
@@ -1074,127 +1074,27 @@ pub(crate) fn paint_transcript_row(
     paint_line(frame, usize::from(row), line);
 }
 
-/// The half-block cells one painted row of an image preview covers.
-pub(crate) struct PreviewRow {
-    /// Screen column of the first thumbnail cell in the row.
-    pub(crate) column: u16,
-    /// The cells the row paints, one per half-block.
-    pub(crate) cells: Vec<PreviewCell>,
-}
-
-/// Reads one row as thumbnail cells: optional blank padding, a run of half-block cells carrying
-/// their pixel colours, and optional blank padding after them.
-///
-/// The thumbnail is the only producer of rows built like this, so a row that has any other text
-/// in it reports nothing.
-pub(crate) fn preview_row_cells(line: &Line<'_>) -> Option<PreviewRow> {
-    let mut column = 0usize;
-    let mut start = None;
-    let mut cells = Vec::new();
-    let mut trailing = false;
-    for span in &line.spans {
-        let content = span.content.as_ref();
-        if content.is_empty() {
-            continue;
-        }
-        if !trailing && content.chars().all(|character| character == '▀') {
-            let cell = image_protocol::preview_cell(&span.style)?;
-            start.get_or_insert(column);
-            for _ in 0..content.chars().count() {
-                cells.push(cell);
-            }
-            column += content.chars().count();
-            continue;
-        }
-        // Blanks and the rails of a card frame surround the thumbnail without being part of it.
-        if !content
-            .chars()
-            .all(|character| character == ' ' || character == '│')
+/// A complete preview must fit in the transcript window and any card viewport it crosses.
+pub(crate) fn visible_image_preview(
+    lines: &TranscriptLines<'_>,
+    first_line: usize,
+    visible_rows: usize,
+) -> Option<ImagePreviewRow> {
+    let first = image_preview_row(lines.line(first_line))?;
+    if first.offset != 0 || first.rows > visible_rows {
+        return None;
+    }
+    for offset in 1..first.rows {
+        if image_preview_row(lines.line(first_line + offset))
+            != Some(ImagePreviewRow { offset, ..first })
         {
             return None;
         }
-        if cells.is_empty() {
-            column += content.chars().count();
-        } else {
-            trailing = true;
-        }
     }
-    Some(PreviewRow {
-        column: u16::try_from(start?).unwrap_or(u16::MAX),
-        cells,
-    })
+    Some(first)
 }
 
-/// One run of visible thumbnail rows and the cells they painted.
-pub(crate) struct PreviewRun {
-    pub(crate) column: u16,
-    pub(crate) columns: u16,
-    pub(crate) rows: usize,
-    pub(crate) cells: Vec<PreviewCell>,
-}
-
-/// The thumbnail run starting at visible row `first_row`, when the whole preview is inside the
-/// painted window.
-///
-/// A run that starts or ends against the window edge, with more thumbnail rows on the other side,
-/// is part of a preview the window cut: the cells of its missing rows are unknown, so placing it
-/// would draw the wrong pixels in a rectangle that is too small. Those rows keep their thumbnail.
-pub(crate) fn preview_run(
-    lines: &TranscriptLines<'_>,
-    start: usize,
-    first_row: usize,
-    visible: usize,
-) -> Option<PreviewRun> {
-    let first_line = start + first_row;
-    let first = preview_row_cells(lines.line(first_line))?;
-    let columns = u16::try_from(first.cells.len()).ok()?;
-    if columns == 0 {
-        return None;
-    }
-    if first_line > 0
-        && preview_row_cells(lines.line(first_line - 1))
-            .is_some_and(|row| row.cells.len() == usize::from(columns))
-    {
-        return None;
-    }
-    let mut run = PreviewRun {
-        column: first.column,
-        columns,
-        rows: 1,
-        cells: first.cells,
-    };
-    while run.rows < visible - first_row {
-        let Some(next) = preview_row_cells(lines.line(first_line + run.rows)) else {
-            break;
-        };
-        if next.column != run.column || next.cells.len() != usize::from(run.columns) {
-            break;
-        }
-        run.cells.extend(next.cells);
-        run.rows += 1;
-    }
-    let after = first_line + run.rows;
-    if after < lines.line_count()
-        && preview_row_cells(lines.line(after))
-            .is_some_and(|row| row.cells.len() == usize::from(run.columns))
-    {
-        return None;
-    }
-    Some(run)
-}
-
-/// The screen rectangle a preview run fills.
-pub(crate) fn preview_area(run: &PreviewRun, screen_row: usize, left_pad: usize) -> Rect {
-    Rect {
-        x: u16::try_from(left_pad + usize::from(run.column)).unwrap_or(u16::MAX),
-        y: u16::try_from(screen_row).unwrap_or(u16::MAX),
-        width: run.columns,
-        height: u16::try_from(run.rows).unwrap_or(u16::MAX),
-    }
-}
-
-/// Blanks one row of the cells the thumbnail painted, so the image is drawn over an empty
-/// rectangle instead of over the characters. The row and its columns stay where they were.
+/// Clear the cells under a raster before the terminal draws it.
 pub(crate) fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
     let area_frame = frame.area();
     let row = area.y.saturating_add(offset);

@@ -89,7 +89,7 @@ use crossterm::{
 use events::*;
 use hyperlinks::{HyperlinkHit, hit_at, line_hyperlink_hits, open_url};
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
-use image_protocol::{ImagePainter, ImagePlacement, ImageProtocol, PreviewCell};
+use image_protocol::{ImageCellSize, ImagePainter, ImagePlacement, ImageProtocol, ImageRaster};
 use input::*;
 #[cfg(test)]
 use legacy_wrap::*;

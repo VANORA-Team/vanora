@@ -5,16 +5,13 @@
 //! graphics probe) is the accurate way, but the reply only arrives from a terminal that speaks
 //! the protocol: everywhere else the read waits out its timeout before the first frame, and the
 //! reply can be mistaken for typed input. Everything here therefore trusts what the terminal
-//! ecosystem already exports about itself, an unrecognised terminal keeps the half-block
-//! thumbnails, and [`OVERRIDE_ENV`] is the escape hatch for a terminal that reports nothing
+//! ecosystem already exports about itself, an unrecognised terminal shows image labels, and
+//! [`OVERRIDE_ENV`] is the escape hatch for a terminal that reports nothing
 //! useful. A runtime query can be added later behind [`ImageProtocol`] without touching the frame
 //! code, which only asks whether the protocol is [`ImageProtocol::Off`].
 //!
-//! The encoder can send a raster thumbnail or reconstruct one from half-block colours. A
-//! terminal that receives no sequence keeps the painted half-blocks.
 
 use std::{
-    borrow::Cow,
     collections::hash_map::DefaultHasher,
     env,
     hash::{Hash, Hasher},
@@ -22,11 +19,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use ratatui::{
-    layout::Rect,
-    style::{Color, Style},
-};
+use ratatui::{Frame, buffer::CellDiffOption, layout::Rect};
 
 /// The environment variable that overrides detection: `kitty`, `iterm`/`iterm2`, or `off`.
 pub(crate) const OVERRIDE_ENV: &str = "VANORA_IMAGE_PROTOCOL";
@@ -41,7 +34,7 @@ pub(crate) const KITTY_CHUNK_BASE64_BYTES: usize = 4096;
 /// The graphics protocol an image is drawn with, derived from the environment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ImageProtocol {
-    /// Draw the half-block thumbnail cells and send no graphics sequence.
+    /// Show image labels and send no graphics sequence.
     #[default]
     Off,
     /// The Kitty graphics protocol (`ESC _ G ... ESC \`).
@@ -53,23 +46,8 @@ pub(crate) enum ImageProtocol {
 impl ImageProtocol {
     /// Detects the protocol of the running terminal from its environment variables.
     ///
-    /// The rules, first match wins:
-    ///
-    /// | input | value | result |
-    /// | --- | --- | --- |
-    /// | `VANORA_IMAGE_PROTOCOL` | `kitty` | [`ImageProtocol::Kitty`] |
-    /// | `VANORA_IMAGE_PROTOCOL` | `iterm`, `iterm2` | [`ImageProtocol::Iterm2`] |
-    /// | `VANORA_IMAGE_PROTOCOL` | `off`, empty, or anything else | [`ImageProtocol::Off`] |
-    /// | `KITTY_WINDOW_ID` | non-empty | [`ImageProtocol::Kitty`] |
-    /// | `KONSOLE_VERSION` | non-empty | [`ImageProtocol::Kitty`] |
-    /// | `TERM_PROGRAM` | `iTerm.app` | [`ImageProtocol::Iterm2`] |
-    /// | `LC_TERMINAL` | `iTerm2` | [`ImageProtocol::Iterm2`] |
-    /// | `TERM` | contains `kitty` | [`ImageProtocol::Kitty`] |
-    /// | anything else | | [`ImageProtocol::Off`] |
-    ///
-    /// An override that names no known protocol turns images off instead of falling through to
-    /// detection: it is the variable a user sets to silence the sequences, so a typo must not
-    /// re-enable them.
+    /// The explicit override wins. Multiplexers take precedence over any inherited terminal
+    /// identifiers because tmux and screen do not reliably forward the graphics sequences.
     pub(crate) fn detect() -> Self {
         Self::detect_with(|variable| env::var(variable).ok())
     }
@@ -85,19 +63,37 @@ impl ImageProtocol {
                 _ => Self::Off,
             };
         }
-        if !value("KITTY_WINDOW_ID").trim().is_empty()
-            || !value("KONSOLE_VERSION").trim().is_empty()
+        let term = value("TERM").to_ascii_lowercase();
+        let program = value("TERM_PROGRAM").to_ascii_lowercase();
+        let has_value = |name| !value(name).trim().is_empty();
+        if has_value("TMUX") || term.starts_with("tmux") || term.starts_with("screen") {
+            return Self::Off;
+        }
+        if matches!(
+            program.as_str(),
+            "kitty" | "ghostty" | "wezterm" | "warpterminal" | "herdr" | "rex"
+        ) || (program == "orca" && value("ORCA_IMAGE_PROTOCOL").eq_ignore_ascii_case("kitty"))
+            || [
+                "KITTY_WINDOW_ID",
+                "KONSOLE_VERSION",
+                "GHOSTTY_RESOURCES_DIR",
+                "WEZTERM_PANE",
+                "WARP_SESSION_ID",
+                "WARP_TERMINAL_SESSION_UUID",
+            ]
+            .into_iter()
+            .any(has_value)
+            || term.contains("ghostty")
         {
             return Self::Kitty;
         }
-        let term_program = value("TERM_PROGRAM");
-        if term_program.eq_ignore_ascii_case("iTerm.app") {
+        if program == "iterm.app"
+            || has_value("ITERM_SESSION_ID")
+            || value("LC_TERMINAL").eq_ignore_ascii_case("iTerm2")
+        {
             return Self::Iterm2;
         }
-        if value("LC_TERMINAL").eq_ignore_ascii_case("iTerm2") {
-            return Self::Iterm2;
-        }
-        if value("TERM").to_ascii_lowercase().contains("kitty") {
+        if term.contains("kitty") {
             return Self::Kitty;
         }
         Self::Off
@@ -109,97 +105,116 @@ impl ImageProtocol {
     }
 }
 
-/// One cell of an image preview: the pixel the half-block paints over it and the pixel below it.
-///
-/// The preview renders two thumbnail pixel rows per terminal row, so the upper pixel is the
-/// foreground of the cell and the lower one its background. The last row of an odd-height
-/// thumbnail has no lower pixel and leaves the background to the terminal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PreviewCell {
-    top: [u8; 3],
-    bottom: Option<[u8; 3]>,
+/// The pixel proportions of a terminal cell. Some terminals report only rows and columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageCellSize {
+    width: u16,
+    height: u16,
 }
 
-/// The pixels a half-block cell paints, when its style carries them.
-pub(crate) fn preview_cell(style: &Style) -> Option<PreviewCell> {
-    let top = rgb(style.fg)?;
-    let bottom = match style.bg {
-        Some(Color::Rgb(red, green, blue)) => Some([red, green, blue]),
-        Some(Color::Reset) | None => None,
-        Some(_) => return None,
-    };
-    Some(PreviewCell { top, bottom })
-}
-
-fn rgb(color: Option<Color>) -> Option<[u8; 3]> {
-    match color {
-        Some(Color::Rgb(red, green, blue)) => Some([red, green, blue]),
-        _ => None,
+impl Default for ImageCellSize {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            height: 2,
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ImagePixels {
-    /// One entry for each painted half-block, in row-major order.
-    Cells(Vec<PreviewCell>),
-    Png(Arc<[u8]>),
+impl ImageCellSize {
+    pub(crate) fn detect() -> Self {
+        let Ok(window) = crossterm::terminal::window_size() else {
+            return Self::default();
+        };
+        let width = window.width.checked_div(window.columns).unwrap_or(0);
+        let height = window.height.checked_div(window.rows).unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Self::default();
+        }
+        Self { width, height }
+    }
+
+    /// Fit a raster within the available cells, rounding to a whole terminal row and column.
+    pub(crate) fn fit(
+        self,
+        (width, height): (u32, u32),
+        max_columns: u16,
+        max_rows: u16,
+    ) -> (u16, u16) {
+        let columns_per_row =
+            f64::from(width) * f64::from(self.height) / (f64::from(height) * f64::from(self.width));
+        let columns = (f64::from(max_rows) * columns_per_row)
+            .floor()
+            .clamp(1.0, f64::from(max_columns.max(1))) as u16;
+        let rows = (f64::from(columns) / columns_per_row)
+            .ceil()
+            .clamp(1.0, f64::from(max_rows.max(1))) as u16;
+        (columns, rows)
+    }
 }
 
-/// One image preview a frame painted and the screen rectangle it occupies.
+/// A PNG prepared once for placement. Its digest is reused during frame diffing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ImageRaster {
+    pub(crate) png: Box<[u8]>,
+    digest: u64,
+}
+
+impl ImageRaster {
+    pub(crate) fn new(png: Vec<u8>) -> Arc<Self> {
+        let mut hasher = DefaultHasher::new();
+        png.hash(&mut hasher);
+        Arc::new(Self {
+            png: png.into_boxed_slice(),
+            digest: hasher.finish(),
+        })
+    }
+}
+
+/// One raster preview and the rectangle it occupies in the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ImagePlacement {
-    /// The screen cells the thumbnail occupies, which is the rectangle the image fills.
     pub(crate) area: Rect,
-    pub(crate) pixels: ImagePixels,
+    pub(crate) raster: Arc<ImageRaster>,
 }
 
 impl ImagePlacement {
-    /// An identity for the thumbnail at its current size, even if its position changes.
+    /// An identity for the image at its current size, even if its position changes.
     fn digest(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.area.width.hash(&mut hasher);
         self.area.height.hash(&mut hasher);
-        self.pixels.hash(&mut hasher);
+        self.raster.digest.hash(&mut hasher);
         hasher.finish()
     }
+}
 
-    /// Encode half-blocks at two pixels per terminal row or reuse the PNG from a raster thumbnail.
-    pub(crate) fn png(&self) -> Cow<'_, [u8]> {
-        let cells = match &self.pixels {
-            ImagePixels::Cells(cells) => cells,
-            ImagePixels::Png(png) => return Cow::Borrowed(png),
-        };
-        let columns = usize::from(self.area.width).max(1);
-        let rows = usize::from(self.area.height).max(1);
-        let last_row_has_bottom =
-            ((rows - 1) * columns..rows * columns).any(|index| cells[index].bottom.is_some());
-        let height = rows * 2 - usize::from(!last_row_has_bottom);
-        let mut rgba = vec![0u8; columns * height * 4];
-        for row in 0..rows {
-            for column in 0..columns {
-                let cell = cells[row * columns + column];
-                let top = (row * 2) * columns + column;
-                rgba[top * 4..top * 4 + 3].copy_from_slice(&cell.top);
-                rgba[top * 4 + 3] = u8::MAX;
-                if let Some(bottom) = cell.bottom {
-                    let pixel = (row * 2 + 1) * columns + column;
-                    if pixel < columns * height {
-                        rgba[pixel * 4..pixel * 4 + 3].copy_from_slice(&bottom);
-                        rgba[pixel * 4 + 3] = u8::MAX;
-                    }
+/// iTerm2 removes inline images as their cells are repainted. Force out any blank cells that
+/// the ordinary text diff would otherwise skip when a placement moves or disappears.
+pub(crate) fn repaint_iterm2_cells(
+    frame: &mut Frame<'_>,
+    previous: &[ImagePlacement],
+    next: &[ImagePlacement],
+) {
+    if previous.len() == next.len()
+        && previous
+            .iter()
+            .zip(next)
+            .all(|(old, new)| old.area == new.area && old.digest() == new.digest())
+    {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for placement in previous {
+        let area = placement.area.intersection(buffer.area);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let cell = &mut buffer[(x, y)];
+                if cell.symbol() == " " {
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
                 }
             }
         }
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png)
-            .write_image(
-                &rgba,
-                columns as u32,
-                height as u32,
-                ExtendedColorType::Rgba8,
-            )
-            .expect("a PNG written into memory cannot fail");
-        Cow::Owned(png)
     }
 }
 
@@ -214,9 +229,8 @@ struct PlacedImage {
 ///
 /// A preview whose cells and rectangle did not change keeps the image the previous frame placed:
 /// the frame's diff repaints none of its cells, so the terminal still shows it. A preview that
-/// moved (scrolled, resized, re-wrapped) and one that disappeared are deleted first, which is
-/// what keeps stale images from surviving a scroll; the Kitty protocol draws images independent
-/// of the cells, so only an explicit delete removes them.
+/// moved or disappeared is deleted explicitly under Kitty. A move within the viewport reuses
+/// Kitty's stored image data. iTerm2 repaints inline images after the old cells are cleared.
 pub(crate) struct ImagePainter {
     protocol: ImageProtocol,
     placed: Vec<PlacedImage>,
@@ -245,6 +259,12 @@ impl ImagePainter {
             return Vec::new();
         }
         let previous = std::mem::take(&mut self.placed);
+        let redraw_iterm2 = self.protocol == ImageProtocol::Iterm2
+            && (previous.len() != placements.len()
+                || previous
+                    .iter()
+                    .zip(placements)
+                    .any(|(old, new)| old.area != new.area || old.digest != new.digest()));
         let mut kept = vec![false; previous.len()];
         let mut placed = Vec::with_capacity(placements.len());
         let mut bytes = Vec::new();
@@ -264,6 +284,9 @@ impl ImagePainter {
                 moved = moved.or(Some(index));
             }
             if let Some(image_id) = unchanged_id {
+                if redraw_iterm2 {
+                    bytes.extend(iterm2_sequence(placement.area, &placement.raster.png));
+                }
                 placed.push(PlacedImage {
                     digest,
                     area: placement.area,
@@ -274,21 +297,20 @@ impl ImagePainter {
             let image_id = match moved {
                 Some(index) => {
                     kept[index] = true;
-                    // The copy at the rows this frame no longer covers goes away first.
-                    bytes.extend(
-                        delete_sequence(self.protocol, previous[index].image_id)
-                            .unwrap_or_default(),
-                    );
                     previous[index].image_id
                 }
                 None => self.next_image_id(),
             };
-            bytes.extend(place_sequence(
-                self.protocol,
-                image_id,
-                placement.area,
-                &placement.png(),
-            ));
+            if moved.is_some() && self.protocol == ImageProtocol::Kitty {
+                bytes.extend(kitty_move_sequence(image_id, placement.area));
+            } else {
+                bytes.extend(place_sequence(
+                    self.protocol,
+                    image_id,
+                    placement.area,
+                    &placement.raster.png,
+                ));
+            }
             placed.push(PlacedImage {
                 digest,
                 area: placement.area,
@@ -320,6 +342,16 @@ fn place_sequence(protocol: ImageProtocol, image_id: u32, area: Rect, png: &[u8]
         ImageProtocol::Kitty => kitty_sequence(image_id, area, png),
         ImageProtocol::Iterm2 => iterm2_sequence(area, png),
     }
+}
+
+fn kitty_move_sequence(image_id: u32, area: Rect) -> Vec<u8> {
+    format!(
+        "\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\\x1b7{}\x1b_Ga=p,C=1,q=2,i={image_id},c={},r={}\x1b\\\x1b8",
+        cursor_to(area),
+        area.width,
+        area.height,
+    )
+    .into_bytes()
 }
 
 /// The Kitty transmission that displays `png` over `area`.
@@ -406,8 +438,7 @@ fn cursor_to(area: Rect) -> String {
 mod tests {
     use super::*;
 
-    /// A 40x10 RGBA PNG: a colour gradient whose alpha varies, so the thumbnail rows carry
-    /// distinct foreground and background colours.
+    /// A 40×10 RGBA PNG with a color gradient and varying alpha.
     const PREVIEW_PNG: &[u8] = include_bytes!("../tests/fixtures/preview.png");
 
     /// One detection case: a label, the environment it reads, and the protocol it must report.
@@ -463,6 +494,26 @@ mod tests {
                 ImageProtocol::Kitty,
             ),
             (
+                "Ghostty advertises its own TERM",
+                vec![("TERM", "xterm-ghostty")],
+                ImageProtocol::Kitty,
+            ),
+            (
+                "WezTerm exports its pane ID",
+                vec![("WEZTERM_PANE", "0")],
+                ImageProtocol::Kitty,
+            ),
+            (
+                "Orca explicitly advertises graphics support",
+                vec![("TERM_PROGRAM", "Orca"), ("ORCA_IMAGE_PROTOCOL", "kitty")],
+                ImageProtocol::Kitty,
+            ),
+            (
+                "tmux takes precedence over inherited Kitty variables",
+                vec![("TERM", "tmux-256color"), ("KITTY_WINDOW_ID", "1")],
+                ImageProtocol::Off,
+            ),
+            (
                 "iTerm2 reports its program",
                 vec![("TERM_PROGRAM", "iTerm.app")],
                 ImageProtocol::Iterm2,
@@ -515,12 +566,12 @@ mod tests {
                 ImageProtocol::Off,
             ),
             (
-                "an unknown override keeps the thumbnails",
+                "an unknown override disables graphics",
                 vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "sixel")],
                 ImageProtocol::Off,
             ),
             (
-                "an empty override keeps the thumbnails",
+                "an empty override disables graphics",
                 vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "")],
                 ImageProtocol::Off,
             ),
@@ -615,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn the_thumbnails_of_an_off_terminal_send_nothing() {
+    fn an_off_terminal_sends_no_graphics_sequences() {
         let area = Rect::new(0, 0, 6, 3);
         assert!(place_sequence(ImageProtocol::Off, 1, area, PREVIEW_PNG).is_empty());
         assert_eq!(delete_sequence(ImageProtocol::Off, 1), None);
@@ -626,27 +677,13 @@ mod tests {
         );
     }
 
-    fn placement(area: Rect, cells: Vec<PreviewCell>) -> ImagePlacement {
+    fn thumbnail(variant: u8) -> ImagePlacement {
+        let mut png = PREVIEW_PNG.to_vec();
+        png.push(variant);
         ImagePlacement {
-            area,
-            pixels: ImagePixels::Cells(cells),
+            area: Rect::new(2, 4, 2, 1),
+            raster: ImageRaster::new(png),
         }
-    }
-
-    fn thumbnail(row: u8) -> ImagePlacement {
-        placement(
-            Rect::new(2, 4, 2, 1),
-            vec![
-                PreviewCell {
-                    top: [row, 0, 0],
-                    bottom: Some([0, row, 0]),
-                },
-                PreviewCell {
-                    top: [0, 0, row],
-                    bottom: Some([row, row, row]),
-                },
-            ],
-        )
     }
 
     #[test]
@@ -674,11 +711,13 @@ mod tests {
         let sequence = String::from_utf8(painter.frame(std::slice::from_ref(&moved))).unwrap();
 
         assert!(
-            sequence.starts_with("\x1b_Ga=d,d=I,i=1,q=2\x1b\\"),
+            sequence.starts_with("\x1b_Ga=d,d=i,i=1,q=2\x1b\\"),
             "the placement at the old rows is deleted first: {sequence:?}"
         );
         assert!(sequence.contains("\x1b[4;3H"), "the image moves up a row");
         assert!(sequence.contains("i=1,c=2,r=1"));
+        assert!(sequence.contains("a=p"));
+        assert!(!sequence.contains("a=T"));
     }
 
     #[test]
@@ -694,6 +733,19 @@ mod tests {
             "\x1b_Ga=d,d=I,i=2,q=2\x1b\\".as_bytes(),
             "the last image is deleted with the one before it"
         );
+    }
+
+    #[test]
+    fn iterm2_repaints_blank_cells_when_an_image_leaves() {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, 8))
+            .expect("test terminal");
+        let mut frame = terminal.get_frame();
+        let previous = frame.buffer_mut().clone();
+        repaint_iterm2_cells(&mut frame, &[thumbnail(1)], &[]);
+        let changed = previous.diff(frame.buffer_mut());
+        assert_eq!(changed.len(), 2);
+        assert_eq!((changed[0].0, changed[0].1), (2, 4));
+        assert_eq!((changed[1].0, changed[1].1), (3, 4));
     }
 
     #[test]
@@ -718,67 +770,13 @@ mod tests {
     }
 
     #[test]
-    fn the_placed_png_rebuilds_the_pixels_the_cells_painted() {
-        let image = placement(
-            Rect::new(0, 0, 2, 2),
-            vec![
-                PreviewCell {
-                    top: [1, 2, 3],
-                    bottom: Some([4, 5, 6]),
-                },
-                PreviewCell {
-                    top: [7, 8, 9],
-                    bottom: Some([10, 11, 12]),
-                },
-                PreviewCell {
-                    top: [13, 14, 15],
-                    bottom: None,
-                },
-                PreviewCell {
-                    top: [16, 17, 18],
-                    bottom: None,
-                },
-            ],
-        );
-
-        let png = image.png();
-        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .expect("the placement encodes a readable PNG")
-            .to_rgba8();
-
-        assert_eq!(
-            decoded.dimensions(),
-            (2, 3),
-            "the odd bottom row is dropped"
-        );
-        assert_eq!(decoded.get_pixel(0, 0).0, [1, 2, 3, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [7, 8, 9, 255]);
-        assert_eq!(decoded.get_pixel(0, 1).0, [4, 5, 6, 255]);
-        assert_eq!(decoded.get_pixel(0, 2).0, [13, 14, 15, 255]);
-    }
-
-    #[test]
-    fn preview_cells_carry_the_half_block_colours() {
-        let cell = Style::new().fg(Color::Rgb(1, 2, 3)).bg(Color::Rgb(4, 5, 6));
-        assert_eq!(
-            preview_cell(&cell),
-            Some(PreviewCell {
-                top: [1, 2, 3],
-                bottom: Some([4, 5, 6]),
-            })
-        );
-        let last_row = Style::new().fg(Color::Rgb(1, 2, 3)).bg(Color::Reset);
-        assert_eq!(
-            preview_cell(&last_row),
-            Some(PreviewCell {
-                top: [1, 2, 3],
-                bottom: None,
-            })
-        );
-        assert_eq!(
-            preview_cell(&Style::new().fg(Color::Rgb(1, 2, 3))).and_then(|cell| cell.bottom),
-            None
-        );
-        assert_eq!(preview_cell(&Style::new().fg(Color::Red)), None);
+    fn image_geometry_fits_inside_the_available_cells() {
+        let cells = ImageCellSize {
+            width: 8,
+            height: 16,
+        };
+        assert_eq!(cells.fit((1920, 1080), 36, 9), (32, 9));
+        assert_eq!(cells.fit((1080, 1920), 36, 9), (10, 9));
+        assert_eq!(cells.fit((1920, 1080), 14, 9), (14, 4));
     }
 }

@@ -96,7 +96,9 @@ fn collapsed_read_preview_handles_empty_running_and_image_reads() {
         Some("Read image file [image/png]\n[Image resized from 1200x2670 to 899x2000.]".to_owned());
     preview_image
         .image_previews
-        .push(vec![text::line(vec![text::plain("▀")])]);
+        .push(crate::ImagePreview::notice(
+            "Image preview · image/png · 6×4",
+        ));
     let card = render_card(&preview_image, CardView::default(), 80, None, "Ctrl+O");
     assert_eq!(
         card_texts(&card.lines),
@@ -104,7 +106,7 @@ fn collapsed_read_preview_handles_empty_running_and_image_reads() {
             "read shot.png",
             "Read image file [image/png]",
             "[Image resized from 1200x2670 to 899x2000.]",
-            "▀",
+            "Image preview · image/png · 6×4",
             ""
         ]
     );
@@ -146,6 +148,7 @@ fn collapsed_read_card_summarises_success_and_opens_a_highlighted_viewport() {
             focused: false,
             viewport: Some(None),
             viewport_focused: true,
+            image_cell_size: None,
         },
         80,
         None,

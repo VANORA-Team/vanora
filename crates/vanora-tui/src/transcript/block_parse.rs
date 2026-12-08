@@ -258,7 +258,10 @@ impl Transcript {
                         .ok()
                         .and_then(|index| self.inline_previews.get(index))
                     {
-                        Some(preview) => atom.append(preview),
+                        Some(preview) => atom.append(&preview.rows(
+                            width.saturating_sub(usize::from(state.in_user_message_band)),
+                            key.image_cell_size,
+                        )),
                         None => {
                             atom.append(&widgets::text::raw_rows("[image preview unavailable]"))
                         }

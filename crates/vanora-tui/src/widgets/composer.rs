@@ -13,8 +13,8 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    AccessConfirmation, AccessPanel, App, ImagePlacement, InteractionKind, PromptLayout,
-    PromptSelection, RemoteAccess, RemoteGrantPermission, RunState, display_width,
+    AccessConfirmation, AccessPanel, App, ImageCellSize, ImagePlacement, InteractionKind,
+    PromptLayout, PromptSelection, RemoteAccess, RemoteGrantPermission, RunState, display_width,
     highlight_selection_columns, keymap, prompt_selection_columns, sanitize_single_line,
     sanitize_terminal_text, theme, widgets::text,
 };
@@ -44,6 +44,7 @@ pub(crate) fn attachment_previews(
     app: &App,
     width: usize,
     max_rows: usize,
+    cell_size: ImageCellSize,
 ) -> (Vec<Line<'static>>, Vec<ImagePlacement>) {
     if !app.show_images || app.block_images || max_rows < 3 {
         return (Vec::new(), Vec::new());
@@ -54,11 +55,8 @@ pub(crate) fn attachment_previews(
     let mut placements = Vec::new();
     let mut column = 0;
     for thumbnail in thumbnails.iter().flatten() {
-        let Some(first) = thumbnail.rows.first() else {
-            continue;
-        };
-        let height = thumbnail.rows.len();
-        let columns = first.spans.len();
+        let (columns, height) = cell_size.fit(thumbnail.dimensions, 6, 3);
+        let (columns, height) = (usize::from(columns), usize::from(height));
         if height + 2 > max_rows || column + columns + 2 > width {
             continue;
         }
@@ -82,13 +80,13 @@ pub(crate) fn attachment_previews(
                 ));
             } else {
                 row.push(text::span(border, "│"));
-                row.extend(thumbnail.rows[y - 1].spans.iter().cloned());
+                row.push(text::plain(" ".repeat(columns)));
                 row.push(text::span(border, "│"));
             }
         }
         placements.push(ImagePlacement {
             area: Rect::new((x + 1) as u16, 1, columns as u16, height as u16),
-            pixels: crate::image_protocol::ImagePixels::Png(thumbnail.png.clone()),
+            raster: thumbnail.raster.clone(),
         });
         column += columns + 4;
     }

@@ -618,6 +618,7 @@ fn tool_rows(
             focused,
             viewport: None,
             viewport_focused: false,
+            image_cell_size: None,
         },
         width,
         app.workspace_root.as_deref(),

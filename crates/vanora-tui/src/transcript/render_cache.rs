@@ -60,7 +60,17 @@ impl Transcript {
         request: &TranscriptRenderRequest<'_>,
         f: impl FnOnce(&RenderedTranscript<'_>) -> R,
     ) -> R {
+        self.with_rendered_images(request, None, f)
+    }
+
+    pub(crate) fn with_rendered_images<R>(
+        &self,
+        request: &TranscriptRenderRequest<'_>,
+        image_cell_size: Option<ImageCellSize>,
+        f: impl FnOnce(&RenderedTranscript<'_>) -> R,
+    ) -> R {
         let mut key = RenderKey::new(request);
+        key.image_cell_size = image_cell_size;
         key.viewports = self
             .card_viewports
             .iter()
@@ -580,6 +590,7 @@ impl Transcript {
                 focused: key.focused == Some(detail_id),
                 viewport: key.viewport_of(detail_id),
                 viewport_focused: key.focused_card == Some(detail_id),
+                image_cell_size: key.image_cell_size,
             },
             key.width,
             key.workspace_root.as_deref(),
@@ -648,6 +659,7 @@ impl Transcript {
             self.text = self.text.replace(&marker, "");
         }
         self.inline_previews.clear();
+        self.image_rasters.clear();
         for detail in self.tool_details.values_mut() {
             detail.image_previews.clear();
         }
@@ -691,6 +703,7 @@ fn symmetric_difference<T: Copy + PartialEq>(first: &[T], second: &[T]) -> Vec<T
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RenderKey {
     pub(crate) width: usize,
+    pub(crate) image_cell_size: Option<ImageCellSize>,
     pub(crate) hide_thinking: bool,
     /// Thinking runs whose visibility is flipped from `hide_thinking`, sorted.
     pub(crate) toggled_thinking: Vec<usize>,
@@ -731,6 +744,7 @@ impl RenderKey {
         toggled_summary_cards.sort_by_key(EntryId::to_string);
         Self {
             width: request.width,
+            image_cell_size: None,
             hide_thinking: request.hide_thinking,
             toggled_thinking: toggled,
             summary_cards_expanded: request.summary_cards_expanded,
@@ -771,6 +785,7 @@ impl RenderKey {
         // Destructured so a new field has to say whether it is a toggle.
         let Self {
             width,
+            image_cell_size,
             hide_thinking: _,
             toggled_thinking: _,
             summary_cards_expanded,
@@ -786,6 +801,7 @@ impl RenderKey {
             preferences_generation,
         } = self;
         *width == other.width
+            && *image_cell_size == other.image_cell_size
             && *summary_cards_expanded == other.summary_cards_expanded
             && *tool_details_key == other.tool_details_key
             && *workspace_root == other.workspace_root

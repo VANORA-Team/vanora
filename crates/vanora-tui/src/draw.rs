@@ -424,16 +424,17 @@ pub(crate) fn draw_conversation(
 ) -> TranscriptHitRows {
     let tool_details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
     let request = conversation_request(app, width, &tool_details_key);
-    app.transcript.with_rendered(&request, |rendered| {
-        let lines = TranscriptLines::with_cached(prefix, rendered, extra);
-        let mut hits = draw_transcript_lines(frame, app, &lines, Some(rendered), window);
-        // The document row a pending search anchor landed on, for the frame loop to move the
-        // search there.
-        hits.anchor_row = app
-            .pending_search_anchor
-            .map(|offset| lines.document_line(rendered.line_at_text(offset)));
-        hits
-    })
+    app.transcript
+        .with_rendered_images(&request, window.image_cell_size, |rendered| {
+            let lines = TranscriptLines::with_cached(prefix, rendered, extra);
+            let mut hits = draw_transcript_lines(frame, app, &lines, Some(rendered), window);
+            // The document row a pending search anchor landed on, for the frame loop to move the
+            // search there.
+            hits.anchor_row = app
+                .pending_search_anchor
+                .map(|offset| lines.document_line(rendered.line_at_text(offset)));
+            hits
+        })
 }
 
 /// Paints one transcript line into its screen row, with the output padding in front of it.
@@ -662,34 +663,35 @@ pub(crate) fn draw_transcript_lines(
     }
     let mut row = 0;
     while row < visible {
-        let preview = window
-            .image_protocol
-            .is_enabled()
-            .then(|| preview_run(lines, start, row, visible))
-            .flatten()
-            .and_then(|run| {
-                let area = preview_area(&run, transcript_start + row, left_pad);
-                let fits = area.x.saturating_add(area.width) <= column_width_u16;
-                fits.then_some((run, area))
-            });
-        if let Some((run, area)) = preview {
-            for offset in 0..run.rows {
-                paint_transcript_row(
-                    frame,
-                    lines,
-                    start + row + offset,
-                    area.y.saturating_add(offset as u16),
-                    left_pad,
-                    band_width,
-                );
-                blank_preview_cells(frame, area, offset as u16);
+        if window.image_cell_size.is_some()
+            && let Some(preview) = visible_image_preview(lines, start + row, visible - row)
+            && let Some(raster) = app.transcript.image_rasters.get(preview.raster_index)
+        {
+            let area = Rect::new(
+                u16::try_from(left_pad + preview.column).unwrap_or(u16::MAX),
+                u16::try_from(transcript_start + row).unwrap_or(u16::MAX),
+                preview.columns as u16,
+                preview.rows as u16,
+            );
+            if area.right() <= column_width_u16 {
+                for offset in 0..preview.rows {
+                    paint_transcript_row(
+                        frame,
+                        lines,
+                        start + row + offset,
+                        area.y.saturating_add(offset as u16),
+                        left_pad,
+                        band_width,
+                    );
+                    blank_preview_cells(frame, area, offset as u16);
+                }
+                hits.images.push(ImagePlacement {
+                    area,
+                    raster: Arc::clone(raster),
+                });
+                row += preview.rows;
+                continue;
             }
-            hits.images.push(ImagePlacement {
-                area,
-                pixels: crate::image_protocol::ImagePixels::Cells(run.cells),
-            });
-            row += run.rows;
-            continue;
         }
         let document_line = start + row;
         let pad = lines.row_pad(document_line, left_pad);
@@ -979,6 +981,9 @@ pub(crate) fn draw(
     frame: &mut Frame,
     image_protocol: ImageProtocol,
 ) -> DrawnRows {
+    let image_cell_size = (image_protocol.is_enabled()
+        && (!app.transcript.image_rasters.is_empty() || !app.pending_images.is_empty()))
+    .then(ImageCellSize::detect);
     let area = frame.area();
     let viewport = frame_viewport(area);
     if viewport == area {
@@ -987,7 +992,7 @@ pub(crate) fn draw(
             tabs,
             active_tab,
             frame,
-            image_protocol,
+            image_cell_size,
             area.width,
             (0, 0),
         );
@@ -1010,7 +1015,7 @@ pub(crate) fn draw(
             tabs,
             active_tab,
             &mut inner_frame,
-            image_protocol,
+            image_cell_size,
             area.width,
             (viewport.x, viewport.y),
         )
@@ -1050,7 +1055,7 @@ fn draw_inner(
     tabs: &[Tab],
     active_tab: usize,
     frame: &mut Frame,
-    image_protocol: ImageProtocol,
+    image_cell_size: Option<ImageCellSize>,
     outer_width: u16,
     pointer_offset: (u16, u16),
 ) -> DrawnRows {
@@ -1189,11 +1194,14 @@ fn draw_inner(
         usize::from(has_attachments && !app.prompt.is_empty() && spare_editor_rows > 0);
     let autocomplete_rows =
         requested_autocomplete_rows.min(spare_editor_rows - attachment_label_rows);
-    let (attachment_previews, mut image_placements) = if has_attachments {
+    let (attachment_previews, mut image_placements) = if let Some(cell_size) = image_cell_size
+        && has_attachments
+    {
         widgets::composer::attachment_previews(
             app,
             text_slot,
             spare_editor_rows - attachment_label_rows - autocomplete_rows,
+            cell_size,
         )
     } else {
         if app.pending_images.is_empty() {
@@ -1373,7 +1381,7 @@ fn draw_inner(
                 start_row: transcript_start,
                 rows: output_rows,
                 left_pad: output_padding,
-                image_protocol,
+                image_cell_size,
                 selectable: false,
                 outer_width: Some(outer_width),
                 viewport_offset: pointer_offset,
@@ -1393,7 +1401,7 @@ fn draw_inner(
                 start_row: transcript_start,
                 rows: output_rows,
                 left_pad: output_padding,
-                image_protocol,
+                image_cell_size,
                 selectable: false,
                 outer_width: Some(outer_width),
                 viewport_offset: pointer_offset,
@@ -1413,7 +1421,7 @@ fn draw_inner(
                 start_row: transcript_start,
                 rows: output_rows,
                 left_pad: output_padding,
-                image_protocol,
+                image_cell_size,
                 selectable: false,
                 outer_width: Some(outer_width),
                 viewport_offset: pointer_offset,
@@ -1435,7 +1443,7 @@ fn draw_inner(
                 start_row: transcript_start,
                 rows: output_rows,
                 left_pad: output_padding,
-                image_protocol,
+                image_cell_size,
                 selectable: false,
                 outer_width: Some(outer_width),
                 viewport_offset: pointer_offset,
@@ -1456,7 +1464,7 @@ fn draw_inner(
                 start_row: transcript_start,
                 rows: output_rows,
                 left_pad: output_padding,
-                image_protocol,
+                image_cell_size,
                 selectable: !app.transcript_overlay_blocks_selection(),
                 outer_width: Some(outer_width),
                 viewport_offset: pointer_offset,
@@ -1569,7 +1577,7 @@ fn draw_inner(
             ),
         );
     }
-    if image_protocol.is_enabled() {
+    if image_cell_size.is_some() {
         for placement in &mut image_placements {
             placement.area.x += editor_left as u16;
             placement.area.y += attachment_preview_start as u16;

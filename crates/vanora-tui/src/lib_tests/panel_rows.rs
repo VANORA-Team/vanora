@@ -179,17 +179,13 @@ fn plan_approval_selection_reaches_all_three_choices() {
     }
 }
 
-// Frozen ANSI copies of the panel and preview producers, kept beside the line oracles that
-// compare against them. The cleanup slice deletes them together with the string path.
 fn legacy_render_image_preview(image: &Value) -> String {
-    use std::fmt::Write as _;
-
     let Some(mime_type) = image
         .get("mimeType")
         .or_else(|| image.get("mime_type"))
         .and_then(Value::as_str)
     else {
-        return "[Image preview unavailable: missing MIME type.]".to_owned();
+        return "[Image preview unavailable: missing MIME type.]\n".to_owned();
     };
     let safe_mime_type = sanitize_single_line(mime_type);
     let Some(format) = tool_image_format(mime_type) else {
@@ -214,26 +210,7 @@ fn legacy_render_image_preview(image: &Value) -> String {
         return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
     };
     let (source_width, source_height) = decoded.dimensions();
-    let thumbnail = decoded.thumbnail(TOOL_IMAGE_THUMBNAIL_WIDTH, TOOL_IMAGE_THUMBNAIL_HEIGHT);
-    let mut preview =
-        format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n");
-    for y in (0..thumbnail.height()).step_by(2) {
-        for x in 0..thumbnail.width() {
-            let top = blend_preview_pixel(thumbnail.get_pixel(x, y).0);
-            let bottom = (y + 1 < thumbnail.height())
-                .then(|| blend_preview_pixel(thumbnail.get_pixel(x, y + 1).0));
-            let _ = match bottom {
-                Some(bottom) => write!(
-                    preview,
-                    "\x1b[38;2;{};{};{};48;2;{};{};{}m▀",
-                    top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
-                ),
-                None => write!(preview, "\x1b[38;2;{};{};{};49m▀", top[0], top[1], top[2]),
-            };
-        }
-        preview.push_str("\x1b[0m\n");
-    }
-    preview
+    format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n")
 }
 
 fn legacy_render_durable_panel(panel: &DurablePanel) -> String {
@@ -816,7 +793,7 @@ fn todos_panel_paints_the_same_cells_as_the_ansi_rows() {
 }
 
 #[test]
-fn image_preview_paints_the_same_cells_as_the_ansi_rows() {
+fn image_preview_reports_dimensions_in_text_mode() {
     init_test_theme();
     let mut cases = 0;
     for (label, image) in image_preview_fixtures() {
@@ -824,7 +801,10 @@ fn image_preview_paints_the_same_cells_as_the_ansi_rows() {
         for width in PANEL_WIDTHS {
             widgets::equivalence::assert_same_rows(
                 &format!("preview {label} width {width}"),
-                &panel_rows(&render_image_preview(&image), width),
+                &panel_rows(
+                    &ImagePreview::from_block(&image, 36, &mut Vec::new()).rows(width, None),
+                    width,
+                ),
                 &wrap_text(&legacy, width),
                 width as u16,
             );
@@ -843,7 +823,10 @@ fn image_preview_notices_paint_the_same_cells_as_the_ansi_rows() {
         for width in PANEL_WIDTHS {
             widgets::equivalence::assert_same_rows(
                 &format!("preview notice {label} width {width}"),
-                &panel_rows(&render_image_preview(&image), width),
+                &panel_rows(
+                    &ImagePreview::from_block(&image, 36, &mut Vec::new()).rows(width, None),
+                    width,
+                ),
                 &wrap_text(&legacy, width),
                 width as u16,
             );
