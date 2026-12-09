@@ -233,6 +233,154 @@ async fn a_permission_interaction_becomes_buttons_and_writes_the_file() {
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
+    const OPS: &str = "ops-room";
+    const LAB: &str = "lab-room";
+    const OPS_PROMPT: &str = "Where does the ops answer go?";
+    const LAB_PROMPT: &str = "And where does the lab answer go?";
+    const OPS_REPLY: &str = "Answer for the ops room.";
+    const LAB_REPLY: &str = "Answer for the lab room.";
+
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(scripted_sse_reply))
+        .with_state(ScriptedModelState {
+            requests: requests.clone(),
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                sse_text_body(OPS_REPLY),
+                sse_text_body(LAB_REPLY),
+            ]))),
+        });
+    let groups = [OPS, LAB]
+        .into_iter()
+        .map(|chat_id| {
+            json!({
+                "channel": "echo",
+                "chatId": chat_id,
+                "members": [{ "senderId": "owner", "name": "Owner" }]
+            })
+        })
+        .collect();
+    let mut harness = Harness::start_with_groups(routes, PermissionMode::default(), groups).await;
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let kind = vanora_im::channel::ChatKind::Group;
+    let delivered = |actions: &[Value], chat: &str, text: &str| {
+        actions.iter().any(|action| {
+            action["chat"]["id"] == chat
+                && matches!(action["type"].as_str(), Some("post" | "edit"))
+                && action["document"]["markdown"]
+                    .as_str()
+                    .is_some_and(|markdown| markdown.contains(text))
+        })
+    };
+
+    // Establish a saved transcript in the first chat before the second joins.
+    harness
+        .ingest_in_chat(OPS, kind, "owner", "ops-1", OPS_PROMPT, false)
+        .await;
+    harness
+        .wait_for(OPS_REPLY, |actions| delivered(actions, OPS, OPS_REPLY))
+        .await;
+    let sessions = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    let session_id = sessions[0].session_id.clone();
+    let prefix: String = session_id.chars().take(8).collect();
+    // A complete-looking streamed reply can arrive before the server settles.
+    let wait_for_settlement = async || {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let snapshot = client
+                    .session_snapshot(&session_id)
+                    .await
+                    .expect("snapshot");
+                if snapshot.active_run.is_none() && snapshot.last_run.is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("session to settle");
+    };
+    wait_for_settlement().await;
+
+    harness
+        .ingest_in_chat(
+            LAB,
+            kind,
+            "owner",
+            "lab-1",
+            &format!("/use {prefix}"),
+            false,
+        )
+        .await;
+    let notice = format!("Using session `{prefix}`.");
+    harness
+        .wait_for(&notice, |actions| delivered(actions, LAB, &notice))
+        .await;
+    harness
+        .ingest_in_chat(LAB, kind, "owner", "lab-2", LAB_PROMPT, false)
+        .await;
+    harness
+        .wait_for(LAB_REPLY, |actions| delivered(actions, LAB, LAB_REPLY))
+        .await;
+
+    let sessions = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(sessions.len(), 1, "both chats use the same session");
+    assert_eq!(sessions[0].session_id, session_id);
+    let model_requests = requests.lock().expect("requests").clone();
+    assert_eq!(model_requests.len(), 2, "one model request per prompt");
+    let continued = &model_requests[1]["messages"].to_string();
+    assert!(
+        continued.contains(OPS_PROMPT) && continued.contains(OPS_REPLY),
+        "{continued}"
+    );
+    assert!(continued.contains(LAB_PROMPT), "{continued}");
+
+    // Give both binding actors a round trip to the settled session, then wait
+    // for their queued posts and edits to reach the adapter before reading the log.
+    wait_for_settlement().await;
+    for chat in [OPS, LAB] {
+        harness
+            .ingest_in_chat(
+                chat,
+                kind,
+                "owner",
+                &format!("status-{chat}"),
+                "/status",
+                false,
+            )
+            .await;
+    }
+    harness
+        .wait_for("both chat bindings to respond", |actions| {
+            delivered(actions, OPS, "**Status**") && delivered(actions, LAB, "**Status**")
+        })
+        .await;
+    let state = vanora_im::state::State::open(&harness.directory.join("state.sqlite"))
+        .expect("open bridge state");
+    tokio::time::timeout(WAIT, async {
+        while !state
+            .pending_outbox("echo")
+            .await
+            .expect("read outbox")
+            .is_empty()
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("adapter to drain the outbox");
+
+    // This covers consecutive turns on one adapter, not overlapping requests
+    // or isolation between adapter instances.
+    let actions = harness.actions();
+    assert!(!delivered(&actions, OPS, LAB_REPLY), "{actions:?}");
+    assert!(!delivered(&actions, LAB, OPS_REPLY), "{actions:?}");
+    harness.stop().await;
+}
+
 fn final_text(action: &Value) -> bool {
     action["document"]["markdown"]
         .as_str()
