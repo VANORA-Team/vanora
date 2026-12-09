@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use reqwest::Method;
 use serde_json::{Value, json};
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, Button, ButtonStyle, ChatRef, Document, OutboundAttachment, error_code,
 };
 
@@ -753,7 +753,7 @@ mod tests {
         http::{Request, Response, StatusCode},
     };
     use serde_json::json;
-    use vanora_im::channel::{AttachmentKind, ChatKind};
+    use vanora_plugin_sdk::channel::{AttachmentKind, ChatKind};
 
     use super::*;
 

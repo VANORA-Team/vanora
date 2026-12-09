@@ -260,9 +260,11 @@ text DMs only.
 
 ## Writing a channel plugin
 
-The stdio protocol, capabilities, and Rust SDK live in `vanora_im::channel`
-(depend on `vanora-im` with `default-features = false` for the SDK alone; see
-`vanora-channel-echo` for a minimal example).
+For existing native adapters, the stdio protocol and Rust helpers live in
+`vanora_plugin_sdk::channel`, enabled with `features = ["native-channel"]`
+on `vanora-plugin-sdk`. Other plugins do not need that feature. The earlier
+`vanora_im::channel` path remains available with `default-features = false`
+for existing Rust adapters. See `vanora-channel-echo` for a minimal example.
 
 Install binaries as `vanora-channel-<id>` (`.exe` on Windows) in
 `~/.vanora/im/plugins/` (checked first) or beside the `vanora` executable, or

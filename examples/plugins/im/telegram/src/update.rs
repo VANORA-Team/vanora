@@ -4,7 +4,9 @@
 //! [`MediaRequest`] so the caller can fetch it into the spool directory.
 
 use serde::{Deserialize, Serialize};
-use vanora_im::channel::{ActionEvent, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender};
+use vanora_plugin_sdk::channel::{
+    ActionEvent, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender,
+};
 
 use crate::telegram::{BotUser, CallbackQuery, Chat, Message, MessageDocument, PhotoSize, User};
 
@@ -270,7 +272,7 @@ fn shorten_file_name(name: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use vanora_im::channel::ChatKind;
+    use vanora_plugin_sdk::channel::ChatKind;
 
     use super::*;
     use crate::telegram::Update;

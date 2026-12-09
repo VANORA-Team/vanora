@@ -1,6 +1,6 @@
 //! Normalization of decrypted WeCom callback XML into channel records.
 
-use vanora_im::channel::{ChatKind, ChatRef, MessageEvent, Sender};
+use vanora_plugin_sdk::channel::{ChatKind, ChatRef, MessageEvent, Sender};
 
 use crate::xml::Fields;
 

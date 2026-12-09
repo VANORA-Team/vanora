@@ -2,7 +2,7 @@
 //!
 //! The adapter long polls `getUpdates` and turns updates into protocol records
 //! while the bridge sends [`BridgeRecord`] actions back over standard input.
-//! [`vanora_im::channel::sdk::serve`] runs every action in its own task, so a slow
+//! [`vanora_plugin_sdk::channel::sdk::serve`] runs every action in its own task, so a slow
 //! Bot API call never holds up inbound updates. Attachment downloads run side
 //! by side too, and only hold up later records of their own chat.
 
@@ -22,7 +22,7 @@ use tokio::{
     sync::{Semaphore, mpsc},
     time::{Instant, sleep},
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, ActionEvent, AdapterNotice, AdapterRecord, AdapterSession, Attachment,
     AttachmentCapability, AttachmentKind, BridgeRecord, ButtonsCapability, Capabilities,
     DeleteCapability, DeliveryMode, EditCapability, Hello, InboundCapability, Limits, MessageEvent,
@@ -180,7 +180,7 @@ fn telegram_capabilities() -> Capabilities {
     Capabilities {
         text: TextCapability {
             max_len: 4096,
-            length_unit: vanora_im::channel::LengthUnit::Utf16,
+            length_unit: vanora_plugin_sdk::channel::LengthUnit::Utf16,
         },
         edit: EditCapability {
             supported: true,
@@ -658,7 +658,7 @@ mod tests {
         io::{DuplexStream, ReadHalf, WriteHalf, duplex, split},
         time::timeout,
     };
-    use vanora_im::channel::{
+    use vanora_plugin_sdk::channel::{
         ActionOptions, AnswerAction, ChatKind, ChatRef, Document, HelloOk, MAX_RECORD_BYTES,
         PostAction, read_record, write_record,
     };
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(capabilities.text.max_len, 4096);
         assert_eq!(
             capabilities.text.length_unit,
-            vanora_im::channel::LengthUnit::Utf16
+            vanora_plugin_sdk::channel::LengthUnit::Utf16
         );
         assert!(capabilities.edit.supported);
         assert_eq!(capabilities.edit.min_interval_ms, 1000);

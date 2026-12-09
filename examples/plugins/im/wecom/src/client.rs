@@ -9,7 +9,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout_at};
-use vanora_im::channel::{ActionError, error_code};
+use vanora_plugin_sdk::channel::{ActionError, error_code};
 
 use crate::{
     config::Config,
@@ -28,7 +28,7 @@ const CONCURRENCY_RETRY: Duration = Duration::from_secs(1);
 /// The code for a send that may have been delivered although WeCom did not
 /// confirm it. The error is permanent so the bridge does not post the message
 /// twice.
-pub const OUTCOME_UNKNOWN: &str = vanora_im::channel::error_code::OUTCOME_UNKNOWN;
+pub const OUTCOME_UNKNOWN: &str = vanora_plugin_sdk::channel::error_code::OUTCOME_UNKNOWN;
 const REDACTED: &str = "[redacted]";
 
 /// Client for the WeCom application API.

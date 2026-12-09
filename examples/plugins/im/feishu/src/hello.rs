@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     AttachmentCapability, AttachmentKind, ButtonsCapability, Capabilities, DeleteCapability,
     DeliveryMode, EditCapability, Hello, InboundCapability, LengthUnit, OutboundCapability,
     PROTOCOL_VERSION, TextCapability, ThreadKind, ThreadsCapability,
@@ -101,7 +101,7 @@ fn attachments(max_bytes: u64) -> AttachmentCapability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_im::channel::validate_hello;
+    use vanora_plugin_sdk::channel::validate_hello;
 
     fn config() -> FeishuConfig {
         FeishuConfig {
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn a_document_at_the_declared_limits_fits_a_card() {
-        use vanora_im::channel::{Button, ButtonStyle, Document};
+        use vanora_plugin_sdk::channel::{Button, ButtonStyle, Document};
 
         let line = format!("{}\n", "a".repeat(79));
         let markdown = line.repeat(TEXT_MAX_BYTES / line.len());

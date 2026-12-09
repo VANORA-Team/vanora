@@ -7,6 +7,12 @@
 //! - **Native (`x86_64`, `aarch64`, macOS, Linux, Windows)**: Compiles cleanly without a Wasm
 //!   sysroot and pairs [`NativePluginRunner`] with [`MockHost::scope`] so plugin crates run fast,
 //!   deterministic unit tests with `cargo test` and `cargo clippy`.
+//!
+//! # Native channel adapters
+//!
+//! On native targets, the opt-in `native-channel` feature exposes `channel`,
+//! the existing wire protocol, JSON-lines codec, and adapter loop. The feature
+//! is off by default and does not affect the Wasm plugin API.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -18,6 +24,12 @@ pub mod registrar;
 pub mod types;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
+
+// Native channel adapters speak the IM bridge protocol over JSON lines. The
+// module is gated on the feature and on native targets: it uses process,
+// async I/O, and SQLite helpers that no Wasm guest can link.
+#[cfg(all(feature = "native-channel", not(target_arch = "wasm32")))]
+pub mod channel;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use mock::{MockHost, NativePluginRunner};

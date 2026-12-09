@@ -27,7 +27,7 @@ use tokio::{
         oneshot,
     },
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionEvent, AdapterRecord, ChatRef,
     sdk::{InboundJournal, lane_key},
 };
@@ -404,7 +404,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use vanora_im::channel::AdapterRecord;
+    use vanora_plugin_sdk::channel::AdapterRecord;
 
     use super::*;
     use crate::{adapter::FeishuAdapter, api::FeishuApi, crypto};
@@ -510,10 +510,10 @@ mod tests {
     #[tokio::test]
     async fn messages_the_bridge_ignores_are_acknowledged_without_a_record() {
         let config = config();
-        let filter = vanora_im::channel::sdk::InboundFilter::new(
+        let filter = vanora_plugin_sdk::channel::sdk::InboundFilter::new(
             "feishu",
-            &vanora_im::channel::HelloOk {
-                protocol: vanora_im::channel::PROTOCOL_VERSION,
+            &vanora_plugin_sdk::channel::HelloOk {
+                protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
                 durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: std::env::temp_dir(),
@@ -776,12 +776,12 @@ mod tests {
     async fn threaded_card_buttons_round_trip_their_thread_id() {
         let (webhook, mut received) = webhook(config());
         let card = crate::card::card_for_chat(
-            &vanora_im::channel::Document {
+            &vanora_plugin_sdk::channel::Document {
                 markdown: "Approve?".into(),
-                buttons: vec![vec![vanora_im::channel::Button {
+                buttons: vec![vec![vanora_plugin_sdk::channel::Button {
                     text: "Allow".into(),
                     value: "tok-42".into(),
-                    style: vanora_im::channel::ButtonStyle::Primary,
+                    style: vanora_plugin_sdk::channel::ButtonStyle::Primary,
                 }]],
                 attachments: Vec::new(),
             },
@@ -864,8 +864,8 @@ mod tests {
         let (webhook, mut received) = webhook(config());
         let (release, waiting) = oneshot::channel();
         let notice = |message: &str| {
-            AdapterRecord::Notice(vanora_im::channel::AdapterNotice {
-                level: vanora_im::channel::NoticeLevel::Info,
+            AdapterRecord::Notice(vanora_plugin_sdk::channel::AdapterNotice {
+                level: vanora_plugin_sdk::channel::NoticeLevel::Info,
                 message: message.to_owned(),
                 chat: None,
             })

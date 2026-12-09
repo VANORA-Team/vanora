@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     AttachmentCapability, AttachmentKind, ButtonsCapability, Capabilities, DeleteCapability,
     DeliveryMode, EditCapability, Hello, InboundCapability, LengthUnit, Limits, OutboundCapability,
     PROTOCOL_VERSION, StreamingCapability, TextCapability, ThreadKind, ThreadsCapability,
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn the_declaration_passes_protocol_validation() {
         let hello = hello("discord-home");
-        vanora_im::channel::validate_hello(&hello).expect("valid hello");
+        vanora_plugin_sdk::channel::validate_hello(&hello).expect("valid hello");
         assert_eq!(hello.channel, "discord");
         assert_eq!(hello.instance, "discord-home");
     }

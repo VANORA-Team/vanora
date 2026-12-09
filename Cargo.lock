@@ -5146,6 +5146,7 @@ dependencies = [
  "uuid",
  "vanora-client",
  "vanora-core",
+ "vanora-plugin-sdk",
  "vanora-protocol",
  "vanora-server",
 ]
@@ -5154,9 +5155,12 @@ dependencies = [
 name = "vanora-plugin-sdk"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "wit-bindgen 0.63.0",
 ]
 

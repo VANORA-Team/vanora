@@ -19,7 +19,7 @@ use vanora_channel_feishu::{
     FeishuAdapter, FeishuApi, FeishuConfig,
     event::{ImageDownload, NormalizedMessage},
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionEvent, AdapterRecord, AttachmentKind, BridgeRecord, Button, ButtonStyle, ChatKind,
     ChatRef, Document, EditAction, NoticeLevel, OutboundAttachment, PostAction, Sender, error_code,
     protocol::{ActionOptions, AnswerAction},
@@ -245,7 +245,7 @@ fn card_of(request: &Recorded) -> Value {
 
 fn inbound_image(message_id: &str, file_key: &str) -> NormalizedMessage {
     NormalizedMessage {
-        event: vanora_im::channel::MessageEvent {
+        event: vanora_plugin_sdk::channel::MessageEvent {
             event_id: "ev_1".into(),
             chat: chat(),
             sender: Sender {
@@ -256,7 +256,7 @@ fn inbound_image(message_id: &str, file_key: &str) -> NormalizedMessage {
             },
             message_id: Some(message_id.into()),
             text: String::new(),
-            attachments: vec![vanora_im::channel::Attachment {
+            attachments: vec![vanora_plugin_sdk::channel::Attachment {
                 kind: AttachmentKind::Image,
                 name: format!("{message_id}-{file_key}"),
                 mime: None,

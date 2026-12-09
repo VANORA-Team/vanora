@@ -70,7 +70,6 @@ fs2 = "=0.4.3"
 gethostname = "=1.1.0"
 if-addrs = "=0.15.0"
 rusqlite = { version = "=0.41.1", features = ["bundled", "fallible_uint"] }
-sha1 = "=0.10.7"
 sha2 = "=0.11.1"
 uuid = { version = "=1.26.1", features = ["serde", "v4"] }
 unicode-normalization = "=0.1.26"
@@ -80,8 +79,6 @@ url = "=2.5.9"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 crossterm = "=0.29.0"
 qrcode = { version = "=0.14.1", default-features = false }
-aes = "=0.9.3"
-cbc = "=0.2.1"
 clap = { version = "=4.6.7", features = ["derive"] }
 palette = { version = "=0.7.7", default-features = false, features = ["std"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }

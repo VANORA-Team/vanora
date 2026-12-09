@@ -14,7 +14,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, header::CONTENT_TYPE};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, AttachmentKind, Button, ChatRef, DeleteAction, EditAction, OutboundAttachment,
     PostAction, TypingAction, error_code,
 };
@@ -950,7 +950,7 @@ fn is_loopback_host(host: &str) -> bool {
 mod tests {
     use axum::http::StatusCode;
     use serde_json::{Value, json};
-    use vanora_im::channel::{
+    use vanora_plugin_sdk::channel::{
         ActionOptions, Button, ButtonStyle, ChatKind, ChatRef, Document, EditAction,
     };
 

@@ -10,7 +10,7 @@ use std::{
 
 use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, ActionEvent, ActionReply, AdapterNotice, AdapterRecord, AttachmentKind,
     BridgeRecord, ChatRef, EditAction, MessageEvent, NoticeLevel, OutboundAttachment, PostAction,
     error_code,
@@ -442,7 +442,7 @@ fn unsupported(message: &str) -> ActionError {
 
 #[cfg(test)]
 mod tests {
-    use vanora_im::channel::{
+    use vanora_plugin_sdk::channel::{
         Button, ButtonStyle, ChatKind, ChatRef, Document, Sender, TypingAction,
         protocol::{ActionOptions, AnswerAction},
     };
@@ -528,11 +528,13 @@ mod tests {
     #[tokio::test]
     async fn deletes_are_reported_as_unsupported() {
         let reply = adapter()
-            .handle(BridgeRecord::Delete(vanora_im::channel::DeleteAction {
-                id: "a2".into(),
-                chat: chat(),
-                message_id: "om_1".into(),
-            }))
+            .handle(BridgeRecord::Delete(
+                vanora_plugin_sdk::channel::DeleteAction {
+                    id: "a2".into(),
+                    chat: chat(),
+                    message_id: "om_1".into(),
+                },
+            ))
             .await
             .expect("reply");
         assert!(!reply.ok);
@@ -545,8 +547,8 @@ mod tests {
     async fn actions_without_an_id_have_no_reply() {
         assert!(
             adapter()
-                .handle(BridgeRecord::HelloOk(vanora_im::channel::HelloOk {
-                    protocol: vanora_im::channel::PROTOCOL_VERSION,
+                .handle(BridgeRecord::HelloOk(vanora_plugin_sdk::channel::HelloOk {
+                    protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
                     durable_inbound: false,
                     bridge: "test".into(),
                     spool_dir: PathBuf::from("/tmp"),
@@ -706,8 +708,8 @@ mod tests {
         assert!(adapter().admits(&message), "no list forwards everything");
         let filter = InboundFilter::new(
             "feishu",
-            &vanora_im::channel::HelloOk {
-                protocol: vanora_im::channel::PROTOCOL_VERSION,
+            &vanora_plugin_sdk::channel::HelloOk {
+                protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
                 durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: PathBuf::from("/tmp"),

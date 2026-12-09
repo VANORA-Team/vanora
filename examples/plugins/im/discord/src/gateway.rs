@@ -30,7 +30,7 @@ use tokio_tungstenite::{
         protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     AdapterNotice, AdapterRecord, Attachment, NoticeLevel,
     sdk::{ChatLanes, InboundFilter, lane_key},
 };
@@ -893,7 +893,7 @@ mod tests {
     };
     use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_tungstenite::tungstenite::handshake::server;
-    use vanora_im::channel::{HelloOk, PROTOCOL_VERSION};
+    use vanora_plugin_sdk::channel::{HelloOk, PROTOCOL_VERSION};
 
     use super::*;
 

@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
-use vanora_im::channel::MessageEvent;
+use vanora_plugin_sdk::channel::MessageEvent;
 
 use crate::{crypto::Crypto, inbound::InboundMessage, xml::Fields};
 
@@ -126,7 +126,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use vanora_im::channel::ChatKind;
+    use vanora_plugin_sdk::channel::ChatKind;
 
     const AES_KEY: &str = "jWmYm7qr5nMoAUwZRjGtBxmz3KA1tkAj3ykkR6q2B2C";
     const CORP_ID: &str = "wx5823bf96d3bd56c7";

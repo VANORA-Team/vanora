@@ -2130,7 +2130,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
- "vanora-im",
+ "vanora-plugin-sdk",
 ]
 
 [[package]]
@@ -2147,7 +2147,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tokio",
- "vanora-im",
+ "vanora-plugin-sdk",
 ]
 
 [[package]]
@@ -2161,7 +2161,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "vanora-im",
+ "vanora-plugin-sdk",
 ]
 
 [[package]]
@@ -2178,18 +2178,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "tokio",
- "vanora-im",
-]
-
-[[package]]
-name = "vanora-im"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
+ "vanora-plugin-sdk",
 ]
 
 [[package]]
@@ -2210,9 +2199,12 @@ dependencies = [
 name = "vanora-plugin-sdk"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "wit-bindgen 0.63.0",
 ]
 

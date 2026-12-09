@@ -9,7 +9,7 @@ use std::{borrow::Cow, fmt};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use vanora_im::channel::{ButtonStyle, ChatRef, Document};
+use vanora_plugin_sdk::channel::{ButtonStyle, ChatRef, Document};
 
 /// Message type Feishu uses for interactive cards.
 pub const CARD_MESSAGE: &str = "interactive";
@@ -221,13 +221,13 @@ fn button_type(style: ButtonStyle) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_im::channel::Button;
+    use vanora_plugin_sdk::channel::Button;
 
     fn chat() -> ChatRef {
         ChatRef {
             id: "oc_chat".into(),
             thread_id: None,
-            kind: vanora_im::channel::ChatKind::Group,
+            kind: vanora_plugin_sdk::channel::ChatKind::Group,
             title: None,
         }
     }

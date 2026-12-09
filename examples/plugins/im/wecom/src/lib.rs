@@ -21,7 +21,7 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, AdapterSession, BridgeRecord, Capabilities, Hello, LengthUnit, MessageEvent,
     PROTOCOL_VERSION, error_code,
     sdk::{self, Performed, Platform, ServeOptions},
@@ -204,7 +204,7 @@ mod tests {
         task::JoinHandle,
         time::timeout,
     };
-    use vanora_im::channel::{
+    use vanora_plugin_sdk::channel::{
         ActionReply, AdapterRecord, ChatKind, ChatRef, HelloOk, MAX_RECORD_BYTES, PostAction,
         RecordReader, Sender, validate_hello, write_record,
     };
@@ -354,10 +354,12 @@ mod tests {
         bridge.send_raw("not json").await;
         bridge.send_raw(r#"{"type":"post"}"#).await;
         bridge
-            .send(&BridgeRecord::Typing(vanora_im::channel::TypingAction {
-                id: "typing-1".into(),
-                chat: chat(),
-            }))
+            .send(&BridgeRecord::Typing(
+                vanora_plugin_sdk::channel::TypingAction {
+                    id: "typing-1".into(),
+                    chat: chat(),
+                },
+            ))
             .await;
         let reply = bridge.next_reply().await;
         assert_eq!(reply.reply_to, "typing-1");
@@ -403,7 +405,7 @@ mod tests {
             .send(&BridgeRecord::Post(Box::new(PostAction {
                 id: "post-1".into(),
                 chat: chat(),
-                document: vanora_im::channel::Document {
+                document: vanora_plugin_sdk::channel::Document {
                     markdown: "hello".into(),
                     buttons: Vec::new(),
                     attachments: Vec::new(),

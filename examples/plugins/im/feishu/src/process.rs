@@ -16,7 +16,7 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, AdapterRecord, AdapterSession, BridgeRecord, HelloOk, error_code,
     sdk::{
         self, DURABLE_INBOUND, InboundFilter, InboundJournal, Performed, Platform, ServeOptions,
@@ -156,7 +156,7 @@ async fn resolve_bot_identity(adapter: Arc<FeishuAdapter>) {
 mod tests {
     use std::path::PathBuf;
 
-    use vanora_im::channel::{ChatKind, ChatRef, TypingAction, protocol::ActionOptions};
+    use vanora_plugin_sdk::channel::{ChatKind, ChatRef, TypingAction, protocol::ActionOptions};
 
     use super::*;
 
@@ -196,10 +196,10 @@ mod tests {
 
     #[test]
     fn deduplicated_posts_may_be_sent_again() {
-        let post = BridgeRecord::Post(Box::new(vanora_im::channel::PostAction {
+        let post = BridgeRecord::Post(Box::new(vanora_plugin_sdk::channel::PostAction {
             id: "a1".into(),
             chat: chat(),
-            document: vanora_im::channel::Document {
+            document: vanora_plugin_sdk::channel::Document {
                 markdown: "hello".into(),
                 buttons: Vec::new(),
                 attachments: Vec::new(),
@@ -241,7 +241,7 @@ mod tests {
             bot_open_id: None,
         };
         let hello_ok = HelloOk {
-            protocol: vanora_im::channel::PROTOCOL_VERSION,
+            protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
             bridge: "test".into(),
             spool_dir: dir.clone(),
             locale: "en".into(),

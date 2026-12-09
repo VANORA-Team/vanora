@@ -17,7 +17,7 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionError, AdapterNotice, AdapterSession, BridgeRecord, NoticeLevel, error_code,
     sdk::{self, Inbound, InboundFilter, Performed, Platform, ServeOptions},
 };
@@ -148,7 +148,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
-    use vanora_im::channel::{
+    use vanora_plugin_sdk::channel::{
         ActionOptions, ActionReply, AdapterRecord, AnswerAction, ChatKind, ChatRef, Document,
         EditAction, HelloOk, MAX_RECORD_BYTES, PROTOCOL_VERSION, PostAction, RecordReader,
         write_record,

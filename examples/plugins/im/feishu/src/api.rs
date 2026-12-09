@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderMap};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
-use vanora_im::channel::{ActionError, error_code};
+use vanora_plugin_sdk::channel::{ActionError, error_code};
 
 use crate::{card::SendRequest, config::FeishuConfig, hello::OUTBOUND_IMAGE_MAX_BYTES};
 

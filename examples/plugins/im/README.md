@@ -1,7 +1,11 @@
 # IM channel plugin examples
 
 Each example builds an independent executable that connects a chat platform
-to the Vanora IM bridge using the `vanora_im::channel` protocol.
+to the Vanora IM bridge using the `vanora_plugin_sdk::channel` protocol.
+
+Each adapter uses the `native-channel` feature of `vanora-plugin-sdk` and
+builds without the Vanora application. The examples share a separate
+`examples/` workspace with its own lockfile.
 
 | Plugin | Cargo package and executable | TUI setup |
 | --- | --- | --- |

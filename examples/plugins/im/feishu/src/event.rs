@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionEvent, Attachment, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender,
 };
 

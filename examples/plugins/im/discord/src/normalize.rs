@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
-use vanora_im::channel::{
+use vanora_plugin_sdk::channel::{
     ActionEvent, Attachment, AttachmentKind, ChatKind, ChatRef, MessageEvent, Sender,
 };
 
@@ -625,10 +625,10 @@ mod tests {
             serde_json::from_value(json!({ "id": TEXT_CHANNEL, "type": 0 })).expect("channel");
         normalizer.observe_channel(&text_channel);
 
-        let filter = vanora_im::channel::sdk::InboundFilter::new(
+        let filter = vanora_plugin_sdk::channel::sdk::InboundFilter::new(
             "discord",
-            &vanora_im::channel::HelloOk {
-                protocol: vanora_im::channel::PROTOCOL_VERSION,
+            &vanora_plugin_sdk::channel::HelloOk {
+                protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
                 durable_inbound: false,
                 bridge: "test".into(),
                 spool_dir: std::path::PathBuf::from("."),

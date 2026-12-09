@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use vanora_im::channel::{AttachmentKind, OutboundAttachment};
+use vanora_plugin_sdk::channel::{AttachmentKind, OutboundAttachment};
 
 /// A file in the temporary directory, removed on drop.
 pub struct TempFile(pub PathBuf);

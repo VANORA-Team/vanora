@@ -1,9 +1,11 @@
-//! Channel plugin protocol and SDK, with an optional chat IM bridge.
+//! Chat IM bridge, and a re-export of the channel adapter protocol.
 //!
-//! Adapter executables use [`channel`] without the default `bridge` feature.
-//! The bridge runs as `vanora im` or inside the server with `vanora serve --im`.
+//! Native adapters can use the existing `vanora-plugin-sdk` directly. The
+//! [`channel`] re-export remains available without the default `bridge`
+//! feature for compatibility. The bridge runs as `vanora im` or inside the
+//! server with `vanora serve --im`.
 
-pub mod channel;
+pub use vanora_plugin_sdk::channel;
 
 #[cfg(feature = "bridge")]
 pub mod binding;
