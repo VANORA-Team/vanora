@@ -5,6 +5,8 @@ rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 description = "Ergonomic Rust SDK and native test harness for Vanora Wasm plugins."
+repository = "https://github.com/VANORA-Team/vanora"
+include = ["/src/", "/wit/"]
 
 [dependencies]
 serde.workspace = true

@@ -15,7 +15,7 @@ use crate::{
 #[allow(missing_docs)]
 pub mod wit {
     wit_bindgen::generate!({
-        path: "../../wit",
+        path: "wit",
         world: "vanora-plugin",
         pub_export_macro: true,
         export_macro_name: "export_wit_plugin",

@@ -14,8 +14,11 @@ use wit_parser::Resolve;
 
 use crate::callbacks::{ContextProjectionPatch, HostHttpRequest, QueueMode, WasmErrorCode};
 
-/// Canonical `wit/vanora.wit` world definition embedded at compile time.
-pub const VANORA_WIT_SOURCE: &str = include_str!("../../../wit/vanora.wit");
+/// Canonical world definition from the plugin SDK, embedded at compile time.
+pub const VANORA_WIT_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../vanora-plugin-sdk/wit/vanora.wit"
+));
 
 /// Canonical WIT world name implemented by Vanora Wasm plugins.
 pub const VANORA_WIT_WORLD: &str = "vanora-plugin";
@@ -26,7 +29,7 @@ pub fn encode_core_wasm_to_component(core_wasm: &[u8]) -> Result<Vec<u8>> {
     let mut resolve = Resolve::default();
     let package_id = resolve
         .push_str("vanora.wit", VANORA_WIT_SOURCE)
-        .context("failed to parse embedded wit/vanora.wit")?;
+        .context("failed to parse the plugin SDK's embedded vanora.wit")?;
     let world_id = resolve
         .select_world(&[package_id], Some(VANORA_WIT_WORLD))
         .context("failed to select vanora-plugin world")?;

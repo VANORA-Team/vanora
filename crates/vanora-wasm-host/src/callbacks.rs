@@ -1,4 +1,4 @@
-//! Host callback traits and Rust types mirroring `wit/vanora.wit`.
+//! Host callback traits and Rust types mirroring the plugin SDK's `wit/vanora.wit`.
 
 use std::{fmt, future::Future, pin::Pin};
 

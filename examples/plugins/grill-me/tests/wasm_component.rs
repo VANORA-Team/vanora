@@ -1,5 +1,5 @@
 //! Builds and verifies `examples/plugins/grill-me/plugin.wasm` inside real `wasmtime`
-//! against the canonical `wit/vanora.wit` (`vanora:plugin@2.0.0`) world.
+//! against the plugin SDK's WIT contract (`vanora:plugin@2.0.0`).
 
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,7 @@ use wit_component::{ComponentEncoder, StringEncoding};
 use wit_parser::Resolve;
 
 wasmtime::component::bindgen!({
-    path: "../../../wit",
+    path: "../../../crates/vanora-plugin-sdk/wit",
     world: "vanora-plugin",
 });
 
@@ -178,7 +178,7 @@ fn manifest_dir() -> PathBuf {
 }
 
 fn wit_dir() -> PathBuf {
-    manifest_dir().join("../../../wit")
+    manifest_dir().join("../../../crates/vanora-plugin-sdk/wit")
 }
 
 fn build_component_from_c_guest() -> Vec<u8> {

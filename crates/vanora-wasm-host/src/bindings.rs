@@ -1,4 +1,4 @@
-//! Generated Wasmtime Component Model bindings for `wit/vanora.wit` plus type conversions.
+//! Generated Wasmtime Component Model bindings for the plugin SDK contract, plus type conversions.
 
 use crate::callbacks::{
     ContextItemMeta, ContextProjectionPatch, HostHttpRequest, HostHttpResponse, QueueMode,
@@ -8,7 +8,7 @@ use crate::callbacks::{
 #[allow(missing_docs)]
 pub mod raw {
     wasmtime::component::bindgen!({
-        path: "../../wit",
+        path: "../vanora-plugin-sdk/wit",
         world: "vanora-plugin",
     });
 }

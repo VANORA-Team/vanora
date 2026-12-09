@@ -12,9 +12,11 @@ queries through the active host connection.
 
 ## Manifest (`plugin.json`)
 
-Compile to a `vanora:plugin@2.0.0` WebAssembly Component (`.wasm`; see
-`wit/vanora.wit` and `crates/vanora-plugin-sdk`) and declare the frontend entry
-and capabilities in `plugin.json`:
+Compile to a `vanora:plugin@2.0.0` WebAssembly Component (`.wasm`) and declare its
+frontend entry and capabilities in `plugin.json`. The published package is
+self-contained: [`vanora-plugin-sdk`](../crates/vanora-plugin-sdk) includes the
+[WIT contract](../crates/vanora-plugin-sdk/wit/vanora.wit) used by both the SDK
+and the host, so compiling a plugin does not require the Vanora source tree:
 
 ```json
 {
