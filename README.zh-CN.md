@@ -155,7 +155,7 @@ TUI、CLI、服务端和 IM 桥接共用 `vanora-core`。工作区锁定直接�
 
 | 分层 | Crate |
 | :--- | :--- |
-| **核心运行时与 CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core) · [`vanora-session`](crates/vanora-session) · [`vanora-protocol`](crates/vanora-protocol) · [`vanora-durable`](crates/vanora-durable) |
+| **核心运行时与 CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core)，包含[会话记录与持久任务存储](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
 | **终端界面** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **服务端、客户端与 IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |

@@ -101,7 +101,7 @@ pub(crate) enum SessionReadSource {
         id: SessionId,
     },
     Memory {
-        snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+        snapshot: Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
         /// The id the session will be stored under, absent when no session file will exist.
         id: Option<SessionId>,
         saved: Option<Arc<AtomicBool>>,
@@ -113,7 +113,7 @@ pub(crate) enum SessionReadSource {
 #[derive(Clone)]
 pub struct SessionNameHandle {
     pub(crate) state: Arc<Mutex<SessionNameState>>,
-    pub(crate) read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    pub(crate) read_snapshot: Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
 }
 
 #[derive(Default)]
@@ -326,7 +326,7 @@ pub struct SessionStatsTokens {
 pub(crate) const MODEL_USAGE_ENTRY_KIND: &str = "model_usage";
 
 pub(crate) fn compute_session_stats(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
     session_id: Option<SessionId>,
 ) -> SessionStatsSnapshot {
     let mut stats = SessionStatsSnapshot {
@@ -684,7 +684,7 @@ impl SessionReadSnapshot {
             return Ok(0);
         };
         let id = raw_id
-            .parse::<vanora_session::EntryId>()
+            .parse::<crate::storage::transcript::EntryId>()
             .with_context(|| format!("invalid session entry cursor {raw_id:?}"))?;
         let id = id.to_string();
         let position = self
@@ -781,7 +781,7 @@ impl SessionReadHandle {
     /// Read the session. A persistent session goes through the store's
     /// parsed-snapshot cache, so a reader that repeats its queries during a run
     /// parses only what was appended since its previous read.
-    fn load_session_snapshot(&self) -> Result<Arc<vanora_session::SessionSnapshot>> {
+    fn load_session_snapshot(&self) -> Result<Arc<crate::storage::transcript::SessionSnapshot>> {
         if let Some((store, id)) = self.saved_session() {
             return Ok(store.load_shared(id)?);
         }
@@ -797,7 +797,7 @@ impl SessionReadHandle {
     }
 
     /// Read the current session for an explicitly requested share.
-    pub fn share_snapshot(&self) -> Result<Arc<vanora_session::SessionSnapshot>> {
+    pub fn share_snapshot(&self) -> Result<Arc<crate::storage::transcript::SessionSnapshot>> {
         self.load_session_snapshot()
     }
 
@@ -815,7 +815,7 @@ impl SessionReadHandle {
     /// Run a short read against the latest draft or saved session.
     fn read_session<T>(
         &self,
-        read: impl FnOnce(&vanora_session::SessionSnapshot) -> Result<T>,
+        read: impl FnOnce(&crate::storage::transcript::SessionSnapshot) -> Result<T>,
     ) -> Result<T> {
         if let Some((store, id)) = self.saved_session() {
             return read(&*store.load_shared(id)?);
@@ -1016,7 +1016,7 @@ impl SessionReadHandle {
 }
 
 fn project_session(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
     session_id: Option<SessionId>,
     projection: Projection,
     recent: Option<(NonZeroUsize, usize)>,
@@ -1135,7 +1135,7 @@ fn project_session(
         }
     }
     let last_assistant_text = newest_assistant_text(assistant_candidates, &excluded_entry_ids);
-    let entry_values = |entries: &[vanora_session::SessionEntry]| {
+    let entry_values = |entries: &[crate::storage::transcript::SessionEntry]| {
         entries
             .iter()
             .map(serde_json::to_value)
@@ -1202,13 +1202,17 @@ fn project_session(
 
 /// Decode one `message` entry. Deserializing from the stored value directly
 /// avoids cloning the payload first.
-fn decode_message_entry(entry: &vanora_session::SessionEntry) -> Result<model::Message> {
+fn decode_message_entry(
+    entry: &crate::storage::transcript::SessionEntry,
+) -> Result<model::Message> {
     model::Message::deserialize(&entry.data)
         .with_context(|| format!("decode persisted conversation entry {}", entry.id))
 }
 
 /// Project a stored conversation message into the same shape as live events.
-pub fn session_message_event_value(entry: &vanora_session::SessionEntry) -> Result<Value> {
+pub fn session_message_event_value(
+    entry: &crate::storage::transcript::SessionEntry,
+) -> Result<Value> {
     let message = decode_message_entry(entry)?;
     match &message {
         model::Message::Assistant {
@@ -1256,7 +1260,7 @@ fn assistant_text_candidate(
 
 /// Record the entries a `context_edit` entry removes from the context.
 fn add_context_exclusions(
-    entry: &vanora_session::SessionEntry,
+    entry: &crate::storage::transcript::SessionEntry,
     excluded_entry_ids: &mut std::collections::HashSet<EntryId>,
 ) -> Result<()> {
     let Some(entry_ids) = entry.data.get("excludeEntryIds").and_then(Value::as_array) else {
@@ -1286,7 +1290,7 @@ fn newest_assistant_text(
 }
 
 pub(crate) fn session_fork_messages<'a>(
-    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+    entries: impl IntoIterator<Item = &'a crate::storage::transcript::SessionEntry>,
 ) -> Vec<Value> {
     fork_message_inputs(entries)
         .map(|(id, text, images)| {
@@ -1300,7 +1304,7 @@ pub(crate) fn session_fork_messages<'a>(
 }
 
 fn typed_fork_messages<'a>(
-    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+    entries: impl IntoIterator<Item = &'a crate::storage::transcript::SessionEntry>,
     include_images: bool,
 ) -> Vec<vanora_protocol::ForkMessage> {
     fork_message_inputs(entries)
@@ -1317,7 +1321,7 @@ fn typed_fork_messages<'a>(
 }
 
 fn fork_message_inputs<'a>(
-    entries: impl IntoIterator<Item = &'a vanora_session::SessionEntry>,
+    entries: impl IntoIterator<Item = &'a crate::storage::transcript::SessionEntry>,
 ) -> impl Iterator<Item = (EntryId, &'a str, &'a [Value])> {
     entries.into_iter().filter_map(|entry| {
         if entry.kind != "message" {
@@ -1538,7 +1542,7 @@ mod tests {
     fn export_jsonl_rejects_in_memory_sessions() {
         let reader = SessionReadHandle {
             source: SessionReadSource::Memory {
-                snapshot: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
+                snapshot: Arc::new(Mutex::new(crate::storage::transcript::SessionSnapshot {
                     id: SessionId::new(),
                     created_at_ms: 0,
                     metadata: SessionMetadata::empty(),
@@ -1560,14 +1564,15 @@ mod tests {
 
     #[test]
     fn targeted_reads_match_the_full_projection() {
-        let entry =
-            |parent_id: Option<EntryId>, kind: &str, data: Value| vanora_session::SessionEntry {
+        let entry = |parent_id: Option<EntryId>, kind: &str, data: Value| {
+            crate::storage::transcript::SessionEntry {
                 id: EntryId::new(),
                 parent_id,
                 created_at_ms: 0,
                 kind: kind.to_owned(),
                 data,
-            };
+            }
+        };
         let user = entry(
             None,
             "message",
@@ -1605,7 +1610,7 @@ mod tests {
         let leaf = todos.id;
         let reader = SessionReadHandle {
             source: SessionReadSource::Memory {
-                snapshot: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
+                snapshot: Arc::new(Mutex::new(crate::storage::transcript::SessionSnapshot {
                     id: SessionId::new(),
                     created_at_ms: 0,
                     metadata: SessionMetadata::new(serde_json::json!({"name": "Targeted"})),

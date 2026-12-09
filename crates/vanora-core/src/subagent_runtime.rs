@@ -1288,7 +1288,7 @@ pub(crate) struct TeamAccess {
     /// The session's place in a team, shared with the session itself.
     pub(crate) membership: crate::team::TeamMembership,
     /// The store this session saves to, where members on the same host save theirs.
-    pub(crate) store: Option<vanora_session::SessionStore>,
+    pub(crate) store: Option<crate::storage::transcript::SessionStore>,
 }
 
 /// RAII reservation of `reserved_threads` in a session's `active_threads` cap.

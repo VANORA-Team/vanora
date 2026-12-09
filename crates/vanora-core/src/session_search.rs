@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::storage::transcript::{
+    COMPACTION_ENTRY_KIND, EntryId, SessionEntry, SessionId, SessionSnapshot, SessionStore,
+};
 use anyhow::{Context, Result, ensure};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
-use vanora_session::{
-    COMPACTION_ENTRY_KIND, EntryId, SessionEntry, SessionId, SessionSnapshot, SessionStore,
-};
 
 use crate::model::user_entry_content;
 
@@ -555,8 +555,8 @@ fn snippet(text: &str, match_start: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::transcript::SessionMetadata;
     use serde_json::json;
-    use vanora_session::SessionMetadata;
 
     #[test]
     fn searches_before_compaction_and_ignores_other_branches_and_raw_payloads() {

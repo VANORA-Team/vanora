@@ -1,6 +1,6 @@
 //! Lightweight HTTP types and methods for the server-owned Durable API.
 //!
-//! This client surface intentionally does not depend on `vanora-durable`.
+//! This client surface intentionally does not depend on the local durable runtime.
 //! Durable task input, state, and transcript payloads remain JSON values so
 //! clients can consume server-defined workflows without linking the runtime.
 //! The wire records and response envelopes are defined once in

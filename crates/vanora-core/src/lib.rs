@@ -70,6 +70,7 @@ mod session_undo;
 mod settings;
 mod side_question;
 mod skills;
+pub mod storage;
 pub mod subagent_history;
 pub mod subagent_request;
 pub mod subagent_runtime;
@@ -290,6 +291,12 @@ pub use settings::{
 };
 pub use side_question::{SideAnswer, SideQuestionRecord, SideQuestionSource};
 pub use skills::{Skill, SkillCatalog};
+pub use storage::transcript::{
+    AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
+    CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,
+    SessionImport, SessionMetadata, SessionSnapshot, SessionStore, SessionSummary,
+    explicit_agent_dir, resolve_agent_dir, set_agent_dir_override,
+};
 pub use subagent_history::{
     MAX_SUBAGENT_HISTORY_ENTRIES, SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage,
     SubagentNoticeLevel, SubagentToolCall, SubagentToolStatus,
@@ -324,12 +331,6 @@ pub use tool_fs::{
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
 pub use vanora_protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
-pub use vanora_session::{
-    AppendedSessionEntry, BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, COMPACTION_ENTRY_KIND,
-    CompactionEntryData, EntryId, SessionEntry, SessionEntryLabel, SessionError, SessionId,
-    SessionImport, SessionMetadata, SessionSnapshot, SessionStore, SessionSummary,
-    explicit_agent_dir, resolve_agent_dir, set_agent_dir_override,
-};
 pub use workflow::{WorkflowRunSnapshot, WorkflowRuns};
 
 /// Environment variable holding the per-terminal secret for OSC 7577 resume

@@ -7,8 +7,8 @@ use super::*;
 mod session_initialization_tests {
     use super::*;
     use crate::session_read::session_fork_messages;
+    use crate::storage::transcript::SessionEntry;
     use serde_json::json;
-    use vanora_session::SessionEntry;
 
     fn run_config(directory: &Path) -> RunConfig {
         RunConfig {
@@ -434,7 +434,7 @@ mod session_initialization_tests {
         .unwrap();
     }
 
-    fn last_entry(snapshot: &vanora_session::SessionSnapshot, kind: &str) -> Value {
+    fn last_entry(snapshot: &crate::storage::transcript::SessionSnapshot, kind: &str) -> Value {
         snapshot
             .active_branch()
             .unwrap()

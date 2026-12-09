@@ -193,7 +193,7 @@ pub struct PersistedModelSelection {
 /// Read the active branch's model selection, falling back to the session's
 /// creation metadata for sessions written before model-change entries existed.
 pub fn persisted_model_selection(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Result<Option<PersistedModelSelection>> {
     if let Some(entry) = snapshot
         .active_branch()?
@@ -596,7 +596,7 @@ pub(crate) async fn apply_model_switch(
     credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     provider_id: &str,
     model_id: &str,
     thinking_override: Option<ThinkingSelection>,
@@ -670,7 +670,7 @@ pub(crate) async fn apply_pending_switches(
     credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     scoped_models: &[ScopedModel],
     auto_compaction_enabled: &mut bool,
     auto_retry_enabled: &mut bool,
@@ -841,7 +841,7 @@ pub(crate) fn thinking_selection_entry(selection: ThinkingSelection) -> Option<V
 }
 
 pub(crate) fn persisted_thinking_selection(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Result<ThinkingSelection> {
     let Some(entry) = snapshot
         .active_branch()?
@@ -918,7 +918,7 @@ pub(crate) fn decode_agent_settings(data: &Value, entry_id: EntryId) -> Result<A
 }
 
 pub(crate) fn persisted_session_settings(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Result<SessionDefaults> {
     let mut settings = snapshot
         .metadata

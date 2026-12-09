@@ -158,7 +158,7 @@ The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins dire
 
 | Layer | Crates |
 | :--- | :--- |
-| **Runtime & CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core) · [`vanora-session`](crates/vanora-session) · [`vanora-protocol`](crates/vanora-protocol) · [`vanora-durable`](crates/vanora-durable) |
+| **Runtime & CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core), including [transcript and durable storage](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
 | **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **Server, Client & IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |

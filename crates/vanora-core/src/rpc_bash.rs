@@ -258,7 +258,7 @@ pub(crate) fn persist_rpc_bash_result<F>(
     messages: &mut Vec<model::Message>,
     retry_excluded_messages: &mut std::collections::HashSet<usize>,
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     sink: &mut F,
 ) -> Result<()>
 where
@@ -336,7 +336,7 @@ pub(crate) fn persist_completed_rpc_bash_results<F>(
     messages: &mut Vec<model::Message>,
     retry_excluded_messages: &mut std::collections::HashSet<usize>,
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     sink: &mut F,
 ) -> Result<usize>
 where

@@ -1,8 +1,8 @@
 use std::{io, num::NonZeroUsize};
 
+use crate::storage::transcript::{EntryId, SessionEntry, SessionSnapshot};
 use anyhow::Result;
 use serde_json::Value;
-use vanora_session::{EntryId, SessionEntry, SessionSnapshot};
 
 /// A contiguous page of one session branch, ordered from ancestor to descendant.
 #[derive(Clone, Debug)]
@@ -78,8 +78,8 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    use crate::storage::transcript::{SessionError, SessionId, SessionMetadata};
     use serde_json::json;
-    use vanora_session::{SessionError, SessionId, SessionMetadata};
 
     use super::*;
     use crate::{SessionReadHandle, SessionReadSource, ThinkingSelection};

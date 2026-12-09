@@ -1,8 +1,8 @@
 //! Durable conversations, submissions, and task state machines.
 //!
-//! This crate is deliberately separate from `vanora-session`: a transcript
-//! session is an interactive coding-agent history, while a Durable harness is
-//! a transactional scheduler whose work can resume after a process restart.
+//! This uses a SQLite journal rather than the interactive JSONL history in
+//! [`super::transcript`]. The harness is a transactional scheduler whose work
+//! can resume after a process restart.
 
 mod execution;
 mod harness;

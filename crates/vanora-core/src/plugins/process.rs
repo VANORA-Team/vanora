@@ -759,10 +759,10 @@ while True:
             }),
             session_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             session_entries: std::sync::Arc::new(std::sync::Mutex::new(
-                vanora_session::SessionSnapshot {
-                    id: vanora_session::SessionId::new(),
+                crate::storage::transcript::SessionSnapshot {
+                    id: crate::storage::transcript::SessionId::new(),
                     created_at_ms: 0,
-                    metadata: vanora_session::SessionMetadata::new(json!({})),
+                    metadata: crate::storage::transcript::SessionMetadata::new(json!({})),
                     entries: Vec::new(),
                     active_leaf: None,
                 },

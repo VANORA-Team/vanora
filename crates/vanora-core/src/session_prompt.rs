@@ -850,7 +850,7 @@ impl AgentSession {
             let session_search = persistence
                 .filter(|_| *session_search_enabled)
                 .map(|persistence| (&persistence.store, persistence.id));
-            let read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>> = read_snapshot;
+            let read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>> = read_snapshot;
             let initial_message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;
             let session_message_entry_ids = Mutex::new(initial_message_entry_ids);
             let mut persist = |message: &model::Message| -> Result<()> {

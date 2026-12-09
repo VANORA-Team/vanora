@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Session summaries read from the record stream without building entry payloads.
 //!
 //! A listing needs the header, the entry tree, and a few message fields, while
@@ -16,7 +18,7 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use crate::{
+use super::{
     EntryId, SESSION_SCHEMA_VERSION, SessionError, SessionId, SessionSummary, normalize_preview,
     read_record_line, truncate_preview,
 };

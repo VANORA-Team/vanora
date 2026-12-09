@@ -5219,6 +5219,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tenon",
+ "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-tungstenite",
@@ -5227,26 +5228,11 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "vanora-browser",
- "vanora-durable",
  "vanora-protocol",
- "vanora-session",
  "vanora-wasm-host",
  "windows-sys 0.61.2",
  "yaml-rust2",
  "zstd",
-]
-
-[[package]]
-name = "vanora-durable"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "fs2",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -5324,21 +5310,8 @@ dependencies = [
  "uuid",
  "vanora-client",
  "vanora-core",
- "vanora-durable",
  "vanora-protocol",
  "vanora-wasm-host",
-]
-
-[[package]]
-name = "vanora-session"
-version = "0.1.0"
-dependencies = [
- "fs2",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]

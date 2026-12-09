@@ -359,12 +359,12 @@ impl TeamMembership {
         &self,
         session_id: &str,
         target: &str,
-    ) -> Option<vanora_session::SessionId> {
+    ) -> Option<crate::storage::transcript::SessionId> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Ok(id) = trimmed.parse::<vanora_session::SessionId>() {
+        if let Ok(id) = trimmed.parse::<crate::storage::transcript::SessionId>() {
             return Some(id);
         }
         let root = self
@@ -379,7 +379,10 @@ impl TeamMembership {
         if first.id != trimmed && matching.next().is_some() {
             return None;
         }
-        first.id.parse::<vanora_session::SessionId>().ok()
+        first
+            .id
+            .parse::<crate::storage::transcript::SessionId>()
+            .ok()
     }
 
     fn member(&self) -> std::sync::MutexGuard<'_, Option<Member>> {
@@ -951,8 +954,9 @@ mod tests {
     #[test]
     fn only_a_registered_sessions_history_is_read() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let store = vanora_session::SessionStore::from_sessions_dir(directory.path().join("s"));
-        let id = vanora_session::SessionId::new().to_string();
+        let store =
+            crate::storage::transcript::SessionStore::from_sessions_dir(directory.path().join("s"));
+        let id = crate::storage::transcript::SessionId::new().to_string();
         let error = session_history(directory.path(), &store, &id, None).unwrap_err();
         assert!(format!("{error:#}").contains("not registered"), "{error:#}");
         register(directory.path(), &id)?;
@@ -1604,7 +1608,7 @@ pub struct TeamSessionHistory {
 /// What the registered team session `id` did, read from its saved conversation in `store`.
 pub(crate) fn session_history(
     root: &Path,
-    store: &vanora_session::SessionStore,
+    store: &crate::storage::transcript::SessionStore,
     id: &str,
     known: Option<u64>,
 ) -> Result<TeamSessionHistory> {
@@ -1615,7 +1619,7 @@ pub(crate) fn session_history(
         .find(|session| session.id == id)
         .with_context(|| format!("team session {id:?} is not registered"))?;
     let session_id = id
-        .parse::<vanora_session::SessionId>()
+        .parse::<crate::storage::transcript::SessionId>()
         .with_context(|| format!("team session {id:?} has no saved conversation"))?;
     let reader = crate::session_read::SessionReadHandle {
         source: crate::session_read::SessionReadSource::Persistent {

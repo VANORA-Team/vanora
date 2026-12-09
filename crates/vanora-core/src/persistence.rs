@@ -14,7 +14,7 @@ pub(crate) struct Persistence {
     /// The session file this handle wrote with its last append. `read_snapshot`
     /// is current only while the file still has exactly this state.
     pub(crate) appended: Arc<Mutex<Option<AppendedSnapshotState>>>,
-    writer: Arc<Mutex<std::sync::Weak<vanora_session::SessionWriter>>>,
+    writer: Arc<Mutex<std::sync::Weak<crate::storage::transcript::SessionWriter>>>,
     #[cfg(test)]
     pub(crate) loads: Arc<AtomicUsize>,
 }
@@ -62,7 +62,7 @@ impl Persistence {
         self.persisted.load(Ordering::Acquire)
     }
 
-    pub(crate) fn acquire_writer(&self) -> Result<Arc<vanora_session::SessionWriter>> {
+    pub(crate) fn acquire_writer(&self) -> Result<Arc<crate::storage::transcript::SessionWriter>> {
         let mut state = self
             .writer
             .lock()
@@ -77,8 +77,8 @@ impl Persistence {
 
     pub(crate) fn snapshot(
         &self,
-        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
-    ) -> Result<vanora_session::SessionSnapshot> {
+        read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
+    ) -> Result<crate::storage::transcript::SessionSnapshot> {
         if self.is_persisted() {
             if let Some(snapshot) = self.appended_snapshot(read_snapshot) {
                 return Ok(snapshot);
@@ -98,8 +98,8 @@ impl Persistence {
     /// means another writer changed the session, so the caller must reload.
     pub(crate) fn appended_snapshot(
         &self,
-        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
-    ) -> Option<vanora_session::SessionSnapshot> {
+        read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
+    ) -> Option<crate::storage::transcript::SessionSnapshot> {
         let appended = self
             .appended
             .lock()
@@ -133,7 +133,7 @@ impl Persistence {
 
     pub(crate) fn remember_appended(
         &self,
-        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+        read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     ) {
         let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
             return;
@@ -165,11 +165,11 @@ impl Persistence {
 
     pub(crate) fn append(
         &self,
-        read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+        read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
         kind: impl Into<String>,
         data: Value,
         persist_now: bool,
-    ) -> Result<vanora_session::SessionEntry> {
+    ) -> Result<crate::storage::transcript::SessionEntry> {
         let _writer = self.acquire_writer()?;
         if !self.is_persisted() {
             let mut snapshot = read_snapshot
@@ -227,7 +227,7 @@ impl Persistence {
 pub(crate) fn persist_pending_snapshot(
     store: &SessionStore,
     persisted: &AtomicBool,
-    read_snapshot: &Mutex<vanora_session::SessionSnapshot>,
+    read_snapshot: &Mutex<crate::storage::transcript::SessionSnapshot>,
 ) -> Result<()> {
     if persisted.load(Ordering::Acquire) {
         return Ok(());
@@ -303,8 +303,10 @@ pub(crate) fn apply_session_working_directory(
     }
 }
 
-pub(crate) fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_session::SessionSnapshot {
-    vanora_session::SessionSnapshot {
+pub(crate) fn empty_session_snapshot(
+    metadata: SessionMetadata,
+) -> crate::storage::transcript::SessionSnapshot {
+    crate::storage::transcript::SessionSnapshot {
         id: SessionId::new(),
         created_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -322,10 +324,10 @@ pub(crate) fn empty_session_snapshot(metadata: SessionMetadata) -> vanora_sessio
 /// `custom_message` entries.
 pub(crate) fn append_conversation_message(
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     message: &model::Message,
     message_entry_ids: &[EntryId],
-) -> Result<vanora_session::SessionEntry> {
+) -> Result<crate::storage::transcript::SessionEntry> {
     if let Some(data) = agent::compaction_entry_data(message, message_entry_ids) {
         return append_session_entry(persistence, read_snapshot, COMPACTION_ENTRY_KIND, data);
     }
@@ -352,20 +354,20 @@ pub(crate) fn append_conversation_message(
 
 pub(crate) fn append_session_entry(
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     kind: impl Into<String>,
     data: Value,
-) -> Result<vanora_session::SessionEntry> {
+) -> Result<crate::storage::transcript::SessionEntry> {
     append_session_entry_with_trigger(persistence, read_snapshot, kind, data, false)
 }
 
 pub(crate) fn append_session_entry_with_trigger(
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     kind: impl Into<String>,
     data: Value,
     persist_now: bool,
-) -> Result<vanora_session::SessionEntry> {
+) -> Result<crate::storage::transcript::SessionEntry> {
     if let Some(persistence) = persistence {
         return persistence.append(read_snapshot, kind, data, persist_now);
     }
@@ -377,11 +379,11 @@ pub(crate) fn append_session_entry_with_trigger(
 }
 
 pub(crate) fn push_session_entry(
-    snapshot: &mut vanora_session::SessionSnapshot,
+    snapshot: &mut crate::storage::transcript::SessionSnapshot,
     kind: impl Into<String>,
     data: Value,
-) -> vanora_session::SessionEntry {
-    let entry = vanora_session::SessionEntry {
+) -> crate::storage::transcript::SessionEntry {
+    let entry = crate::storage::transcript::SessionEntry {
         id: EntryId::new(),
         parent_id: snapshot.active_leaf,
         created_at_ms: SystemTime::now()
@@ -422,7 +424,7 @@ pub(crate) fn decode_runtime_notification(entry: &SessionEntry) -> Result<model:
 
 pub(crate) fn active_message_entry_ids(
     persistence: Option<&Persistence>,
-    read_snapshot: &Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: &Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
 ) -> Result<Vec<EntryId>> {
     let entry_ids = if let Some(persistence) = persistence {
         let snapshot = persistence.snapshot(read_snapshot)?;
@@ -460,7 +462,7 @@ pub(crate) type DecodedPersistedSession = (
 );
 
 pub(crate) fn decode_persisted_session(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Result<DecodedPersistedSession> {
     let mut messages = Vec::new();
     let mut message_entry_ids = Vec::new();
@@ -625,10 +627,10 @@ mod tests {
 
     #[test]
     fn decode_persisted_session_aligns_message_entry_ids_across_branch_summary() -> Result<()> {
-        let mut snapshot = vanora_session::SessionSnapshot {
-            id: vanora_session::SessionId::new(),
+        let mut snapshot = crate::storage::transcript::SessionSnapshot {
+            id: crate::storage::transcript::SessionId::new(),
             created_at_ms: 1,
-            metadata: vanora_session::SessionMetadata::empty(),
+            metadata: crate::storage::transcript::SessionMetadata::empty(),
             entries: Vec::new(),
             active_leaf: None,
         };

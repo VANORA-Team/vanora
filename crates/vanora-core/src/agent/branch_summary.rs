@@ -12,12 +12,12 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::compaction;
+use crate::storage::transcript::{
+    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, EntryId, SessionEntry, SessionSnapshot,
+};
 use crate::{
     CancellationToken, ProviderRequestOptions, ProviderUsage, model::Message,
     provider::ProviderClient,
-};
-use vanora_session::{
-    BRANCH_SUMMARY_ENTRY_KIND, BranchSummaryData, EntryId, SessionEntry, SessionSnapshot,
 };
 
 /// Tokens reserved for the summary prompt and response, matching Pi's

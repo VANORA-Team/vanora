@@ -51,7 +51,7 @@ impl std::error::Error for SessionForkSelectionError {
 
 /// Resolve an entry and recover its input for a fork immediately before it.
 pub fn select_session_fork_target(
-    source: &vanora_session::SessionSnapshot,
+    source: &crate::storage::transcript::SessionSnapshot,
     entry_id: Option<EntryId>,
     position: SessionForkPosition,
 ) -> std::result::Result<SessionForkTarget, SessionForkSelectionError> {
@@ -123,7 +123,7 @@ pub struct NavigateTreeResult {
 /// again from the active runtime configuration.
 pub async fn restore_session_run_config(
     base: &RunConfig,
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Result<RunConfig> {
     restore_session_run_config_with_auth(base, snapshot, false).await
 }
@@ -132,7 +132,7 @@ pub async fn restore_session_run_config(
 /// Runtime configurations supplied directly by a caller can retain their in-memory auth.
 pub async fn restore_session_run_config_with_auth(
     base: &RunConfig,
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
     refresh_inherited_auth: bool,
 ) -> Result<RunConfig> {
     let Some(selection) = persisted_model_selection(snapshot)? else {
@@ -750,7 +750,9 @@ impl AgentSession {
         })
     }
 
-    pub(crate) fn active_session_snapshot(&self) -> Result<vanora_session::SessionSnapshot> {
+    pub(crate) fn active_session_snapshot(
+        &self,
+    ) -> Result<crate::storage::transcript::SessionSnapshot> {
         match &self.persistence {
             Some(persistence) => persistence.snapshot(&self.read_snapshot),
             None => Ok(self

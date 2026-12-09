@@ -40,11 +40,11 @@ pub struct AgentSession {
     pub(crate) context_usage_cache: Mutex<Option<ContextUsageCache>>,
     #[cfg(test)]
     pub(crate) context_usage_computations: AtomicUsize,
-    pub(crate) read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    pub(crate) read_snapshot: Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     pub(crate) compaction_active: Arc<AtomicBool>,
     pub(crate) retry_excluded_messages: std::collections::HashSet<usize>,
     pub(crate) persistence: Option<Persistence>,
-    pub(crate) exclusive_writer: Option<Arc<vanora_session::SessionWriter>>,
+    pub(crate) exclusive_writer: Option<Arc<crate::storage::transcript::SessionWriter>>,
     pub(crate) session_search_enabled: bool,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) initial_permission_axes: crate::permissions::PermissionAxes,
@@ -134,7 +134,7 @@ pub(crate) fn excluded_matches(
 pub struct SessionPermissionControl {
     state: Arc<Mutex<ActivePermissionState>>,
     persistence: Option<Persistence>,
-    read_snapshot: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    read_snapshot: Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     computer_use: crate::ComputerUseControl,
 }
 

@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
-use vanora_durable::{
+use vanora_core::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GENERATION_TASK_KIND, GenerationEngine, GenerationFuture,
     GenerationRequest, GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID,
@@ -229,7 +229,7 @@ impl DurableToolExecutor for ScriptedTools {
     }
 }
 
-fn task(harness: &Harness, id: vanora_durable::DurableTaskId) -> TaskRecord {
+fn task(harness: &Harness, id: vanora_core::storage::durable::DurableTaskId) -> TaskRecord {
     harness
         .store()
         .task(id)
@@ -374,7 +374,7 @@ async fn restart_after_a_committed_tool_result_does_not_repeat_it() {
         assert_eq!(tools.calls(), 1, "the tool ran once before the crash");
         assert_eq!(
             task(&harness, task_id).state.status(),
-            vanora_durable::TaskStatus::Running,
+            vanora_core::storage::durable::TaskStatus::Running,
             "the interrupted phase stays running until recovery"
         );
     }
@@ -652,7 +652,7 @@ async fn abort_during_a_tool_call_keeps_the_completed_tool_result() {
         .tasks(None)
         .expect("tasks")
         .into_iter()
-        .find(|task| task.kind == vanora_durable::TOOL_TASK_KIND)
+        .find(|task| task.kind == vanora_core::storage::durable::TOOL_TASK_KIND)
         .expect("tool child");
     assert!(
         matches!(
@@ -839,8 +839,8 @@ impl TaskDefinition for MemoAfterAbortTask {
     fn run<'a>(
         &'a self,
         _task: &'a TaskRecord,
-        runtime: &'a vanora_durable::TaskRuntime,
-    ) -> vanora_durable::TaskFuture<'a> {
+        runtime: &'a vanora_core::storage::durable::TaskRuntime,
+    ) -> vanora_core::storage::durable::TaskFuture<'a> {
         Box::pin(async move {
             let _ = self.started.send(());
             self.release.notified().await;
@@ -859,8 +859,8 @@ impl TaskDefinition for MemoAfterAbortTask {
     fn abort<'a>(
         &'a self,
         task: &'a TaskRecord,
-        runtime: &'a vanora_durable::TaskRuntime,
-    ) -> vanora_durable::TaskFuture<'a> {
+        runtime: &'a vanora_core::storage::durable::TaskRuntime,
+    ) -> vanora_core::storage::durable::TaskFuture<'a> {
         Box::pin(async move {
             self.saw_cancelled_in_abort
                 .store(runtime.is_cancelled(), Ordering::SeqCst);

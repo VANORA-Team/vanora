@@ -26,14 +26,14 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vanora_core::{RunConfig, VanoraSettings};
-use vanora_durable::{
+use vanora_core::storage::durable::{
     ConversationId, DurableTaskId, DurableToolExecutor, EntryDraft, EntryHead, EntryId,
     EntryRecord, GenerationEngine, GenerationTask, Harness, ROOT_CONVERSATION_ID, SignalDelivery,
     SignalKey, SignalState, SubmissionCreate, SubmissionId, SubmissionKind, SubmissionRecord,
     TaskDefinition, TaskFuture, TaskOutcome, TaskRecord, TaskRegistry, TaskRequestConflict,
     TaskState, ToolTask,
 };
+use vanora_core::{RunConfig, VanoraSettings};
 use vanora_protocol::PROTOCOL_VERSION;
 use vanora_protocol::durable::{
     DurableEntriesResponse, DurableSignalRequest, DurableSignalResponse, DurableSubmissionResponse,
@@ -414,7 +414,10 @@ impl DurableManager {
             .entry_in_conversation(conversation_id, entry_id)
     }
 
-    pub fn submission(&self, id: vanora_durable::SubmissionId) -> Result<Option<SubmissionRecord>> {
+    pub fn submission(
+        &self,
+        id: vanora_core::storage::durable::SubmissionId,
+    ) -> Result<Option<SubmissionRecord>> {
         self.harness.store().submission(id)
     }
 
@@ -483,7 +486,7 @@ impl DurableManager {
 }
 
 fn request_conflict(request_id: &str) -> anyhow::Error {
-    vanora_durable::TaskRequestConflict {
+    vanora_core::storage::durable::TaskRequestConflict {
         request_id: request_id.to_owned(),
     }
     .into()
@@ -542,7 +545,7 @@ impl TaskDefinition for WaitForSignalTask {
     fn run<'a>(
         &'a self,
         task: &'a TaskRecord,
-        runtime: &'a vanora_durable::TaskRuntime,
+        runtime: &'a vanora_core::storage::durable::TaskRuntime,
     ) -> TaskFuture<'a> {
         Box::pin(async move {
             let input = WaitForSignalInput::parse(&task.input)?;

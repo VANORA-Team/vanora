@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use tokio::sync::watch;
 
-use crate::{
+use crate::storage::durable::{
     ConversationId, DurableTaskId, EntryDraft, EntryHead, EntryRecord, JoinPolicy, SubmissionId,
     SubmissionSettlement, TaskAborting, TaskDefinition, TaskFuture, TaskOptions, TaskOutcome,
     TaskOutcomeError, TaskRecord, TaskRuntime, TaskState,
@@ -66,7 +66,7 @@ pub struct DurableToolCall {
 pub struct GenerationRequest {
     pub task_id: DurableTaskId,
     pub submission_id: SubmissionId,
-    pub submission: crate::SubmissionRecord,
+    pub submission: crate::storage::durable::SubmissionRecord,
     pub transcript: Vec<EntryRecord>,
     pub step: u32,
     pub prior_tool_outcomes: Vec<TaskOutcome>,
@@ -188,15 +188,15 @@ impl TaskDefinition for GenerationTask {
                     task.id
                 );
             }
-            if submission.status != crate::SubmissionStatus::Placed {
+            if submission.status != crate::storage::durable::SubmissionStatus::Placed {
                 match submission.status {
-                    crate::SubmissionStatus::Done => {
+                    crate::storage::durable::SubmissionStatus::Done => {
                         return Ok(completed_outcome(json!({
                             "submissionId": submission_id,
                             "answerEntryId": submission.answer,
                         })));
                     }
-                    crate::SubmissionStatus::Unanswered => {
+                    crate::storage::durable::SubmissionStatus::Unanswered => {
                         return Ok(failed_outcome(
                             "submission was already marked unanswered".to_owned(),
                         ));
@@ -419,7 +419,7 @@ impl TaskDefinition for ToolTask {
                     .cloned()
                     .context("ToolTask has no call input")?,
             )?;
-            let assistant_entry_id: crate::EntryId = serde_json::from_value(
+            let assistant_entry_id: crate::storage::durable::EntryId = serde_json::from_value(
                 task.input
                     .get("assistantEntryId")
                     .cloned()

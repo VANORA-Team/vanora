@@ -14,7 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
-use vanora_durable::{
+use vanora_core::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GENERATION_TASK_KIND, GenerationEngine, GenerationFuture,
     GenerationRequest, GenerationStep, SignalDelivery, SubmissionStatus, TaskOutcome, TaskState,
@@ -174,7 +174,7 @@ async fn agent_submission_places_a_user_entry_and_schedules_generation() {
         .expect("submission exists");
     assert_eq!(submission.status, SubmissionStatus::Done);
     let entries = manager
-        .entries(vanora_durable::ROOT_CONVERSATION_ID)
+        .entries(vanora_core::storage::durable::ROOT_CONVERSATION_ID)
         .expect("read entries");
     assert_eq!(
         entries
@@ -233,7 +233,7 @@ async fn repeated_request_replays_and_different_content_conflicts() {
         .expect_err("different content must conflict");
     assert!(
         conflict
-            .downcast_ref::<vanora_durable::TaskRequestConflict>()
+            .downcast_ref::<vanora_core::storage::durable::TaskRequestConflict>()
             .is_some(),
         "{conflict:#}"
     );
@@ -271,7 +271,7 @@ async fn restart_resumes_the_agent_task_from_its_checkpoint() {
                 .expect("task exists")
                 .state
                 .status(),
-            vanora_durable::TaskStatus::Running
+            vanora_core::storage::durable::TaskStatus::Running
         );
     }
 

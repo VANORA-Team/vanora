@@ -10,12 +10,12 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use serde_json::Value;
-use vanora_session::{
+use crate::storage::transcript::{
     BRANCH_SUMMARY_ENTRY_KIND, COMPACTION_ENTRY_KIND, CompactionEntryData, SessionEntry, SessionId,
     SessionSnapshot, SessionStore,
 };
+use anyhow::{Context, Result};
+use serde_json::Value;
 
 use crate::model::user_entry_content;
 
@@ -373,8 +373,8 @@ fn render_entry(
     html: &mut String,
     entry: &SessionEntry,
     is_on_active_branch: bool,
-    active_leaf: Option<vanora_session::EntryId>,
-    label: Option<&vanora_session::SessionEntryLabel>,
+    active_leaf: Option<crate::storage::transcript::EntryId>,
+    label: Option<&crate::storage::transcript::SessionEntryLabel>,
 ) {
     let id = entry.id.to_string();
     let is_active_leaf = active_leaf == Some(entry.id);
@@ -1576,8 +1576,8 @@ fn escape_attr(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::transcript::{EntryId, SessionId, SessionMetadata};
     use serde_json::json;
-    use vanora_session::{EntryId, SessionId, SessionMetadata};
 
     fn user_entry(parent_id: Option<EntryId>, text: &str) -> SessionEntry {
         SessionEntry {

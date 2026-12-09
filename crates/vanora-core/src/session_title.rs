@@ -40,7 +40,7 @@ pub struct SessionTitleSource {
     pub(crate) request_options: ProviderRequestOptions,
     pub(crate) name: SessionNameHandle,
     pub(crate) persistence: Option<crate::persistence::Persistence>,
-    pub(crate) session_id: vanora_session::SessionId,
+    pub(crate) session_id: crate::storage::transcript::SessionId,
 }
 
 /// A title the model gave a session.
@@ -68,13 +68,13 @@ impl SessionTitle {
 /// One title charge queued for its originating runtime. If the queue goes away,
 /// its last owner records the charge against the original saved session.
 pub struct PendingSessionTitleUsage {
-    session_id: vanora_session::SessionId,
+    session_id: crate::storage::transcript::SessionId,
     persistence: Option<crate::persistence::Persistence>,
     title: Mutex<Option<SessionTitle>>,
 }
 
 impl PendingSessionTitleUsage {
-    pub fn session_id(&self) -> vanora_session::SessionId {
+    pub fn session_id(&self) -> crate::storage::transcript::SessionId {
         self.session_id
     }
 
@@ -95,7 +95,7 @@ impl PendingSessionTitleUsage {
             // path can safely retry it. Other I/O errors may follow a write.
             if matches!(
                 error.downcast_ref(),
-                Some(vanora_session::SessionError::WriterBusy(_))
+                Some(crate::storage::transcript::SessionError::WriterBusy(_))
             ) {
                 *pending = Some(title);
             } else {
@@ -136,8 +136,8 @@ impl Drop for PendingSessionTitleUsage {
                 )
             });
             match result {
-                Ok(_) | Err(vanora_session::SessionError::SessionNotFound(_)) => true,
-                Err(vanora_session::SessionError::WriterBusy(_)) => false,
+                Ok(_) | Err(crate::storage::transcript::SessionError::SessionNotFound(_)) => true,
+                Err(crate::storage::transcript::SessionError::WriterBusy(_)) => false,
                 Err(error) => {
                     log::warn!("vanora: could not record title usage for session {id}: {error}");
                     true
@@ -176,7 +176,7 @@ impl Drop for PendingSessionTitleUsage {
 
 impl SessionTitleSource {
     /// Identify the conversation whose first message is being titled.
-    pub fn session_id(&self) -> vanora_session::SessionId {
+    pub fn session_id(&self) -> crate::storage::transcript::SessionId {
         self.session_id
     }
 

@@ -12,12 +12,12 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora_client::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
-use vanora_core::{SessionStore, ThinkingSelection};
-use vanora_durable::{
+use vanora_core::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
     ToolReplayPolicy,
 };
+use vanora_core::{SessionStore, ThinkingSelection};
 use vanora_server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-durable-admission-test-token";

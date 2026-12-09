@@ -13,8 +13,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::types::signal_memo_name;
-use crate::{
+use crate::storage::durable::types::signal_memo_name;
+use crate::storage::durable::{
     ConversationId, ConversationOwner, ConversationParent, ConversationRecord, DurableTaskId,
     EntryDraft, EntryHead, EntryId, EntryRecord, GENERATION_TASK_KIND, JoinPolicy,
     ROOT_CONVERSATION_ID, ReplayWake, SignalDelivery, SignalKey, SubmissionCreate,
@@ -23,7 +23,7 @@ use crate::{
     TaskState, TaskStatus,
 };
 
-const SCHEMA_VERSION: i64 = crate::DURABLE_SCHEMA_VERSION as i64;
+const SCHEMA_VERSION: i64 = crate::storage::durable::DURABLE_SCHEMA_VERSION as i64;
 /// IDs reserved per write of `durable_metadata.next_id`. A restart skips the
 /// unused rest of the block, so IDs stay unique and increasing but not dense.
 const ID_BLOCK_SIZE: i64 = 32;
@@ -1682,10 +1682,14 @@ fn append_entry_tx(
     }
     for edit in &draft.edits {
         ensure_entry_in_conversation(transaction, edit.target, conversation_id)?;
-        if edit.action == crate::ContextEditAction::Replace && edit.messages.is_none() {
+        if edit.action == crate::storage::durable::ContextEditAction::Replace
+            && edit.messages.is_none()
+        {
             bail!("replacement context edit must include messages");
         }
-        if edit.action == crate::ContextEditAction::Omit && edit.messages.is_some() {
+        if edit.action == crate::storage::durable::ContextEditAction::Omit
+            && edit.messages.is_some()
+        {
             bail!("omit context edit cannot include replacement messages");
         }
     }
@@ -1753,10 +1757,14 @@ fn validate_pending_entry(
         if !pending_entry_ids.contains(&edit.target) {
             ensure_entry_in_conversation(transaction, edit.target, conversation_id)?;
         }
-        if edit.action == crate::ContextEditAction::Replace && edit.messages.is_none() {
+        if edit.action == crate::storage::durable::ContextEditAction::Replace
+            && edit.messages.is_none()
+        {
             bail!("replacement context edit must include messages");
         }
-        if edit.action == crate::ContextEditAction::Omit && edit.messages.is_some() {
+        if edit.action == crate::storage::durable::ContextEditAction::Omit
+            && edit.messages.is_some()
+        {
             bail!("omit context edit cannot include replacement messages");
         }
     }
@@ -2119,7 +2127,7 @@ fn ensure_task_memo_access(
         bail!("Durable task {id} has no active invocation");
     }
     if writing && abort_requested {
-        return Err(crate::TaskAborting { task_id: id }.into());
+        return Err(crate::storage::durable::TaskAborting { task_id: id }.into());
     }
     Ok(())
 }
@@ -2587,7 +2595,10 @@ mod tests {
         let store = DurableStore::open(directory.path().join("durable.sqlite")).unwrap();
         let create = || {
             store
-                .create_task(task_create(crate::ROOT_CONVERSATION_ID, "test"))
+                .create_task(task_create(
+                    crate::storage::durable::ROOT_CONVERSATION_ID,
+                    "test",
+                ))
                 .unwrap()
         };
         let first = create();
@@ -2989,7 +3000,7 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
 "#;
 
     #[test]
-    fn a_version_1_database_migrates_memos_and_deadlines_in_place() {
+    fn a_version_1_database_preserves_entries_and_migrates_memos_and_deadlines() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("durable.sqlite");
         let deadline = 4_000_000_000_000_u64;
@@ -3053,6 +3064,13 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
                     [encode(&root).expect("encode root")],
                 )
                 .expect("insert root conversation");
+            // Use the original on-disk JSON, not the current ID serializer.
+            connection
+                .execute(
+                    "INSERT INTO entries(id, conversation_id, commit_seq, record) VALUES(2, 1, 3, ?1)",
+                    [r#"{"id":2,"conversationId":1,"kind":"message","head":2}"#],
+                )
+                .expect("insert version 1 entry");
             connection
                 .execute(
                     "INSERT INTO tasks(id, conversation_id, kind, status, abort_requested, background, owner_id, commit_seq, record)
@@ -3070,6 +3088,10 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
             .query_row("SELECT version FROM durable_schema", [], |row| row.get(0))
             .expect("read schema version");
         assert_eq!(version, SCHEMA_VERSION);
+        let entries = store.entries(ROOT_CONVERSATION_ID).expect("read entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id.get(), 2);
+        assert_eq!(entries[0].head, Some(entries[0].id));
         assert!(!raw_task_record(&store, task.id).contains("memos"));
         let migrated = store.task(task.id).expect("read task").expect("task");
         assert_eq!(migrated, task, "the migrated task reads back unchanged");

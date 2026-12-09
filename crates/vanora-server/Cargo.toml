@@ -21,7 +21,6 @@ tokio = { workspace = true, features = ["fs"] }
 uuid.workspace = true
 vanora-client = { path = "../vanora-client" }
 vanora-core = { path = "../vanora-core", default-features = false }
-vanora-durable = { path = "../vanora-durable" }
 vanora-protocol = { path = "../vanora-protocol" }
 
 [dev-dependencies]

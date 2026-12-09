@@ -34,7 +34,7 @@ pub(crate) type NotificationCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub(crate) struct PluginActions {
     pub session_info: Value,
     pub session_messages: Arc<Mutex<Vec<Value>>>,
-    pub session_entries: Arc<Mutex<vanora_session::SessionSnapshot>>,
+    pub session_entries: Arc<Mutex<crate::storage::transcript::SessionSnapshot>>,
     pub model_info: Value,
     pub settings: Option<Arc<VanoraSettings>>,
     pub workspace: ToolWorkspace,
@@ -473,10 +473,10 @@ mod tests {
         PluginActions {
             session_info: json!({ "id": "s1" }),
             session_messages: Arc::new(Mutex::new(Vec::new())),
-            session_entries: Arc::new(Mutex::new(vanora_session::SessionSnapshot {
-                id: vanora_session::SessionId::new(),
+            session_entries: Arc::new(Mutex::new(crate::storage::transcript::SessionSnapshot {
+                id: crate::storage::transcript::SessionId::new(),
                 created_at_ms: 0,
-                metadata: vanora_session::SessionMetadata::new(json!({})),
+                metadata: crate::storage::transcript::SessionMetadata::new(json!({})),
                 entries: Vec::new(),
                 active_leaf: None,
             })),

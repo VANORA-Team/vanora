@@ -14,16 +14,16 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
+use vanora_core::storage::durable::{
+    DurableToolCall, DurableToolContext, EntryDraft, EntryHead, GenerationEngine, GenerationFuture,
+    GenerationRequest, GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID,
+    SubmissionCreate, SubmissionKind, TaskOutcome, TaskRegistry, TaskState, ToolTask,
+};
 use vanora_core::{
     McpConfig, PermissionMode, ProviderApi, ProviderKind, ProviderRequestOptions, RunConfig,
     ThinkingSelection, ToolExecutionMode, VanoraSettings,
     durable_agent::{DurableAgentBackend, user_entry},
     permissions::{ApprovalPolicy, SandboxMode},
-};
-use vanora_durable::{
-    DurableToolCall, DurableToolContext, EntryDraft, EntryHead, GenerationEngine, GenerationFuture,
-    GenerationRequest, GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID,
-    SubmissionCreate, SubmissionKind, TaskOutcome, TaskRegistry, TaskState, ToolTask,
 };
 
 const RESTART_LIMIT: u32 = 5;
@@ -112,7 +112,7 @@ fn answer_step(text: &str) -> GenerationStep {
 /// call observed, so a test can prove a tool result reached the next request.
 struct ScriptedEngine {
     script: Mutex<VecDeque<GenerationStep>>,
-    transcripts: Mutex<Vec<Vec<vanora_durable::EntryRecord>>>,
+    transcripts: Mutex<Vec<Vec<vanora_core::storage::durable::EntryRecord>>>,
     calls: AtomicUsize,
     block_at: Option<usize>,
     reached: mpsc::UnboundedSender<usize>,
@@ -142,7 +142,7 @@ impl ScriptedEngine {
         self.calls.load(Ordering::SeqCst)
     }
 
-    fn transcripts(&self) -> Vec<Vec<vanora_durable::EntryRecord>> {
+    fn transcripts(&self) -> Vec<Vec<vanora_core::storage::durable::EntryRecord>> {
         self.transcripts.lock().expect("transcript lock").clone()
     }
 }
@@ -169,7 +169,7 @@ impl GenerationEngine for ScriptedEngine {
     }
 }
 
-fn submit(harness: &Harness, prompt: &str) -> vanora_durable::SubmissionDispatch {
+fn submit(harness: &Harness, prompt: &str) -> vanora_core::storage::durable::SubmissionDispatch {
     harness
         .submit(
             SubmissionCreate {
@@ -184,7 +184,7 @@ fn submit(harness: &Harness, prompt: &str) -> vanora_durable::SubmissionDispatch
         .expect("submit")
 }
 
-fn tool_result_entries(harness: &Harness) -> Vec<vanora_durable::EntryRecord> {
+fn tool_result_entries(harness: &Harness) -> Vec<vanora_core::storage::durable::EntryRecord> {
     harness
         .store()
         .entries(ROOT_CONVERSATION_ID)

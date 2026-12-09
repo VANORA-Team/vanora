@@ -950,9 +950,9 @@ fn pi_message_with_role(message: &serde_json::Value, role: &str) -> Option<serde
 mod tests {
     use super::*;
     use crate::session_read::SessionReadSource;
+    use crate::storage::transcript::SessionEntry;
     use crate::{EntryId, SessionId, SessionMetadata, SessionSnapshot};
     use std::sync::{Arc, Mutex};
-    use vanora_session::SessionEntry;
 
     #[test]
     fn a_subagent_history_read_answers_with_a_page_from_the_run_registry() {

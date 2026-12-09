@@ -72,7 +72,7 @@ pub struct SideQuestionRecord {
 /// The side questions recorded on the session's active branch, oldest first. A record written
 /// before side questions kept their text (usage only) is left out.
 pub(crate) fn side_question_history(
-    snapshot: &vanora_session::SessionSnapshot,
+    snapshot: &crate::storage::transcript::SessionSnapshot,
 ) -> Vec<SideQuestionRecord> {
     let Ok(branch) = snapshot.active_branch() else {
         return Vec::new();

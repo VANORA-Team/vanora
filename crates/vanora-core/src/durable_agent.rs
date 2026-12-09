@@ -37,14 +37,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use serde_json::json;
-use tokio::sync::{Mutex, watch};
-use vanora_durable::{
+use crate::storage::durable::{
     ConversationId, DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture,
     DurableToolResult, EntryDraft, EntryHead, EntryRecord, GenerationEngine, GenerationFuture,
     GenerationRequest, GenerationStep, ToolReplayPolicy,
 };
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     AgentEvent, CancellationToken, GoalState, PermissionMode, ProviderRequestOptions, RunConfig,

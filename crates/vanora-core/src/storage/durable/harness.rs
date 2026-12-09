@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::types::signal_memo_name;
-use crate::{
+use crate::storage::durable::types::signal_memo_name;
+use crate::storage::durable::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
     GENERATION_TASK_KIND, SignalDelivery, SignalState, SubmissionCreate, SubmissionDispatch,
     SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskAborting, TaskCreate,
@@ -537,7 +537,8 @@ impl Harness {
         abandon_on_restart: bool,
     ) -> Result<SubmissionDispatch> {
         let definition = match create.kind {
-            crate::SubmissionKind::Input | crate::SubmissionKind::Continue => {
+            crate::storage::durable::SubmissionKind::Input
+            | crate::storage::durable::SubmissionKind::Continue => {
                 if !self.registry.contains(TOOL_TASK_KIND) {
                     bail!("ToolTask is not registered");
                 }
@@ -547,7 +548,7 @@ impl Harness {
                         .context("GenerationTask is not registered")?,
                 )
             }
-            crate::SubmissionKind::Write => None,
+            crate::storage::durable::SubmissionKind::Write => None,
         };
         let task_definition = definition
             .as_ref()
@@ -1135,7 +1136,7 @@ mod tests {
         let harness = Harness::open(directory.path().join("durable.sqlite"), registry, 3).unwrap();
         let pending = harness
             .spawn(
-                crate::ROOT_CONVERSATION_ID,
+                crate::storage::durable::ROOT_CONVERSATION_ID,
                 AbortOnly.kind(),
                 Value::Null,
                 false,
@@ -1179,7 +1180,7 @@ mod tests {
     }
 
     struct AbortDuringMigrateV2 {
-        store: crate::DurableStore,
+        store: crate::storage::durable::DurableStore,
         task_id: DurableTaskId,
         triggered: AtomicBool,
         migrate_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -1240,7 +1241,7 @@ mod tests {
             let harness = Harness::open(&db_path, registry, 3).unwrap();
             harness
                 .spawn(
-                    crate::ROOT_CONVERSATION_ID,
+                    crate::storage::durable::ROOT_CONVERSATION_ID,
                     AbortDuringMigrateV1.kind(),
                     Value::Null,
                     false,
@@ -1250,7 +1251,7 @@ mod tests {
                 .id
         };
 
-        let store = crate::DurableStore::open(&db_path).unwrap();
+        let store = crate::storage::durable::DurableStore::open(&db_path).unwrap();
         // Attach an early signal memo so `store.task(id)` returns non-empty memos while pending.
         store
             .deliver_signal(

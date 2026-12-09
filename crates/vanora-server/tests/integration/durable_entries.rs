@@ -11,8 +11,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use vanora_client::{RemoteDurableEntry, RemoteServerClient};
+use vanora_core::storage::durable::{ROOT_CONVERSATION_ID, SignalDelivery};
 use vanora_core::{SessionStore, ThinkingSelection};
-use vanora_durable::{ROOT_CONVERSATION_ID, SignalDelivery};
 use vanora_server::{DurableManager, SessionManager, WAIT_FOR_SIGNAL_TASK_KIND, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-durable-entries-test-token";

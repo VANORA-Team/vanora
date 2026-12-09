@@ -1,5 +1,6 @@
 //! Reversible session boundaries and recovery of worktree updates.
 
+use crate::storage::transcript::WORKSPACE_UNDO_METADATA;
 use crate::{
     AgentSession, CancellationToken, EntryId, SessionId, SessionSnapshot, SessionStore, model,
     persistence::{Persistence, append_session_entry},
@@ -19,7 +20,6 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use vanora_protocol::{UndoDirection, UndoFilePreview, UndoOptions, UndoPrompt, UndoReply};
-use vanora_session::WORKSPACE_UNDO_METADATA;
 
 const STEP_KIND: &str = "workspace_checkpoint";
 const MAX_PREVIEW_PATCHES: usize = 32;
@@ -544,7 +544,7 @@ fn active_boundary(snapshot: &SessionSnapshot) -> Option<Boundary> {
         .filter(|boundary| boundary.leaf == snapshot.active_leaf)
 }
 
-fn user_input(entry: &vanora_session::SessionEntry) -> Option<UndoPrompt> {
+fn user_input(entry: &crate::storage::transcript::SessionEntry) -> Option<UndoPrompt> {
     let user = model::user_entry_content(&entry.data)?;
     (!user.rpc_bash && entry.kind == "message").then(|| UndoPrompt {
         text: user.text.unwrap_or_default().to_owned(),
@@ -668,7 +668,7 @@ type TrackedChanges = Result<(BTreeMap<String, Change>, GitPosition), String>;
 fn tracked_changes(
     session: SessionId,
     workspace: &WorkspaceSnapshots,
-    entries: &[&vanora_session::SessionEntry],
+    entries: &[&crate::storage::transcript::SessionEntry],
 ) -> Result<TrackedChanges> {
     let mut changes = BTreeMap::<String, Change>::new();
     let mut baseline = None;
@@ -940,7 +940,7 @@ fn recover(workspace: &WorkspaceSnapshots, store: &SessionStore) -> Result<bool>
                 .and_then(|value| uuid::Uuid::parse_str(value).ok())
                 == Some(journal.operation)
         }
-        Err(vanora_session::SessionError::SessionNotFound(_)) => false,
+        Err(crate::storage::transcript::SessionError::SessionNotFound(_)) => false,
         Err(error) => return Err(error.into()),
     };
     let progress = path.with_extension("progress");

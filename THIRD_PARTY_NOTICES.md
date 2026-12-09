@@ -7,6 +7,12 @@ Vanora ships code from [vanora-sandbox](https://github.com/VANORA-Team/vanora-sa
 [Tenon](https://github.com/VANORA-Team/tenon). Tenon declares GPL-3.0-or-later.
 The root GPL text also accompanies Tenon in the release package.
 
+## Session transcript storage
+
+The former `vanora-session` crate's [JSONL transcript implementation](crates/vanora-core/src/storage/transcript)
+retains its [MIT license](crates/vanora-core/src/storage/transcript/LICENSE).
+Release packages include the text as `third-party-licenses/vanora-session.txt`.
+
 ## Lovely Mermaid
 
 The TUI embeds Lovely Mermaid 0.3.3 under Apache-2.0. Its license is included
