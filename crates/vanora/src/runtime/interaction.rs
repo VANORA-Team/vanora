@@ -29,6 +29,7 @@ pub struct InteractionClient {
     subagent_step: Option<crate::runtime::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
     background: bool,
+    submission_ref: Option<Arc<str>>,
     multi_user: Option<Arc<crate::runtime::multi_user::MultiUserContext>>,
     redactor: Option<Arc<crate::runtime::privacy::SecretRedactor>>,
 }
@@ -107,6 +108,7 @@ pub struct InteractionRequest {
     kind: Box<InteractionKind>,
     tool_call_id: Option<Arc<str>>,
     background: bool,
+    submission_ref: Option<Arc<str>>,
     responder: InteractionResponder,
 }
 
@@ -118,6 +120,7 @@ impl std::fmt::Debug for InteractionRequest {
             .field("kind", &self.kind)
             .field("tool_call_id", &self.tool_call_id)
             .field("background", &self.background)
+            .field("submission_ref", &self.submission_ref)
             .finish_non_exhaustive()
     }
 }
@@ -127,6 +130,7 @@ struct PendingInteraction {
     kind: InteractionKind,
     tool_call_id: Option<Arc<str>>,
     background: bool,
+    submission_ref: Option<Arc<str>>,
     responder: InteractionResponder,
 }
 
@@ -161,6 +165,7 @@ impl InteractionClient {
                 subagent_step: None,
                 tool_call_id: None,
                 background: false,
+                submission_ref: None,
                 multi_user: None,
                 redactor: None,
             },
@@ -187,6 +192,15 @@ impl InteractionClient {
 
     pub(crate) fn redactor(&self) -> Option<&crate::runtime::privacy::SecretRedactor> {
         self.redactor.as_deref()
+    }
+
+    /// Stamp requests with the idempotent submission that started the run.
+    ///
+    /// The reference is immutable across clones, including background and
+    /// subagent clients, so a delayed request cannot acquire a later run's origin.
+    pub(crate) fn with_submission_ref(mut self, submission_ref: Option<&str>) -> Self {
+        self.submission_ref = submission_ref.filter(|id| !id.is_empty()).map(Arc::from);
+        self
     }
 
     pub(crate) fn attach_queue(mut self, queue: AgentQueueHandle) -> Self {
@@ -257,6 +271,7 @@ impl InteractionClient {
                 kind: InteractionKind::ask_targeted(questions, target),
                 tool_call_id: self.tool_call_id.clone(),
                 background: self.background,
+                submission_ref: self.submission_ref.clone(),
                 responder: InteractionResponder::Deferred {
                     target: sender_target,
                     _permit: permit,
@@ -316,6 +331,7 @@ impl InteractionClient {
                 kind,
                 tool_call_id: self.tool_call_id.clone(),
                 background: self.background,
+                submission_ref: self.submission_ref.clone(),
                 responder: InteractionResponder::Waiting(responder),
             })
             .await
@@ -374,6 +390,7 @@ impl InteractionReceiver {
                             kind: Box::new(pending.kind),
                             tool_call_id: pending.tool_call_id,
                             background: pending.background,
+                            submission_ref: pending.submission_ref,
                             responder: pending.responder,
                         }));
                     }
@@ -412,6 +429,11 @@ impl InteractionRequest {
     /// Whether the request originated from a background subagent or workflow run.
     pub fn is_background(&self) -> bool {
         self.background
+    }
+
+    /// Return the idempotent submission reference for this request, when any.
+    pub(crate) fn submission_ref(&self) -> Option<&str> {
+        self.submission_ref.as_deref()
     }
 
     /// Whether this request can still deliver a reply to its original run or session.

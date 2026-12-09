@@ -174,6 +174,17 @@ impl Bridge {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&action.value)
+                .filter(|key| {
+                    key.instance == channel.instance
+                        && group_for(
+                            &self.inner.groups,
+                            &key.instance,
+                            &key.chat_id,
+                            key.thread(),
+                        )
+                        .and_then(|group| group.owner_dm_chat_id.as_deref())
+                            == Some(chat.id.as_str())
+                })
                 .cloned()
         {
             routed

@@ -40,12 +40,14 @@ pub(super) fn spawn_interaction_writer(
                     let kind = request.kind().clone();
                     let mut state = lock(&pending);
                     let deferred = request.is_deferred();
+                    let submission_ref = request.submission_ref().map(str::to_owned);
                     state.requests.insert(id, request);
                     let record = RpcOutputRecord::InteractionRequest(InteractionRequestMessage {
                         message_type: InteractionRequestType::Request,
                         id,
                         kind,
                         deferred,
+                        submission_ref,
                     });
                     if let Err(error) = write_record(&output, &record) {
                         state.requests.remove(&id);

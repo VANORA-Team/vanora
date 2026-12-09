@@ -236,6 +236,111 @@ async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
 }
 
 #[tokio::test]
+async fn deferred_request_keeps_its_submission_reference_live_and_on_replay() {
+    const FIRST_REFERENCE: &str =
+        "ae7d58fc20ae21ef455ef4a0e83a575fe39bafa0d7f032eb98a557769d68c319";
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    expose_full_tool_catalog(directory.path());
+    let requests = ModelRequests::default();
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(two_deferred_questions))
+        .with_state(requests.clone());
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().unwrap();
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let sessions = SessionManager::new(SessionStore::project(directory.path()), config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(serve(
+        listener,
+        sessions.clone(),
+        DurableManager::open(directory.path().join("durable.sqlite")).unwrap(),
+        OWNER_TOKEN.to_owned(),
+        directory.path().join("grants.sqlite"),
+    ));
+
+    let client = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
+    let session = client.create_session().await.unwrap();
+    let mut socket = Socket::connect(&client, &session).await;
+
+    // The first prompt leaves a deferred question pending.
+    socket
+        .writer
+        .send_request(
+            "first-prompt-envelope",
+            RpcCommand::Prompt {
+                id: Some("first".to_owned()),
+                message: "Ask for a label while working.".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            },
+        )
+        .await
+        .expect("submit the first prompt");
+    let question = socket.interaction().await;
+    assert!(question.deferred);
+    assert_eq!(question.submission_ref.as_deref(), Some(FIRST_REFERENCE));
+    socket.settles_without_host_coordination("first").await;
+
+    // Correlation IDs and published references can be seen by other clients.
+    // Reusing either one cannot impersonate the original private submission.
+    socket
+        .writer
+        .send_request(
+            FIRST_REFERENCE,
+            RpcCommand::Prompt {
+                id: Some("first".to_owned()),
+                message: "Ask a second question.".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            },
+        )
+        .await
+        .expect("submit a second prompt");
+    let other = socket.interaction().await;
+    assert_ne!(other.id, question.id);
+    assert!(other.submission_ref.is_some());
+    assert_ne!(other.submission_ref, question.submission_ref);
+    socket.settles_without_host_coordination("first").await;
+
+    socket.disconnect().await;
+    let mut socket = Socket::connect(&client, &session).await;
+    let replayed = socket
+        .receive("replay of the original question", |record| match record {
+            RpcOutputRecord::InteractionRequest(request) if request.id == question.id => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(replayed, question);
+    assert_eq!(replayed.id, question.id);
+    assert_eq!(replayed.submission_ref.as_deref(), Some(FIRST_REFERENCE));
+    assert_reply(
+        &socket
+            .reply("deferred-answer", replayed.id, answer(), None)
+            .await,
+        replayed.id,
+        InteractionReplyStatus::Accepted,
+    );
+
+    socket.disconnect().await;
+    server_task.abort();
+    let _ = server_task.await;
+    sessions.shutdown_workers().await.expect("stop workers");
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
 async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     expose_full_tool_catalog(directory.path());
@@ -890,6 +995,34 @@ async fn deferred_model_reply(
         _ => panic!("unexpected model request {step}"),
     };
     model_sse(step, delta, reason)
+}
+
+async fn two_deferred_questions(
+    State(requests): State<ModelRequests>,
+    Json(request): Json<Value>,
+) -> impl IntoResponse {
+    let step = {
+        let mut requests = requests.lock().unwrap();
+        requests.push(request);
+        requests.len()
+    };
+    if matches!(step, 1 | 3) {
+        model_sse(
+            step,
+            tool_call(
+                &format!("ask-{step}"),
+                "ask",
+                json!({"questions": [{"question": QUESTION}]}),
+            ),
+            "tool_calls",
+        )
+    } else {
+        model_sse(
+            step,
+            json!({"role": "assistant", "content": "Done."}),
+            "stop",
+        )
+    }
 }
 
 fn assert_not_host_coordination_request(record: &RpcOutputRecord) {

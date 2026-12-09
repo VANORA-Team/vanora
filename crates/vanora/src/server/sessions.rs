@@ -243,6 +243,7 @@ pub(crate) struct WorkerRpcRequest {
     pub(crate) response: oneshot::Sender<WorkerReply>,
     pub(crate) host_coordination: Option<HostCoordinationTicket>,
     pub(crate) auth: WorkerRequestAuth,
+    pub(crate) submission_ref: Option<String>,
 }
 
 impl WorkerRequest {
@@ -288,6 +289,7 @@ pub(crate) fn enqueue_worker_request(
         response,
         host_coordination,
         auth,
+        submission_ref: None,
     }));
     reply
 }
@@ -299,6 +301,7 @@ pub(crate) fn enqueue_owned_worker_request(
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
     auth: WorkerRequestAuth,
+    submission_ref: Option<String>,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
@@ -306,6 +309,7 @@ pub(crate) fn enqueue_owned_worker_request(
         response,
         host_coordination,
         auth,
+        submission_ref,
     }));
     reply
 }

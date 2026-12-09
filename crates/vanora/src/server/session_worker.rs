@@ -558,6 +558,7 @@ pub(crate) async fn run_worker(
                         intent,
                         id,
                         response: request.response,
+                        submission_ref: request.submission_ref,
                         coordinate_hosts: request
                             .host_coordination
                             .as_ref()
@@ -649,7 +650,17 @@ pub(crate) async fn run_worker(
         } else {
             &interaction_client
         };
-        agent.set_interaction_client(interactive_client.clone());
+        // Only a submitted prompt attributes interactions; goal continuations,
+        // background input, and compactions must not inherit a stale prompt ID.
+        let submission_ref = match &run {
+            RunInput::Prompt { submission_ref, .. } => submission_ref.as_deref(),
+            RunInput::GoalContinuation { .. } | RunInput::Background(_) => None,
+        };
+        agent.set_interaction_client(
+            interactive_client
+                .clone()
+                .with_submission_ref(submission_ref),
+        );
         let pending_compaction = Box::pin(run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
@@ -666,6 +677,9 @@ pub(crate) async fn run_worker(
             model_snapshot: &model_snapshot,
         }))
         .await;
+        // Idle commands and manual compactions must not inherit the previous run's origin.
+        // Background work started by the run retains its own copy of the attributed client.
+        agent.set_interaction_client(interactive_client.clone());
         model_snapshot.refresh_thinking_levels(&agent);
         if let Some(compaction) = pending_compaction {
             if *shutdown.borrow() {
@@ -1402,6 +1416,7 @@ enum RunInput {
         intent: Option<MessageIntent>,
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+        submission_ref: Option<String>,
         coordinate_hosts: bool,
     },
     GoalContinuation {
@@ -2197,6 +2212,7 @@ mod permission_preset_tests {
                 response,
                 host_coordination: None,
                 auth: WorkerRequestAuth::default(),
+                submission_ref: None,
             };
             assert!(defer_runtime_request(request, &mut deferred).is_some());
         }

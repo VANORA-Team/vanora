@@ -1536,6 +1536,20 @@ pub struct RpcResponse {
     pub error: Option<String>,
 }
 
+/// Reference shared with session subscribers without exposing the submitter's
+/// private idempotency key. To use it for origin matching, the submitting
+/// frontend must generate an unpredictable key and persist it before sending.
+pub(crate) fn request_submission_ref(request_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let mut reference = String::with_capacity(64);
+    for byte in Sha256::digest(request_id.as_bytes()) {
+        write!(reference, "{byte:02x}").expect("format into a string");
+    }
+    reference
+}
+
 /// Optional WebSocket envelope for a stable, retry-safe RPC request.
 ///
 /// `requestId` is distinct from the command's optional `id`: it identifies an
@@ -1778,6 +1792,14 @@ pub struct InteractionRequestMessage {
     /// The turn may finish before the answer is delivered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
+    /// Opaque reference to the idempotent submission that started the run,
+    /// when available. This is not the prompt's client-chosen correlation ID.
+    #[serde(
+        rename = "submissionRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub submission_ref: Option<String>,
 }
 
 /// Notification that an interaction request has been answered or closed.
@@ -2167,6 +2189,53 @@ pub fn parse_stdio_input(line: &[u8]) -> Result<RpcStdioInput, serde_json::Error
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn interaction_request_submission_ref_is_optional_camel_case() {
+        // Requests recorded before prompt attribution existed must still parse.
+        let legacy = json!({
+            "type": "interaction_request",
+            "id": 7,
+            "kind": {"type": "plan_approval", "plan": "1. Ship it"},
+            "deferred": false,
+        });
+        let request: InteractionRequestMessage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(request.submission_ref, None);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({
+                "type": "interaction_request",
+                "id": 7,
+                "kind": {"type": "plan_approval", "plan": "1. Ship it"},
+            }),
+            "an unattributed request keeps the pre-field encoding"
+        );
+
+        let attributed = InteractionRequestMessage {
+            submission_ref: Some("submission-1".to_owned()),
+            ..request
+        };
+        let value = serde_json::to_value(&attributed).unwrap();
+        assert_eq!(value["submissionRef"], "submission-1");
+        assert!(value.get("submission_ref").is_none());
+        assert_eq!(
+            serde_json::from_value::<InteractionRequestMessage>(value).unwrap(),
+            attributed
+        );
+
+        // Decoding keeps the optional field independent of the deferred
+        // flag's skip-when-false shorthand.
+        let deferred: InteractionRequestMessage = serde_json::from_value(json!({
+            "type": "interaction_request",
+            "id": 8,
+            "kind": {"type": "plan_approval", "plan": "later"},
+            "deferred": true,
+            "submissionRef": "submission-2",
+        }))
+        .unwrap();
+        assert!(deferred.deferred);
+        assert_eq!(deferred.submission_ref.as_deref(), Some("submission-2"));
+    }
 
     #[test]
     fn desktop_takeover_is_not_a_session_rpc_command() {

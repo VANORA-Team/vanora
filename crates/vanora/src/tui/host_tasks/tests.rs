@@ -250,6 +250,7 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
             target: None,
         },
         deferred: false,
+        submission_ref: None,
     }];
     let waiting = serde_json::to_string(&HostTaskObservation {
         record: record.clone(),

@@ -63,7 +63,8 @@ enum MemoryClaim {
 
 #[derive(Clone, Debug)]
 pub(crate) enum CachedRpcOutcome {
-    Response(Option<RpcOutputRecord>),
+    /// Keep the larger response record out of entries that have no response.
+    Response(Option<Box<RpcOutputRecord>>),
     Failure(String),
 }
 
@@ -256,7 +257,7 @@ impl RpcRequestLedger {
                         0,
                     )
                 } else {
-                    (CachedRpcOutcome::Response(response), response_bytes)
+                    (CachedRpcOutcome::Response(response.map(Box::new)), response_bytes)
                 }
             }
             Err(error)
@@ -385,8 +386,18 @@ pub(crate) async fn enqueue_socket_request(
     tokio::spawn(async move {
         let pending = match ledger.claim(&request_id, fingerprint).await {
             Ok(RpcRequestClaim::New) => {
-                let worker_reply =
-                    enqueue_owned_worker_request(permit, record, host_coordination, auth);
+                let submission_ref = matches!(
+                    &record,
+                    RpcInputRecord::Command(crate::protocol::RpcCommand::Prompt { .. })
+                )
+                .then(|| crate::protocol::request_submission_ref(&request_id));
+                let worker_reply = enqueue_owned_worker_request(
+                    permit,
+                    record,
+                    host_coordination,
+                    auth,
+                    submission_ref,
+                );
                 let (response, reply) = oneshot::channel();
                 let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));
                 // Finish the claim even if the socket drops its reply receiver.
@@ -416,7 +427,7 @@ pub(crate) async fn resolve_socket_reply(
         Ok(PendingSocketReply::Worker(reply)) => receive_worker_reply(reply).await,
         Ok(PendingSocketReply::Replay(completion)) => {
             match wait_for_rpc_request(completion).await {
-                CachedRpcOutcome::Response(response) => Ok(response),
+                CachedRpcOutcome::Response(response) => Ok(response.map(|record| *record)),
                 CachedRpcOutcome::Failure(error) => Err(error),
             }
         }

@@ -642,10 +642,15 @@ invalid fields return an uncorrelated `command: "parse"` failure.
   {"type":"reply_interaction","id":"approval-42","interactionId":123456789,"response":{"type":"permission","value":"allow_once"}}
   ```
 
-  `interaction_response` remains accepted without RPC acknowledgment. Everyone
-  receives `interaction_resolved` when closed. Disconnecting all clients leaves
-  pending interactions open until resolved, cancelled by shutdown, or lost on
-  crash.
+  An `interaction_request` raised by an idempotently submitted prompt carries
+  `submissionRef`, the SHA-256 hex digest of the WebSocket envelope's
+  `requestId`. It is stable on replay and distinct from the prompt's `id`.
+  Frontends using it to correlate a private delivery must keep their randomly
+  generated `requestId` private. The reference does not grant access or
+  authority to answer. `interaction_response` remains accepted
+  without RPC acknowledgment. Everyone receives `interaction_resolved` when
+  closed. Disconnecting all clients leaves pending interactions open until
+  resolved, cancelled by shutdown, or lost on crash.
 - **Teams, workflows, processes, and subagents:** (answered immediately even
   mid-run, except `send_team_message` which runs when the turn yields; see
   [subagents.md](subagents.md)):

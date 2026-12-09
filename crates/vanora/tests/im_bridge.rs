@@ -379,6 +379,181 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn two_instances_resume_one_session_without_copying_or_reusing_approval_cards() {
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(scripted_sse_reply))
+        .with_state(ScriptedModelState {
+            requests: requests.clone(),
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                sse_text_body("The conversation starts here."),
+                sse_tool_body(
+                    "approve_once",
+                    "write",
+                    json!({"path": FILE_NAME, "content": "one write"}),
+                ),
+                sse_text_body("The file was approved and written."),
+            ]))),
+        });
+    let mut harness =
+        Harness::start_with_channels(routes, PermissionMode::Ask, Vec::new(), &["echo", "phone"])
+            .await;
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    std::fs::create_dir_all(harness.directory.join(".vanora")).expect("rules directory");
+    std::fs::write(
+        harness.directory.join(".vanora/permissions.json"),
+        format!(r#"{{"ask": ["Write({FILE_NAME})"]}}"#),
+    )
+    .expect("write the ask rule");
+    let room = "echo-chat";
+    let kind = vanora::im::channel::ChatKind::Dm;
+    let has_text = |action: &Value, text: &str| {
+        action["document"]["markdown"]
+            .as_str()
+            .is_some_and(|markdown| markdown.contains(text))
+    };
+    let has_buttons = |action: &Value| {
+        action["document"]["buttons"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    };
+
+    harness.ingest("seed", "Start the conversation.").await;
+    harness
+        .wait_for("the initial reply", |actions| {
+            actions
+                .iter()
+                .any(|action| has_text(action, "The conversation starts here."))
+        })
+        .await;
+    let sessions = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    let session = &sessions[0].session_id;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = client.session_snapshot(session).await.expect("snapshot");
+            if snapshot.active_run.is_none() && snapshot.last_run.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the seed run settles");
+
+    let prefix: String = session.chars().take(8).collect();
+    harness
+        .ingest_full(
+            "phone",
+            "owner",
+            "bind",
+            &format!("/use {prefix}"),
+            Vec::new(),
+        )
+        .await;
+    harness
+        .wait_for_in("phone", "binding notice", |actions| {
+            actions
+                .iter()
+                .any(|action| has_text(action, &format!("Using session `{prefix}`")))
+        })
+        .await;
+    harness
+        .ingest_full(
+            "phone",
+            "owner",
+            "private-prompt",
+            "Continue and write the approved file.",
+            Vec::new(),
+        )
+        .await;
+    harness
+        .wait_for_in("phone", "approval card at the origin", |actions| {
+            actions.iter().any(has_buttons)
+        })
+        .await;
+    let card = harness
+        .actions_in("phone")
+        .into_iter()
+        .find(has_buttons)
+        .expect("card");
+    let button = card["document"]["buttons"][0][0]["value"]
+        .as_str()
+        .expect("button token");
+    assert_eq!(card["chat"]["id"], room);
+
+    // The two instances intentionally use the same sender and chat IDs. A click
+    // from the other instance must not resolve the originating chat's request.
+    harness
+        .press_in_channel("echo", room, kind, "owner", "foreign-click", button)
+        .await;
+    harness
+        .wait_for("the foreign click is rejected", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "answer_action"
+                    && action["action_id"] == "act-foreign-click"
+                    && action["text"] == "This request is no longer active."
+            })
+        })
+        .await;
+    assert!(!harness.directory.join(FILE_NAME).exists());
+
+    harness
+        .press_in_channel("phone", room, kind, "owner", "origin-click", button)
+        .await;
+    harness
+        .wait_for_in("phone", "the tool finishes", |actions| {
+            actions
+                .iter()
+                .any(|action| has_text(action, "The file was approved and written."))
+        })
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(harness.directory.join(FILE_NAME)).unwrap(),
+        "one write"
+    );
+    harness
+        .press_in_channel("phone", room, kind, "owner", "origin-click", button)
+        .await;
+    harness
+        .press_in_channel("phone", room, kind, "owner", "reused-click", button)
+        .await;
+    harness
+        .wait_for_in("phone", "the used token is rejected", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "answer_action"
+                    && action["action_id"] == "act-reused-click"
+                    && action["text"] == "This request is no longer active."
+            })
+        })
+        .await;
+    let observed = harness.actions();
+    assert!(
+        !observed.iter().any(|action| has_buttons(action)
+            || has_text(action, FILE_NAME)
+            || has_text(action, "The file was approved and written.")),
+        "{observed:?}"
+    );
+    let sessions = client.list_session_summaries().await.expect("sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, *session);
+    {
+        let requests = requests.lock().expect("model requests");
+        assert_eq!(
+            requests.len(),
+            3,
+            "reusing the approval must not start another turn"
+        );
+        assert!(
+            requests[1]["messages"]
+                .to_string()
+                .contains("The conversation starts here.")
+        );
+    }
+    harness.stop().await;
+}
+
 fn final_text(action: &Value) -> bool {
     action["document"]["markdown"]
         .as_str()
@@ -388,7 +563,6 @@ fn final_text(action: &Value) -> bool {
 struct Harness {
     directory: PathBuf,
     server_url: String,
-    log: PathBuf,
     bridge: Bridge,
     shutdown: watch::Sender<bool>,
     sessions: SessionManager,
@@ -407,6 +581,15 @@ impl Harness {
         model_routes: Router,
         permission_mode: PermissionMode,
         groups: Vec<Value>,
+    ) -> Self {
+        Self::start_with_channels(model_routes, permission_mode, groups, &["echo"]).await
+    }
+
+    async fn start_with_channels(
+        model_routes: Router,
+        permission_mode: PermissionMode,
+        groups: Vec<Value>,
+        instances: &[&str],
     ) -> Self {
         let directory = tempfile::tempdir().expect("test directory").keep();
         let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -462,18 +645,30 @@ impl Harness {
             })
         };
 
-        let log = directory.join("echo-actions.jsonl");
         let spool_root = directory.join("spool");
         std::fs::create_dir_all(&spool_root).expect("create spool");
+        let owners: Vec<_> = instances
+            .iter()
+            .map(|instance| format!("{instance}:owner"))
+            .collect();
+        let channels: Vec<_> = instances
+            .iter()
+            .map(|instance| {
+                json!({
+                    "name": instance,
+                    "command": [env!("CARGO_BIN_EXE_vanora-channel-echo")],
+                    "env": {
+                        "ECHO_INSTANCE": instance,
+                        "ECHO_LOG": directory.join(format!("{instance}-actions.jsonl")),
+                    },
+                })
+            })
+            .collect();
         let config: ImConfig = serde_json::from_value(json!({
             "server": {"url": server_url, "token": OWNER_TOKEN},
-            "owners": ["echo:owner"],
+            "owners": owners,
             "state": directory.join("state.sqlite"),
-            "channels": [{
-                "name": "echo",
-                "command": [env!("CARGO_BIN_EXE_vanora-channel-echo")],
-                "env": {"ECHO_LOG": log.to_string_lossy()},
-            }],
+            "channels": channels,
             "groups": groups,
         }))
         .expect("bridge configuration");
@@ -490,7 +685,6 @@ impl Harness {
         Self {
             directory,
             server_url,
-            log,
             bridge,
             shutdown,
             sessions,
@@ -506,25 +700,21 @@ impl Harness {
     }
 
     async fn ingest_as(&self, sender: &str, event_id: &str, text: &str) {
-        self.ingest_full(sender, event_id, text, Vec::new()).await;
+        self.ingest_full("echo", sender, event_id, text, Vec::new())
+            .await;
     }
 
     async fn ingest_full(
         &self,
+        channel: &str,
         sender: &str,
         event_id: &str,
         text: &str,
         attachments: Vec<vanora::im::channel::Attachment>,
     ) {
-        let channel = self
-            .bridge
-            .channels()
-            .into_iter()
-            .next()
-            .expect("a channel");
         self.bridge
             .ingest(vanora::im::InboundRecord {
-                channel: channel.name.clone(),
+                channel: channel.to_owned(),
                 record: vanora::im::channel::AdapterRecord::Message(Box::new(
                     vanora::im::channel::MessageEvent {
                         event_id: event_id.to_owned(),
@@ -620,15 +810,22 @@ impl Harness {
         event_id: &str,
         token: &str,
     ) {
-        let channel = self
-            .bridge
-            .channels()
-            .into_iter()
-            .next()
-            .expect("a channel");
+        self.press_in_channel("echo", chat_id, kind, sender, event_id, token)
+            .await;
+    }
+
+    async fn press_in_channel(
+        &self,
+        channel: &str,
+        chat_id: &str,
+        kind: vanora::im::channel::ChatKind,
+        sender: &str,
+        event_id: &str,
+        token: &str,
+    ) {
         self.bridge
             .ingest(vanora::im::InboundRecord {
-                channel: channel.name.clone(),
+                channel: channel.to_owned(),
                 record: vanora::im::channel::AdapterRecord::Action(
                     vanora::im::channel::ActionEvent {
                         event_id: event_id.to_owned(),
@@ -656,7 +853,12 @@ impl Harness {
     }
 
     fn actions(&self) -> Vec<Value> {
-        let Ok(contents) = std::fs::read_to_string(&self.log) else {
+        self.actions_in("echo")
+    }
+
+    fn actions_in(&self, channel: &str) -> Vec<Value> {
+        let path = self.directory.join(format!("{channel}-actions.jsonl"));
+        let Ok(contents) = std::fs::read_to_string(path) else {
             return Vec::new();
         };
         contents
@@ -665,10 +867,19 @@ impl Harness {
             .collect()
     }
 
-    async fn wait_for(&mut self, what: &str, mut check: impl FnMut(&[Value]) -> bool) {
+    async fn wait_for(&mut self, what: &str, check: impl FnMut(&[Value]) -> bool) {
+        self.wait_for_in("echo", what, check).await;
+    }
+
+    async fn wait_for_in(
+        &self,
+        channel: &str,
+        what: &str,
+        mut check: impl FnMut(&[Value]) -> bool,
+    ) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let actions = self.actions();
+            let actions = self.actions_in(channel);
             if check(&actions) {
                 return;
             }
@@ -864,7 +1075,7 @@ async fn image_paths_outside_the_spool_are_not_read() {
         data: None,
     };
     harness
-        .ingest_full("owner", "m1", "look at this", vec![attachment])
+        .ingest_full("echo", "owner", "m1", "look at this", vec![attachment])
         .await;
     harness
         .wait_for("the final answer", |actions| {
@@ -1317,6 +1528,25 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
                     && action["text"]
                         .as_str()
                         .is_some_and(|text| text.contains("Only the Host Owner may approve"))
+            })
+        })
+        .await;
+
+    harness
+        .press_in_chat(
+            "team-group",
+            vanora::im::channel::ChatKind::Group,
+            "owner",
+            "owner-approve-wrong-chat",
+            &allow_once_token,
+        )
+        .await;
+    harness
+        .wait_for("the owner DM token is rejected in the group", |actions| {
+            actions.iter().any(|action| {
+                action["type"] == "answer_action"
+                    && action["action_id"] == "act-owner-approve-wrong-chat"
+                    && action["text"] == "This request is no longer active."
             })
         })
         .await;

@@ -2,7 +2,7 @@
 //!
 //! Set `ECHO_LOG` to a file path to append every received bridge action
 //! to it as one JSON line. Integration tests use this to observe delivery.
-//! `ECHO_GREETING` replaces the text of the message the adapter sends first.
+//! `ECHO_GREETING` replaces the initial message; `ECHO_INSTANCE` selects its instance ID.
 
 use std::{
     fs::OpenOptions,
@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         channel: "echo".into(),
-        instance: "echo".into(),
+        instance: std::env::var("ECHO_INSTANCE").unwrap_or_else(|_| "echo".into()),
         account: None,
         capabilities: echo_capabilities(),
     };

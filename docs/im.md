@@ -141,6 +141,14 @@ replied to, or sent a command (`/command@BotName` is supported).
 | `/chat <message>` | Record side chat in a multi-user group without triggering a reply. |
 | `/advise <message>` | Request brief read-only advice in a multi-user group. |
 
+Multiple chats or adapter instances can use `/use` to continue the same
+conversation. A binding does not subscribe the chat to messages from other
+bindings. Interaction cards go only to the binding that submitted the prompt,
+or to that group's explicitly configured owner DM. Vanora stores the prompt
+origin so reconnecting doesn't move an approval to another chat. Interactions
+without an attributable IM prompt (including from an older server that does
+not report the origin) can be answered in the original Vanora client.
+
 Permission prompts and single-choice single-question forms render as buttons
 where supported (`/answer` also works for free text); multi-select and
 multi-question forms use `/answer`. Images are forwarded to the model; other
@@ -185,7 +193,7 @@ server-enforced member roles and owner control:
 | `members` | Allowlisted members (`senderId`, validated `name`, optional `role`: `"message"` or `"view"`). |
 | `allowAnyMember` | Default `false`. Allows any non-bot group member using `defaultMemberRole`. |
 | `defaultMemberRole` | `"message"` (default) or `"view"`. `"full"` and `"owner"` are rejected. |
-| `ownerDmChatId` | Optional owner DM chat ID on the same channel for sending `Permission` and `PlanApproval` button cards privately while posting a waiting notice in the group. |
+| `ownerDmChatId` | Optional owner DM chat ID on the same channel for `Permission` and `PlanApproval` cards. The group receives only a waiting notice. If buttons are unavailable, respond in Vanora rather than using a reply number from another chat. |
 
 - **Per-member grants:** each non-owner member gets a lazily minted per-session
   `message` grant bound to `name` over their own WebSocket.

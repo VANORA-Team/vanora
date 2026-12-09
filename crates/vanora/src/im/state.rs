@@ -7,14 +7,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::im::channel::BridgeRecord;
-use crate::protocol::RpcCommand;
+use crate::im::{binding::BindingKey, channel::BridgeRecord};
+use crate::protocol::{RpcCommand, request_submission_ref};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-/// How long an inbound event ID is remembered for redelivery suppression.
+/// How long inbound event IDs and prompt origins are kept for replay.
 pub const SEEN_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Most outbox commands the writer applies in one transaction.
 const OUTBOX_BATCH: usize = 256;
@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS inbound_requests (
     created_ms INTEGER NOT NULL,
     payload TEXT NOT NULL,
     PRIMARY KEY (instance, event_id)
+);
+CREATE TABLE IF NOT EXISTS prompt_origins (
+    session_id TEXT NOT NULL,
+    submission_ref TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (session_id, submission_ref)
 );
 CREATE TABLE IF NOT EXISTS outbox (
     action_id TEXT PRIMARY KEY,
@@ -72,6 +81,10 @@ pub(crate) struct InboundRequest {
     pub(crate) session_id: String,
     pub(crate) command: RpcCommand,
     pub(crate) first_attempt_ms: i64,
+    /// Private idempotency key for new prompts. Old staged deliveries retain
+    /// their previous deterministic key when this field is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<InboundMember>,
 }
@@ -87,10 +100,13 @@ impl InboundRequest {
         command: RpcCommand,
         member: Option<InboundMember>,
     ) -> Self {
+        let request_id = matches!(&command, RpcCommand::Prompt { .. })
+            .then(|| format!("im-prompt-{}", uuid::Uuid::new_v4()));
         Self {
             session_id,
             command,
             first_attempt_ms: now_ms(),
+            request_id,
             member,
         }
     }
@@ -320,6 +336,12 @@ impl State {
                 params![now_ms() - SEEN_RETENTION_MS],
             )
             .context("prune IM seen events")?;
+        connection
+            .execute(
+                "DELETE FROM prompt_origins WHERE at_ms < ?1",
+                params![now_ms() - SEEN_RETENTION_MS],
+            )
+            .context("prune IM prompt origins")?;
         // An adapter can still have an accepted event on disk after its
         // safe server retry window expires. Keep the original attempt so a
         // restart cannot submit that event as a new command.
@@ -404,18 +426,72 @@ impl State {
 
     pub(crate) fn stage_inbound(
         &self,
-        instance: &str,
+        binding: &BindingKey,
         event_id: &str,
         request: &InboundRequest,
     ) -> Result<()> {
         let payload = serde_json::to_string(request).context("encode IM delivery")?;
-        self.connection()
+        let mut connection = self.connection();
+        let transaction = connection.transaction().context("stage IM delivery")?;
+        transaction
             .execute(
                 "INSERT INTO inbound_requests (instance, event_id, created_ms, payload) VALUES (?1, ?2, ?3, ?4)",
-                params![instance, event_id, request.first_attempt_ms, payload],
+                params![binding.instance, event_id, request.first_attempt_ms, payload],
             )
             .context("record IM delivery before sending")?;
+        if let Some(request_id) = &request.request_id
+            && matches!(&request.command, RpcCommand::Prompt { .. })
+        {
+            // Record this before sending; an interaction can arrive before the prompt reply,
+            // or be replayed after the original delivery has already been acknowledged.
+            transaction
+                .execute(
+                    "INSERT INTO prompt_origins (session_id, submission_ref, instance, chat_id, thread_id, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![request.session_id, request_submission_ref(request_id), binding.instance, binding.chat_id, binding.thread_id, request.first_attempt_ms],
+                )
+                .context("record IM prompt origin")?;
+        }
+        transaction.commit().context("commit staged IM delivery")?;
         Ok(())
+    }
+
+    fn owns_prompt(
+        &self,
+        binding: &BindingKey,
+        session_id: &str,
+        submission_ref: &str,
+    ) -> Result<bool> {
+        self.connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM prompt_origins
+                 WHERE session_id = ?1 AND submission_ref = ?2
+                   AND instance = ?3 AND chat_id = ?4 AND thread_id = ?5 AND at_ms >= ?6)",
+                params![
+                    session_id,
+                    submission_ref,
+                    binding.instance,
+                    binding.chat_id,
+                    binding.thread_id,
+                    now_ms() - SEEN_RETENTION_MS
+                ],
+                |row| row.get(0),
+            )
+            .context("check the IM prompt origin")
+    }
+
+    pub(crate) async fn owns_prompt_async(
+        self: &Arc<Self>,
+        binding: BindingKey,
+        session_id: String,
+        submission_ref: String,
+    ) -> Result<bool> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            state.owns_prompt(&binding, &session_id, &submission_ref)
+        })
+        .await
+        .context("join IM prompt origin lookup")?
     }
 
     /// Record a handled inbound event, clearing any attempt in the same transaction.
@@ -532,12 +608,12 @@ impl State {
     /// Non-blocking [`Self::stage_inbound`] offloaded onto Tokio's blocking pool.
     pub(crate) async fn stage_inbound_async(
         self: &Arc<Self>,
-        instance: String,
+        binding: BindingKey,
         event_id: String,
         request: InboundRequest,
     ) -> Result<()> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || state.stage_inbound(&instance, &event_id, &request))
+        tokio::task::spawn_blocking(move || state.stage_inbound(&binding, &event_id, &request))
             .await
             .context("join IM inbound stage write")?
     }
@@ -729,10 +805,15 @@ mod tests {
                 intent: None,
             },
         );
+        let origin = BindingKey {
+            instance: "echo".to_owned(),
+            chat_id: "chat".to_owned(),
+            thread_id: "topic".to_owned(),
+        };
         {
             let state = State::open(&path).expect("open state");
             state
-                .stage_inbound("echo", "event-a", &request)
+                .stage_inbound(&origin, "event-a", &request)
                 .expect("stage delivery");
         }
 
@@ -750,6 +831,47 @@ mod tests {
         assert_eq!(
             state.pending_inbound("echo", "event-a").expect("load"),
             None
+        );
+        let submission_ref = request_submission_ref(staged.request_id.as_deref().unwrap());
+        assert!(
+            state
+                .owns_prompt(&origin, "session-a", &submission_ref)
+                .unwrap()
+        );
+        assert!(!state.owns_prompt(&origin, "session-a", "im-rpc").unwrap());
+        assert!(
+            !state
+                .owns_prompt(
+                    &origin,
+                    "session-a",
+                    &request_submission_ref(&submission_ref)
+                )
+                .unwrap()
+        );
+        for other in [
+            BindingKey {
+                instance: "other".to_owned(),
+                ..origin.clone()
+            },
+            BindingKey {
+                chat_id: "other".to_owned(),
+                ..origin.clone()
+            },
+            BindingKey {
+                thread_id: "other".to_owned(),
+                ..origin.clone()
+            },
+        ] {
+            assert!(
+                !state
+                    .owns_prompt(&other, "session-a", &submission_ref)
+                    .unwrap()
+            );
+        }
+        assert!(
+            !state
+                .owns_prompt(&origin, "another-session", &submission_ref)
+                .unwrap()
         );
     }
 

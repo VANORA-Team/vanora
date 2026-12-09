@@ -24,6 +24,8 @@ fn emit_interaction(
 ) {
     let id = request.id();
     let kind = request.kind().clone();
+    // Read the submission reference from the request, not the currently active run.
+    let submission_ref = request.submission_ref().map(str::to_owned);
     let mut pending = mutex_lock(pending);
     if pending.closed || !request.is_pending() {
         return;
@@ -33,6 +35,7 @@ fn emit_interaction(
         id,
         kind,
         deferred: request.is_deferred(),
+        submission_ref,
     };
     pending.requests.insert(
         id,

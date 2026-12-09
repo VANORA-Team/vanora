@@ -109,6 +109,12 @@ pub fn sha256_hex(input: &str) -> String {
         .collect()
 }
 
+fn same_chat_location(first: &ChatRef, second: &ChatRef) -> bool {
+    first.id == second.id
+        && first.thread_id.as_deref().unwrap_or_default()
+            == second.thread_id.as_deref().unwrap_or_default()
+}
+
 /// Everything one binding actor needs from the bridge.
 pub struct ActorContext {
     pub key: BindingKey,
@@ -1042,6 +1048,15 @@ impl BindingActor {
                             return;
                         }
                     };
+                let from_recipient = self
+                    .interactions
+                    .get(&reply.interaction_id)
+                    .is_some_and(|message| same_chat_location(&message.target_chat, &action.chat));
+                if !from_recipient {
+                    self.acknowledge(&action, Some("This request is no longer active."));
+                    self.channel.complete_inbound_async(&action.event_id).await;
+                    return;
+                }
                 self.acknowledge(&action, None);
                 if let Err(error) = self
                     .reply_interaction(
@@ -1448,6 +1463,24 @@ impl BindingActor {
     }
 
     async fn on_interaction_request(&mut self, request: InteractionRequestMessage) {
+        let (Some(session_id), Some(submission_ref)) = (&self.session_id, &request.submission_ref)
+        else {
+            return;
+        };
+        // The session stream is shared by every binding. Seeing a request there does not
+        // authorize this chat to receive it; require a locally staged origin, even on replay.
+        match self
+            .state
+            .owns_prompt_async(self.key.clone(), session_id.clone(), submission_ref.clone())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("vanora im: could not verify the interaction's origin: {error:#}");
+                return;
+            }
+        }
         if let Some(replayed) = self.reconciling_interactions.as_mut() {
             replayed.insert(request.id);
         }
@@ -1463,24 +1496,19 @@ impl BindingActor {
             self.tokens.forget_interaction(request.id);
             self.pending.remove(request.id);
         }
-        let documents = interactions::request_documents(
+        let mut documents = interactions::request_documents(
             request.id,
             &request.kind,
             &self.capabilities,
             &mut self.tokens,
             &mut self.pending,
         );
-        let last_chunk_markdown = documents
-            .last()
-            .map(|document| document.markdown.clone())
-            .unwrap_or_default();
         let owner_dm_chat = self.group.as_ref().and_then(|group| {
             let is_owner_approval = matches!(
                 request.kind,
                 InteractionKind::Permission { .. } | InteractionKind::PlanApproval { .. }
             );
-            let has_buttons = documents.iter().any(|doc| !doc.buttons.is_empty());
-            (is_owner_approval && has_buttons)
+            is_owner_approval
                 .then_some(group.owner_dm_chat_id.as_deref())
                 .flatten()
                 .map(|id| ChatRef {
@@ -1499,7 +1527,12 @@ impl BindingActor {
                     }
                 }
             }
-            if !tokens_registered.is_empty() {
+            // Numbered replies are local to a binding and cannot refer to a
+            // card in another chat, even when the same owner uses both.
+            self.pending.remove(request.id);
+            if tokens_registered.is_empty() {
+                documents = self.private_approval_fallback(&request.kind);
+            } else {
                 let mut routing = self
                     .owner_dm_tokens
                     .lock()
@@ -1532,7 +1565,11 @@ impl BindingActor {
         }
         self.next_interaction_generation = self.next_interaction_generation.wrapping_add(1);
         let generation = self.next_interaction_generation;
-        let notify_group_waiting = !dm_tokens.is_empty();
+        let notify_group_waiting = !same_chat_location(&target_chat, &self.chat);
+        let last_chunk_markdown = documents
+            .last()
+            .map(|document| document.markdown.clone())
+            .unwrap_or_default();
         self.interactions.insert(
             request.id,
             InteractionMessage {
@@ -1836,8 +1873,15 @@ impl BindingActor {
         }
     }
 
-    /// Post an interaction again as a numbered prompt after its post failed,
-    /// for example because the platform rejected its buttons.
+    fn private_approval_fallback(&self, kind: &InteractionKind) -> Vec<Document> {
+        let body = format!(
+            "{}\n\nOpen this session in Vanora to respond.",
+            interactions::describe(kind)
+        );
+        chunk_document(&body, &self.capabilities, Vec::new())
+    }
+
+    /// Retry without buttons. Numbers only work in the chat that owns the binding.
     fn post_interaction_fallback(&mut self, interaction_id: u64) {
         let Some(message) = self.interactions.get_mut(&interaction_id) else {
             return;
@@ -1848,12 +1892,17 @@ impl BindingActor {
         message.fallback_posted = true;
         let kind = message.kind.clone();
         let target_chat = message.target_chat.clone();
-        let documents = interactions::fallback_documents(
-            interaction_id,
-            &kind,
-            &self.capabilities,
-            &mut self.pending,
-        );
+        let documents = if same_chat_location(&target_chat, &self.chat) {
+            interactions::fallback_documents(
+                interaction_id,
+                &kind,
+                &self.capabilities,
+                &mut self.pending,
+            )
+        } else {
+            self.pending.remove(interaction_id);
+            self.private_approval_fallback(&kind)
+        };
         self.next_interaction_generation = self.next_interaction_generation.wrapping_add(1);
         let generation = self.next_interaction_generation;
         if let Some(message) = self.interactions.get_mut(&interaction_id) {
@@ -2244,11 +2293,7 @@ impl BindingActor {
         let session_id = self.ensure_session().await?;
         let request = InboundRequest::new_for_member(session_id, command, member);
         self.state
-            .stage_inbound_async(
-                self.key.instance.clone(),
-                event_id.to_owned(),
-                request.clone(),
-            )
+            .stage_inbound_async(self.key.clone(), event_id.to_owned(), request.clone())
             .await?;
         self.send_inbound(event_id, request).await
     }
@@ -2288,7 +2333,9 @@ impl BindingActor {
                 ));
             }
         };
-        let request_id = self.inbound_request_id(operation, event_id);
+        let request_id = request
+            .request_id
+            .unwrap_or_else(|| self.inbound_request_id(operation, event_id));
         self.requests.insert(
             command_id.clone(),
             RequestKind::Inbound {
@@ -3261,7 +3308,7 @@ mod tests {
             },
         );
         state
-            .stage_inbound("test", event_id, &request)
+            .stage_inbound(&actor.key, event_id, &request)
             .expect("stage delivery");
         let kind = RequestKind::Inbound {
             event_id: event_id.to_owned(),
@@ -3635,7 +3682,7 @@ mod tests {
         );
         expired.first_attempt_ms -= 20 * 60 * 1000;
         state
-            .stage_inbound("test", "ev-expired", &expired)
+            .stage_inbound(&actor.key, "ev-expired", &expired)
             .expect("stage bridge");
         actor.on_message(make_msg("ev-expired")).await;
         assert!(outgoing.try_recv().is_ok(), "user is notified");
@@ -3663,7 +3710,7 @@ mod tests {
             },
         );
         state
-            .stage_inbound("test", "ev-moved", &moved)
+            .stage_inbound(&actor.key, "ev-moved", &moved)
             .expect("stage bridge");
         actor.on_message(make_msg("ev-moved")).await;
         assert!(outgoing.try_recv().is_ok(), "user is notified");
@@ -3725,6 +3772,28 @@ mod tests {
         assert!(actor.can_retire());
     }
 
+    const TEST_PROMPT_ID: &str = "im-origin-prompt";
+
+    fn stage_origin_prompt(actor: &mut BindingActor) -> String {
+        let session_id = "session-a".to_owned();
+        let request = InboundRequest::new(
+            session_id.clone(),
+            RpcCommand::Prompt {
+                id: Some(TEST_PROMPT_ID.to_owned()),
+                message: "test prompt".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            },
+        );
+        actor
+            .state
+            .stage_inbound(&actor.key, "origin-event", &request)
+            .expect("stage origin prompt");
+        actor.session_id = Some(session_id);
+        crate::protocol::request_submission_ref(request.request_id.as_deref().unwrap())
+    }
+
     #[tokio::test]
     async fn pending_interactions_reset_reuses_replayed_prompt_and_resolves_stale_prompt() {
         let (directory, state) = test_state();
@@ -3757,6 +3826,7 @@ mod tests {
             sender.downgrade(),
         );
 
+        let origin_ref = stage_origin_prompt(&mut actor);
         let kind_a = InteractionKind::Permission {
             tool_name: "bash".to_owned(),
             input: serde_json::json!({ "command": "echo a" }),
@@ -3778,13 +3848,29 @@ mod tests {
             id: 101,
             kind: kind_a,
             deferred: false,
+            submission_ref: Some(origin_ref.clone()),
         };
         let req_b = InteractionRequestMessage {
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 102,
             kind: kind_b,
             deferred: false,
+            submission_ref: Some(origin_ref.clone()),
         };
+        for submission_ref in [
+            None,
+            Some(crate::protocol::request_submission_ref(TEST_PROMPT_ID)),
+            Some(crate::protocol::request_submission_ref(&origin_ref)),
+        ] {
+            actor
+                .on_interaction_request(InteractionRequestMessage {
+                    submission_ref,
+                    ..req_a.clone()
+                })
+                .await;
+            assert!(outgoing.try_recv().is_err());
+            assert!(actor.interactions.is_empty() && actor.tokens.is_empty());
+        }
         actor.on_interaction_request(req_a.clone()).await;
         let first_post = outgoing.try_recv().expect("post for req_a");
         let token_a = match &first_post.record {
@@ -3844,6 +3930,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_owner_approval_falls_back_without_group_numbers() {
+        let (directory, state) = test_state();
+        let mut capabilities = editable_capabilities();
+        capabilities.buttons = crate::im::channel::ButtonsCapability {
+            supported: true,
+            max_rows: 3,
+            max_per_row: 2,
+            callback_data_max_bytes: 64,
+        };
+        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "group".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                group: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "channel": "test",
+                        "chatId": "group",
+                        "ownerDmChatId": "private-owner",
+                    }))
+                    .unwrap(),
+                ),
+                owner_dm_tokens: Arc::default(),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+            sender.downgrade(),
+        );
+        let origin_ref = stage_origin_prompt(&mut actor);
+        let approval = InteractionRequestMessage {
+            message_type: crate::protocol::InteractionRequestType::Request,
+            id: 301,
+            kind: InteractionKind::PlanApproval {
+                plan: "Private plan".to_owned(),
+            },
+            deferred: false,
+            submission_ref: Some(origin_ref),
+        };
+        let mut post = || {
+            let request = outgoing.try_recv().expect("queued post");
+            match request.record {
+                BridgeRecord::Post(post) => *post,
+                other => panic!("expected a post, saw {other:?}"),
+            }
+        };
+        let assert_private_fallback = |post: PostAction| {
+            assert_eq!(post.chat.id, "private-owner");
+            assert!(post.document.buttons.is_empty());
+            assert!(
+                post.document
+                    .markdown
+                    .contains("Open this session in Vanora to respond.")
+            );
+            assert!(!post.document.markdown.contains("/allow"));
+        };
+        actor.on_interaction_request(approval.clone()).await;
+        let card = post();
+        assert_eq!(card.chat.id, "private-owner");
+        assert!(!card.document.buttons.is_empty());
+        assert_eq!(post().chat.id, "group");
+        actor.post_interaction_fallback(301);
+        assert_private_fallback(post());
+        assert!(actor.pending.is_empty());
+
+        actor.capabilities.buttons.supported = false;
+        actor
+            .on_interaction_request(InteractionRequestMessage {
+                id: 302,
+                ..approval
+            })
+            .await;
+        assert_private_fallback(post());
+        let group = post();
+        assert_eq!(group.chat.id, "group");
+        assert!(!group.document.markdown.contains("Private plan"));
+        assert!(actor.pending.is_empty());
+    }
+
+    #[tokio::test]
     async fn interaction_resolved_while_post_in_flight_edits_once_message_id_arrives() {
         let (directory, state) = test_state();
         let (channel, _) =
@@ -3869,9 +4043,11 @@ mod tests {
             sender.downgrade(),
         );
 
+        let origin_ref = stage_origin_prompt(&mut actor);
         let request = InteractionRequestMessage {
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 201,
+            submission_ref: Some(origin_ref),
             kind: InteractionKind::Permission {
                 tool_name: "bash".to_owned(),
                 input: serde_json::json!({ "command": "ls" }),
@@ -4017,9 +4193,11 @@ mod tests {
             sender.downgrade(),
         );
 
+        let origin_ref = stage_origin_prompt(&mut actor);
         let request = InteractionRequestMessage {
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 301,
+            submission_ref: Some(origin_ref.clone()),
             kind: InteractionKind::Question {
                 question: "A".repeat(180),
                 choices: vec!["yes".to_owned(), "no".to_owned()],
@@ -4125,6 +4303,7 @@ mod tests {
             .on_interaction_request(InteractionRequestMessage {
                 message_type: crate::protocol::InteractionRequestType::Request,
                 id: 1000,
+                submission_ref: Some(origin_ref),
                 kind: InteractionKind::Question {
                     question: "new prompt".to_owned(),
                     choices: Vec::new(),
