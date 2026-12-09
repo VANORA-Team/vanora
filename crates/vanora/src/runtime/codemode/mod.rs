@@ -485,9 +485,10 @@ mod tests {
                 panic!("expected an interaction request");
             };
             cancel_handle.cancel();
-            drop(request);
+            request
         };
-        let (result, ()) = tokio::join!(run, abort);
+        // Dropping the request before the script stops races cancellation with a tool error.
+        let (result, _pending_request) = tokio::join!(run, abort);
         assert!(result.is_error, "{}", result.content);
         assert!(
             result.content.contains("Script aborted"),
@@ -605,9 +606,10 @@ mod tests {
                 panic!("expected an interaction request");
             };
             approval_lifetime.cancel();
-            drop(request);
+            request
         };
-        let (result, ()) = tokio::join!(run, revoke);
+        // The interaction must stay pending until the revoked script reports its result.
+        let (result, _pending_request) = tokio::join!(run, revoke);
         assert!(result.is_error, "{}", result.content);
         assert!(
             result
