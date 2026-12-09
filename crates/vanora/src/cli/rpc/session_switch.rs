@@ -2,11 +2,11 @@
 
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Context, Result};
-use vanora_core::{
+use crate::runtime::{
     AgentSession, PromptTemplates, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, VanoraSettings,
 };
+use anyhow::{Context, Result};
 use vanora_protocol::{RpcOutputRecord, RpcResponse, SwitchSessionResult};
 
 use super::{
@@ -18,13 +18,13 @@ use super::{
 /// Runtime inputs needed to rebuild an [`AgentSession`] from a session file.
 #[derive(Clone)]
 pub(crate) struct SessionSwitchContext {
-    pub action_review_mode: Option<vanora_core::ActionReviewMode>,
+    pub action_review_mode: Option<crate::runtime::ActionReviewMode>,
     pub config: RunConfig,
     pub prompt_templates: Arc<PromptTemplates>,
     pub skill_catalog: Arc<SkillCatalog>,
-    pub plugins: Arc<vanora_core::plugins::PluginManager>,
+    pub plugins: Arc<crate::runtime::plugins::PluginManager>,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
-    pub workspace_resources: vanora_core::workspace_resources::WorkspaceResourceOptions,
+    pub workspace_resources: crate::runtime::workspace_resources::WorkspaceResourceOptions,
 }
 
 pub(super) struct SwitchTarget {
@@ -79,17 +79,17 @@ async fn prepare_switched_agent(
         .store
         .load(target.id)
         .with_context(|| format!("load Vanora session {}", target.id))?;
-    let mut config = vanora_core::restore_session_run_config(&context.config, &snapshot).await?;
+    let mut config = crate::runtime::restore_session_run_config(&context.config, &snapshot).await?;
     config.scoped_models = scoped_models;
-    let workspace = vanora_core::session_working_directory(&snapshot)
+    let workspace = crate::runtime::session_working_directory(&snapshot)
         .unwrap_or_else(|| config.tool_dir.clone());
-    let trust = vanora_core::workspace_trust::WorkspaceTrustStore::new(
+    let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(
         &context.workspace_resources.user_config_dir,
     )
     .status(&workspace)?;
     let workspace_trusted = trust.allows_project_resources();
     let changed_workspace = trust.workspace
-        != vanora_core::workspace_trust::resolve_workspace(&context.config.tool_dir)?;
+        != crate::runtime::workspace_trust::resolve_workspace(&context.config.tool_dir)?;
     let resources = if changed_workspace || config.workspace_trusted != workspace_trusted {
         let resources = context
             .workspace_resources
@@ -200,9 +200,9 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::runtime::{CancellationToken, ThinkingSelection};
     use anyhow::bail;
     use serde_json::json;
-    use vanora_core::{CancellationToken, ThinkingSelection};
     use vanora_protocol::{RpcCommand, RpcInputRecord, parse_input_record};
 
     use super::super::lock;
@@ -227,7 +227,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_workspace_switch_preserves_web_search_settings_in_catalog() -> Result<()> {
-        use vanora_core::{
+        use crate::runtime::{
             ProviderApi, ProviderRequestOptions, SessionMetadata,
             workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
         };
@@ -285,7 +285,7 @@ mod tests {
             },
             prompt_templates: Arc::default(),
             skill_catalog: Arc::default(),
-            plugins: Arc::new(vanora_core::plugins::PluginManager::empty()),
+            plugins: Arc::new(crate::runtime::plugins::PluginManager::empty()),
             task_completion_notification_mode: Default::default(),
             workspace_resources: WorkspaceResourceOptions::new(user.clone()),
         };

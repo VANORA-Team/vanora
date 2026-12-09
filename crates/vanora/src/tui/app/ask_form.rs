@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use vanora_core::{AskAnswer, AskQuestion};
+use crate::runtime::{AskAnswer, AskQuestion};
 
 /// The interaction a form belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -298,7 +298,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_core::AskOption;
+    use crate::runtime::AskOption;
 
     fn question(labels: &[&str], multi_select: bool) -> AskQuestion {
         AskQuestion {

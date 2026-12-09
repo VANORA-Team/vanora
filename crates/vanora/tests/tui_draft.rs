@@ -247,7 +247,7 @@ fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Te
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     // A decided workspace opens without the trust dialog.
-    vanora_core::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, false)
         .unwrap();
     if let Some(settings) = settings {
@@ -317,7 +317,7 @@ async fn tabs_opened_after_login_can_send_to_the_authenticated_model() {
     fs::create_dir(&home).unwrap();
     fs::create_dir(&workspace).unwrap();
     let agent_dir = home.join(".vanora");
-    vanora_core::workspace_trust::WorkspaceTrustStore::new(&agent_dir)
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&agent_dir)
         .set(&workspace, false)
         .unwrap();
     fs::write(
@@ -428,7 +428,7 @@ async fn goal_summary_editor_and_literal_objective_work_through_the_composer() {
     terminal.type_text("/goal edit next");
     terminal.press_enter();
     terminal.wait_for("Replace");
-    let store = vanora_core::SessionStore::from_data_dir(tmp.path().join("home/.vanora"));
+    let store = vanora::runtime::SessionStore::from_data_dir(tmp.path().join("home/.vanora"));
     let sessions = store.list_session_ids().unwrap();
     assert_eq!(sessions.len(), 1);
     let snapshot = store.load(sessions[0]).unwrap();

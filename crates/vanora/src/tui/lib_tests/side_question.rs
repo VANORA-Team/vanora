@@ -4,8 +4,8 @@
 use super::*;
 use crate::tui::slash_commands::{CommandContext, PromptSubmission, SubmissionOutcome};
 
-fn answer(question: &str, text: &str) -> vanora_core::SideAnswer {
-    vanora_core::SideAnswer {
+fn answer(question: &str, text: &str) -> crate::runtime::SideAnswer {
+    crate::runtime::SideAnswer {
         question: question.to_owned(),
         text: text.to_owned(),
         usage: None,
@@ -275,7 +275,7 @@ fn btw_alone_lists_the_earlier_questions_and_reopens_the_one_picked() {
 
 #[test]
 fn a_tab_takes_the_side_questions_its_session_kept() {
-    let record = |question: &str| vanora_core::SideQuestionRecord {
+    let record = |question: &str| crate::runtime::SideQuestionRecord {
         question: question.to_owned(),
         answer: format!("About {question}"),
         usage: None,

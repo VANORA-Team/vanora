@@ -62,7 +62,7 @@ pub(crate) fn handle_workspace_key(app: &mut super::App, key: KeyEvent) -> bool 
         } else if !matches!(prompt.mode, WorkspaceTrustMode::Review(Some(saved)) if saved == trusted)
         {
             let result = super::user_config_dir().and_then(|dir| {
-                vanora_core::workspace_trust::WorkspaceTrustStore::new(dir)
+                crate::runtime::workspace_trust::WorkspaceTrustStore::new(dir)
                     .set(&prompt.workspace, trusted)
             });
             let status = match result {
@@ -86,8 +86,9 @@ pub(crate) fn review_local_workspace(tab: &mut super::Tab) -> Result<()> {
         .local_resources
         .as_ref()
         .context("the working directory is unavailable")?;
-    let status = vanora_core::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?)
-        .status(&resources.directory)?;
+    let status =
+        crate::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?)
+            .status(&resources.directory)?;
     tab.app.local_workspace_trust = Some(WorkspaceTrustPrompt {
         workspace: status.workspace,
         answer: None,
@@ -257,7 +258,7 @@ pub(crate) fn untrusted_project_plugins(
     workspace: &Path,
     trusted_plugins: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>> {
-    Ok(vanora_core::plugins::project_plugin_hashes(workspace)?
+    Ok(crate::runtime::plugins::project_plugin_hashes(workspace)?
         .into_iter()
         .filter(|(name, hash)| trusted_plugins.get(name) != Some(hash))
         .collect())
@@ -366,7 +367,7 @@ pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("the working directory is unavailable"))?;
         let store =
-            vanora_core::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
+            crate::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
         let current = resources.workspace_trusted;
         let status = match argument.trim() {
             "" | "status" => store.status(&resources.directory)?,
@@ -490,7 +491,7 @@ mod tests {
     }
 
     fn project_hashes(workspace: &Path) -> Vec<(String, String)> {
-        vanora_core::plugins::project_plugin_hashes(workspace).unwrap()
+        crate::runtime::plugins::project_plugin_hashes(workspace).unwrap()
     }
 
     #[test]

@@ -1782,7 +1782,7 @@ async fn prompt_path_suggestions(
     };
     let candidates = match source {
         PathAutocompleteSource::Local(root) => {
-            vanora_core::complete_workspace_paths(root, raw_query).await
+            crate::runtime::complete_workspace_paths(root, raw_query).await
         }
         PathAutocompleteSource::Remote { client, session_id } => {
             client.complete_workspace_paths(session_id, raw_query).await
@@ -3449,7 +3449,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     let supports_fast = if app.remote_access.is_some() {
                         app.remote_fast_models.contains(&value)
                     } else {
-                        vanora_core::codex_model_supports_fast(provider, model_id)
+                        crate::runtime::codex_model_supports_fast(provider, model_id)
                     };
                     if supports_fast {
                         picker.speed = Some(ModelSpeedPicker {
@@ -3564,7 +3564,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                             ModelThinkingLevelChoice::Level(selection) => Some(selection),
                             ModelThinkingLevelChoice::ClearOverride => None,
                         };
-                        match vanora_core::persist_model_thinking_level_at(
+                        match crate::runtime::persist_model_thinking_level_at(
                             &picker.settings_path,
                             &model,
                             selection,
@@ -3632,7 +3632,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         match key.code {
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let enabled = !app.anthropic_extra_usage_warning;
-                match vanora_core::persist_anthropic_extra_usage_warning_at(
+                match crate::runtime::persist_anthropic_extra_usage_warning_at(
                     &picker.settings_path,
                     Some(enabled),
                 ) {

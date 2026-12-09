@@ -9,14 +9,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::runtime::{
+    BackgroundSubagentSnapshot, BackgroundSubagentStatus, SubagentStepSnapshot, SubagentStepStatus,
+    WorkflowRunSnapshot,
+};
 use ratatui::{
     layout::Rect,
     style::Modifier,
     text::{Line, Span},
-};
-use vanora_core::{
-    BackgroundSubagentSnapshot, BackgroundSubagentStatus, SubagentStepSnapshot, SubagentStepStatus,
-    WorkflowRunSnapshot,
 };
 
 use crate::tui::{
@@ -438,7 +438,7 @@ fn push_team_rows(
         .map(|root| root.display().to_string());
     for session in &app.team_sessions {
         let key = AgentKey::Team(session.id.clone());
-        let working = session.status == vanora_core::TeamSessionStatus::Working;
+        let working = session.status == crate::runtime::TeamSessionStatus::Working;
         let (glyph, color, state, state_color) = if working {
             ("●", "accent", "working", "accent")
         } else {
@@ -497,10 +497,10 @@ fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
             .iter()
             .any(|task| task.id == id && task.status == "completed")
     };
-    let waiting = |task: &vanora_core::TeamTask| {
+    let waiting = |task: &crate::runtime::TeamTask| {
         task.status == "pending" && task.depends_on.iter().any(|id| !done(id))
     };
-    let count = |pick: &dyn Fn(&vanora_core::TeamTask) -> bool| {
+    let count = |pick: &dyn Fn(&crate::runtime::TeamTask) -> bool| {
         tasks.iter().filter(|task| pick(task)).count()
     };
     let mut summary = Vec::new();
@@ -543,7 +543,7 @@ fn push_board_rows(rows: &mut Vec<SidebarRow>, app: &App, width: usize) {
             toggle: None,
         });
     }
-    let rank = |task: &vanora_core::TeamTask| match task.status.as_str() {
+    let rank = |task: &crate::runtime::TeamTask| match task.status.as_str() {
         "in_progress" => 0,
         "pending" if !waiting(task) => 1,
         "pending" => 2,
@@ -839,10 +839,10 @@ fn push_preview_rows(
 /// One history entry as preview rows, `room` columns wide; `None` for what the preview leaves
 /// out.
 fn preview_item(
-    event: &vanora_core::SubagentHistoryEvent,
+    event: &crate::runtime::SubagentHistoryEvent,
     room: usize,
 ) -> Option<Vec<Line<'static>>> {
-    use vanora_core::{SubagentHistoryEvent as Event, SubagentNoticeLevel, SubagentToolStatus};
+    use crate::runtime::{SubagentHistoryEvent as Event, SubagentNoticeLevel, SubagentToolStatus};
     Some(match event {
         Event::Prompt { text } => preview_prompt(text, room),
         Event::Reply { text } => wrap_preview(&plain_text(text), room, PREVIEW_MESSAGE_ROWS)
@@ -987,7 +987,7 @@ fn wrap_preview(text: &str, room: usize, max_rows: usize) -> Vec<String> {
 
 /// What a tool call reads as in a preview: the tool, named as a reader would, and what it was
 /// called on: a command, a path or a pattern.
-fn tool_label(call: &vanora_core::SubagentToolCall) -> (String, String) {
+fn tool_label(call: &crate::runtime::SubagentToolCall) -> (String, String) {
     let field = |names: &[&str]| {
         names
             .iter()

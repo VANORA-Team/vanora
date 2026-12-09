@@ -1024,7 +1024,7 @@ fn ask_rows(detail: &ToolCallDetails, card: &CardStyle) -> Option<Vec<Line<'stat
         .as_ref()
         .and_then(|details| details.get("answers"))
         .and_then(|answers| {
-            serde_json::from_value::<Vec<vanora_core::AskAnswer>>(answers.clone()).ok()
+            serde_json::from_value::<Vec<crate::runtime::AskAnswer>>(answers.clone()).ok()
         });
     let deferred = detail
         .output

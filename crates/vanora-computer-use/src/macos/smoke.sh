@@ -44,7 +44,7 @@ if $native_picker && { $verify_revocation || $verify_clipboard || (( negative_or
 fi
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-provider_smoke="$source_dir/../../../vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py"
+provider_smoke="$source_dir/../../../vanora/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py"
 installation=$(cd -- "$installation" && pwd -P)
 vanora="$installation/Contents/MacOS/vanora"
 helper="$installation/Contents/MacOS/vanora-computer-use"
@@ -112,14 +112,14 @@ fixture="$temporary/vanora-desktop-fixture"
 xcrun --sdk macosx clang -O2 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra \
   -framework AppKit -framework Carbon -framework CoreGraphics "$source_dir/SmokeFixture.m" -o "$fixture"
 
-cargo test -p vanora-core --lib --locked --no-run
+cargo test -p vanora --lib --locked --no-run
 title="Vanora desktop installed smoke ${temporary##*/}"
 if $native_picker; then
   env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
     VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
     VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
-    cargo test -p vanora-core --lib --locked \
-    computer_use_transport::installed_tests::macos_picker_smoke::installed_macos_picker_observes_and_revokes_one_source \
+    cargo test -p vanora --lib --locked \
+    runtime::computer_use_transport::installed_tests::macos_picker_smoke::installed_macos_picker_observes_and_revokes_one_source \
     -- --ignored --exact --nocapture | tee "$temporary/picker-tests.log"
   if ! grep -Fxq 'running 1 test' "$temporary/picker-tests.log"; then
     printf 'Expected the installed macOS system picker test.\n' >&2
@@ -136,7 +136,7 @@ env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
   VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$title" \
   VANORA_DESKTOP_SMOKE_INITIAL_LABEL='Vanora press fixture' \
   VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL='Vanora press fixture 1' \
-  cargo test -p vanora-core --lib --locked installed_desktop_helper_ -- --ignored --test-threads=1 \
+  cargo test -p vanora --lib --locked installed_desktop_helper_ -- --ignored --test-threads=1 \
   | tee "$temporary/installed-tests.log"
 if ! grep -Fxq 'running 2 tests' "$temporary/installed-tests.log"; then
   printf 'Expected two installed desktop smoke tests.\n' >&2
@@ -177,8 +177,8 @@ if $verify_clipboard; then
   env -u VANORA_MACOS_DESKTOP_HELPER -u VANORA_DESKTOP_SMOKE_X11_DISPLAY \
     VANORA_DESKTOP_SMOKE_BINARY="$vanora" VANORA_DESKTOP_SMOKE_WINDOW="$clipboard_title" \
     VANORA_DESKTOP_SMOKE_PASTE_EVENTS="$clipboard_events" \
-    cargo test -p vanora-core --lib --locked \
-    computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor \
+    cargo test -p vanora --lib --locked \
+    runtime::computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor \
     -- --ignored --exact --nocapture \
     | tee "$temporary/clipboard-tests.log"
   if ! grep -Fxq 'running 1 test' "$temporary/clipboard-tests.log"; then

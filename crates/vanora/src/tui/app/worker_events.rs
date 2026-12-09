@@ -419,7 +419,7 @@ impl App {
             UiEvent::ExportFinished { format, result } => {
                 match result {
                     Ok(path) => {
-                        let url = if matches!(format, vanora_core::SessionExportFormat::Html) {
+                        let url = if matches!(format, crate::runtime::SessionExportFormat::Html) {
                             url::Url::from_file_path(&path).ok()
                         } else {
                             None
@@ -1193,7 +1193,7 @@ impl App {
                         self.follow_stream_output();
                     }
                     let compaction_usage = result.usage.as_ref().and_then(|value| {
-                        serde_json::from_value::<vanora_core::ProviderUsage>(value.clone()).ok()
+                        serde_json::from_value::<crate::runtime::ProviderUsage>(value.clone()).ok()
                     });
                     self.maybe_emit_compaction_cost_notice(
                         result.tokens_before,
@@ -1876,7 +1876,7 @@ mod tests {
     fn export_finished_and_manual_compaction_sanitize_terminal_escapes() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         app.handle_worker_event(UiEvent::ExportFinished {
-            format: vanora_core::SessionExportFormat::Jsonl,
+            format: crate::runtime::SessionExportFormat::Jsonl,
             result: Ok(PathBuf::from("/tmp/out\x1b]52;c;AAAA\x07\x1b[31m.jsonl")),
         });
         assert!(!app.status.contains('\x1b'));

@@ -387,7 +387,7 @@ pub(crate) fn initialize_with_palette(
     let appearance = palette.map_or_else(Appearance::from_color_fgbg, |palette| {
         Appearance::from_background(palette.background)
     });
-    let config_dir = vanora_core::resolve_agent_dir()
+    let config_dir = crate::runtime::resolve_agent_dir()
         .context("cannot locate the home directory for Vanora themes")?;
     let settings_path: PathBuf = config_dir.join("settings.json");
     let custom_dir: PathBuf = config_dir.join("themes");
@@ -765,7 +765,7 @@ fn manager_write() -> std::sync::RwLockWriteGuard<'static, ThemeManager> {
 }
 
 fn load_saved_setting(settings_path: &Path) -> Result<String> {
-    let value = vanora_core::read_settings_value_at(settings_path)?;
+    let value = crate::runtime::read_settings_value_at(settings_path)?;
     Ok(value
         .get("theme")
         .and_then(Value::as_str)
@@ -774,7 +774,7 @@ fn load_saved_setting(settings_path: &Path) -> Result<String> {
 }
 
 fn persist_theme_setting(settings_path: &Path, setting: &str) -> Result<()> {
-    vanora_core::set_settings_value_at(settings_path, "theme", Some(json!(setting)))
+    crate::runtime::set_settings_value_at(settings_path, "theme", Some(json!(setting)))
 }
 
 fn load_custom_themes(

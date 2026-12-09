@@ -213,7 +213,7 @@ fn granular_cache_and_compaction_notices_respect_individual_flags() {
     app.handle_agent_event(AgentEvent::TurnEnd {
         turn: 1,
         tool_calls: 0,
-        usage: Some(vanora_core::ProviderUsage {
+        usage: Some(crate::runtime::ProviderUsage {
             input_tokens: 100,
             output_tokens: 20,
             total_tokens: 2120,
@@ -236,7 +236,7 @@ fn granular_cache_and_compaction_notices_respect_individual_flags() {
     app.handle_agent_event(AgentEvent::TurnEnd {
         turn: 2,
         tool_calls: 0,
-        usage: Some(vanora_core::ProviderUsage {
+        usage: Some(crate::runtime::ProviderUsage {
             input_tokens: 100,
             output_tokens: 20,
             total_tokens: 4120,
@@ -253,7 +253,7 @@ fn granular_cache_and_compaction_notices_respect_individual_flags() {
     app.handle_agent_event(AgentEvent::TurnEnd {
         turn: 3,
         tool_calls: 0,
-        usage: Some(vanora_core::ProviderUsage {
+        usage: Some(crate::runtime::ProviderUsage {
             input_tokens: 3900,
             output_tokens: 20,
             total_tokens: 4120,
@@ -274,20 +274,20 @@ fn granular_cache_and_compaction_notices_respect_individual_flags() {
     );
 
     app.handle_agent_event(AgentEvent::CompactionEnd {
-        reason: vanora_core::CompactionReason::Threshold,
-        result: Some(vanora_core::ManualCompactionResult {
+        reason: crate::runtime::CompactionReason::Threshold,
+        result: Some(crate::runtime::ManualCompactionResult {
             summary: Some("short".to_owned()),
             tokens_before: 50_000,
             estimated_tokens_after: 5_000,
             first_kept_entry_id: None,
             retained_messages: 2,
-            usage: Some(vanora_core::ProviderUsage {
+            usage: Some(crate::runtime::ProviderUsage {
                 input_tokens: 3000,
                 output_tokens: 500,
                 total_tokens: 3500,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
-                cost: Some(vanora_core::ProviderUsageCost {
+                cost: Some(crate::runtime::ProviderUsageCost {
                     input: 0.01,
                     output: 0.02,
                     cache_read: 0.0,
@@ -811,7 +811,7 @@ fn debug_requests_fresh_transcript_rows_without_opening_search() {
 fn a_failed_turn_keeps_the_last_cache_hit_rate() {
     let mut app = test_app();
     let turn_end =
-        |usage: Option<vanora_core::ProviderUsage>, error: Option<&str>| AgentEvent::TurnEnd {
+        |usage: Option<crate::runtime::ProviderUsage>, error: Option<&str>| AgentEvent::TurnEnd {
             turn: 1,
             tool_calls: 0,
             usage,
@@ -822,7 +822,7 @@ fn a_failed_turn_keeps_the_last_cache_hit_rate() {
             tool_results: Vec::new(),
         };
     app.handle_agent_event(turn_end(
-        Some(vanora_core::ProviderUsage {
+        Some(crate::runtime::ProviderUsage {
             input_tokens: 200,
             cache_read_tokens: 800,
             ..Default::default()
@@ -968,15 +968,15 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
     assert_eq!(app.last_cache_hit_rate, None);
     assert_eq!(app.token_speed.last, None);
     app.handle_worker_event(UiEvent::SessionStats(Some(
-        vanora_core::SessionStatsSnapshot {
+        crate::runtime::SessionStatsSnapshot {
             last_cache_hit_rate: Some(64.0),
-            token_speed: vanora_core::SessionTokenSpeed {
+            token_speed: crate::runtime::SessionTokenSpeed {
                 last: Some(48.0),
                 tokens: 1_200,
                 seconds: 30.0,
                 responses: 3,
             },
-            ..vanora_core::SessionStatsSnapshot::default()
+            ..crate::runtime::SessionStatsSnapshot::default()
         },
     )));
     assert_eq!(app.last_cache_hit_rate, Some(64.0));
@@ -984,7 +984,7 @@ fn a_resumed_session_shows_its_saved_cache_rate_and_speed_at_once() {
 
     // A new session with nothing saved leaves what this tab measured.
     app.handle_worker_event(UiEvent::SessionStats(Some(
-        vanora_core::SessionStatsSnapshot::default(),
+        crate::runtime::SessionStatsSnapshot::default(),
     )));
     assert_eq!(app.last_cache_hit_rate, Some(64.0));
     assert_eq!(app.token_speed.last, Some(48.0));
@@ -995,9 +995,9 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
     let mut app = test_app();
     app.update_model_info(&json!({"provider": "openai-codex", "id": "gpt-6.2-sol"}));
     app.handle_agent_event(AgentEvent::PlanQuota {
-        quota: vanora_core::PlanQuota {
+        quota: crate::runtime::PlanQuota {
             plan: Some("plus".to_owned()),
-            windows: vec![vanora_core::PlanQuotaWindow {
+            windows: vec![crate::runtime::PlanQuotaWindow {
                 used_percent: 40.0,
                 window_minutes: Some(300),
                 resets_at: None,
@@ -1021,7 +1021,7 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
 
 #[tokio::test]
 async fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
-    let (client, mut rx) = vanora_core::interaction::InteractionClient::channel();
+    let (client, mut rx) = crate::runtime::interaction::InteractionClient::channel();
     let background_client = client.for_background();
     let mut app = test_app();
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));

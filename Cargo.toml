@@ -4,11 +4,9 @@ members = [
     "crates/vanora-browser",
     "crates/vanora-client",
     "crates/vanora-computer-use",
-    "crates/vanora-core",
     "crates/vanora-im",
     "crates/vanora-plugin-sdk",
     "crates/vanora-protocol",
-    "crates/vanora-server",
     "crates/vanora-wasm-host",
 ]
 default-members = ["crates/vanora"]

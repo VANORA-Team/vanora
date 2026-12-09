@@ -1,8 +1,8 @@
 //! The two-stage picker for user subagent model overrides.
 
 use super::*;
+use crate::runtime::{AgentScope, SubagentDefinition, SubagentModelSource, SubagentModels};
 use crate::tui::slash_commands::CommandContext;
-use vanora_core::{AgentScope, SubagentDefinition, SubagentModelSource, SubagentModels};
 
 const INHERIT: &str = "inherit";
 pub(crate) const VISIBLE_ROWS: usize = 8;
@@ -96,7 +96,7 @@ impl RoleModelPicker {
             .role_for_model_list()
             .context("Select a role first")?
             .to_owned();
-        vanora_core::persist_subagent_role_model_at(&self.settings_path, &role, model)?;
+        crate::runtime::persist_subagent_role_model_at(&self.settings_path, &role, model)?;
         self.user_models.set_user_role_model(&role, model);
         self.effective_models.set_user_role_model(&role, model);
         self.models = None;
@@ -137,7 +137,7 @@ fn open_picker(app: &mut App, resources: &LocalTabResources, role: Option<&str>)
     } else {
         (user_models.clone(), AgentScope::User)
     };
-    let definitions = vanora_core::discover_agents(
+    let definitions = crate::runtime::discover_agents(
         &resources.agent_user_dir,
         resources.directory.join(".vanora/agents"),
         scope,

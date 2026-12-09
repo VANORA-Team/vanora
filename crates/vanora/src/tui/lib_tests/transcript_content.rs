@@ -220,8 +220,8 @@ fn resumed_rpc_bash_message_replays_as_a_bash_block() {
     let command = "printf hi";
     let output = "hi\n";
     let text = format!("Ran `{command}`\n```\n{output}\n```");
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 1,
         kind: "message".to_owned(),
@@ -240,10 +240,10 @@ fn resumed_rpc_bash_message_replays_as_a_bash_block() {
             }
         }),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(user.id),
         entries: vec![user],
     };
@@ -263,8 +263,8 @@ fn resumed_rpc_bash_message_replays_as_a_bash_block() {
 #[test]
 fn legacy_rpc_bash_text_still_replays_as_a_bash_block() {
     let text = "Ran `echo hi`\n```\nhi\n\n[Full output: /tmp/out]\n```";
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 1,
         kind: "message".to_owned(),
@@ -274,10 +274,10 @@ fn legacy_rpc_bash_text_still_replays_as_a_bash_block() {
             "vanoraRpcBash": true
         }),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(user.id),
         entries: vec![user],
     };
@@ -336,7 +336,7 @@ fn live_bash_streams_the_command_and_its_output() {
 
     app.handle_worker_event(UiEvent::BashFinished {
         command: "printf hi".to_owned(),
-        result: Some(vanora_core::BashExecutionResult {
+        result: Some(crate::runtime::BashExecutionResult {
             output: "hi\n".to_owned(),
             exit_code: Some(0),
             cancelled: false,
@@ -437,19 +437,19 @@ fn render_summary_cards(app: &App) -> (Vec<String>, Vec<Line<'static>>, Vec<(Ent
 /// An assistant reply followed by a branch summary and a compaction checkpoint, in transcript
 /// order, with the ids of the two summary entries.
 fn summary_card_snapshot() -> (
-    vanora_core::SessionSnapshot,
-    vanora_core::EntryId,
-    vanora_core::EntryId,
+    crate::runtime::SessionSnapshot,
+    crate::runtime::EntryId,
+    crate::runtime::EntryId,
 ) {
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 0,
         kind: "message".to_owned(),
         data: json!({"type": "user", "payload": "earlier prompt"}),
     };
-    let assistant = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let assistant = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(user.id),
         created_at_ms: 1,
         kind: "message".to_owned(),
@@ -458,8 +458,8 @@ fn summary_card_snapshot() -> (
             "payload": {"content": [{"type": "text", "text": "earlier reply"}]}
         }),
     };
-    let branch_summary = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let branch_summary = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(assistant.id),
         created_at_ms: 2,
         kind: BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
@@ -475,8 +475,8 @@ fn summary_card_snapshot() -> (
             }
         }),
     };
-    let compaction = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let compaction = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(branch_summary.id),
         created_at_ms: 3,
         kind: COMPACTION_ENTRY_KIND.to_owned(),
@@ -489,10 +489,10 @@ fn summary_card_snapshot() -> (
     };
     let branch_id = branch_summary.id;
     let compaction_id = compaction.id;
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(compaction_id),
         entries: vec![user, assistant, branch_summary, compaction],
     };
@@ -502,15 +502,15 @@ fn summary_card_snapshot() -> (
 #[test]
 fn developer_turns_stay_out_of_the_transcript() {
     init_test_theme();
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 1,
         kind: "message".to_owned(),
         data: json!({"type": "user_at", "payload": {"text": "start the migration", "timestamp": 1}}),
     };
-    let continuation = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let continuation = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(user.id),
         created_at_ms: 2,
         kind: "message".to_owned(),
@@ -522,10 +522,10 @@ fn developer_turns_stay_out_of_the_transcript() {
             }
         }),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(continuation.id),
         entries: vec![user, continuation],
     };
@@ -605,24 +605,24 @@ fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
 #[test]
 fn empty_summary_cards_render_only_their_labels() {
     init_test_theme();
-    let branch_summary = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let branch_summary = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 0,
         kind: BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
         data: json!({"fromId": "root", "summary": "   "}),
     };
-    let compaction = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let compaction = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(branch_summary.id),
         created_at_ms: 1,
         kind: COMPACTION_ENTRY_KIND.to_owned(),
         data: json!({"summary": "", "tokensBefore": 0}),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(compaction.id),
         entries: vec![branch_summary, compaction],
     };
@@ -893,8 +893,8 @@ fn submitted_skill_commands_render_as_collapsed_skill_cards() {
 #[test]
 fn resumed_skill_blocks_render_as_skill_cards_without_their_xml_tags() {
     init_test_theme();
-    let entry = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let entry = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 0,
         kind: "message".to_owned(),
@@ -904,10 +904,10 @@ fn resumed_skill_blocks_render_as_skill_cards_without_their_xml_tags() {
         }),
     };
     let entry_id = entry.id;
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(entry_id),
         entries: vec![entry],
     };
@@ -959,17 +959,17 @@ fn prompts_that_are_not_skill_invocations_stay_user_messages() {
     assert!(text.contains("a plain prompt"), "{text}");
     assert!(!text.contains("[skill]"), "{text}");
 
-    let unterminated = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let unterminated = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 0,
         kind: "message".to_owned(),
         data: json!({"type": "user", "payload": "<skill name=\"review\">\nunterminated"}),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(unterminated.id),
         entries: vec![unterminated],
     };
@@ -985,38 +985,38 @@ fn prompts_that_are_not_skill_invocations_stay_user_messages() {
 
 #[test]
 fn resumed_user_messages_fill_the_prompt_history_oldest_first() {
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 1,
         kind: "message".to_owned(),
         data: json!({"type": "user", "payload": "first question"}),
     };
-    let assistant = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let assistant = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(user.id),
         created_at_ms: 2,
         kind: "message".to_owned(),
         data: json!({"type": "assistant", "payload": {"text": "answer"}}),
     };
-    let user_at = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user_at = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(assistant.id),
         created_at_ms: 3,
         kind: "message".to_owned(),
         data: json!({"type": "user_at", "payload": {"text": "second question"}}),
     };
-    let skill = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let skill = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: Some(user_at.id),
         created_at_ms: 4,
         kind: "message".to_owned(),
         data: json!({"type": "user", "payload": "<skill name=\"demo\">body</skill>"}),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(skill.id),
         entries: vec![user, assistant, user_at, skill],
     };
@@ -1450,10 +1450,10 @@ fn a_replayed_run_of_tool_calls_keeps_one_blank_row_between_cards() {
     init_test_theme();
     // Each tool call is its own assistant message with no text, the way a session records a run
     // of calls; one carries an empty text part.
-    let mut entries: Vec<vanora_core::SessionEntry> = Vec::new();
+    let mut entries: Vec<crate::runtime::SessionEntry> = Vec::new();
     let mut push = |data: serde_json::Value| {
-        let entry = vanora_core::SessionEntry {
-            id: vanora_core::EntryId::new(),
+        let entry = crate::runtime::SessionEntry {
+            id: crate::runtime::EntryId::new(),
             parent_id: entries.last().map(|entry| entry.id),
             created_at_ms: entries.len() as _,
             kind: "message".to_owned(),
@@ -1483,10 +1483,10 @@ fn a_replayed_run_of_tool_calls_keeps_one_blank_row_between_cards() {
         "type": "assistant",
         "payload": {"content": [{"type": "text", "text": "All green."}]}
     }));
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: entries.last().map(|entry| entry.id),
         entries,
     };

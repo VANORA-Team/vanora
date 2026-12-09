@@ -6,12 +6,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::Result;
-use serde_json::json;
-use vanora_core::session_rpc::{
+use crate::runtime::session_rpc::{
     model_scope_changed_event, model_scope_read_response, replace_session_model_scope,
 };
-use vanora_core::{AgentSession, ScopedModel, ScopedModelDefaults};
+use crate::runtime::{AgentSession, ScopedModel, ScopedModelDefaults};
+use anyhow::Result;
+use serde_json::json;
 use vanora_protocol::{RpcCommand, RpcOutputRecord, RpcResponse, RpcScopedModel};
 
 use super::{Output, lock, write_failure, write_record, write_response};

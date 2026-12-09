@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use crate::runtime::{BrowserControl, BrowserStatus};
 use anyhow::Result;
 use serde_json::json;
-use vanora_core::{BrowserControl, BrowserStatus};
 use vanora_protocol::{BrowserControlRequest, RpcResponse};
 
 use super::stdio::{Output, write_response};

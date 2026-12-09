@@ -12,7 +12,7 @@
 
 use std::sync::mpsc as sync_mpsc;
 
-use vanora_core::{
+use crate::runtime::{
     DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchCache, SessionSearchHit, SessionSearchRole,
     search_session_history_cached,
 };

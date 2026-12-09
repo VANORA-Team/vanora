@@ -44,7 +44,7 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
-    let path = vanora_core::daemon::daemon_file_path()?;
+    let path = crate::runtime::daemon::daemon_file_path()?;
     match DaemonArgs::parse_from(argv).command {
         DaemonCommand::Start => {
             start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
@@ -82,7 +82,7 @@ pub(crate) async fn start_daemon(
         }
         return Ok(());
     }
-    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    crate::runtime::daemon::remove_daemon_endpoint(path)?;
     let log_path = daemon_log_path(path);
     let parent = log_path
         .parent()
@@ -94,11 +94,11 @@ pub(crate) async fn start_daemon(
     let executable = env::current_exe().context("locate the vanora executable")?;
     let mut command = Command::new(executable);
     command.arg("serve");
-    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+    if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
         command.arg("--agent-dir").arg(agent_dir);
     }
     command
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .env_remove("VANORA_RELAY_ACCESS_TOKEN")
         .args(args)
         .arg("--daemon-file")
@@ -108,7 +108,7 @@ pub(crate) async fn start_daemon(
             format!("duplicate the Vanora daemon log {}", log_path.display())
         })?))
         .stderr(Stdio::from(log));
-    let mut child = vanora_core::daemon::spawn_detached(&mut command)
+    let mut child = crate::runtime::daemon::spawn_detached(&mut command)
         .with_context(|| format!("start the Vanora daemon; its log is {}", log_path.display()))?;
 
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
@@ -129,10 +129,10 @@ pub(crate) async fn start_daemon(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            if vanora_core::daemon::read_daemon_endpoint(path)?
+            if crate::runtime::daemon::read_daemon_endpoint(path)?
                 .is_some_and(|endpoint| endpoint.pid == child.id())
             {
-                vanora_core::daemon::remove_daemon_endpoint(path)?;
+                crate::runtime::daemon::remove_daemon_endpoint(path)?;
             }
             bail!(
                 "the Vanora daemon did not publish {} within {}s; see {}",
@@ -149,13 +149,13 @@ pub(crate) async fn start_daemon(
 pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     let _lifecycle = lock_daemon_lifecycle(path).await?;
     let Some(endpoint) = live_daemon_endpoint(path)? else {
-        vanora_core::daemon::remove_daemon_endpoint(path)?;
+        crate::runtime::daemon::remove_daemon_endpoint(path)?;
         eprintln!("Vanora daemon is not running");
         return Ok(ExitCode::SUCCESS);
     };
-    vanora_core::daemon::terminate_process(endpoint.pid)?;
+    crate::runtime::daemon::terminate_process(endpoint.pid)?;
     let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-    while vanora_core::daemon::endpoint_owner_is_live(&endpoint) && path.try_exists()? {
+    while crate::runtime::daemon::endpoint_owner_is_live(&endpoint) && path.try_exists()? {
         if Instant::now() >= deadline {
             bail!(
                 "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
@@ -165,7 +165,7 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
         }
         tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
     }
-    vanora_core::daemon::remove_daemon_endpoint(path)?;
+    crate::runtime::daemon::remove_daemon_endpoint(path)?;
     eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
     Ok(ExitCode::SUCCESS)
 }
@@ -213,9 +213,9 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
 /// replace it and the read-only commands degrade to "not running".
 pub(crate) fn live_daemon_endpoint(
     path: &Path,
-) -> Result<Option<vanora_core::daemon::DaemonEndpoint>> {
-    match vanora_core::daemon::read_daemon_endpoint(path) {
-        Ok(Some(endpoint)) if vanora_core::daemon::endpoint_owner_is_live(&endpoint) => {
+) -> Result<Option<crate::runtime::daemon::DaemonEndpoint>> {
+    match crate::runtime::daemon::read_daemon_endpoint(path) {
+        Ok(Some(endpoint)) if crate::runtime::daemon::endpoint_owner_is_live(&endpoint) => {
             Ok(Some(endpoint))
         }
         Ok(_) => Ok(None),
@@ -263,13 +263,13 @@ pub(crate) struct DaemonEndpointFile {
 
 impl DaemonEndpointFile {
     pub(crate) fn publish(path: &Path, url: String, token: &str) -> Result<Self> {
-        vanora_core::daemon::write_daemon_endpoint(
+        crate::runtime::daemon::write_daemon_endpoint(
             path,
-            &vanora_core::daemon::DaemonEndpoint {
+            &crate::runtime::daemon::DaemonEndpoint {
                 url,
                 token: token.to_owned(),
                 pid: std::process::id(),
-                pid_start_ticks: vanora_core::daemon::process_start_ticks(std::process::id()),
+                pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
             },
         )?;
         Ok(Self {
@@ -283,14 +283,14 @@ impl Drop for DaemonEndpointFile {
         // Only take the file away while it still names this process. A
         // successor that already judged this endpoint dead and published its
         // own must not have its discovery file deleted by this exit.
-        let still_ours = vanora_core::daemon::read_daemon_endpoint(&self.path)
+        let still_ours = crate::runtime::daemon::read_daemon_endpoint(&self.path)
             .ok()
             .flatten()
             .is_none_or(|endpoint| endpoint.pid == std::process::id());
         if !still_ours {
             return;
         }
-        if let Err(error) = vanora_core::daemon::remove_daemon_endpoint(&self.path) {
+        if let Err(error) = crate::runtime::daemon::remove_daemon_endpoint(&self.path) {
             eprintln!(
                 "vanora: could not remove the Vanora daemon file {}: {error:#}",
                 self.path.display()
@@ -312,9 +312,9 @@ mod tests {
         assert!(path.exists());
 
         // A successor judged this endpoint dead and published its own.
-        vanora_core::daemon::write_daemon_endpoint(
+        crate::runtime::daemon::write_daemon_endpoint(
             &path,
-            &vanora_core::daemon::DaemonEndpoint {
+            &crate::runtime::daemon::DaemonEndpoint {
                 url: "https://127.0.0.1:2".to_owned(),
                 token: "two".to_owned(),
                 pid: std::process::id().wrapping_add(1),
@@ -328,7 +328,7 @@ mod tests {
             path.exists(),
             "the exiting server must not delete the successor's discovery file"
         );
-        let endpoint = vanora_core::daemon::read_daemon_endpoint(&path)
+        let endpoint = crate::runtime::daemon::read_daemon_endpoint(&path)
             .expect("read successor endpoint")
             .expect("file present");
         assert_eq!(endpoint.token, "two");

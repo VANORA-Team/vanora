@@ -2,12 +2,12 @@
 
 use std::{collections::HashMap, path::PathBuf, process::ExitCode, sync::Arc};
 
+use crate::runtime::SessionId;
 use agent_client_protocol::{Agent, Client, Error, Stdio, UntypedMessage, v1};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinSet};
-use vanora_core::SessionId;
 
 use crate::cli::{Args, load_workspace_settings, user_config_dir};
 
@@ -447,7 +447,7 @@ async fn open(
     previous_id: Option<SessionId>,
     replay: bool,
 ) -> RpcResult<Opened> {
-    let (interaction, receiver) = vanora_core::InteractionClient::channel();
+    let (interaction, receiver) = crate::runtime::InteractionClient::channel();
     let mcp_servers = params.mcp_servers.clone();
     let sessions::OpenedSession {
         agent,
@@ -610,10 +610,12 @@ fn open_error(error: anyhow::Error) -> Error {
     match error.downcast_ref::<sessions::OpenError>() {
         Some(sessions::OpenError::InvalidParams(_)) => invalid(error),
         None => match error.downcast_ref() {
-            Some(vanora_core::SessionError::SessionNotFound(id)) => {
+            Some(crate::runtime::SessionError::SessionNotFound(id)) => {
                 session_not_found(&id.to_string())
             }
-            Some(vanora_core::SessionError::WriterBusy(_)) => Error::new(-32001, error.to_string()),
+            Some(crate::runtime::SessionError::WriterBusy(_)) => {
+                Error::new(-32001, error.to_string())
+            }
             _ => internal(error),
         },
     }

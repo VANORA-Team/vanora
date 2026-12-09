@@ -90,7 +90,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             allow_clipboard_write,
         } => {
             let key = desktop_key(display.as_deref())?;
-            let settings = vanora_core::user_settings_path()?;
+            let settings = crate::runtime::user_settings_path()?;
             let config = settings
                 .parent()
                 .context("resolve Vanora configuration directory")?;
@@ -150,7 +150,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let result = runtime.block_on(vanora_core::serve_computer_use_mcp_with_clipboard(
+            let result = runtime.block_on(crate::runtime::serve_computer_use_mcp_with_clipboard(
                 &workspace,
                 &environment,
                 allow_control,

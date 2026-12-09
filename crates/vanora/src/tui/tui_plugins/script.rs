@@ -2,10 +2,10 @@
 
 use std::{collections::HashSet, time::Duration};
 
+use crate::runtime::plugins::{PluginId, PluginTuiWasmEntry, SessionAccess};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vanora_core::plugins::{PluginId, PluginTuiWasmEntry, SessionAccess};
 use vanora_wasm_host::{
     SessionCtx, WasmCallTimeouts, WasmError, WasmErrorCode, WasmPluginHost, WasmPluginHostConfig,
 };

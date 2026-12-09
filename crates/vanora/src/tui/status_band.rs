@@ -58,7 +58,7 @@ pub(crate) fn current_model_with_speeds(app: &App) -> Option<String> {
         app.remote_fast_models.contains(&value)
     } else {
         let (provider, model) = model_picker_identity(&value);
-        vanora_core::codex_model_supports_fast(provider, model)
+        crate::runtime::codex_model_supports_fast(provider, model)
     };
     supported.then_some(value)
 }

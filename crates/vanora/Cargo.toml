@@ -1,5 +1,6 @@
 [package]
 name = "vanora"
+default-run = "vanora"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,8 +14,8 @@ path = "src/main.rs"
 default = ["bedrock", "vertex"]
 # Optional model providers. `cargo build -p vanora --no-default-features` leaves out the AWS
 # and Google SDKs for a much faster dev build.
-bedrock = ["vanora-core/bedrock"]
-vertex = ["vanora-core/vertex"]
+bedrock = ["dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
+vertex = ["dep:google-cloud-auth"]
 
 [dependencies]
 agent-client-protocol.workspace = true
@@ -22,50 +23,71 @@ agent-sandbox.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+dunce.workspace = true
 fs2.workspace = true
+futures-util.workspace = true
 gethostname.workspace = true
+globset.workspace = true
 if-addrs.workspace = true
+ignore.workspace = true
 image.workspace = true
+indexmap.workspace = true
 log.workspace = true
+mdns-sd.workspace = true
 palette.workspace = true
+portable-pty.workspace = true
 qrcode.workspace = true
 ratatui.workspace = true
 rcgen.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
+reqwest = { workspace = true, features = ["multipart", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
+ring.workspace = true
 rquickjs.workspace = true
+rusqlite.workspace = true
 rustls.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 tempfile.workspace = true
+tenon = { path = "../tenon" }
+thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml.workspace = true
+unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
+vanora-browser = { path = "../vanora-browser" }
 vanora-client = { path = "../vanora-client" }
-vanora-core = { path = "../vanora-core", default-features = false }
 vanora-computer-use = { path = "../vanora-computer-use" }
 vanora-im = { path = "../vanora-im" }
 vanora-protocol = { path = "../vanora-protocol" }
-vanora-server = { path = "../vanora-server" }
 vanora-tui-sdk = { path = "../vanora-tui-sdk" }
 vanora-wasm-host = { path = "../vanora-wasm-host" }
+yaml-rust2.workspace = true
 zstd.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-sdk-bedrockruntime = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
+google-cloud-auth = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 agent-sandbox = { workspace = true, features = ["linux-programs"] }
 
 [dev-dependencies]
-portable-pty.workspace = true
-rusqlite.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

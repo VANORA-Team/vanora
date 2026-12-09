@@ -1,6 +1,6 @@
 //! Stdio MCP server frontend (`vanora --mode mcp`).
 //!
-//! Bridges [`vanora_core::mcp_server`] to [`AgentSession`]: enforces the startup
+//! Bridges [`crate::runtime::mcp_server`] to [`AgentSession`]: enforces the startup
 //! sandbox and workspace-directory ceiling, maintains an in-process pool of live
 //! sessions for fast multi-turn `vanora_reply` calls, and rehydrates saved
 //! sessions from [`SessionStore`] with an exclusive writer lock when needed.
@@ -19,13 +19,7 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, ensure};
-use serde_json::json;
-use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    sync::Mutex as AsyncMutex,
-};
-use vanora_core::{
+use crate::runtime::{
     AgentEvent, AgentSession, McpConfig, McpServerConfig, PermissionMode, SessionId, SessionStore,
     ThinkingSelection,
     mcp_server::{
@@ -36,6 +30,12 @@ use vanora_core::{
     permissions::{ApprovalPolicy, PermissionPreset, SandboxMode},
     session_working_directory,
     workspace_trust::WorkspaceTrustStore,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    sync::Mutex as AsyncMutex,
 };
 
 use crate::cli::{
@@ -827,14 +827,18 @@ mod tests {
     #[test]
     fn self_mcp_filter_removes_recursive_vanora_entries_and_marks_child_depth() {
         let mut config = McpConfig::default();
-        let mut recursive = McpServerConfig::default();
-        recursive.command = Some("/usr/local/bin/vanora".to_owned());
-        recursive.args = vec!["--mode".to_owned(), "mcp".to_owned()];
+        let recursive = McpServerConfig {
+            command: Some("/usr/local/bin/vanora".to_owned()),
+            args: vec!["--mode".to_owned(), "mcp".to_owned()],
+            ..Default::default()
+        };
         config.servers.insert("self-loop".to_owned(), recursive);
 
-        let mut external = McpServerConfig::default();
-        external.command = Some("npx".to_owned());
-        external.args = vec!["@modelcontextprotocol/server-filesystem".to_owned()];
+        let external = McpServerConfig {
+            command: Some("npx".to_owned()),
+            args: vec!["@modelcontextprotocol/server-filesystem".to_owned()],
+            ..Default::default()
+        };
         config.servers.insert("filesystem".to_owned(), external);
 
         sanitize_nested_mcp_config(&mut config, false);

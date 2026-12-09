@@ -120,7 +120,7 @@ pub(super) fn model_picker_block(app: &App, width: u16) -> PickerBlock {
             muted_row(format!("  {}", sanitize_single_line(&speed.value))),
         ]);
         let (provider, model_id) = model_picker_identity(&speed.value);
-        let fast_description = vanora_core::codex_model_fast_description(provider, model_id)
+        let fast_description = crate::runtime::codex_model_fast_description(provider, model_id)
             .unwrap_or("increased usage");
         for (index, (label, description)) in [("Standard", "default"), ("Fast", fast_description)]
             .into_iter()

@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) fn transcript_from_session(
-    store: &vanora_core::SessionStore,
-    id: vanora_core::SessionId,
+    store: &crate::runtime::SessionStore,
+    id: crate::runtime::SessionId,
 ) -> Result<Transcript> {
     let snapshot = store.load(id)?;
     transcript_from_snapshot(&snapshot)
@@ -13,7 +13,7 @@ pub(crate) fn transcript_from_session(
 /// the session, not only the ones submitted in this process. Skill invocations are skipped: their
 /// body is a system payload, not a message the user typed.
 pub(crate) fn user_prompts_from_snapshot(
-    snapshot: &vanora_core::SessionSnapshot,
+    snapshot: &crate::runtime::SessionSnapshot,
 ) -> Result<Vec<String>> {
     let mut prompts = Vec::new();
     for entry in snapshot.active_branch()? {
@@ -45,7 +45,7 @@ pub(crate) fn user_prompts_from_snapshot(
 }
 
 pub(crate) fn transcript_from_snapshot(
-    snapshot: &vanora_core::SessionSnapshot,
+    snapshot: &crate::runtime::SessionSnapshot,
 ) -> Result<Transcript> {
     Ok(transcript_from_entries(snapshot.active_branch()?, None).0)
 }
@@ -53,7 +53,7 @@ pub(crate) fn transcript_from_snapshot(
 /// The transcript of `entries`, a branch in order, laid out the way a resumed session shows it,
 /// and where `anchor` starts in its text when it is one of them.
 pub(crate) fn transcript_from_entries<'a>(
-    entries: impl IntoIterator<Item = &'a vanora_core::SessionEntry>,
+    entries: impl IntoIterator<Item = &'a crate::runtime::SessionEntry>,
     anchor: Option<EntryId>,
 ) -> (Transcript, Option<usize>) {
     let mut transcript = Transcript::default();
@@ -72,7 +72,7 @@ pub(crate) fn transcript_from_entries<'a>(
             continue;
         }
         if entry.kind == "custom_message"
-            && entry.data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
+            && entry.data["customType"] == crate::runtime::RUNTIME_NOTIFICATION_TYPE
             && entry.data["display"] == true
             && let Some(text) = entry.data["content"].as_str()
         {
@@ -230,7 +230,7 @@ pub(crate) fn transcript_from_entries<'a>(
 /// synthetic `Ran ...` message, or that text parsed back for sessions written before the payload.
 fn session_bash_block(data: &serde_json::Value) -> Option<BashBlock> {
     if let Some(block) = data
-        .get(vanora_core::RPC_BASH_DATA_FIELD)
+        .get(crate::runtime::RPC_BASH_DATA_FIELD)
         .and_then(bash_block_from_metadata)
     {
         return Some(block);
@@ -424,7 +424,7 @@ fn append_summary_card_with_name(
 
 pub(crate) fn append_branch_summary(
     transcript: &mut Transcript,
-    entry: &vanora_core::SessionEntry,
+    entry: &crate::runtime::SessionEntry,
 ) {
     let Some(data) = BranchSummaryData::from_entry(entry) else {
         return;
@@ -440,7 +440,7 @@ pub(crate) fn append_branch_summary(
 
 pub(crate) fn append_compaction_summary(
     transcript: &mut Transcript,
-    entry: &vanora_core::SessionEntry,
+    entry: &crate::runtime::SessionEntry,
 ) {
     let Some(data) = CompactionEntryData::from_entry(entry) else {
         return;

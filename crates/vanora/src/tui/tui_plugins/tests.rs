@@ -2,6 +2,7 @@
 
 use std::fs;
 
+use crate::runtime::SessionMetadata;
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, State as AxumState},
@@ -11,7 +12,6 @@ use axum::{
 };
 use crossterm::event::{KeyEvent, KeyModifiers};
 use tempfile::tempdir;
-use vanora_core::SessionMetadata;
 use vanora_wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
 
 use super::{
@@ -987,7 +987,7 @@ async fn infinite_loop_timeout_40ms_recovers_without_freezing_tui_and_reload_inv
     ];
     key.extend([42; 32]);
     let sign = || {
-        vanora_core::plugins::sign_plugin_package(
+        crate::runtime::plugins::sign_plugin_package(
             &package,
             &[
                 (

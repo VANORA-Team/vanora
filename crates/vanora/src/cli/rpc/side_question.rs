@@ -2,13 +2,13 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::Result;
-use serde_json::json;
-use tokio::sync::mpsc;
-use vanora_core::{
+use crate::runtime::{
     AgentSession, CancellationToken, SessionReadHandle, SideAnswer, SideQuestionRecord,
     SideQuestionSource,
 };
+use anyhow::Result;
+use serde_json::json;
+use tokio::sync::mpsc;
 use vanora_protocol::{
     EVENT_SIDE_QUESTION_DELTA, EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START, RpcOutputRecord,
     RpcResponse, SideQuestionControlRequest,

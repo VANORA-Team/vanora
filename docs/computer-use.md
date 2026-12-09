@@ -245,7 +245,7 @@ powershell -NoProfile -File crates/vanora-computer-use/src/windows/smoke.ps1 -Va
 | — | `-VerifyMixedDpi` | Cross-DPI window move, stale-frame rejection, and fresh crop clicks. |
 
 For the Windows service pipe path, run
-[`windows_service_bridge_smoke.py`](../crates/vanora-core/src/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
+[`windows_service_bridge_smoke.py`](../crates/vanora/src/runtime/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
 (`fixture --help` in the interactive login; `verify --help` from an elevated
 console against a session-0 service).
 
@@ -253,9 +253,9 @@ console against a session-0 service).
 
 | Test / script | Required environment / setup |
 | --- | --- |
-| `cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
-| `cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
+| `cargo test -p vanora --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
+| `cargo test -p vanora --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
 | `cargo test -p vanora-computer-use --locked accessibility_runtime -- --ignored` | Linux: `dbus-run-session`, AT-SPI bus service, Python 3 with D-Bus and GTK 3. |
-| `cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
-| `python3 crates/vanora-core/src/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |
-| `cargo test -p vanora-core --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture` | True-color terminal in a separate graphical session from the preview fixture (`terminal_preview.py`); set `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, `VANORA_TERMINAL_SMOKE_TUI_PID`, `VANORA_TERMINAL_SMOKE_ARTIFACTS` (empty dir), and optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY`. |
+| `cargo test -p vanora --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
+| `python3 crates/vanora/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |
+| `cargo test -p vanora --lib --locked installed_terminal_renders_computer_use_preview -- --ignored --nocapture` | True-color terminal in a separate graphical session from the preview fixture (`terminal_preview.py`); set `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, `VANORA_TERMINAL_SMOKE_TUI_PID`, `VANORA_TERMINAL_SMOKE_ARTIFACTS` (empty dir), and optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY`. |

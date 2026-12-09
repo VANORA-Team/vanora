@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::runtime::valid_html_preview_id;
 use anyhow::{Context, Result, anyhow};
 use axum::{
     Router,
@@ -10,17 +11,16 @@ use axum::{
     routing::get,
 };
 use tokio::{net::TcpListener, sync::mpsc};
-use vanora_core::valid_html_preview_id;
 
 use crate::tui::{SessionMode, Tab, UiEvent, open_url};
 
 pub(crate) fn preview_info(
     detail: &crate::tui::ToolCallDetails,
-) -> Option<vanora_core::HtmlPreviewInfo> {
+) -> Option<crate::runtime::HtmlPreviewInfo> {
     if !matches!(detail.name.as_str(), "create_preview" | "publish_preview") || detail.is_error {
         return None;
     }
-    let info = serde_json::from_value::<vanora_core::HtmlPreviewInfo>(
+    let info = serde_json::from_value::<crate::runtime::HtmlPreviewInfo>(
         detail.result_details.as_ref()?.get("htmlPreview")?.clone(),
     )
     .ok()?;

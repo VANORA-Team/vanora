@@ -168,7 +168,7 @@ pub(crate) fn session_tree_entry_text(
         }
     } else {
         match kind {
-            "custom_message" if data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE => {
+            "custom_message" if data["customType"] == crate::runtime::RUNTIME_NOTIFICATION_TYPE => {
                 let text = data["content"].as_str().unwrap_or_default();
                 format!("[runtime]: {}", sanitize_single_line(text))
             }
@@ -400,7 +400,7 @@ fn format_label_timestamp(timestamp: &str) -> Option<String> {
         .as_millis()
         .try_into()
         .ok()?;
-    let now = vanora_core::pi_iso_timestamp(now_ms)?;
+    let now = crate::runtime::pi_iso_timestamp(now_ms)?;
     let now_date = now.get(0..10)?;
     if date == now_date {
         return Some(time.to_owned());
@@ -914,7 +914,7 @@ pub(crate) fn session_tree_state_from_values(
 /// `nested_tree(SessionTreeOrder::Append, ..)` of the same snapshot.
 pub(crate) fn session_tree_state_from_entries(
     entries: &[Value],
-    labels: &HashMap<String, vanora_core::SessionEntryLabel>,
+    labels: &HashMap<String, crate::runtime::SessionEntryLabel>,
     leaf_id: Option<&str>,
 ) -> Result<SessionTreeState, String> {
     let mut tool_calls = HashMap::new();
@@ -955,7 +955,7 @@ pub(crate) fn session_tree_state_from_entries(
         };
         let label = raw_id.and_then(|id| labels.get(id));
         let label_timestamp =
-            label.and_then(|label| vanora_core::pi_iso_timestamp(label.timestamp_ms));
+            label.and_then(|label| crate::runtime::pi_iso_timestamp(label.timestamp_ms));
         let parent_id = session_tree_remote_parent_id(entry).or(structural_parent);
         nodes.insert(
             id,
@@ -1179,7 +1179,7 @@ pub(crate) fn request_branch_tree(
 pub(crate) fn install_branch_tree(
     app: &mut App,
     session_id: SessionId,
-    snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
+    snapshot: std::result::Result<crate::runtime::SessionReadSnapshot, String>,
 ) {
     let snapshot = match snapshot {
         Ok(snapshot) => snapshot,

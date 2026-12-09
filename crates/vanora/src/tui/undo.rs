@@ -145,7 +145,7 @@ impl App {
             self.cursor = self.prompt.graphemes(true).count();
             self.reset_prompt_action();
         }
-        let Ok(images) = vanora_core::parse_image_contents(&prompt.images) else {
+        let Ok(images) = crate::runtime::parse_image_contents(&prompt.images) else {
             self.status
                 .push_str(" · some attachments could not be restored");
             return;

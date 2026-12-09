@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
 use anyhow::Result;
-use vanora_core::{InteractionEvent, InteractionReceiver, InteractionRequest};
 use vanora_protocol::{
     InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcOutputRecord,
@@ -147,7 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_kind_leaves_stdio_interaction_pending() {
-        let (client, mut receiver) = vanora_core::InteractionClient::channel();
+        let (client, mut receiver) = crate::runtime::InteractionClient::channel();
         let waiting = tokio::spawn(async move {
             client
                 .request(vanora_protocol::InteractionKind::Question {

@@ -90,7 +90,7 @@ Team state (members, mailboxes, and task board) lives under
 prefix), `workspace` path, PID, and `working`/`idle` status, refreshing every
 30 s. Members are removed on leave, `/new`, close, or process exit (2-minute
 TTL fallback), which resets their `in_progress` shared tasks to `pending` with
-`owner` cleared. On `vanora-server`, active team membership prevents idle
+`owner` cleared. In server mode, active team membership prevents idle
 session reclamation.
 
 - `team_session_list` lists teammates (without joining) along with their

@@ -257,7 +257,7 @@ directory for configuration, credentials, and sessions.
   selection). `--provider` / `VANORA_PROVIDER` restricts to one provider;
   `--model` and `--api` override explicitly. The `vanora` provider loads its
   catalog from `/v1/config`. Bundled provider metadata is tracked in
-  [`pi-catalog-manifest.json`](../crates/vanora-core/src/model_catalog/pi-catalog-manifest.json)
+  [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
 - **Thinking level:** `defaultThinkingLevel` accepts `off`, `minimal`, `low`,
   `medium` (default), `high`, `xhigh`, or `max`. `modelThinkingLevels` sets

@@ -11,15 +11,15 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::runtime::plugins::{
+    LockedPluginEntry, merge_trusted_plugins, project_plugin_hashes, read_plugins_lock,
+    remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes, write_plugins_lock,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use vanora_core::plugins::{
-    LockedPluginEntry, merge_trusted_plugins, project_plugin_hashes, read_plugins_lock,
-    remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes, write_plugins_lock,
-};
 
 use crate::cli::{daemon::live_daemon_endpoint, load_workspace_settings, user_config_dir};
 
@@ -350,7 +350,7 @@ struct PluginInspectRecord {
 pub async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let args = PluginArgs::parse_from(argv);
     if args.agent_dir.is_some() {
-        vanora_core::set_agent_dir_override(args.agent_dir.clone());
+        crate::runtime::set_agent_dir_override(args.agent_dir.clone());
     }
     match args.command {
         PluginSubcommand::New { name, dir, json } => cmd_new(&name, &dir, json),
@@ -1966,7 +1966,7 @@ fn resolve_server_endpoint(
     explicit_token: Option<&str>,
     token_env: &str,
 ) -> Result<(String, String)> {
-    let daemon = vanora_core::daemon::daemon_file_path()
+    let daemon = crate::runtime::daemon::daemon_file_path()
         .ok()
         .and_then(|path| live_daemon_endpoint(&path).ok().flatten());
 

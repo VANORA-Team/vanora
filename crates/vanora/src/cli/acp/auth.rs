@@ -9,14 +9,14 @@ use std::{
     time::Duration,
 };
 
+use crate::runtime::{
+    CancellationToken, LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, LoginPromptOption,
+    login_providers, perform_login,
+};
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal,
-};
-use vanora_core::{
-    CancellationToken, LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, LoginPromptOption,
-    login_providers, perform_login,
 };
 
 pub(super) async fn login(provider: Option<&str>) -> Result<()> {

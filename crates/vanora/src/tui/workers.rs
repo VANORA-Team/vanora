@@ -57,7 +57,7 @@ impl GoalReplyKind {
         }
     }
 
-    fn local(self, result: anyhow::Result<vanora_core::GoalActionResult>) -> UiEvent {
+    fn local(self, result: anyhow::Result<crate::runtime::GoalActionResult>) -> UiEvent {
         self.event(
             result
                 .map(|result| (result.message, result.objective_text))
@@ -698,7 +698,8 @@ fn remote_runtime_event(
         SessionSettingRequest::Team
         | SessionSettingRequest::TeamJoin { .. }
         | SessionSettingRequest::TeamLeave => {
-            remote_response_data::<vanora_core::TeamSnapshot>(response).map(UiEvent::TeamSnapshot)
+            remote_response_data::<crate::runtime::TeamSnapshot>(response)
+                .map(UiEvent::TeamSnapshot)
         }
         SessionSettingRequest::Workflows => {
             remote_response_data::<Vec<WorkflowRunSnapshot>>(response).map(UiEvent::WorkflowRuns)
@@ -719,14 +720,14 @@ fn remote_runtime_event(
         SessionSettingRequest::TeamHistory { session, .. } => {
             return UiEvent::TeamHistory {
                 session,
-                result: remote_response_data::<vanora_core::TeamSessionHistory>(response),
+                result: remote_response_data::<crate::runtime::TeamSessionHistory>(response),
             };
         }
         SessionSettingRequest::SubagentHistory { task_id, step, .. } => {
             return UiEvent::SubagentHistory {
                 task_id,
                 step,
-                result: remote_response_data::<vanora_core::SubagentHistoryPage>(response),
+                result: remote_response_data::<crate::runtime::SubagentHistoryPage>(response),
             };
         }
         _ => return UiEvent::SessionRuntimeError("Unexpected session response".to_owned()),
@@ -2909,7 +2910,7 @@ pub(crate) async fn run_remote_session_connection(
                             let (stats, error) = if response.success {
                                 match response.data {
                                     Some(data) => match serde_json::from_value::<
-                                        vanora_core::SessionStatsSnapshot,
+                                        crate::runtime::SessionStatsSnapshot,
                                     >(data) {
                                         Ok(stats) => (Some(stats), None),
                                         Err(error) => (
@@ -2945,7 +2946,7 @@ pub(crate) async fn run_remote_session_connection(
                             && response.success
                             && let Some(data) = response.data
                             && let Ok(stats) = serde_json::from_value::<
-                                vanora_core::SessionStatsSnapshot,
+                                crate::runtime::SessionStatsSnapshot,
                             >(data)
                         {
                             event_tx
@@ -3102,7 +3103,7 @@ async fn remote_history_at(
         .into_iter()
         .rev()
         .flatten()
-        .map(serde_json::from_value::<vanora_core::SessionEntry>)
+        .map(serde_json::from_value::<crate::runtime::SessionEntry>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(transcript_from_entries(&entries, Some(anchor)))
 }
@@ -3145,7 +3146,7 @@ pub(crate) fn remote_page_messages(entries: &[serde_json::Value]) -> Vec<serde_j
             match entry["kind"].as_str()? {
                 "message" => Some(data.clone()),
                 "custom_message"
-                    if data["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE =>
+                    if data["customType"] == crate::runtime::RUNTIME_NOTIFICATION_TYPE =>
                 {
                     Some(json!({"type": "notification", "payload": {"text": data["content"]}}))
                 }
@@ -3799,7 +3800,7 @@ pub(crate) fn handle_remote_record(
 }
 
 pub(crate) fn compact_result_from_core(
-    result: vanora_core::ManualCompactionResult,
+    result: crate::runtime::ManualCompactionResult,
 ) -> CompactResult {
     let usage = result.usage.map(|usage| {
         json!({
@@ -3827,7 +3828,7 @@ pub(crate) fn compact_result_from_core(
 enum SessionRun {
     Prompt(TuiPrompt),
     Goal,
-    Background(vanora_core::BackgroundInput),
+    Background(crate::runtime::BackgroundInput),
 }
 
 /// The shortest gap between two run lists the worker forwards to the tab.
@@ -3837,7 +3838,7 @@ const SUBAGENT_RUNS_INTERVAL: Duration = Duration::from_millis(100);
 /// most once per [`SUBAGENT_RUNS_INTERVAL`]: a run republishes on every turn and tool call of
 /// every agent in it, while the sidebar only needs to keep up with a reader.
 struct SubagentRunsForwarder {
-    control: vanora_core::SubagentControl,
+    control: crate::runtime::SubagentControl,
     receiver: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
     open: bool,
     /// A change arrived that the tab has not seen yet.
@@ -3846,7 +3847,7 @@ struct SubagentRunsForwarder {
 }
 
 impl SubagentRunsForwarder {
-    fn new(control: vanora_core::SubagentControl) -> Self {
+    fn new(control: crate::runtime::SubagentControl) -> Self {
         let receiver = control.subscribe();
         Self {
             control,
@@ -3881,10 +3882,10 @@ impl SubagentRunsForwarder {
 
 /// Steer, queue a follow-up for, or stop a local subagent run, as the status line reports it.
 pub(crate) fn local_subagent_request(
-    control: &vanora_core::SubagentControl,
+    control: &crate::runtime::SubagentControl,
     request: SessionSettingRequest,
 ) -> Option<String> {
-    use vanora_core::BackgroundSubagentMessageOutcome as Outcome;
+    use crate::runtime::BackgroundSubagentMessageOutcome as Outcome;
     Some(match request {
         SessionSettingRequest::SubagentMessage {
             task_id,
@@ -3892,9 +3893,9 @@ pub(crate) fn local_subagent_request(
             follow_up,
         } => {
             let behavior = if follow_up {
-                vanora_core::PromptBehavior::FollowUp
+                crate::runtime::PromptBehavior::FollowUp
             } else {
-                vanora_core::PromptBehavior::Steer
+                crate::runtime::PromptBehavior::Steer
             };
             match control.message(&task_id, message, behavior) {
                 Ok(Outcome::Accepted) if follow_up => {
@@ -3933,11 +3934,11 @@ pub(crate) fn local_subagent_request(
 
 /// Read a page of a local agent's history.
 pub(crate) fn local_subagent_history(
-    control: &vanora_core::SubagentControl,
+    control: &crate::runtime::SubagentControl,
     task_id: &str,
     step: usize,
     after: Option<u64>,
-) -> Result<vanora_core::SubagentHistoryPage, String> {
+) -> Result<crate::runtime::SubagentHistoryPage, String> {
     control
         .history(task_id, step, after)
         .map_err(|error| format!("{error:#}"))
@@ -3960,7 +3961,7 @@ fn permission_change_event(result: Result<PermissionPreset>) -> UiEvent {
 
 fn handle_live_setting(
     request: Option<SessionSettingRequest>,
-    control: &vanora_core::SessionPermissionControl,
+    control: &crate::runtime::SessionPermissionControl,
     deferred: &mut std::collections::VecDeque<SessionSettingRequest>,
     settings_open: &mut bool,
     tab_id: usize,
@@ -4218,7 +4219,7 @@ async fn run_session_worker_loop(
                         SessionSettingRequest::Goal(input) => {
                             let result = session.apply_goal_action(&input);
                             if let Ok(result) = &result && result.objective_text.is_none() {
-                                start_goal = vanora_core::goal_action_starts_run(&input)
+                                start_goal = crate::runtime::goal_action_starts_run(&input)
                                     && result.goal.active().is_some()
                                     && !session.plan_state().is_active();
                                 event_tx.send((tab_id, UiEvent::Agent(AgentEvent::GoalTodoStateChanged {
@@ -5129,7 +5130,7 @@ const SESSION_TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// as it was: the tab already reads the first message as its title.
 fn spawn_session_title(
     tab_id: usize,
-    source: vanora_core::SessionTitleSource,
+    source: crate::runtime::SessionTitleSource,
     first_message: String,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {

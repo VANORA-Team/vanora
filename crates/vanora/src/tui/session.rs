@@ -2,22 +2,22 @@
 //! and the startup model selection.
 
 use super::*;
+use crate::runtime::ImageContent;
 use tokio::io::AsyncReadExt;
-use vanora_core::ImageContent;
 use vanora_protocol::MAX_SESSION_IMPORT_BYTES;
 
 pub(crate) fn load_local_mcp_config(
     workspace: &Path,
     trusted: bool,
     plugins: &PluginManager,
-) -> Result<vanora_core::McpConfig> {
+) -> Result<crate::runtime::McpConfig> {
     let mut mcp = if trusted {
-        vanora_core::McpConfig::load_for_project(workspace)?
+        crate::runtime::McpConfig::load_for_project(workspace)?
     } else {
-        vanora_core::McpConfig::load_default()?
+        crate::runtime::McpConfig::load_default()?
     };
     for (plugin, path) in plugins.mcp_paths() {
-        match vanora_core::McpConfig::load_from_path(&path) {
+        match crate::runtime::McpConfig::load_from_path(&path) {
             Ok(plugin_mcp) => {
                 for (name, server) in plugin_mcp.servers {
                     mcp.servers.insert(format!("{plugin}__{name}"), server);
@@ -54,16 +54,16 @@ pub(crate) struct SessionSettings {
     pub(crate) settings_skill_paths: Vec<PathBuf>,
     /// Additional prompt-template paths from settings.
     pub(crate) settings_prompt_paths: Vec<PathBuf>,
-    pub(crate) store: vanora_core::SessionStore,
+    pub(crate) store: crate::runtime::SessionStore,
     pub(crate) permission_mode: PermissionModeArg,
-    pub(crate) permission_preset: Option<vanora_core::permissions::PermissionPreset>,
-    pub(crate) sandbox_mode: Option<vanora_core::permissions::SandboxMode>,
-    pub(crate) approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
+    pub(crate) permission_preset: Option<crate::runtime::permissions::PermissionPreset>,
+    pub(crate) sandbox_mode: Option<crate::runtime::permissions::SandboxMode>,
+    pub(crate) approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
     pub(crate) auto_review: Option<bool>,
-    pub(crate) mcp: vanora_core::McpConfig,
+    pub(crate) mcp: crate::runtime::McpConfig,
     pub(crate) prompt_templates: Arc<PromptTemplates>,
     pub(crate) skills: Arc<SkillCatalog>,
-    pub(crate) scoped_models: Vec<vanora_core::ScopedModel>,
+    pub(crate) scoped_models: Vec<crate::runtime::ScopedModel>,
     pub(crate) session_defaults: SessionDefaults,
     pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
     pub(crate) settings: Arc<VanoraSettings>,
@@ -573,7 +573,7 @@ pub(crate) struct LoadedLocalSession {
 
 impl LocalSessionMode {
     async fn settings_for_workspace(&self, workspace: &Path) -> Result<SessionSettings> {
-        use vanora_core::{
+        use crate::runtime::{
             workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
         };
         let config_dir = self
@@ -620,16 +620,16 @@ impl LocalSessionMode {
 
     async fn resume_snapshot(
         &self,
-        snapshot: vanora_core::SessionSnapshot,
+        snapshot: crate::runtime::SessionSnapshot,
         new_branch: bool,
         anchor: Option<EntryId>,
     ) -> Result<LoadedLocalSession> {
-        let workspace = vanora_core::session_working_directory(&snapshot)
+        let workspace = crate::runtime::session_working_directory(&snapshot)
             .unwrap_or_else(|| self.settings.tool_dir.clone());
         let settings = self.settings_for_workspace(&workspace).await?;
         let mut config = settings.run_config();
         config.thinking_selection = ThinkingSelection::Unspecified;
-        let config = vanora_core::restore_session_run_config(&config, &snapshot).await?;
+        let config = crate::runtime::restore_session_run_config(&config, &snapshot).await?;
 
         tokio::task::spawn_blocking(move || {
             let (provider, api, model) =
@@ -721,7 +721,7 @@ impl SessionMode {
 
                 // A login in another tab or process may have updated the credential store.
                 let (model_config, mut warnings) = ModelConfig::load_default_lenient();
-                let providers = vanora_core::configured_chat_models_with_diagnostics(
+                let providers = crate::runtime::configured_chat_models_with_diagnostics(
                     None,
                     None,
                     None,
@@ -733,7 +733,7 @@ impl SessionMode {
                 let default_model = preferences::default_model(&theme::settings_path());
                 let selected =
                     select_configured_default_model(&providers, default_model.as_deref())
-                        .or_else(|| vanora_core::select_configured_chat_model(&providers))
+                        .or_else(|| crate::runtime::select_configured_chat_model(&providers))
                         .map(|(provider, model)| {
                             format!("{}/{}", provider.provider.id(), model.id)
                         });
@@ -800,14 +800,14 @@ impl SessionMode {
         })
         .await??;
         if let Some((tab, events)) = requester {
-            let workspace = vanora_core::session_working_directory(&snapshot)
+            let workspace = crate::runtime::session_working_directory(&snapshot)
                 .unwrap_or_else(|| local.settings.tool_dir.clone());
             let config_dir = local
                 .settings
                 .agent_user_dir
                 .parent()
                 .context("missing Vanora user configuration directory")?;
-            let store = vanora_core::workspace_trust::WorkspaceTrustStore::new(config_dir);
+            let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
             let status = store.status(&workspace)?;
             if status.trusted.is_none() {
                 let (answer, response) = tokio::sync::oneshot::channel();
@@ -1001,7 +1001,7 @@ impl SessionMode {
         };
         let store = local.settings.store.clone();
         let (branch, prefill) = tokio::task::spawn_blocking(move || {
-            use vanora_core::{SessionForkPosition, select_session_fork_target};
+            use crate::runtime::{SessionForkPosition, select_session_fork_target};
             let (entry, position) = match point {
                 BranchPoint::Current => (None, SessionForkPosition::At),
                 BranchPoint::Before(entry) => (Some(entry), SessionForkPosition::Before),
@@ -1060,7 +1060,7 @@ pub(crate) fn project_trust_decision(
 }
 
 pub(crate) fn user_config_dir() -> Result<PathBuf> {
-    vanora_core::resolve_agent_dir()
+    crate::runtime::resolve_agent_dir()
         .context("cannot locate the home directory for Vanora configuration")
 }
 
@@ -1151,7 +1151,7 @@ pub(crate) fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)
 }
 
 /// The footer's model label while no provider is signed in, as Pi shows it.
-pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = vanora_core::SIGNED_OUT_MODEL_ID;
+pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = crate::runtime::SIGNED_OUT_MODEL_ID;
 
 /// What a signed-out tab says when it opens and when it holds a prompt back.
 pub(crate) const SIGNED_OUT_STATUS: &str =
@@ -1177,7 +1177,7 @@ pub(crate) fn select_configured_default_model<'a>(
                 .flatten()
         }),
         None => {
-            let (provider, _) = vanora_core::select_configured_chat_model(providers)?;
+            let (provider, _) = crate::runtime::select_configured_chat_model(providers)?;
             provider
                 .models
                 .iter()
@@ -1189,7 +1189,7 @@ pub(crate) fn select_configured_default_model<'a>(
 
 pub(crate) fn restore_session_model_selection(
     args: &mut Args,
-    snapshot: &vanora_core::SessionSnapshot,
+    snapshot: &crate::runtime::SessionSnapshot,
 ) -> Result<()> {
     if args.provider.is_some()
         || args.model.is_some()
@@ -1199,7 +1199,7 @@ pub(crate) fn restore_session_model_selection(
         return Ok(());
     }
 
-    let Some(selection) = vanora_core::persisted_model_selection(snapshot)? else {
+    let Some(selection) = crate::runtime::persisted_model_selection(snapshot)? else {
         return Ok(());
     };
     args.provider = Some(selection.provider);

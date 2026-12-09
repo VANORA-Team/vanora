@@ -197,7 +197,7 @@ impl ProgramStatusReporter {
     /// Construct a reporter that reads `OSC7577_TOKEN` from the process
     /// environment when present and non-empty.
     pub(crate) fn from_env() -> Self {
-        let token = std::env::var(vanora_core::OSC7577_TOKEN_ENV)
+        let token = std::env::var(crate::runtime::OSC7577_TOKEN_ENV)
             .ok()
             .filter(|token| !token.is_empty());
         Self::with_resume_token(token)
@@ -336,7 +336,7 @@ fn unix_timestamp_secs() -> u64 {
 
 fn osc7577_sign(body: &str, token: &str) -> String {
     let payload = format!("{body}:{token}");
-    let mac = vanora_core::sha256_hex(payload.as_bytes());
+    let mac = crate::runtime::sha256_hex(payload.as_bytes());
     format!("\x1b]7577;{body}:mac={mac}\x1b\\")
 }
 
@@ -735,7 +735,7 @@ mod tests {
             STANDARD.encode("sess-1"),
         );
         let expected_mac =
-            vanora_core::sha256_hex(format!("{expected_body}:secret-token").as_bytes());
+            crate::runtime::sha256_hex(format!("{expected_body}:secret-token").as_bytes());
         assert_eq!(
             exact,
             format!("\x1b]7577;{expected_body}:mac={expected_mac}\x1b\\")

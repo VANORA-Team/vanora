@@ -1,12 +1,12 @@
 //! Pi JSON event mapping shared with the headless server.
 
-pub(crate) use vanora_core::pi_events::{PiJsonEventMapper, pi_usage};
+pub(crate) use crate::runtime::pi_events::{PiJsonEventMapper, pi_usage};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{AgentEvent, AssistantStreamEvent};
     use serde_json::json;
-    use vanora_core::{AgentEvent, AssistantStreamEvent};
 
     #[test]
     fn pi_json_stream_omits_runtime_diagnostics_but_keeps_settlement() {
@@ -58,13 +58,13 @@ mod tests {
             .map(AgentEvent::AssistantStream {
                 event: AssistantStreamEvent::Done {
                     stop_reason: Some("stop".to_owned()),
-                    usage: Some(vanora_core::ProviderUsage {
+                    usage: Some(crate::runtime::ProviderUsage {
                         input_tokens: 100,
                         output_tokens: 5,
                         cache_read_tokens: 3,
                         cache_write_tokens: 2,
                         total_tokens: 110,
-                        ..vanora_core::ProviderUsage::default()
+                        ..crate::runtime::ProviderUsage::default()
                     }),
                 },
             })
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(
             mapper
                 .map(AgentEvent::CompactionStart {
-                    reason: vanora_core::CompactionReason::Threshold,
+                    reason: crate::runtime::CompactionReason::Threshold,
                 })
                 .unwrap(),
             vec![json!({"type": "compaction_start", "reason": "threshold"})],
@@ -113,8 +113,8 @@ mod tests {
         assert_eq!(
             mapper
                 .map(AgentEvent::CompactionEnd {
-                    reason: vanora_core::CompactionReason::Overflow,
-                    result: Some(vanora_core::ManualCompactionResult {
+                    reason: crate::runtime::CompactionReason::Overflow,
+                    result: Some(crate::runtime::ManualCompactionResult {
                         summary: Some("summary".to_owned()),
                         tokens_before: 150_000,
                         estimated_tokens_after: 32_000,
@@ -143,7 +143,7 @@ mod tests {
         assert_eq!(
             mapper
                 .map(AgentEvent::CompactionEnd {
-                    reason: vanora_core::CompactionReason::Manual,
+                    reason: crate::runtime::CompactionReason::Manual,
                     result: None,
                     aborted: false,
                     will_retry: false,

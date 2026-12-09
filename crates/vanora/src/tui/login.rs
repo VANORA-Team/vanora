@@ -10,6 +10,12 @@ use std::{
     },
 };
 
+use crate::runtime::{
+    CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
+    LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
+    login_provider_name, login_providers, match_login_provider, perform_login,
+    remove_provider_credential,
+};
 use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -19,12 +25,6 @@ use ratatui::{
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 use vanora_client::{RemoteModel, RemoteServerClient};
-use vanora_core::{
-    CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
-    LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
-    login_provider_name, login_providers, match_login_provider, perform_login,
-    remove_provider_credential,
-};
 use vanora_protocol::provider_auth::ProviderAuthEvent;
 
 use super::{
@@ -2106,7 +2106,7 @@ pub(super) fn provider_argument_suggestions(
     remote: bool,
 ) -> Vec<PromptAutocompleteItem> {
     if remote {
-        let items = vanora_core::all_providers()
+        let items = crate::runtime::all_providers()
             .iter()
             .map(|provider| PromptAutocompleteItem {
                 value: provider.id.to_owned(),
@@ -2279,7 +2279,7 @@ mod tests {
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             auth_type: LoginAuthType::OAuth,
-            status: Some(vanora_core::LoginCredentialStatus {
+            status: Some(crate::runtime::LoginCredentialStatus {
                 auth_type: LoginAuthType::OAuth,
                 source: "stored credential".to_owned(),
             }),
@@ -2288,7 +2288,7 @@ mod tests {
         };
         assert_eq!(status_label(&provider), "signed in (OAuth)");
         let provider = LoginProviderInfo {
-            status: Some(vanora_core::LoginCredentialStatus {
+            status: Some(crate::runtime::LoginCredentialStatus {
                 auth_type: LoginAuthType::ApiKey,
                 source: "OPENAI_API_KEY".to_owned(),
             }),
@@ -2352,9 +2352,9 @@ mod tests {
             "{\n// comment\n\"defaultProvider\": \"anthropic\",\n\"compaction\": {\"enabled\": false}\n}",
         )
         .expect("write settings");
-        let first = vanora_core::login_device_id_at(&path).expect("create device id");
+        let first = crate::runtime::login_device_id_at(&path).expect("create device id");
         assert!(uuid::Uuid::parse_str(&first).is_ok());
-        let data = vanora_core::read_settings_value_at(&path).expect("parse settings");
+        let data = crate::runtime::read_settings_value_at(&path).expect("parse settings");
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -2363,7 +2363,7 @@ mod tests {
         assert_eq!(data["deviceId"], first);
         assert_eq!(data["defaultProvider"], "anthropic");
         assert_eq!(data["compaction"]["enabled"], false);
-        let second = vanora_core::login_device_id_at(&path).expect("reuse device id");
+        let second = crate::runtime::login_device_id_at(&path).expect("reuse device id");
         assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -2699,7 +2699,7 @@ mod tests {
 
     fn provider_item(
         name: &'static str,
-        status: Option<vanora_core::LoginCredentialStatus>,
+        status: Option<crate::runtime::LoginCredentialStatus>,
     ) -> LoginProviderInfo {
         LoginProviderInfo {
             id: name.to_owned(),
@@ -2716,7 +2716,7 @@ mod tests {
         name: &'static str,
         auth_type: LoginAuthType,
         subscription: bool,
-        status: Option<vanora_core::LoginCredentialStatus>,
+        status: Option<crate::runtime::LoginCredentialStatus>,
     ) -> LoginProviderInfo {
         LoginProviderInfo {
             id: id.to_owned(),
@@ -2729,8 +2729,8 @@ mod tests {
     }
 
     /// A stored credential of `auth_type`, the status a signed-in provider reports.
-    fn stored_status(auth_type: LoginAuthType) -> Option<vanora_core::LoginCredentialStatus> {
-        Some(vanora_core::LoginCredentialStatus {
+    fn stored_status(auth_type: LoginAuthType) -> Option<crate::runtime::LoginCredentialStatus> {
+        Some(crate::runtime::LoginCredentialStatus {
             auth_type,
             source: "stored credential".to_owned(),
         })
@@ -2740,8 +2740,8 @@ mod tests {
     fn env_status(
         source: &str,
         auth_type: LoginAuthType,
-    ) -> Option<vanora_core::LoginCredentialStatus> {
-        Some(vanora_core::LoginCredentialStatus {
+    ) -> Option<crate::runtime::LoginCredentialStatus> {
+        Some(crate::runtime::LoginCredentialStatus {
             auth_type,
             source: source.to_owned(),
         })
@@ -2854,7 +2854,7 @@ mod tests {
             query: LineEditor::at_end("zzz"),
         });
 
-        let select_option = |label: &str| vanora_core::LoginPromptOption {
+        let select_option = |label: &str| crate::runtime::LoginPromptOption {
             id: label.to_owned(),
             label: label.to_owned(),
             description: None,
@@ -3235,7 +3235,7 @@ mod tests {
     #[tokio::test]
     async fn signed_out_remote_owner_can_open_login_and_a_grant_cannot() {
         let placeholder =
-            serde_json::json!({"provider": "anthropic", "id": vanora_core::SIGNED_OUT_MODEL_ID});
+            serde_json::json!({"provider": "anthropic", "id": crate::runtime::SIGNED_OUT_MODEL_ID});
         let mut owner = App::new("Remote", None, "host model", String::new(), None);
         owner.remote_access = Some(vanora_client::RemoteAccess::Owner);
         owner.remote_provider_auth = Some(RemoteProviderAuth::new(

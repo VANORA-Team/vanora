@@ -893,11 +893,11 @@ mod tests {
         app.state = RunState::Running;
         app.working_since = Some(start);
         app.subagent_runs
-            .push(vanora_core::BackgroundSubagentSnapshot {
+            .push(crate::runtime::BackgroundSubagentSnapshot {
                 task_id: "subagent-1".to_owned(),
                 parent_session_id: None,
-                kind: vanora_core::BackgroundSubagentKind::Single,
-                status: vanora_core::BackgroundSubagentStatus::Running,
+                kind: crate::runtime::BackgroundSubagentKind::Single,
+                status: crate::runtime::BackgroundSubagentStatus::Running,
                 started_at_ms: 0,
                 ended_at_ms: None,
                 output: None,

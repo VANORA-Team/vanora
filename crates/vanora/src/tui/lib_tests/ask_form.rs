@@ -2,7 +2,7 @@
 //! across interruptions, and the panel that shows them, for blocking and non-blocking asks.
 
 use super::*;
-use vanora_core::{AskAnswer, AskOption, AskQuestion};
+use crate::runtime::{AskAnswer, AskOption, AskQuestion};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -322,17 +322,17 @@ fn non_blocking_answers_show_as_the_readers_message_when_the_agent_reads_them() 
 
 #[test]
 fn non_blocking_answers_replay_as_the_readers_message() {
-    let user = vanora_core::SessionEntry {
-        id: vanora_core::EntryId::new(),
+    let user = crate::runtime::SessionEntry {
+        id: crate::runtime::EntryId::new(),
         parent_id: None,
         created_at_ms: 1,
         kind: "message".to_owned(),
         data: serde_json::json!({"type": "user", "payload": deferred_answer_text()}),
     };
-    let snapshot = vanora_core::SessionSnapshot {
-        id: vanora_core::SessionId::new(),
+    let snapshot = crate::runtime::SessionSnapshot {
+        id: crate::runtime::SessionId::new(),
         created_at_ms: 0,
-        metadata: vanora_core::SessionMetadata::empty(),
+        metadata: crate::runtime::SessionMetadata::empty(),
         active_leaf: Some(user.id),
         entries: vec![user],
     };

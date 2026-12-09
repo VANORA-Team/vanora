@@ -122,20 +122,20 @@ pub(crate) enum UiEvent {
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
     /// The local session's handle on its subagent runs, which the tab keeps to steer and stop
     /// them at once, even while the session runs a turn.
-    SubagentControl(vanora_core::SubagentControl),
+    SubagentControl(crate::runtime::SubagentControl),
     /// A page of one agent's history, or why it could not be read.
     SubagentHistory {
         task_id: String,
         step: usize,
-        result: Result<vanora_core::SubagentHistoryPage, String>,
+        result: Result<crate::runtime::SubagentHistoryPage, String>,
     },
     /// What a team session did, or why it could not be read.
     TeamHistory {
         session: String,
-        result: Result<vanora_core::TeamSessionHistory, String>,
+        result: Result<crate::runtime::TeamSessionHistory, String>,
     },
     /// The team the session joined, its other members and its board.
-    TeamSnapshot(vanora_core::TeamSnapshot),
+    TeamSnapshot(crate::runtime::TeamSnapshot),
     AgentState {
         goal_and_todos: Option<(GoalState, TodoState)>,
         plan_active: bool,
@@ -190,13 +190,13 @@ pub(crate) enum UiEvent {
     SessionInfoFinished {
         session_name: Option<String>,
         session_file: Option<PathBuf>,
-        stats: Option<vanora_core::SessionStatsSnapshot>,
+        stats: Option<crate::runtime::SessionStatsSnapshot>,
         error: Option<String>,
         uncertain: bool,
     },
     /// The `/export` writer finished off the event loop.
     ExportFinished {
-        format: vanora_core::SessionExportFormat,
+        format: crate::runtime::SessionExportFormat,
         result: std::result::Result<PathBuf, String>,
     },
     SessionShareFinished {
@@ -207,13 +207,13 @@ pub(crate) enum UiEvent {
     },
     /// What `/btw` asks with, refreshed by the session worker whenever the session's model,
     /// prompt or tools may have changed, so a side question can be asked while a turn runs.
-    SideQuestionSource(Arc<vanora_core::SideQuestionSource>),
+    SideQuestionSource(Arc<crate::runtime::SideQuestionSource>),
     /// The automatic title request completed for this local session.
-    SessionTitled(Arc<vanora_core::PendingSessionTitleUsage>),
+    SessionTitled(Arc<crate::runtime::PendingSessionTitleUsage>),
     /// The side questions session `session` kept, for `/btw`'s history.
     SideQuestionHistory {
         session: Option<String>,
-        records: Vec<vanora_core::SideQuestionRecord>,
+        records: Vec<crate::runtime::SideQuestionRecord>,
     },
     /// More of the answer to side question `id`.
     SideQuestionText {
@@ -223,7 +223,7 @@ pub(crate) enum UiEvent {
     /// Side question `id` was answered (`Ok(Some)`), stopped (`Ok(None)`) or failed.
     SideQuestionFinished {
         id: u64,
-        result: std::result::Result<Option<vanora_core::SideAnswer>, String>,
+        result: std::result::Result<Option<crate::runtime::SideAnswer>, String>,
     },
     HtmlPreviewOpened(std::result::Result<(), String>),
     SessionNameFinished {
@@ -251,7 +251,7 @@ pub(crate) enum UiEvent {
     /// The stored session the `/tree` reader loaded off the event loop.
     LocalTreeLoaded {
         session_id: SessionId,
-        snapshot: std::result::Result<vanora_core::SessionReadSnapshot, String>,
+        snapshot: std::result::Result<crate::runtime::SessionReadSnapshot, String>,
     },
     /// The active branch's fork choices, loaded off the event loop.
     ForkTargetsLoaded {
@@ -375,7 +375,7 @@ pub(crate) enum UiEvent {
         steering: Vec<String>,
         follow_up: Vec<String>,
     },
-    SessionStats(Option<vanora_core::SessionStatsSnapshot>),
+    SessionStats(Option<crate::runtime::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
     InteractionWithdrawn(u64),
     Interrupted,
@@ -725,7 +725,7 @@ pub(crate) enum SessionSettingRequest {
     Prompt(TuiPrompt),
     /// Record what a `/btw` answer cost. It waits behind a running turn like any setting; the
     /// answer itself never joins the conversation.
-    RecordSideQuestion(vanora_core::SideAnswer),
+    RecordSideQuestion(crate::runtime::SideAnswer),
     Model(ModelSwitchRequest),
     CycleModel(ModelCycleDirection),
     Bash {
@@ -828,7 +828,7 @@ pub(crate) enum SessionSettingRequest {
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
     /// Record the tokens an automatic title took, once the session is idle.
-    RecordSessionTitle(Arc<vanora_core::PendingSessionTitleUsage>),
+    RecordSessionTitle(Arc<crate::runtime::PendingSessionTitleUsage>),
     /// Join a team, the workspace's without a name, and return it as [`Self::Team`] does.
     TeamJoin {
         team: Option<String>,

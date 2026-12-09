@@ -12,6 +12,13 @@ use std::{
     process::ExitCode,
 };
 
+use crate::runtime::{
+    CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
+    LoginPrompt, all_providers, login_device_id_at, login_provider_name, login_providers,
+    match_login_provider, perform_login,
+    plugins::{merge_trusted_plugins, project_plugin_trust, remove_trusted_plugins},
+    remove_provider_credential,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -19,13 +26,6 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::{mpsc, oneshot},
-};
-use vanora_core::{
-    CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
-    LoginPrompt, all_providers, login_device_id_at, login_provider_name, login_providers,
-    match_login_provider, perform_login,
-    plugins::{merge_trusted_plugins, project_plugin_trust, remove_trusted_plugins},
-    remove_provider_credential,
 };
 
 use crate::cli::{user_config_dir, write_json_line};
@@ -89,7 +89,7 @@ pub(crate) enum AuthCommand {
 
 pub(crate) async fn run_auth(args: AuthArgs) -> Result<ExitCode> {
     if args.agent_dir.is_some() {
-        vanora_core::set_agent_dir_override(args.agent_dir.clone());
+        crate::runtime::set_agent_dir_override(args.agent_dir.clone());
     }
     let config_dir = user_config_dir()?;
     match args.command {
@@ -678,7 +678,7 @@ pub(crate) enum PluginTrustAction {
 
 pub(crate) fn run_plugin_trust(args: PluginTrustArgs) -> Result<ExitCode> {
     if args.agent_dir.is_some() {
-        vanora_core::set_agent_dir_override(args.agent_dir.clone());
+        crate::runtime::set_agent_dir_override(args.agent_dir.clone());
     }
     let config_dir = user_config_dir()?;
     let settings_path = config_dir.join("settings.json");
@@ -686,7 +686,7 @@ pub(crate) fn run_plugin_trust(args: PluginTrustArgs) -> Result<ExitCode> {
         .workspace
         .or(args.workspace_pos)
         .unwrap_or_else(|| PathBuf::from("."));
-    let workspace = vanora_core::workspace_trust::resolve_workspace(&raw_workspace)
+    let workspace = crate::runtime::workspace_trust::resolve_workspace(&raw_workspace)
         .unwrap_or_else(|_| raw_workspace.clone());
 
     let initial = project_plugin_trust(&workspace, &settings_path)?;

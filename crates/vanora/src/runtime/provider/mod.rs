@@ -1,0 +1,2942 @@
+//! Native streaming API adapters and the built-in provider registry.
+
+mod anthropic;
+mod azure_responses;
+// Builds without a provider's cargo feature swap in a stand-in with the same
+// items, so the registry and dispatch below stay identical in every build.
+#[cfg(feature = "bedrock")]
+mod bedrock;
+#[cfg(not(feature = "bedrock"))]
+#[path = "bedrock_disabled.rs"]
+mod bedrock;
+pub(crate) mod callbacks;
+mod catalog;
+mod completions;
+mod credentials;
+mod default_model;
+pub(crate) mod estimate;
+mod google_genai;
+#[cfg(feature = "vertex")]
+mod google_vertex;
+#[cfg(not(feature = "vertex"))]
+#[path = "google_vertex_disabled.rs"]
+mod google_vertex;
+pub(crate) mod http_client;
+pub mod login;
+mod mistral;
+mod openai;
+mod openai_codex;
+mod pi_messages;
+mod radius_config;
+pub mod request;
+mod responses_common;
+pub(crate) mod retry;
+mod sse;
+mod strict_tool_limits;
+mod transport;
+mod vanora_api;
+
+use std::{
+    collections::BTreeMap,
+    str::FromStr,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use reqwest::{Client, ClientBuilder, header::HeaderMap};
+use serde_json::Value;
+
+use crate::runtime::{
+    AssistantStreamEvent, ConstrainedSampling, ProviderUsage, ProviderUsageCost, StrictSampling,
+    model::{Completion, Message, ToolSpec},
+    model_catalog::{ModelCost, ModelRecord, find_model},
+    provider::{
+        anthropic::AnthropicProvider,
+        azure_responses::{
+            AzureOpenAiResponsesProvider, azure_api_version, azure_deployment_name,
+            resolve_azure_base_url,
+        },
+        bedrock::BedrockProvider,
+        callbacks::{StreamEventCallback, TextCallback},
+        catalog::{ChatApi, get_provider},
+        completions::OpenAiCompletionsProvider,
+        google_genai::GoogleGenAiProvider,
+        google_vertex::{GoogleVertexProvider, GoogleVertexProviderParams},
+        mistral::MistralProvider,
+        openai::OpenAiProvider,
+        openai_codex::OpenAiCodexResponsesProvider,
+        pi_messages::PiMessagesProvider,
+    },
+    settings::DEFAULT_HTTP_IDLE_TIMEOUT_MS,
+};
+
+pub(crate) use catalog::ConfiguredProviderRuntime;
+pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
+pub use credentials::{
+    PiCredentialAuth, ResolvedProviderAuth, apply_configured_model_auth, check_provider_auth,
+    load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,
+    resolve_pi_credential_token, resolve_pi_credential_token_for_gateway, resolve_provider_auth,
+    resolve_vanora_relay_token,
+};
+pub(crate) use credentials::{
+    resolve_pi_credential_token_with_env, resolve_vanora_search_credential, stored_credential_type,
+};
+pub(crate) use default_model::configured_chat_models_with_auth_policy;
+pub use default_model::{
+    ConfiguredProviderModels, configured_chat_models, configured_chat_models_for_provider,
+    configured_chat_models_with_config, configured_chat_models_with_diagnostics,
+    select_configured_chat_model,
+};
+pub(crate) use pi_messages::pi_tool_definition;
+pub use radius_config::{
+    RadiusGatewayConfig, RadiusGatewayModel, fetch_radius_gateway_config,
+    radius_gateway_classifier_models, radius_gateway_image_models, radius_gateway_models,
+    radius_models_store_entry, radius_typed_models_store_entry,
+};
+pub use request::{
+    AnthropicThinkingDisplay, BedrockThinkingDisplay, CacheRetention, ClientAttribution,
+    ClientIdentity, DeferredFetchOptions, DeferredOptions, DeferredWindow, GoogleThinkingLevel,
+    GoogleThinkingOptions, MidConvoUpdate, MistralPromptMode, MistralReasoningEffort,
+    OnPayloadHook, OnPayloadHookFuture, OnProviderStreamEventHook, OnResponseHook,
+    PreferredTransport, ProviderBodySender, ProviderCallContext, ProviderEnv, ProviderHeaders,
+    ProviderHookFuture, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
+    ProviderRequestOptions, ProviderResponse, ProviderResponseBody, ProviderTransport,
+    ProviderTransportError, ResponsesCompactionMode, SamplingParams, SecretString,
+    SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    ToolChoice, UserAgentMode,
+};
+pub(crate) use vanora_api::ID as VANORA_PROVIDER_ID;
+pub(crate) use vanora_api::oauth_session_id as vanora_oauth_session_id;
+pub(crate) use vanora_api::refresh_catalog as refresh_vanora_catalog;
+
+static HTTP_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+
+/// Set the process-wide HTTP header or body idle timeout. Zero disables it.
+pub fn configure_http_idle_timeout(timeout_ms: u64) {
+    HTTP_IDLE_TIMEOUT_MS.store(timeout_ms, Ordering::Relaxed);
+}
+
+/// The process-wide HTTP header or body idle timeout in milliseconds.
+pub fn http_idle_timeout_ms() -> u64 {
+    HTTP_IDLE_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// Build a client that enforces the configured HTTP idle timeout while
+/// waiting for response headers or body chunks.
+pub fn http_client_builder() -> ClientBuilder {
+    let builder = Client::builder();
+    match http_idle_timeout_ms() {
+        0 => builder,
+        timeout_ms => builder.read_timeout(Duration::from_millis(timeout_ms)),
+    }
+}
+
+pub fn all_providers() -> &'static [ProviderSpec] {
+    catalog::providers()
+}
+
+pub(crate) fn provider_spec(id: &str) -> Option<&'static ProviderSpec> {
+    get_provider(id)
+}
+
+/// A built-in provider selected from the Pi provider registry.
+#[derive(Clone, Debug)]
+pub struct ProviderKind {
+    spec: Option<&'static ProviderSpec>,
+    configured: Option<std::sync::Arc<ConfiguredProviderRuntime>>,
+}
+
+impl ProviderKind {
+    pub fn id(&self) -> &str {
+        self.configured
+            .as_ref()
+            .map(|config| config.id.as_str())
+            .or_else(|| self.spec.map(|spec| spec.id))
+            .expect("provider kind has a built-in or configured identity")
+    }
+
+    pub fn name(&self) -> &str {
+        self.configured
+            .as_ref()
+            .and_then(|config| config.name.as_deref())
+            .or_else(|| self.spec.map(|spec| spec.name))
+            .unwrap_or_else(|| self.id())
+    }
+
+    pub fn api_key_env(&self) -> &'static [&'static str] {
+        self.spec.map_or(&[], |spec| spec.api_key_env)
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    pub fn chat_apis(&self) -> Vec<ChatApi> {
+        let mut apis = self
+            .spec
+            .map(|spec| spec.chat_apis.to_vec())
+            .unwrap_or_default();
+        if let Some(config) = &self.configured {
+            if let Some(api) = config.api
+                && !apis.contains(&api)
+            {
+                apis.push(api);
+            }
+            for model in &config.models {
+                if let Ok(api) = ChatApi::from_str(&model.api)
+                    && !apis.contains(&api)
+                {
+                    apis.push(api);
+                }
+            }
+        }
+        apis
+    }
+
+    fn supports_chat_api(&self, api: ChatApi) -> bool {
+        self.chat_apis().contains(&api)
+    }
+
+    fn base_url(&self) -> Option<&str> {
+        self.configured
+            .as_ref()
+            .and_then(|config| config.base_url.as_deref())
+            .or_else(|| self.spec.and_then(|spec| spec.base_url))
+    }
+
+    fn with_discovered_models(mut self, models: Vec<crate::runtime::ModelRecord>) -> Self {
+        let mut runtime =
+            self.configured_runtime()
+                .cloned()
+                .unwrap_or_else(|| ConfiguredProviderRuntime {
+                    id: self.id().to_owned(),
+                    name: None,
+                    base_url: None,
+                    api_key: None,
+                    api: None,
+                    headers: BTreeMap::new(),
+                    auth_header: false,
+                    models: Vec::new(),
+                });
+        runtime.models = models;
+        self.configured = Some(runtime.shared());
+        self
+    }
+
+    pub(crate) fn configured_runtime(&self) -> Option<&ConfiguredProviderRuntime> {
+        self.configured.as_deref()
+    }
+
+    pub(crate) fn with_runtime(
+        spec: Option<&'static ProviderSpec>,
+        runtime: ConfiguredProviderRuntime,
+    ) -> Self {
+        Self {
+            spec,
+            configured: Some(runtime.shared()),
+        }
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let id = value.to_ascii_lowercase();
+        if let Some(spec) = get_provider(&id) {
+            let kind = Self {
+                spec: Some(spec),
+                configured: None,
+            };
+            return Ok(
+                if spec.id == vanora_api::ID
+                    && let Some(models) = vanora_api::current_catalog()
+                {
+                    kind.with_discovered_models(models)
+                } else {
+                    kind
+                },
+            );
+        }
+        if let Some(plugins) = crate::runtime::plugins::global_plugins()
+            && plugins
+                .provider_adapter(&id, "", std::path::PathBuf::new())
+                .is_some()
+        {
+            return Ok(Self::with_runtime(
+                None,
+                ConfiguredProviderRuntime {
+                    id,
+                    name: None,
+                    base_url: None,
+                    api_key: None,
+                    api: Some(ChatApi::PluginSeam),
+                    headers: BTreeMap::new(),
+                    auth_header: false,
+                    models: Vec::new(),
+                },
+            ));
+        }
+        Err(anyhow::anyhow!("unknown Vanora provider {value:?}"))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DynamicOAuthSource {
+    Vanora { session_id: String },
+    Stored { gateway: Option<String> },
+}
+
+/// A client for the session's model. Clones share one adapter, so a request made on the side of
+/// the conversation (a `/btw` question) uses the same connection pool and credentials as the turn
+/// it runs beside.
+#[derive(Clone)]
+pub(crate) struct ProviderClient {
+    adapter: std::sync::Arc<ProviderAdapter>,
+    model_cost: Option<ModelCost>,
+    dynamic_oauth: Option<DynamicOAuthSource>,
+    vanora_plan_auth: Option<vanora_api::PlanAuth>,
+    /// The request model resolved with this client's configuration and credential.
+    model_record: Option<std::sync::Arc<ModelRecord>>,
+    model_sampling_params: Option<SamplingParams>,
+    model_sampling_params_by_thinking_level: Option<BTreeMap<String, SamplingParams>>,
+    /// Whether the resolved model accepts mid-conversation system messages.
+    supports_mid_convo_system_messages: bool,
+    provider_id: String,
+    api: ChatApi,
+    model: String,
+}
+
+fn supports_dynamic_oauth_refresh(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "anthropic"
+            | "github-copilot"
+            | "kimi-coding"
+            | "meta"
+            | "openai"
+            | "openai-codex"
+            | "radius"
+            | "xai"
+    )
+}
+
+fn matches_stored_oauth_credential(provider_id: &str, api_key: &str) -> bool {
+    if api_key.is_empty() || !supports_dynamic_oauth_refresh(provider_id) {
+        return false;
+    }
+    let Ok(stored) = credentials::stored_credentials() else {
+        return false;
+    };
+    let Some(credential) = stored.get(provider_id).and_then(Value::as_object) else {
+        return false;
+    };
+    if credential.get("type").and_then(Value::as_str) != Some("oauth") {
+        return false;
+    }
+    if credential
+        .get("access")
+        .and_then(Value::as_str)
+        .is_some_and(|access| access == api_key)
+    {
+        return true;
+    }
+    // OpenAI Codex only supports OAuth; if another process rotated the stored
+    // access token between auth resolution and client construction, match the
+    // stable ChatGPT account ID carried in the JWT.
+    if provider_id == "openai-codex"
+        && let Ok(account_id) = openai_codex::extract_account_id(api_key)
+        && credential.get("accountId").and_then(Value::as_str) == Some(account_id.as_str())
+    {
+        return true;
+    }
+    false
+}
+
+enum ProviderAdapter {
+    OpenAiResponses(OpenAiProvider),
+    OpenAiCompletions(OpenAiCompletionsProvider),
+    OpenAiCodexResponses(OpenAiCodexResponsesProvider),
+    AzureResponses(AzureOpenAiResponsesProvider),
+    Bedrock(BedrockProvider),
+    Anthropic(AnthropicProvider),
+    GoogleGenAi(GoogleGenAiProvider),
+    GoogleVertex(GoogleVertexProvider),
+    Mistral(MistralProvider),
+    PiMessages(PiMessagesProvider),
+    PluginSeam(crate::runtime::plugins::PluginProviderAdapter),
+}
+
+pub(crate) struct ServerCompaction {
+    pub(crate) compaction_item: Value,
+    pub(crate) response_id: String,
+    pub(crate) usage: Option<ProviderUsage>,
+}
+
+fn sampling_params_from_value(value: Option<&Value>) -> Option<SamplingParams> {
+    value.and_then(Value::as_object).map(|params| {
+        params
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    })
+}
+
+fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
+    vanora_api::catalog_for_credential(credential)
+        .and_then(|models| models.iter().find(|record| record.id == model).cloned())
+}
+
+impl ProviderClient {
+    /// Constructs a [`ProviderClient`] directly from an active [`crate::runtime::plugins::PluginProviderAdapter`].
+    #[allow(dead_code)]
+    pub(crate) fn from_plugin_adapter(
+        adapter: crate::runtime::plugins::PluginProviderAdapter,
+        model_record: Option<ModelRecord>,
+    ) -> Self {
+        let provider_id = adapter.provider_id().to_owned();
+        let model = adapter.model().to_owned();
+        let model_cost = model_record.as_ref().map(|r| r.cost.clone());
+        Self {
+            adapter: std::sync::Arc::new(ProviderAdapter::PluginSeam(adapter)),
+            model_cost,
+            dynamic_oauth: None,
+            vanora_plan_auth: None,
+            model_record: model_record.map(std::sync::Arc::new),
+            model_sampling_params: None,
+            model_sampling_params_by_thinking_level: None,
+            supports_mid_convo_system_messages: false,
+            provider_id,
+            api: ChatApi::PluginSeam,
+            model,
+        }
+    }
+
+    pub(crate) fn new(
+        kind: ProviderKind,
+        requested_api: Option<ChatApi>,
+        model: &str,
+        api_key: String,
+        base_url: Option<String>,
+        google_cloud_project: Option<String>,
+        google_cloud_location: Option<String>,
+    ) -> Result<Self> {
+        let model_record = if kind.id() == vanora_api::ID {
+            vanora_model_record(&api_key, model)
+        } else {
+            kind.configured_runtime()
+                .and_then(|runtime| {
+                    runtime
+                        .models
+                        .iter()
+                        .find(|record| record.id == model)
+                        .cloned()
+                })
+                .or_else(|| find_model(kind.id(), model))
+        };
+        Self::new_with_model_record(
+            kind,
+            requested_api,
+            (model, model_record),
+            api_key,
+            base_url,
+            google_cloud_project,
+            google_cloud_location,
+        )
+    }
+
+    pub(crate) fn new_with_model_record(
+        kind: ProviderKind,
+        requested_api: Option<ChatApi>,
+        request_model: (&str, Option<ModelRecord>),
+        api_key: String,
+        base_url: Option<String>,
+        google_cloud_project: Option<String>,
+        google_cloud_location: Option<String>,
+    ) -> Result<Self> {
+        let (model, model_record) = request_model;
+        let model_api = model_record
+            .as_ref()
+            .map(|record| {
+                ChatApi::from_str(&record.api)
+                    .with_context(|| format!("model catalog has unknown API {:?}", record.api))
+            })
+            .transpose()?;
+        let api = match requested_api.or(model_api) {
+            Some(api) if kind.supports_chat_api(api) => api,
+            Some(api) => bail!("provider {} does not use chat API {api}", kind.id()),
+            None if kind.chat_apis().len() == 1 => kind.chat_apis()[0],
+            None if kind.chat_apis().is_empty() => {
+                bail!("provider {} does not expose a chat API", kind.id())
+            }
+            None => bail!(
+                "provider {} exposes multiple chat APIs; select one with --api",
+                kind.id()
+            ),
+        };
+        if api_key.is_empty()
+            && !matches!(
+                api,
+                ChatApi::OpenAiResponses
+                    | ChatApi::OpenAiCompletions
+                    | ChatApi::AzureOpenAiResponses
+                    | ChatApi::OpenAiCodexResponses
+                    | ChatApi::BedrockConverseStream
+                    | ChatApi::AnthropicMessages
+                    | ChatApi::GoogleGenerativeAi
+                    | ChatApi::GoogleVertex
+                    | ChatApi::MistralConversations
+                    | ChatApi::PiMessages
+                    | ChatApi::PluginSeam
+            )
+        {
+            bail!("provider API credential is empty");
+        }
+        let mut model_headers = HeaderMap::new();
+        if let Some(model_record) = model_record.as_ref() {
+            for (name, value) in &model_record.headers {
+                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                    .with_context(|| format!("invalid model header name {name:?}"))?;
+                let value = reqwest::header::HeaderValue::from_str(value)
+                    .with_context(|| format!("invalid value for model header {name}"))?;
+                model_headers.insert(name, value);
+            }
+        }
+        // Every adapter shares the runtime's provider client so subagents and
+        // later requests reuse warm connections. Model headers therefore travel
+        // with each request instead of as client default headers.
+        let client = http_client::shared_provider_client().context("create HTTP client")?;
+        let model_base_url = model_record
+            .as_ref()
+            .and_then(|record| record.base_url.clone());
+        let default_url = model_base_url
+            .clone()
+            .or_else(|| kind.base_url().map(str::to_owned))
+            .or_else(|| default_base_url(api).map(str::to_owned));
+        let base_url = match api {
+            ChatApi::AzureOpenAiResponses => {
+                Some(resolve_azure_base_url(base_url, model_base_url)?)
+            }
+            ChatApi::GoogleVertex | ChatApi::BedrockConverseStream | ChatApi::PluginSeam => {
+                base_url.or(default_url)
+            }
+            _ => Some(normalize_base_url(base_url.or(default_url), api)?),
+        };
+        let dynamic_oauth = if kind.id() == vanora_api::ID {
+            vanora_api::oauth_session_id(&api_key)
+                .map(|session_id| DynamicOAuthSource::Vanora { session_id })
+        } else if matches_stored_oauth_credential(kind.id(), &api_key) {
+            Some(DynamicOAuthSource::Stored {
+                gateway: (kind.id() == "radius").then(|| base_url.clone()).flatten(),
+            })
+        } else {
+            None
+        };
+        let vanora_plan_auth = (kind.id() == vanora_api::ID)
+            .then(|| vanora_api::plan_auth(&api_key, base_url.as_deref()))
+            .flatten();
+        let model_cost = model_record.as_ref().and_then(|record| {
+            let cost = &record.cost;
+            // The gateway omits pricing for models that use billing rules
+            // that the client cannot estimate.
+            let has_rates = cost.input.is_some()
+                || cost.output.is_some()
+                || cost.cache_read.is_some()
+                || cost.cache_write.is_some()
+                || !cost.tiers.is_empty();
+            (kind.id() != vanora_api::ID || has_rates).then(|| cost.clone())
+        });
+        let model_sampling_params = model_record
+            .as_ref()
+            .and_then(|record| sampling_params_from_value(record.extra.get("samplingParams")));
+        let model_sampling_params_by_thinking_level = model_record.as_ref().and_then(|record| {
+            record
+                .extra
+                .get("samplingParamsByThinkingLevel")
+                .and_then(Value::as_object)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|(level, value)| {
+                            sampling_params_from_value(Some(value))
+                                .map(|params| (level.clone(), params))
+                        })
+                        .collect()
+                })
+        });
+        let supports_mid_convo_system_messages = model_record
+            .as_ref()
+            .and_then(|record| record.compat.as_ref())
+            .and_then(|compat| compat.get("supportsMidConvoSystemMessages"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let provider: ProviderAdapter = match api {
+            ChatApi::OpenAiResponses => {
+                let compat = model_record
+                    .as_ref()
+                    .and_then(|record| record.compat.as_ref());
+                let supports_max_output_tokens = compat
+                    .and_then(|compat| compat.get("supportsMaxOutputTokens"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
+                ProviderAdapter::OpenAiResponses(OpenAiProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url,
+                    api_key,
+                    model_headers: model_headers.clone(),
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
+                    supports_max_output_tokens,
+                    inline_compaction_rejected: AtomicBool::new(false),
+                })
+            }
+            ChatApi::OpenAiCompletions => {
+                // This adapter applies model and per-request headers explicitly so caller
+                // `None` entries can remove defaults before the request is sent.
+                ProviderAdapter::OpenAiCompletions(OpenAiCompletionsProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("OpenAI Completions has a registered endpoint"),
+                    api_key,
+                    model_headers,
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                    model_record: model_record.clone(),
+                })
+            }
+            ChatApi::OpenAiCodexResponses => {
+                ProviderAdapter::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url,
+                    api_key,
+                    model_headers: model_headers.clone(),
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
+                })
+            }
+            ChatApi::AzureOpenAiResponses => {
+                ProviderAdapter::AzureResponses(AzureOpenAiResponsesProvider {
+                    client,
+                    model_headers: model_headers.clone(),
+                    model: model.to_owned(),
+                    deployment_name: azure_deployment_name(model),
+                    base_url: base_url.expect("Azure Responses requires an endpoint"),
+                    api_version: azure_api_version(),
+                    api_key,
+                    supports_reasoning: model_record
+                        .as_ref()
+                        .is_some_and(|record| record.capabilities.reasoning),
+                    supports_prompt_cache_key: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.as_ref())
+                        .and_then(|compat| compat.get("promptCacheKeyMode"))
+                        .and_then(serde_json::Value::as_str)
+                        != Some("disabled"),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    model_record: model_record.clone(),
+                })
+            }
+            ChatApi::BedrockConverseStream => ProviderAdapter::Bedrock(BedrockProvider::new(
+                model,
+                base_url,
+                if api_key.is_empty() {
+                    None
+                } else {
+                    Some(api_key)
+                },
+                None,
+                None,
+            )),
+            ChatApi::AnthropicMessages => {
+                // Anthropic merges request headers after model headers, including
+                // nullable removals, so keep the model defaults in the adapter.
+                ProviderAdapter::Anthropic(AnthropicProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Anthropic has a registered endpoint"),
+                    api_key,
+                    model_headers,
+                    max_output_tokens: model_record.as_ref().map(|record| record.max_output_tokens),
+                    thinking_level_map: model_record
+                        .as_ref()
+                        .and_then(|record| record.thinking_level_map.clone()),
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                    model_record: model_record.clone(),
+                })
+            }
+            ChatApi::GoogleGenerativeAi => {
+                // Per-request headers can remove model defaults, so Google
+                // adapters merge model headers explicitly instead of relying on
+                // reqwest's immutable client defaults.
+                ProviderAdapter::GoogleGenAi(GoogleGenAiProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Google Generative AI has a default endpoint"),
+                    api_key,
+                    model_headers: model_headers.clone(),
+                })
+            }
+            ChatApi::GoogleVertex => ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
+                GoogleVertexProviderParams {
+                    client,
+                    model_headers: model_headers.clone(),
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    api_key,
+                    base_url,
+                    project: google_cloud_project,
+                    location: google_cloud_location,
+                },
+            )?),
+            ChatApi::MistralConversations => {
+                // The Mistral adapter merges model and request headers itself so a
+                // caller can explicitly remove a default header with `None`.
+                ProviderAdapter::Mistral(MistralProvider {
+                    client,
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Mistral has a registered endpoint"),
+                    api_key,
+                    compat: model_record
+                        .as_ref()
+                        .and_then(|record| record.compat.clone()),
+                })
+            }
+            ChatApi::PiMessages => {
+                // Pi Messages merges caller header removals after model defaults, so
+                // keep model headers out of reqwest's immutable client defaults.
+                ProviderAdapter::PiMessages(PiMessagesProvider {
+                    client,
+                    provider: kind.id().to_owned(),
+                    model: model.to_owned(),
+                    base_url: base_url.expect("Pi Messages has a registered endpoint"),
+                    api_key,
+                    model_headers: model_headers.clone(),
+                })
+            }
+            ChatApi::PluginSeam => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let adapter = crate::runtime::plugins::global_plugins()
+                    .and_then(|plugins| plugins.provider_adapter(kind.id(), model, cwd))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no active model_provider seam plugin found for provider {:?}",
+                            kind.id()
+                        )
+                    })?;
+                ProviderAdapter::PluginSeam(adapter)
+            }
+        };
+        Ok(Self {
+            adapter: std::sync::Arc::new(provider),
+            model_cost,
+            dynamic_oauth,
+            vanora_plan_auth,
+            model_record: model_record.map(std::sync::Arc::new),
+            model_sampling_params,
+            model_sampling_params_by_thinking_level,
+            supports_mid_convo_system_messages,
+            provider_id: kind.id().to_owned(),
+            api,
+            model: model.to_owned(),
+        })
+    }
+
+    fn effective_sampling_thinking_level(&self, requested: Option<ThinkingLevel>) -> &'static str {
+        const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let requested = match requested {
+            None => "off",
+            Some(ThinkingLevel::Minimal) => "minimal",
+            Some(ThinkingLevel::Low) => "low",
+            Some(ThinkingLevel::Medium) => "medium",
+            Some(ThinkingLevel::High) => "high",
+            Some(ThinkingLevel::Xhigh) => "xhigh",
+            Some(ThinkingLevel::Max) => "max",
+        };
+        let available = LEVELS
+            .into_iter()
+            .filter(|level| {
+                if *level != "off"
+                    && !self
+                        .model_record()
+                        .is_some_and(|m| m.capabilities.reasoning)
+                {
+                    return false;
+                }
+                let mapped = self
+                    .model_record()
+                    .and_then(|record| record.thinking_level_map.as_ref())
+                    .and_then(|mapping| mapping.get(*level));
+                if mapped.is_some_and(Option::is_none) {
+                    return false;
+                }
+                if matches!(*level, "xhigh" | "max") {
+                    return mapped.is_some_and(Option::is_some);
+                }
+                true
+            })
+            .collect::<Vec<_>>();
+        let Some(requested_index) = LEVELS.iter().position(|level| *level == requested) else {
+            return "off";
+        };
+        available
+            .iter()
+            .copied()
+            .find(|level| {
+                LEVELS
+                    .iter()
+                    .position(|candidate| candidate == level)
+                    .is_some_and(|index| index >= requested_index)
+            })
+            .or_else(|| {
+                available.iter().copied().rev().find(|level| {
+                    LEVELS
+                        .iter()
+                        .position(|candidate| candidate == level)
+                        .is_some_and(|index| index < requested_index)
+                })
+            })
+            .unwrap_or("off")
+    }
+
+    /// Request option names accepted by this adapter. Fields that Pi accepts but
+    /// an adapter does not consume are listed here so configuration shared by
+    /// every provider cannot make an otherwise valid request fail.
+    fn supported_request_option_names(&self) -> &'static [&'static str] {
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "service_tier",
+                "reasoning_summary",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::OpenAiCompletions(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "thinking_budgets",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::Anthropic(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
+                "cache_retention",
+                "session_id",
+                "disable_continuation",
+                "metadata",
+            ],
+            ProviderAdapter::GoogleGenAi(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "google_thinking",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::GoogleVertex(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "google_thinking",
+                "project",
+                "location",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::PiMessages(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+                "debug",
+            ],
+            ProviderAdapter::OpenAiCodexResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "max_retries",
+                "max_retry_delay_ms",
+                "websocket_connect_timeout_ms",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "service_tier",
+                "reasoning_summary",
+                "text_verbosity",
+                "transport",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::AzureResponses(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "reasoning_summary",
+                "sampling_params",
+                "cache_retention",
+                "session_id",
+                "azure_api_version",
+                "azure_resource_name",
+                "azure_base_url",
+                "azure_deployment_name",
+            ],
+            ProviderAdapter::Bedrock(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "max_retries",
+                "max_retry_delay_ms",
+                "signal",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "request_metadata",
+                "bearer_token",
+                "region",
+                "profile",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "thinking_budgets",
+                "thinking_display",
+                "interleaved_thinking",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::Mistral(_) => &[
+                "api_key",
+                "signal",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "max_retries",
+                "max_retry_delay_ms",
+                "http_transport",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "tool_choice",
+                "reasoning",
+                "mistral_prompt_mode",
+                "mistral_reasoning_effort",
+                "cache_retention",
+                "session_id",
+            ],
+            ProviderAdapter::PluginSeam(_) => &[
+                "api_key",
+                "env",
+                "headers",
+                "identity",
+                "timeout_ms",
+                "signal",
+                "http_transport",
+                "max_retries",
+                "max_retry_delay_ms",
+                "on_payload",
+                "on_response",
+                "on_provider_stream_event",
+                "temperature",
+                "max_tokens",
+                "sampling_params",
+                "tool_choice",
+                "mid_convo",
+                "reasoning",
+                "cache_retention",
+                "session_id",
+            ],
+        }
+    }
+
+    /// Request options that carry a user preference instead of a per-API
+    /// capability. An adapter that cannot honor one keeps its default behavior;
+    /// rejecting the request would break every provider except the one that
+    /// implements the preference.
+    const PREFERENCE_REQUEST_OPTIONS: &'static [&'static str] = &["transport"];
+
+    /// The options for a request made on the side of the conversation, from the conversation's
+    /// own: no tool may be called, and no provider-side continuation state is read or written,
+    /// so the side request neither joins the conversation nor disturbs the turn it runs beside.
+    /// The session ID stays, so the request shares the conversation's prompt cache.
+    pub(crate) fn side_request_options(
+        &self,
+        conversation: &ProviderRequestOptions,
+    ) -> ProviderRequestOptions {
+        let mut options = self.request_options_without_continuation(conversation);
+        options.tool_choice = Some(ToolChoice::None);
+        options.mid_convo = None;
+        options.deferred = None;
+        options
+    }
+
+    /// Send the complete request without adding its contents to a provider continuation.
+    pub(crate) fn request_options_without_continuation(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> ProviderRequestOptions {
+        let mut options = options.clone();
+        // A WebSocket keeps one conversation's continuation; plain SSE is stateless. Adapters
+        // without a transport choice ignore the preference.
+        options.transport = Some(PreferredTransport::Sse);
+        if self
+            .supported_request_option_names()
+            .contains(&"disable_continuation")
+        {
+            options.disable_continuation = Some(true);
+        }
+        options
+    }
+
+    fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
+        let supported = self.supported_request_option_names();
+        let unsupported = options
+            .non_default_option_names()
+            .into_iter()
+            .filter(|name| {
+                !supported.contains(name) && !Self::PREFERENCE_REQUEST_OPTIONS.contains(name)
+            })
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            bail!(
+                "provider API {} does not support request options: {}",
+                self.api_name(),
+                unsupported.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Provider-native effort the next request will carry in
+    /// `providerThinkingLevel`, when the provider exposes one.
+    pub(crate) fn provider_thinking_level(
+        &self,
+        options: &ProviderRequestOptions,
+    ) -> Option<String> {
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
+                provider.configuration_update_effort(options)
+            }
+            ProviderAdapter::OpenAiResponses(provider) => {
+                provider.configuration_update_effort(options)
+            }
+            _ => None,
+        }
+    }
+
+    /// Starts fetching the account's plan quota when the provider reads one from an endpoint of
+    /// its own and the last fetch has gone stale; the fetch runs in the background.
+    pub(crate) fn refresh_plan_quota(&self) {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            vanora_api::refresh_plan_quota(auth);
+        }
+        if let ProviderAdapter::OpenAiCodexResponses(provider) = self.adapter.as_ref() {
+            provider.refresh_plan_quota();
+        }
+    }
+
+    /// A future that reads the account's plan quota without a request, when the provider reads
+    /// it from an endpoint of its own; `None` for providers that report it only with responses or
+    /// not at all.
+    pub(crate) fn plan_quota_fetch(
+        &self,
+    ) -> Option<futures_util::future::BoxFuture<'static, Option<crate::runtime::PlanQuota>>> {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            return Some(vanora_api::plan_quota_fetch(auth));
+        }
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota_fetch(),
+            _ => None,
+        }
+    }
+
+    /// The account's plan quota as the provider last read it from its own endpoint, when it can
+    /// read one. Providers that report the quota in their response headers are read by the
+    /// agent from those instead.
+    pub(crate) fn plan_quota(&self) -> Option<crate::runtime::PlanQuota> {
+        if let Some(auth) = self.vanora_plan_auth.as_ref() {
+            return vanora_api::plan_quota(auth);
+        }
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiCodexResponses(provider) => provider.plan_quota(),
+            _ => None,
+        }
+    }
+
+    /// Identity of the request model used to decide which provider-specific
+    /// signatures and replay metadata can be sent back on a later turn.
+    pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
+        (&self.provider_id, self.api.as_str(), &self.model)
+    }
+
+    pub(crate) fn model_record(&self) -> Option<&ModelRecord> {
+        self.model_record.as_deref()
+    }
+
+    pub(crate) fn refresh_vanora_model(
+        &mut self,
+        kind: &ProviderKind,
+        requested_api: Option<ChatApi>,
+        api_key: &str,
+        base_url: Option<&str>,
+    ) -> Result<bool> {
+        if kind.id() == vanora_api::ID
+            && let Some(record) = vanora_model_record(api_key, &self.model)
+            && Some(&record) != self.model_record()
+        {
+            *self = Self::new_with_model_record(
+                kind.clone(),
+                requested_api,
+                (&self.model, Some(record)),
+                api_key.to_owned(),
+                base_url.map(str::to_owned),
+                None,
+                None,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Catalog context window of the request model; 0 when it is unknown.
+    pub(crate) fn context_window(&self) -> u64 {
+        self.model_record()
+            .map_or(0, |record| record.context_window)
+    }
+
+    /// Catalog output ceiling of the request model; 0 when it is unknown.
+    pub(crate) fn max_output_tokens(&self) -> u64 {
+        self.model_record()
+            .map_or(0, |record| record.max_output_tokens)
+    }
+
+    pub(crate) fn model_image_resize(
+        &self,
+    ) -> Option<&crate::runtime::model_catalog::ModelImageResizeOptions> {
+        self.model_record()?
+            .input_limits
+            .as_ref()?
+            .images
+            .as_ref()?
+            .resize
+            .as_ref()
+    }
+
+    async fn resolve_dynamic_oauth_token(&self) -> Result<Option<String>> {
+        let Some(source) = self.dynamic_oauth.as_ref() else {
+            return Ok(None);
+        };
+        match source {
+            DynamicOAuthSource::Vanora { session_id } => {
+                credentials::live_vanora_token(session_id).await
+            }
+            DynamicOAuthSource::Stored { gateway } => {
+                if credentials::stored_credential_type(&self.provider_id)?.as_deref()
+                    != Some("oauth")
+                {
+                    return Ok(None);
+                }
+                credentials::resolve_pi_credential_token_for_gateway(
+                    &self.provider_id,
+                    gateway.as_deref(),
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) fn supports_inline_compaction(&self) -> bool {
+        matches!(self.adapter.as_ref(), ProviderAdapter::OpenAiResponses(provider)
+            if provider.supports_inline_compaction())
+    }
+
+    /// Run the provider's native server-side context compaction, if it has one.
+    pub(crate) async fn compact_context(
+        &self,
+        messages: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+    ) -> Result<Option<ServerCompaction>> {
+        let mut effective_options = options.clone();
+        if options.api_key.is_none()
+            && let Some(token) = self.resolve_dynamic_oauth_token().await?
+        {
+            effective_options.api_key = Some(SecretString::from(token));
+        }
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(provider) if provider.supports_server_compaction() => {
+                provider
+                    .compact_context(messages, system, tools, &effective_options)
+                    .await
+                    .map(Some)
+            }
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
+                let mut on_text = |_text: &str| Ok(());
+                provider
+                    .compact_context(messages, system, tools, &effective_options, &mut on_text)
+                    .await
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn complete<F>(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+    {
+        self.complete_with_stream_events(model, system, tools, options, on_text, &mut |_| Ok(()))
+            .await
+    }
+
+    pub(crate) async fn complete_with_stream_events<F, E>(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut F,
+        on_stream_event: &mut E,
+    ) -> Result<Completion>
+    where
+        F: FnMut(&str) -> Result<()> + Send,
+        E: FnMut(AssistantStreamEvent) -> Result<()> + Send,
+    {
+        // Erase the caller's closure types here so the adapters are compiled
+        // once instead of once per caller.
+        self.complete_erased(model, system, tools, options, on_text, on_stream_event)
+            .await
+    }
+
+    async fn complete_erased(
+        &self,
+        model: &[Message],
+        system: &str,
+        tools: &[ToolSpec],
+        options: &ProviderRequestOptions,
+        on_text: &mut TextCallback<'_>,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<Completion> {
+        let stream_started = AtomicBool::new(false);
+        let stream_terminal = AtomicBool::new(false);
+        let stream_callback_error = Mutex::new(None::<anyhow::Error>);
+        let mut emit_stream_event = |event| {
+            if stream_callback_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
+                return Err(anyhow::anyhow!(
+                    "assistant stream event callback already failed"
+                ));
+            }
+            match &event {
+                AssistantStreamEvent::Start => stream_started.store(true, Ordering::Relaxed),
+                AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
+                    stream_terminal.store(true, Ordering::Relaxed)
+                }
+                _ => {}
+            }
+            if let Err(error) = on_stream_event(event) {
+                *stream_callback_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(error);
+                return Err(anyhow::anyhow!("assistant stream event callback failed"));
+            }
+            Ok(())
+        };
+        let mut effective_options = options.clone();
+        if options.api_key.is_none()
+            && let Some(token) = self.resolve_dynamic_oauth_token().await?
+        {
+            effective_options.api_key = Some(SecretString::from(token));
+        }
+        if matches!(
+            self.api,
+            ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses | ChatApi::AzureOpenAiResponses
+        ) && (self.model_sampling_params.is_some()
+            || self.model_sampling_params_by_thinking_level.is_some())
+        {
+            let mut sampling_params = self.model_sampling_params.clone().unwrap_or_default();
+            let thinking_level = self.effective_sampling_thinking_level(options.reasoning);
+            if let Some(level_params) = self
+                .model_sampling_params_by_thinking_level
+                .as_ref()
+                .and_then(|levels| levels.get(thinking_level))
+            {
+                sampling_params.extend(level_params.clone());
+            }
+            if let Some(request_params) = &options.sampling_params {
+                sampling_params.extend(request_params.clone());
+            }
+            effective_options.sampling_params =
+                (!sampling_params.is_empty()).then_some(sampling_params);
+        }
+        // Pi's `buildBaseOptions` defaults `maxTokens` to the model's ceiling and
+        // fits it into the context window. Pi Messages and Bedrock ConverseStream
+        // handle caller-omitted max_tokens themselves (non-Claude Converse schemas
+        // reject a maxTokens value the caller never requested).
+        let context_window = self.context_window();
+        let max_output_tokens = self.max_output_tokens();
+        if !matches!(
+            self.api,
+            ChatApi::PiMessages | ChatApi::BedrockConverseStream
+        ) && (effective_options.max_tokens.is_some() || max_output_tokens > 0)
+        {
+            let context_tokens = if context_window > 0 {
+                estimate::estimate_context_tokens(model, system, tools)
+            } else {
+                0
+            };
+            if let Some(max_tokens) = estimate::resolve_base_max_tokens(
+                context_window,
+                context_tokens,
+                max_output_tokens,
+                effective_options.max_tokens.map(u64::from),
+            ) {
+                effective_options.max_tokens = Some(u32::try_from(max_tokens).unwrap_or(u32::MAX));
+            }
+        }
+        // Adapters that cannot carry mid-conversation system messages receive the
+        // updates folded into the leading prompt, so no instruction is dropped.
+        // Chat Completions renders these inline for models that accept mid-conversation
+        // system messages; every other request folds them into the leading prompt, which is
+        // what pi-ai's collapseSystemMessages does for the rest.
+        let keeps_mid_convo = matches!(
+            self.api,
+            ChatApi::OpenAiCompletions
+                | ChatApi::AnthropicMessages
+                | ChatApi::OpenAiResponses
+                | ChatApi::AzureOpenAiResponses
+                | ChatApi::OpenAiCodexResponses
+                | ChatApi::PiMessages
+        ) && self.supports_mid_convo_system_messages;
+        let folded_system;
+        let system = if !keeps_mid_convo
+            && effective_options
+                .mid_convo
+                .as_ref()
+                .is_some_and(|updates| !updates.is_empty())
+        {
+            let updates = effective_options.mid_convo.take().unwrap_or_default();
+            folded_system = fold_mid_convo(system, &updates);
+            folded_system.as_str()
+        } else {
+            system
+        };
+        let options = &effective_options;
+        self.ensure_supported_request_options(options)?;
+
+        let completion = match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::OpenAiCompletions(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::OpenAiCodexResponses(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::AzureResponses(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::Bedrock(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::Anthropic(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::GoogleGenAi(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::GoogleVertex(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::Mistral(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::PiMessages(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+            ProviderAdapter::PluginSeam(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
+        };
+        drop(emit_stream_event);
+        if let Some(error) = stream_callback_error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(error.context("assistant stream event callback"));
+        }
+        let mut completion = match completion {
+            Ok(completion) => completion,
+            Err(error) => {
+                if stream_started.load(Ordering::Relaxed)
+                    && !stream_terminal.load(Ordering::Relaxed)
+                {
+                    on_stream_event(AssistantStreamEvent::Error {
+                        reason: "error".to_owned(),
+                        message: format!("{error:#}"),
+                    })?;
+                }
+                return Err(error);
+            }
+        };
+        let fallback_cost = match self.adapter.as_ref() {
+            ProviderAdapter::Anthropic(provider) => completion
+                .response_model
+                .as_deref()
+                .and_then(|response_model| provider.fallback_cost(response_model)),
+            _ => None,
+        };
+        let cost_model = fallback_cost.as_ref().or(self.model_cost.as_ref());
+        if let (Some(cost), Some(usage)) = (cost_model, completion.usage.as_mut()) {
+            let reported_total = usage
+                .cost
+                .as_ref()
+                .filter(|cost| cost.total_from_provider == Some(true))
+                .map(|cost| cost.total);
+            let mut calculated =
+                calculate_usage_cost(cost, usage, completion.cost_multiplier.unwrap_or(1.0));
+            if let Some(total) = reported_total {
+                calculated.total = total;
+                calculated.total_from_provider = Some(true);
+            }
+            usage.cost = Some(calculated);
+        }
+        if stream_started.load(Ordering::Relaxed) && !stream_terminal.load(Ordering::Relaxed) {
+            if completion.error_message.is_some()
+                || matches!(completion.stop_reason.as_deref(), Some("error" | "aborted"))
+            {
+                on_stream_event(AssistantStreamEvent::Error {
+                    reason: completion
+                        .stop_reason
+                        .clone()
+                        .unwrap_or_else(|| "error".to_owned()),
+                    message: completion
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "Provider response failed".to_owned()),
+                })?;
+            } else {
+                on_stream_event(AssistantStreamEvent::Done {
+                    stop_reason: completion.stop_reason.clone(),
+                    usage: completion.usage.clone(),
+                })?;
+            }
+        }
+        Ok(completion)
+    }
+
+    fn api_name(&self) -> &'static str {
+        match self.adapter.as_ref() {
+            ProviderAdapter::OpenAiResponses(_) => "openai-responses",
+            ProviderAdapter::OpenAiCompletions(_) => "openai-completions",
+            ProviderAdapter::OpenAiCodexResponses(_) => "openai-codex-responses",
+            ProviderAdapter::AzureResponses(_) => "azure-openai-responses",
+            ProviderAdapter::Bedrock(_) => "bedrock-converse-stream",
+            ProviderAdapter::Anthropic(_) => "anthropic-messages",
+            ProviderAdapter::GoogleGenAi(_) => "google-generative-ai",
+            ProviderAdapter::GoogleVertex(_) => "google-vertex",
+            ProviderAdapter::Mistral(_) => "mistral-conversations",
+            ProviderAdapter::PiMessages(_) => "pi-messages",
+            ProviderAdapter::PluginSeam(_) => "plugin-seam",
+        }
+    }
+}
+
+fn calculate_usage_cost(
+    model: &ModelCost,
+    usage: &ProviderUsage,
+    multiplier: f64,
+) -> ProviderUsageCost {
+    let input_tokens = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    let tier = model
+        .tiers
+        .iter()
+        .filter(|tier| input_tokens > tier.input_tokens_above)
+        .max_by_key(|tier| tier.input_tokens_above);
+    // Pi replaces the complete rate object with the matching tier; it does not
+    // mix individual tier fields with base rates. Catalog tiers are complete,
+    // so a missing field in a custom tier means a zero rate, not a base fallback.
+    let (input_rate, output_rate, cache_read_rate, cache_write_rate) = match tier {
+        Some(tier) => (
+            tier.input.unwrap_or_default(),
+            tier.output.unwrap_or_default(),
+            tier.cache_read.unwrap_or_default(),
+            tier.cache_write.unwrap_or_default(),
+        ),
+        None => (
+            model.input.unwrap_or_default(),
+            model.output.unwrap_or_default(),
+            model.cache_read.unwrap_or_default(),
+            model.cache_write.unwrap_or_default(),
+        ),
+    };
+    let cache_write_1h_tokens = usage.cache_write_1h_tokens.unwrap_or_default();
+    let short_cache_write_tokens = usage
+        .cache_write_tokens
+        .saturating_sub(cache_write_1h_tokens);
+    let input = input_rate * usage.input_tokens as f64 / 1_000_000.0 * multiplier;
+    let output = output_rate * usage.output_tokens as f64 / 1_000_000.0 * multiplier;
+    let cache_read = cache_read_rate * usage.cache_read_tokens as f64 / 1_000_000.0 * multiplier;
+    let cache_write = (cache_write_rate * short_cache_write_tokens as f64
+        + input_rate * 2.0 * cache_write_1h_tokens as f64)
+        / 1_000_000.0
+        * multiplier;
+    ProviderUsageCost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+        total_from_provider: Some(false),
+    }
+}
+
+pub(crate) fn apply_openrouter_reported_cost(usage: &mut ProviderUsage, raw: &serde_json::Value) {
+    let is_valid_cost = |value: &serde_json::Value| {
+        value
+            .as_f64()
+            .is_some_and(|cost| cost.is_finite() && cost >= 0.0)
+    };
+    let Some(cost) = raw.get("cost").filter(|cost| is_valid_cost(cost)) else {
+        return;
+    };
+    let Some(cost) = cost.as_f64() else {
+        return;
+    };
+    let Some(is_byok) = raw.get("is_byok").and_then(serde_json::Value::as_bool) else {
+        return;
+    };
+
+    let total = if !is_byok {
+        cost
+    } else {
+        let Some(details) = raw.get("cost_details") else {
+            return;
+        };
+        let upstream = match details.get("upstream_inference_cost") {
+            Some(value) if !value.is_null() => {
+                if !is_valid_cost(value) {
+                    return;
+                }
+                value.as_f64().unwrap_or_default()
+            }
+            Some(_) => {
+                let Some(prompt) = details.get("upstream_inference_prompt_cost") else {
+                    return;
+                };
+                let Some(completion) = details.get("upstream_inference_completions_cost") else {
+                    return;
+                };
+                if !is_valid_cost(prompt) || !is_valid_cost(completion) {
+                    return;
+                }
+                let upstream =
+                    prompt.as_f64().unwrap_or_default() + completion.as_f64().unwrap_or_default();
+                if !upstream.is_finite() {
+                    return;
+                }
+                upstream
+            }
+            None => return,
+        };
+        let total = cost + upstream;
+        if !total.is_finite() {
+            return;
+        }
+        total
+    };
+
+    usage.cost = Some(ProviderUsageCost {
+        total,
+        total_from_provider: Some(true),
+        ..ProviderUsageCost::default()
+    });
+}
+
+fn default_base_url(api: ChatApi) -> Option<&'static str> {
+    match api {
+        ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses => Some("https://api.openai.com/v1"),
+        ChatApi::AnthropicMessages => Some("https://api.anthropic.com"),
+        ChatApi::GoogleGenerativeAi => Some("https://generativelanguage.googleapis.com/v1beta"),
+        ChatApi::MistralConversations => Some("https://api.mistral.ai"),
+        ChatApi::PiMessages => Some("https://radius.pi.dev"),
+        ChatApi::AzureOpenAiResponses
+        | ChatApi::OpenAiCodexResponses
+        | ChatApi::GoogleVertex
+        | ChatApi::BedrockConverseStream
+        | ChatApi::PluginSeam => None,
+    }
+}
+
+/// Render one mid-conversation update the way pi-ai frames later system messages
+/// (`renderSystemMessageUpdate` in `utils/text.ts`).
+pub(crate) fn render_mid_convo_update(update: &request::MidConvoUpdate) -> String {
+    let mut parts = Vec::new();
+    if !update.text.is_empty() {
+        parts.push(update.text.clone());
+    }
+    for (name, value) in &update.sections {
+        parts.push(match value {
+            None => format!("Removed system prompt section \"{name}\"."),
+            Some(value) => format!("Updated system prompt section \"{name}\":\n\n{value}"),
+        });
+    }
+    parts.join("\n\n")
+}
+
+/// Reconstruct the tool loadout declared at the start of the conversation from
+/// the current loadout and this turn's mid-conversation changes. pi-ai's
+/// transcript keeps every historical system message, while Vanora carries only
+/// the current turn's delta; tools first introduced by a delta are therefore
+/// not part of the initial loadout. A same-name addition/removal pair is a
+/// redefinition and keeps the current declaration because the old definition is
+/// no longer available in the request options.
+fn initial_tool_loadout(
+    tools: &[ToolSpec],
+    updates: Option<&[request::MidConvoUpdate]>,
+) -> Vec<ToolSpec> {
+    let Some(updates) = updates else {
+        return tools.to_vec();
+    };
+    let mut initial_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut removed_before_addition = std::collections::HashSet::new();
+    for update in updates {
+        let added_names = update
+            .tools_added
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect::<std::collections::HashSet<_>>();
+        for removed in &update.tools_removed {
+            if !added_names.contains(removed.as_str()) {
+                removed_before_addition.insert(removed.as_str());
+            }
+        }
+        let redefined_here = update
+            .tools_removed
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::HashSet<_>>();
+        for added in &added_names {
+            // A same-name addition/removal pair redefines an existing tool. Keep
+            // the current declaration as the initial one because the previous
+            // definition is no longer available in the request options.
+            if !removed_before_addition.contains(added) && !redefined_here.contains(added) {
+                initial_names.remove(*added);
+            }
+        }
+    }
+    tools
+        .iter()
+        .filter(|tool| initial_names.contains(&tool.name))
+        .cloned()
+        .collect()
+}
+
+/// Convert a Pi-style tool declaration carried by a mid-conversation update
+/// back into the adapter-side tool shape.
+pub(super) fn tool_spec_from_declaration(declaration: &Value) -> Result<ToolSpec> {
+    let name = declaration
+        .get("name")
+        .and_then(Value::as_str)
+        .context("tool declaration is missing a string name")?
+        .to_owned();
+    let description = declaration
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let input_schema = declaration
+        .get("parameters")
+        .cloned()
+        .with_context(|| format!("tool declaration {name:?} is missing parameters"))?;
+    let constrained_sampling = declaration
+        .get("constrainedSampling")
+        .and_then(Value::as_object)
+        .and_then(
+            |sampling| match sampling.get("type").and_then(Value::as_str) {
+                Some("json_schema") => {
+                    let strict = match sampling.get("strict").and_then(Value::as_str) {
+                        Some("require") => StrictSampling::Require,
+                        Some("prefer") | None => StrictSampling::Prefer,
+                        Some(_) => return None,
+                    };
+                    Some(ConstrainedSampling::JsonSchema { strict })
+                }
+                Some("grammar") => {
+                    let variants = sampling.get("variants").and_then(Value::as_object)?;
+                    Some(ConstrainedSampling::Grammar {
+                        openai_lark: variants
+                            .get("openai_lark")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        openai_regex: variants
+                            .get("openai_regex")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    })
+                }
+                _ => None,
+            },
+        );
+    Ok(ToolSpec {
+        name,
+        description,
+        input_schema,
+        constrained_sampling,
+        execution_mode: None,
+    })
+}
+
+/// Fold mid-conversation updates into the leading prompt for APIs that cannot
+/// express them inline, matching pi-ai's `collapseSystemMessages`.
+fn fold_mid_convo(system: &str, updates: &[request::MidConvoUpdate]) -> String {
+    let mut folded = system.to_owned();
+    for update in updates {
+        let text = render_mid_convo_update(update);
+        if text.is_empty() {
+            continue;
+        }
+        if !folded.is_empty() {
+            folded.push_str("\n\n");
+        }
+        folded.push_str(&text);
+    }
+    folded
+}
+
+/// Materialize Cloudflare account/gateway placeholders from the resolved provider env.
+///
+/// Pi's `cloudflareStreams` wrapper rewrites the model base URL with
+/// `resolveCloudflareModel` before dispatch and leaves a placeholder intact when
+/// the corresponding env value is absent (`providers/cloudflare-stream.ts:9-17`).
+fn resolve_cloudflare_placeholders(base_url: &str, env: Option<&ProviderEnv>) -> String {
+    let Some(env) = env else {
+        return base_url.to_owned();
+    };
+    let mut resolved = base_url.to_owned();
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        if let Some(value) = env.get(name) {
+            resolved = resolved.replace(&format!("{{{name}}}"), value);
+        }
+    }
+    resolved
+}
+
+fn normalize_base_url(base_url: Option<String>, api: ChatApi) -> Result<String> {
+    let value = base_url.ok_or_else(|| {
+        anyhow::anyhow!("API {api} requires a model endpoint; provide it with --base-url")
+    })?;
+    let parsed =
+        reqwest::Url::parse(&value).with_context(|| format!("invalid base URL: {value}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        bail!("base URL must use http or https");
+    }
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::runtime::{
+        AssistantStreamEvent, ImageContent, ProviderHttpRequest, ProviderHttpResponse,
+        ProviderResponse, ProviderResponseBody, ProviderTransport, ThinkingLevel,
+        model::Message,
+        model_catalog::{ModelCapabilities, ModelCost, ModelRecord},
+    };
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
+    }
+
+    impl ProviderTransport for CaptureTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async move {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: BTreeMap::new(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    fn configured_model(api: ChatApi) -> ModelRecord {
+        let mut thinking_level_map = BTreeMap::new();
+        thinking_level_map.insert("high".to_owned(), Some("custom-high".to_owned()));
+        ModelRecord {
+            provider: "custom".to_owned(),
+            id: "custom-model".to_owned(),
+            name: "Custom Model".to_owned(),
+            api: api.as_str().to_owned(),
+            base_url: Some("https://example.test/v1".to_owned()),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            capabilities: ModelCapabilities {
+                input_modalities: vec!["text".to_owned(), "image".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: ModelCost::default(),
+            thinking_level_map: Some(thinking_level_map),
+            prompt_cache: None,
+            input_limits: None,
+            headers: BTreeMap::new(),
+            compat: Some(json!({
+                "supportsReasoningEffort": true,
+                "thinkingFormat": "openai",
+                "supportsMidConvoSystemMessages": true
+            })),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn configured_client(api: ChatApi) -> (ProviderClient, Arc<CaptureTransport>) {
+        configured_client_with_compat(api, configured_model(api).compat.unwrap_or_default())
+    }
+
+    fn configured_client_with_compat(
+        api: ChatApi,
+        compat: Value,
+    ) -> (ProviderClient, Arc<CaptureTransport>) {
+        let transport = Arc::new(CaptureTransport::default());
+        let mut model = configured_model(api);
+        model.compat = Some(compat);
+        let kind = ProviderKind::with_runtime(
+            None,
+            ConfiguredProviderRuntime {
+                id: "custom".to_owned(),
+                name: Some("Custom".to_owned()),
+                base_url: Some("https://example.test/v1".to_owned()),
+                api_key: None,
+                api: None,
+                headers: BTreeMap::new(),
+                auth_header: false,
+                models: vec![model],
+            },
+        );
+        let client = ProviderClient::new(
+            kind,
+            None,
+            "custom-model",
+            "test-key".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .expect("configured provider client");
+        (client, transport)
+    }
+
+    fn tool(name: &str, description: &str) -> crate::runtime::model::ToolSpec {
+        crate::runtime::model::ToolSpec {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        }
+    }
+
+    async fn capture_request(
+        api: ChatApi,
+        compat: Value,
+        tools: &[crate::runtime::model::ToolSpec],
+        options: ProviderRequestOptions,
+    ) -> (Value, BTreeMap<String, String>) {
+        let (client, transport) = configured_client_with_compat(api, compat);
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..options
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "base system",
+                tools,
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured provider request");
+        let raw_body = request.body.as_deref().expect("request body");
+        let body = if request.headers.get("content-encoding").map(String::as_str) == Some("zstd") {
+            let decoded = zstd::bulk::decompress(raw_body, 10 * 1024 * 1024)
+                .expect("decompress provider request");
+            serde_json::from_slice(&decoded)
+        } else {
+            serde_json::from_slice(raw_body)
+        }
+        .expect("request JSON");
+        (body, request.headers.clone())
+    }
+
+    fn image_message() -> Vec<Message> {
+        vec![Message::UserWithImages {
+            text: "inspect this".to_owned(),
+            images: vec![ImageContent {
+                kind: "image".to_owned(),
+                data: "aGVsbG8=".to_owned(),
+                mime_type: "image/png".to_owned(),
+            }],
+            timestamp: 0,
+            author: None,
+            room_class: None,
+        }]
+    }
+
+    async fn captured_body(api: ChatApi) -> Value {
+        let (client, transport) = configured_client(api);
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            reasoning: Some(ThinkingLevel::High),
+            mid_convo: Some(vec![MidConvoUpdate {
+                text: "late instruction".to_owned(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &image_message(),
+                "base system",
+                &[],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.first().expect("captured provider request");
+        serde_json::from_slice(request.body.as_deref().expect("request body"))
+            .expect("request JSON")
+    }
+
+    #[tokio::test]
+    async fn configured_model_capabilities_reach_completions_request() {
+        let body = captured_body(ChatApi::OpenAiCompletions).await;
+        assert_eq!(body["reasoning_effort"], "custom-high");
+
+        let messages = body["messages"].as_array().expect("messages");
+        let user = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .expect("user message");
+        let parts = user["content"].as_array().expect("user content parts");
+        assert!(parts.iter().any(|part| {
+            part["type"] == "image_url"
+                && part["image_url"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+        }));
+        assert_eq!(messages[0]["content"], "base system");
+        assert!(messages.iter().skip(1).any(|message| {
+            matches!(message["role"].as_str(), Some("developer" | "system"))
+                && message["content"] == "late instruction"
+        }));
+    }
+
+    #[tokio::test]
+    async fn configured_model_capabilities_reach_responses_request() {
+        let body = captured_body(ChatApi::OpenAiResponses).await;
+        assert_eq!(body["reasoning"]["effort"], "custom-high");
+
+        let input = body["input"].as_array().expect("input");
+        assert!(input.iter().any(|item| {
+            item["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["type"] == "input_image"
+                        && part["image_url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("data:image/png;base64,"))
+                })
+            })
+        }));
+        assert_eq!(input[0]["content"], "base system");
+        assert!(input.iter().skip(1).any(|item| {
+            matches!(item["role"].as_str(), Some("developer" | "system"))
+                && item["content"] == "late instruction"
+        }));
+    }
+
+    fn all_chat_apis() -> [ChatApi; 10] {
+        [
+            ChatApi::OpenAiCompletions,
+            ChatApi::OpenAiResponses,
+            ChatApi::AzureOpenAiResponses,
+            ChatApi::OpenAiCodexResponses,
+            ChatApi::AnthropicMessages,
+            ChatApi::BedrockConverseStream,
+            ChatApi::GoogleGenerativeAi,
+            ChatApi::GoogleVertex,
+            ChatApi::MistralConversations,
+            ChatApi::PiMessages,
+        ]
+    }
+
+    #[test]
+    fn compaction_summary_and_provider_retry_options_are_accepted_by_every_api() {
+        let options = ProviderRequestOptions {
+            cache_retention: Some(CacheRetention::None),
+            session_id: Some("compaction-routing-id".to_owned()),
+            max_retries: Some(2),
+            max_retry_delay_ms: Some(5_000),
+            timeout_ms: Some(30_000),
+            ..Default::default()
+        };
+        for api in all_chat_apis() {
+            let (client, _) = configured_client(api);
+            client
+                .ensure_supported_request_options(&options)
+                .unwrap_or_else(|error| panic!("{api:?} rejected shared options: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn transport_preference_is_accepted_by_every_api() {
+        let options = ProviderRequestOptions {
+            transport: Some(PreferredTransport::WebsocketCached),
+            ..Default::default()
+        };
+        for api in all_chat_apis() {
+            let (client, _) = configured_client(api);
+            client
+                .ensure_supported_request_options(&options)
+                .unwrap_or_else(|error| {
+                    panic!("{api:?} rejected the transport preference: {error:#}")
+                });
+        }
+    }
+
+    #[test]
+    fn a_request_without_continuation_keeps_the_conversation_options() {
+        let conversation = ProviderRequestOptions {
+            transport: Some(PreferredTransport::WebsocketCached),
+            max_retries: Some(2),
+            session_id: Some("test-session".to_owned()),
+            ..Default::default()
+        };
+        for api in [ChatApi::OpenAiCodexResponses, ChatApi::AnthropicMessages] {
+            let (client, _) = configured_client(api);
+            let request = client.request_options_without_continuation(&conversation);
+            assert_eq!(request.transport, Some(PreferredTransport::Sse));
+            assert_eq!(request.max_retries, conversation.max_retries);
+            assert_eq!(request.session_id, conversation.session_id);
+            assert_eq!(
+                request.disable_continuation,
+                (api == ChatApi::AnthropicMessages).then_some(true)
+            );
+            client.ensure_supported_request_options(&request).unwrap();
+        }
+        assert_eq!(
+            conversation.transport,
+            Some(PreferredTransport::WebsocketCached)
+        );
+        assert_eq!(conversation.disable_continuation, None);
+    }
+
+    #[test]
+    fn unsupported_capability_options_still_fail() {
+        let (client, _) = configured_client(ChatApi::MistralConversations);
+        let options = ProviderRequestOptions {
+            service_tier: Some("priority".to_owned()),
+            ..Default::default()
+        };
+        let error = client
+            .ensure_supported_request_options(&options)
+            .expect_err("Mistral cannot use service tiers");
+        assert!(error.to_string().contains("service_tier"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn codex_responses_uses_model_and_explicit_output_limits() {
+        for max_tokens in [None, Some(32)] {
+            let (body, _) = capture_request(
+                ChatApi::OpenAiCodexResponses,
+                json!({}),
+                &[],
+                ProviderRequestOptions {
+                    api_key: Some(SecretString::from(codex_jwt("acct-1", "output-limit"))),
+                    max_tokens,
+                    transport: Some(PreferredTransport::Sse),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(body["max_output_tokens"], max_tokens.unwrap_or(16_384));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_id_reaches_completions_responses_anthropic_and_mistral() {
+        let session_id = "session-routing-id";
+        let compat = json!({
+            "promptCacheKeyMode": "enabled",
+            "supportsLongCacheRetention": true,
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai"
+        });
+
+        let (completions, completions_headers) = capture_request(
+            ChatApi::OpenAiCompletions,
+            compat.clone(),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(completions["prompt_cache_key"], session_id);
+        assert_eq!(completions_headers["x-client-request-id"], session_id);
+
+        let (responses, responses_headers) = capture_request(
+            ChatApi::OpenAiResponses,
+            compat.clone(),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(responses["prompt_cache_key"], session_id);
+        assert_eq!(responses_headers["session-id"], session_id);
+        assert_eq!(responses_headers["x-client-request-id"], session_id);
+
+        let (anthropic, anthropic_headers) = capture_request(
+            ChatApi::AnthropicMessages,
+            json!({
+                "sendSessionAffinityHeaders": true,
+                "sessionAffinityFormat": "openai"
+            }),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(anthropic.get("messages").is_some());
+        assert_eq!(anthropic_headers["x-session-affinity"], session_id);
+
+        let (mistral, mistral_headers) = capture_request(
+            ChatApi::MistralConversations,
+            json!({}),
+            &[],
+            ProviderRequestOptions {
+                session_id: Some(session_id.to_owned()),
+                cache_retention: Some(CacheRetention::Short),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(mistral["prompt_cache_key"], session_id);
+        assert_eq!(mistral_headers["x-affinity"], session_id);
+    }
+
+    #[tokio::test]
+    async fn responses_models_with_native_tool_changes_declare_initial_tools_in_place() {
+        let compat = json!({
+            "supportsMidConvoSystemMessages": true,
+            "supportsAdditionalTools": true,
+            "supportsStrictMode": true
+        });
+        let base = tool("base", "Base tool");
+        let added = tool("added", "Added later");
+        let update = MidConvoUpdate {
+            tools_added: vec![pi_tool_definition(&added)],
+            ..Default::default()
+        };
+        for api in [ChatApi::OpenAiResponses, ChatApi::AzureOpenAiResponses] {
+            let (body, _) = capture_request(
+                api,
+                compat.clone(),
+                &[base.clone(), added.clone()],
+                ProviderRequestOptions {
+                    mid_convo: Some(vec![update.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(body.get("tools").is_none(), "{api:?} sent top-level tools");
+            let input = body["input"].as_array().expect("input");
+            let initial = input
+                .iter()
+                .find(|item| item["type"] == "additional_tools")
+                .expect("initial additional_tools item");
+            assert_eq!(initial["role"], "developer");
+            let names = initial["tools"]
+                .as_array()
+                .expect("initial tools")
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["base"]);
+            let batch = input
+                .iter()
+                .position(|item| {
+                    item["type"] == "additional_tools"
+                        && item["tools"]
+                            .as_array()
+                            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
+                })
+                .expect("incremental additional_tools item");
+            let notice = input
+                .get(batch.wrapping_sub(1))
+                .expect("incremental tools notice");
+            assert!(
+                notice["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("incremental tools update")),
+                "expected the incremental tools notice before the batch: {notice}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_tool_changes_fix_request_tools_and_convert_additions() {
+        let mut added = tool("added", "Added later");
+        added.constrained_sampling = Some(ConstrainedSampling::JsonSchema {
+            strict: StrictSampling::Prefer,
+        });
+        let base = tool("base", "Base tool");
+        let (body, _) = capture_request(
+            ChatApi::AnthropicMessages,
+            json!({
+                "supportsMidConvoSystemMessages": true,
+                "supportsMidConvoToolChanges": true,
+                "supportsStrictTools": true
+            }),
+            &[base, added.clone()],
+            ProviderRequestOptions {
+                mid_convo: Some(vec![MidConvoUpdate {
+                    tools_added: vec![pi_tool_definition(&added)],
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+        let tools = body["tools"].as_array().expect("request tools");
+        assert_eq!(tools[0]["name"], "base");
+        assert_eq!(tools[1]["name"], "__pi_deferred_placeholder__");
+        let addition = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .flat_map(|message| {
+                message["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            })
+            .find(|block| block["type"] == "tool_addition")
+            .expect("inline tool addition");
+        let definition = &addition["tool"]["definition"];
+        assert_eq!(definition["name"], "added");
+        assert_eq!(definition["strict"], true);
+        assert_eq!(definition["input_schema"]["additionalProperties"], false);
+    }
+
+    #[test]
+    fn provider_thinking_level_reports_configuration_update_effort() {
+        let options = ProviderRequestOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let compat = json!({"supportsMidConvoEffort": true});
+        for api in [ChatApi::OpenAiResponses, ChatApi::OpenAiCodexResponses] {
+            let (client, _) = configured_client_with_compat(api, compat.clone());
+            assert_eq!(
+                client.provider_thinking_level(&options).as_deref(),
+                Some("custom-high"),
+                "{api:?}"
+            );
+        }
+
+        let (client, _) = configured_client_with_compat(ChatApi::OpenAiCompletions, compat);
+        assert_eq!(client.provider_thinking_level(&options), None);
+    }
+
+    #[test]
+    fn cost_tiers_replace_the_complete_rate_object() {
+        let cost = ModelCost {
+            input: Some(1.0),
+            output: Some(2.0),
+            cache_read: Some(0.1),
+            cache_write: Some(3.0),
+            tiers: vec![crate::runtime::model_catalog::ModelCostTier {
+                input_tokens_above: 100,
+                input: Some(10.0),
+                output: Some(20.0),
+                cache_read: None,
+                cache_write: Some(30.0),
+            }],
+        };
+        let usage = ProviderUsage {
+            input_tokens: 200,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let calculated = calculate_usage_cost(&cost, &usage, 1.0);
+        assert_eq!(calculated.input, 10.0 * 200.0 / 1_000_000.0);
+        assert_eq!(calculated.output, 20.0);
+        assert_eq!(calculated.cache_read, 0.0);
+        assert_eq!(calculated.cache_write, 0.0);
+    }
+
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(entries: &[(&'static str, String)]) -> Self {
+            let mut saved = Vec::with_capacity(entries.len());
+            for (name, value) in entries {
+                saved.push((*name, std::env::var_os(name)));
+                // SAFETY: tests touching process environment serialize on TEST_OAUTH_ENV_LOCK.
+                unsafe {
+                    std::env::set_var(name, value);
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (name, previous) in self.saved.drain(..).rev() {
+                // SAFETY: tests touching process environment serialize on TEST_OAUTH_ENV_LOCK.
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    static TEST_OAUTH_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    fn codex_jwt(account_id: &str, nonce: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+                "jti": nonce
+            }))
+            .expect("serialize JWT claims"),
+        );
+        format!("header.{payload}.sig")
+    }
+
+    fn builtin_oauth_client(
+        provider_id: &str,
+        api: ChatApi,
+        model_id: &str,
+        api_key: &str,
+    ) -> (ProviderClient, Arc<CaptureTransport>) {
+        let transport = Arc::new(CaptureTransport::default());
+        let mut model = configured_model(api);
+        model.provider = provider_id.to_owned();
+        model.id = model_id.to_owned();
+        let kind = ProviderKind::with_runtime(
+            get_provider(provider_id),
+            ConfiguredProviderRuntime {
+                id: provider_id.to_owned(),
+                name: Some(provider_id.to_owned()),
+                base_url: Some("https://example.test/v1".to_owned()),
+                api_key: None,
+                api: Some(api),
+                headers: BTreeMap::new(),
+                auth_header: false,
+                models: vec![model],
+            },
+        );
+        let client = ProviderClient::new(
+            kind,
+            Some(api),
+            model_id,
+            api_key.to_owned(),
+            Some("https://example.test/v1".to_owned()),
+            None,
+            None,
+        )
+        .expect("build OAuth provider client");
+        (client, transport)
+    }
+
+    async fn captured_auth_header(
+        client: &ProviderClient,
+        transport: &Arc<CaptureTransport>,
+        options: ProviderRequestOptions,
+    ) -> BTreeMap<String, String> {
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..options
+        };
+        let mut on_text = |_: &str| Ok(());
+        let mut on_event = |_: AssistantStreamEvent| Ok(());
+        let _ = client
+            .complete_with_stream_events(
+                &[Message::User("ping".to_owned())],
+                "system",
+                &[],
+                &options,
+                &mut on_text,
+                &mut on_event,
+            )
+            .await;
+        let requests = transport.requests.lock().unwrap();
+        requests
+            .last()
+            .expect("captured provider request")
+            .headers
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn dynamic_oauth_refreshes_expired_kimi_and_picks_up_rotated_tokens_for_all_providers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = TEST_OAUTH_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let home = tempfile::tempdir().expect("temp home");
+        let auth_path = home.path().join(".vanora").join("auth.json");
+        std::fs::create_dir_all(auth_path.parent().expect("auth parent")).unwrap();
+
+        // Start a local mock OAuth server for Kimi token refresh.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock kimi oauth server");
+        let addr = listener.local_addr().expect("read mock server addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept refresh request");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"access_token":"kimi-fresh-token","refresh_token":"kimi-refresh-2","expires_in":3600}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let future_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 3_600_000;
+        let codex_v1 = codex_jwt("acct-1", "v1");
+        let codex_v2 = codex_jwt("acct-1", "v2");
+
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec_pretty(&json!({
+                "kimi-coding": {
+                    "type": "oauth",
+                    "access": "kimi-expired-token",
+                    "refresh": "kimi-refresh-1",
+                    "expires": 1
+                },
+                "github-copilot": {
+                    "type": "oauth",
+                    "access": "copilot-v1",
+                    "refresh": "ghu-refresh",
+                    "expires": future_ms
+                },
+                "anthropic": {
+                    "type": "oauth",
+                    "access": "sk-ant-oat01-v1",
+                    "refresh": "ant-refresh",
+                    "expires": future_ms
+                },
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": codex_v1,
+                    "refresh": "codex-refresh",
+                    "expires": future_ms,
+                    "accountId": "acct-1"
+                },
+                "openai": {
+                    "type": "oauth",
+                    "access": "openai-oauth-v1",
+                    "refresh": "openai-refresh",
+                    "expires": future_ms,
+                    "clientId": "client-1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::set(&[
+            ("HOME", home.path().display().to_string()),
+            ("USERPROFILE", home.path().display().to_string()),
+            ("KIMI_CODE_OAUTH_HOST", format!("http://{addr}")),
+        ]);
+
+        let (kimi_client, kimi_transport) = builtin_oauth_client(
+            "kimi-coding",
+            ChatApi::OpenAiCompletions,
+            "kimi-k2",
+            "kimi-expired-token",
+        );
+        let (copilot_client, copilot_transport) = builtin_oauth_client(
+            "github-copilot",
+            ChatApi::OpenAiCompletions,
+            "gpt-4o",
+            "copilot-v1",
+        );
+        let (anthropic_client, anthropic_transport) = builtin_oauth_client(
+            "anthropic",
+            ChatApi::AnthropicMessages,
+            "claude-sonnet-4-5",
+            "sk-ant-oat01-v1",
+        );
+        let (explicit_anthropic_client, explicit_anthropic_transport) = builtin_oauth_client(
+            "anthropic",
+            ChatApi::AnthropicMessages,
+            "claude-sonnet-4-5",
+            "sk-ant-api03-explicit",
+        );
+        let (codex_client, codex_transport) = builtin_oauth_client(
+            "openai-codex",
+            ChatApi::OpenAiCodexResponses,
+            "gpt-5-codex",
+            &codex_v1,
+        );
+        let (openai_client, openai_transport) = builtin_oauth_client(
+            "openai",
+            ChatApi::OpenAiResponses,
+            "gpt-5",
+            "openai-oauth-v1",
+        );
+
+        // 1. Expired Kimi token refreshes transparently over HTTP before dispatch.
+        let headers = captured_auth_header(
+            &kimi_client,
+            &kimi_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        server.await.expect("mock kimi server completes");
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer kimi-fresh-token")
+        );
+
+        // 2. Simulate rotated tokens written to auth.json mid-session and ensure
+        // long-lived clients pick them up transparently on subsequent requests.
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec_pretty(&json!({
+                "github-copilot": {
+                    "type": "oauth",
+                    "access": "copilot-v2",
+                    "refresh": "ghu-refresh",
+                    "expires": future_ms
+                },
+                "anthropic": {
+                    "type": "oauth",
+                    "access": "sk-ant-oat01-v2",
+                    "refresh": "ant-refresh",
+                    "expires": future_ms
+                },
+                "openai-codex": {
+                    "type": "oauth",
+                    "access": codex_v2,
+                    "refresh": "codex-refresh",
+                    "expires": future_ms,
+                    "accountId": "acct-1"
+                },
+                "openai": {
+                    "type": "oauth",
+                    "access": "openai-oauth-v2",
+                    "refresh": "openai-refresh",
+                    "expires": future_ms,
+                    "clientId": "client-1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let copilot_headers = captured_auth_header(
+            &copilot_client,
+            &copilot_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            copilot_headers.get("authorization").map(String::as_str),
+            Some("Bearer copilot-v2")
+        );
+
+        let anthropic_headers = captured_auth_header(
+            &anthropic_client,
+            &anthropic_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            anthropic_headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-ant-oat01-v2")
+        );
+
+        let codex_headers = captured_auth_header(
+            &codex_client,
+            &codex_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            codex_headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {codex_v2}")).as_deref()
+        );
+
+        let openai_headers = captured_auth_header(
+            &openai_client,
+            &openai_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            openai_headers.get("authorization").map(String::as_str),
+            Some("Bearer openai-oauth-v2")
+        );
+
+        // 3. Explicit API-key clients and explicit per-request api_key overrides
+        // must never be replaced by stored OAuth credentials.
+        let explicit_headers = captured_auth_header(
+            &explicit_anthropic_client,
+            &explicit_anthropic_transport,
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            explicit_headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-api03-explicit")
+        );
+
+        let override_headers = captured_auth_header(
+            &copilot_client,
+            &copilot_transport,
+            ProviderRequestOptions {
+                api_key: Some(SecretString::from("override-key")),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            override_headers.get("authorization").map(String::as_str),
+            Some("Bearer override-key")
+        );
+    }
+}

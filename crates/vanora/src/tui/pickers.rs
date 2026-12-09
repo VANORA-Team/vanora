@@ -206,17 +206,17 @@ pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str 
 /// Convert the session's permission axes into the protocol payload the TUI
 /// carries alongside the preset label.
 pub(crate) fn permission_settings(
-    axes: vanora_core::permissions::PermissionAxes,
+    axes: crate::runtime::permissions::PermissionAxes,
 ) -> RpcPermissionSettings {
     RpcPermissionSettings {
         sandbox_mode: match axes.sandbox_mode {
-            vanora_core::permissions::SandboxMode::ReadOnly => {
+            crate::runtime::permissions::SandboxMode::ReadOnly => {
                 vanora_protocol::SandboxMode::ReadOnly
             }
-            vanora_core::permissions::SandboxMode::WorkspaceWrite => {
+            crate::runtime::permissions::SandboxMode::WorkspaceWrite => {
                 vanora_protocol::SandboxMode::WorkspaceWrite
             }
-            vanora_core::permissions::SandboxMode::DangerFullAccess => {
+            crate::runtime::permissions::SandboxMode::DangerFullAccess => {
                 vanora_protocol::SandboxMode::DangerFullAccess
             }
         },
@@ -232,7 +232,7 @@ pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) 
         vanora_protocol::SandboxMode::WorkspaceWrite => "workspace-write",
         vanora_protocol::SandboxMode::DangerFullAccess => "danger-full-access",
     };
-    let approval = vanora_core::permissions::ApprovalPolicy::from(settings.approval_policy);
+    let approval = crate::runtime::permissions::ApprovalPolicy::from(settings.approval_policy);
     let review = if settings.auto_review { "on" } else { "off" };
     format!("sandbox {sandbox} · approval {approval} · auto-review {review}")
 }
@@ -408,7 +408,7 @@ impl TrustPicker {
     /// Save the selected option and return the receipt for the status row.
     pub(crate) fn save(&self, settings_path: &Path) -> Result<String> {
         let update = self.update();
-        let count = vanora_core::plugins::update_project_plugin_trust(
+        let count = crate::runtime::plugins::update_project_plugin_trust(
             &self.workspace,
             settings_path,
             &update.reviewed,

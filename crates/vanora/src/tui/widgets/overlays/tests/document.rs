@@ -26,8 +26,8 @@ fn a_tool_call_shows_its_card_only_once_the_model_has_written_all_of_it() {
 
     // The provider closes the call with its whole arguments, and the card takes the row's
     // place.
-    app.handle_agent_event(vanora_core::AgentEvent::AssistantStream {
-        event: vanora_core::AssistantStreamEvent::ToolCallEnd {
+    app.handle_agent_event(crate::runtime::AgentEvent::AssistantStream {
+        event: crate::runtime::AssistantStreamEvent::ToolCallEnd {
             content_index: 0,
             id: "call-1".to_owned(),
             name: "bash".to_owned(),

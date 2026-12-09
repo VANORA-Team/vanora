@@ -44,8 +44,14 @@ impl RuntimeLogger {
 impl Log for RuntimeLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Info
-            && (metadata.target() == "vanora_core"
-                || metadata.target().starts_with("vanora_core::"))
+            && ["vanora::runtime", "vanora_core"]
+                .into_iter()
+                .any(|prefix| {
+                    metadata
+                        .target()
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with("::"))
+                })
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -94,5 +100,23 @@ impl Drop for DeferRuntimeDiagnostics {
         if let Some(deferred) = LOGGER.deferred().take() {
             deferred.write_to_stderr();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_runtime_targets_keep_the_original_diagnostic_level_filter() {
+        let enabled = |target, level| {
+            LOGGER.enabled(&Metadata::builder().target(target).level(level).build())
+        };
+        assert!(enabled("vanora::runtime", Level::Info));
+        assert!(enabled("vanora::runtime::provider", Level::Warn));
+        assert!(enabled("vanora_core::provider", Level::Info));
+        assert!(!enabled("vanora::runtime::provider", Level::Debug));
+        assert!(!enabled("vanora::runtime_helpers", Level::Warn));
+        assert!(!enabled("vanora::server", Level::Info));
     }
 }

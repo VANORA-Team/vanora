@@ -75,6 +75,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::runtime::{
+    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
+    BackgroundProcessSnapshot, BackgroundProcessStatus, BackgroundSubagentSnapshot,
+    BackgroundSubagentStatus, BashControlHandle, BashExecutionResult, BranchSummaryData,
+    COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData, ConfiguredProviderModels,
+    DEFAULT_HTTP_IDLE_TIMEOUT_MS, EntryId, GoalState, GoalStatus, ModelConfig, ModelCycleDirection,
+    ModelRecord, ModelSpeed, NavigateTreeOptions, PermissionMode, PreferredTransport,
+    PromptTemplateCommand, PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions,
+    QueueMode, RawImageContent, RunConfig, ScopedModel, SessionDefaults, SessionId,
+    SessionReadHandle, SessionStore, Skill, SkillCatalog, TaskCompletionNotificationMode,
+    TaskCompletionOutcome, TeamSession, TeamTask, ThinkingLevel, ThinkingSelection, TodoItem,
+    TodoState, TodoStatus, ToolExecutionMode, VanoraSettings, WorkflowRunSnapshot,
+    format_http_idle_timeout,
+    interaction::{
+        InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
+        InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
+    },
+    permissions::PermissionPreset,
+    plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
+};
 use anyhow::{Context, Result, bail};
 use app::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -125,26 +145,6 @@ use vanora_client::{
     RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemoteServerClient,
     RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
     serialized_record_size,
-};
-use vanora_core::{
-    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
-    BackgroundProcessSnapshot, BackgroundProcessStatus, BackgroundSubagentSnapshot,
-    BackgroundSubagentStatus, BashControlHandle, BashExecutionResult, BranchSummaryData,
-    COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData, ConfiguredProviderModels,
-    DEFAULT_HTTP_IDLE_TIMEOUT_MS, EntryId, GoalState, GoalStatus, ModelConfig, ModelCycleDirection,
-    ModelRecord, ModelSpeed, NavigateTreeOptions, PermissionMode, PreferredTransport,
-    PromptTemplateCommand, PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions,
-    QueueMode, RawImageContent, RunConfig, ScopedModel, SessionDefaults, SessionId,
-    SessionReadHandle, SessionStore, Skill, SkillCatalog, TaskCompletionNotificationMode,
-    TaskCompletionOutcome, TeamSession, TeamTask, ThinkingLevel, ThinkingSelection, TodoItem,
-    TodoState, TodoStatus, ToolExecutionMode, VanoraSettings, WorkflowRunSnapshot,
-    format_http_idle_timeout,
-    interaction::{
-        InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
-        InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
-    },
-    permissions::PermissionPreset,
-    plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
 };
 use vanora_protocol::{
     CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
@@ -252,7 +252,7 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
         ]));
     }
     for session in &app.team_sessions {
-        let state = if session.status == vanora_core::TeamSessionStatus::Working {
+        let state = if session.status == crate::runtime::TeamSessionStatus::Working {
             "working"
         } else {
             "idle"

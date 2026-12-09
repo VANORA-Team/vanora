@@ -1356,12 +1356,12 @@ mod tests {
             "without a quota the band shows the spend"
         );
 
-        let window = |used_percent: f64, minutes: u64| vanora_core::PlanQuotaWindow {
+        let window = |used_percent: f64, minutes: u64| crate::runtime::PlanQuotaWindow {
             used_percent,
             window_minutes: Some(minutes),
             resets_at: None,
         };
-        app.plan_quota = Some(vanora_core::PlanQuota {
+        app.plan_quota = Some(crate::runtime::PlanQuota {
             plan: Some("plus".to_owned()),
             windows: vec![window(23.0, 300), window(61.0, 10_080)],
         });
@@ -1372,7 +1372,7 @@ mod tests {
         );
         assert!(!text.contains("$0.250"), "{text:?}");
 
-        app.plan_quota = Some(vanora_core::PlanQuota {
+        app.plan_quota = Some(crate::runtime::PlanQuota {
             plan: None,
             windows: vec![window(95.0, 300)],
         });
@@ -1402,12 +1402,12 @@ mod tests {
     fn a_click_on_the_plan_quota_cycles_through_its_windows() {
         init_test_theme();
         let mut app = usage_app();
-        let window = |used_percent: f64, minutes: u64| vanora_core::PlanQuotaWindow {
+        let window = |used_percent: f64, minutes: u64| crate::runtime::PlanQuotaWindow {
             used_percent,
             window_minutes: Some(minutes),
             resets_at: None,
         };
-        app.plan_quota = Some(vanora_core::PlanQuota {
+        app.plan_quota = Some(crate::runtime::PlanQuota {
             plan: None,
             windows: vec![window(23.0, 300), window(61.0, 10_080)],
         });
@@ -1436,7 +1436,7 @@ mod tests {
             "it wraps around"
         );
 
-        app.plan_quota = Some(vanora_core::PlanQuota {
+        app.plan_quota = Some(crate::runtime::PlanQuota {
             plan: None,
             windows: vec![window(23.0, 300)],
         });

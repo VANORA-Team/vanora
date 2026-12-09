@@ -1,0 +1,320 @@
+//! Private bug reports for Vanora support.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use reqwest::{StatusCode, multipart};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+use crate::runtime::{
+    SessionSnapshot,
+    session_share::{redact, share_jsonl, support_credential},
+};
+
+const ENDPOINT: &str = "https://vanora.dev/v1/bug-reports";
+const MAX_JSON_BYTES: usize = 512 * 1024;
+
+/// Submit a private report after the caller has obtained the user's consent.
+/// A locally configured Vanora credential attributes the report when available.
+pub async fn submit_bug_report(
+    snapshot: Option<&SessionSnapshot>,
+    description: &str,
+    include_session: bool,
+) -> Result<String> {
+    let credential = support_credential().await?;
+    upload(
+        ENDPOINT,
+        credential.as_deref(),
+        snapshot,
+        description,
+        include_session,
+    )
+    .await
+}
+
+async fn upload(
+    endpoint: &str,
+    credential: Option<&str>,
+    snapshot: Option<&SessionSnapshot>,
+    description: &str,
+    include_session: bool,
+) -> Result<String> {
+    let key = credential.unwrap_or_default();
+    let branch = snapshot
+        .map(SessionSnapshot::active_branch)
+        .transpose()?
+        .unwrap_or_default();
+    let mut model = None;
+    let mut assistant_count = 0;
+    let mut recent_errors = Vec::new();
+    let mut diagnostics_bytes = 0;
+    for entry in branch
+        .iter()
+        .rev()
+        .filter(|entry| entry.kind == "message" && entry.data["type"] == "assistant")
+    {
+        assistant_count += 1;
+        let payload = &entry.data["payload"];
+        let replay = &payload["replay"];
+        let response_field = |field: &str| replay[field].as_str().map(|text| redact(text, key));
+        if model.is_none() && replay["model"].is_string() {
+            model = Some(json!({
+                "id": response_field("model"),
+                "name": response_field("model"),
+                "provider": response_field("provider"),
+                "api": response_field("api"),
+            }));
+        }
+        let reason = replay["stopReason"]
+            .as_str()
+            .or_else(|| payload["stop_reason"].as_str());
+        let diagnostics = replay["diagnostics"].as_array();
+        if reason != Some("error") && diagnostics.is_none_or(Vec::is_empty) {
+            continue;
+        }
+        // Provider error messages and diagnostic details can contain credentials or request data.
+        let diagnostics = diagnostics
+            .into_iter()
+            .flatten()
+            .map(|record| {
+                json!({
+                    "type": record["type"].as_str().map(|text| redact(text, key)),
+                    "timestamp": record["timestamp"].as_u64(),
+                    "status": record["details"]["status"].as_u64(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let failure = json!({
+            "entryId": entry.id,
+            "timestamp": entry.created_at_ms,
+            "provider": response_field("provider"),
+            "model": response_field("model"),
+            "stopReason": reason.map(|text| redact(text, key)),
+            "diagnostics": diagnostics,
+        });
+        let size = serde_json::to_vec(&failure)?.len() + 1;
+        if diagnostics_bytes + size <= MAX_JSON_BYTES - 1024 {
+            diagnostics_bytes += size;
+            recent_errors.push(failure);
+        }
+    }
+    recent_errors.reverse();
+    let session_id = snapshot.map(|snapshot| snapshot.id);
+    let message_count = branch
+        .iter()
+        .filter(|entry| entry.kind == "message")
+        .count();
+    let mut report = json!({
+        "schemaVersion": 1,
+        "id": Uuid::new_v4(),
+        "createdAt": OffsetDateTime::now_utc().format(&Rfc3339)?,
+        "hint": redact(description, key),
+        "environment": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "session": {
+            "id": session_id, "included": include_session, "summaryIncluded": false,
+            "messageCount": message_count,
+        },
+    });
+    if let Some(model) = model {
+        report["model"] = model;
+    }
+    let diagnostics = json!({
+        "schemaVersion": 1,
+        "sessionId": session_id,
+        "entryCount": branch.len(),
+        "assistantMessageCount": assistant_count,
+        "assistant": recent_errors,
+        "crashes": [],
+    });
+    let mut data = multipart::Form::new()
+        .part("report.json", json_part("report.json", &report)?)
+        .part(
+            "diagnostics.json",
+            json_part("diagnostics.json", &diagnostics)?,
+        );
+    if include_session {
+        let snapshot = snapshot.context("No session conversation is available to attach")?;
+        data = data.part(
+            "session.jsonl",
+            multipart::Part::bytes(share_jsonl(snapshot, key)?)
+                .file_name("session.jsonl")
+                .mime_str("application/x-ndjson")?,
+        );
+    }
+    let request = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(45))
+        .build()?
+        .post(endpoint)
+        .multipart(data);
+    let request = match credential {
+        Some(credential) => request.bearer_auth(credential),
+        None => request,
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Submit bug report to vanora.dev")?;
+    let status = response.status();
+    ensure!(
+        status != StatusCode::UNAUTHORIZED,
+        "Vanora sign-in or API key was rejected"
+    );
+    ensure!(
+        status == StatusCode::CREATED,
+        "Vanora rejected the bug report (HTTP {status})"
+    );
+
+    #[derive(Deserialize)]
+    struct Receipt {
+        bug_report: ReportId,
+    }
+    #[derive(Deserialize)]
+    struct ReportId {
+        id: String,
+    }
+    let receipt: Receipt = response
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Invalid Vanora bug report response")?;
+    let id = receipt.bug_report.id;
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Invalid Vanora bug report ID"
+    );
+    Ok(id)
+}
+
+fn json_part(name: &str, value: &Value) -> Result<multipart::Part> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() <= MAX_JSON_BYTES, "{name} exceeds 512 KiB");
+    Ok(multipart::Part::bytes(bytes)
+        .file_name(name.to_owned())
+        .mime_str("application/json")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{SessionMetadata, SessionStore};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn posts_private_diagnostics_anonymously_and_attaches_text_only_by_choice() -> Result<()>
+    {
+        let workspace = tempfile::tempdir()?;
+        let store = SessionStore::project(workspace.path());
+        let session = store.create(SessionMetadata::empty())?;
+        store.append(
+            session.id,
+            "message",
+            json!({"type": "user", "payload": "private conversation text"}),
+        )?;
+        store.append(session.id, "message", json!({
+            "type": "assistant",
+            "payload": {
+                "text": "private model answer",
+                "replay": {"provider":"fixture", "model":"model", "api":"fixture", "stopReason":"error",
+                    "errorMessage":"request for fixture@example.invalid failed with opaque-fixture-credential",
+                    "diagnostics":[{"type":"failure","details":{"status":502,"body":"private response body"}}]},
+            },
+        }))?;
+        let snapshot = store.load(session.id)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/v1/bug-reports", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            for include_session in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buffer = [0; 4096];
+                let (header_len, body_len) = loop {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                        assert!(headers.starts_with("post /v1/bug-reports "));
+                        assert!(headers.contains("content-type: multipart/form-data; boundary="));
+                        assert_eq!(
+                            headers.contains("authorization: bearer fixture-vanora-key"),
+                            include_session
+                        );
+                        assert_eq!(headers.contains("authorization:"), include_session);
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap();
+                        break (end + 4, length);
+                    }
+                };
+                while raw.len() < header_len + body_len {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buffer[..n]);
+                }
+                let body = std::str::from_utf8(&raw[header_len..header_len + body_len]).unwrap();
+                for name in ["report.json", "diagnostics.json"] {
+                    assert!(body.contains(&format!("name=\"{name}\"; filename=\"{name}\"")));
+                }
+                assert!(body.contains("\"model\":\"model\""));
+                assert!(body.contains("\"status\":502"));
+                assert!(body.contains("\"stopReason\":\"error\""));
+                assert!(body.contains("Reproduction password=[redacted]"));
+                assert!(!body.contains("fixture-password"));
+                assert!(!body.contains("\"vanoraEnvironmentVariables\""));
+                assert!(!body.contains("\"errorMessage\""));
+                assert!(!body.contains("fixture@example.invalid"));
+                assert!(!body.contains("opaque-fixture-credential"));
+                assert!(!body.contains("private response body"));
+                assert_eq!(
+                    body.contains("name=\"session.jsonl\"; filename=\"session.jsonl\""),
+                    include_session
+                );
+                assert_eq!(body.contains("private conversation text"), include_session);
+                assert_eq!(body.contains("\"included\":true"), include_session);
+                let response = r#"{"ok":true,"bug_report":{"id":"receipt"}}"#;
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let description = "Reproduction password=fixture-password";
+        assert_eq!(
+            upload(&endpoint, None, Some(&snapshot), description, false).await?,
+            "receipt"
+        );
+        assert_eq!(
+            upload(
+                &endpoint,
+                Some("fixture-vanora-key"),
+                Some(&snapshot),
+                description,
+                true
+            )
+            .await?,
+            "receipt"
+        );
+        server.await?;
+        Ok(())
+    }
+}

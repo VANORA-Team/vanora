@@ -77,7 +77,7 @@ impl TokenSpeed {
     /// Takes the last speed the session saved with its responses, so a resumed session shows it
     /// before its next message. A session with no timed response leaves the live measurement
     /// alone.
-    pub(crate) fn adopt(&mut self, saved: &vanora_core::SessionTokenSpeed) {
+    pub(crate) fn adopt(&mut self, saved: &crate::runtime::SessionTokenSpeed) {
         if saved.responses == 0 {
             return;
         }
@@ -260,7 +260,7 @@ impl App {
         &mut self,
         tokens_before: u64,
         estimated_tokens_after: u64,
-        usage: Option<&vanora_core::ProviderUsage>,
+        usage: Option<&crate::runtime::ProviderUsage>,
     ) {
         self.last_turn_cache_read_tokens = None;
         if !self.notice_compaction_costs {
@@ -349,7 +349,7 @@ impl App {
             AgentEvent::MessageEnd { message } => {
                 let user_started = std::mem::take(&mut self.user_message_open);
                 if message["role"] == "custom"
-                    && message["customType"] == vanora_core::RUNTIME_NOTIFICATION_TYPE
+                    && message["customType"] == crate::runtime::RUNTIME_NOTIFICATION_TYPE
                     && message["display"] == true
                     && let Some(text) = message["content"].as_str()
                     && !crate::tui::is_internal_runtime_notification(text)

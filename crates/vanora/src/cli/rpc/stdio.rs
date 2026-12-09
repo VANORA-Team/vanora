@@ -5,10 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::runtime::{BashExecutionResult, SideAnswer};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use vanora_core::{BashExecutionResult, SideAnswer};
 use vanora_protocol::{
     BrowserControlRequest, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcStdioInput,
     SideQuestionControlRequest,

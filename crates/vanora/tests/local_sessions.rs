@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use vanora_core::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionStore};
+use vanora::runtime::{EntryId, SessionId, SessionMetadata, SessionSnapshot, SessionStore};
 
 const PROVIDER: &str = "headless-session-fixture";
 const MODEL: &str = "fixture-model";
@@ -80,7 +80,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
         "daemon failed to start: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
+    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))
         .expect("read endpoint")
         .expect("published endpoint");
     let log = fs::read_to_string(&log_path).expect("read daemon log");
@@ -99,7 +99,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
 
     let model = newly_created_remote_model(&owner).await;
     assert_eq!(model["provider"], "anthropic");
-    assert_eq!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+    assert_eq!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
     assert!(
         owner
             .list_sessions()
@@ -131,7 +131,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
 
     let model = newly_created_remote_model(&owner).await;
     assert_eq!(model["provider"], "openai");
-    assert_ne!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+    assert_ne!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
     assert!(
         owner
             .logout_provider("openai")
@@ -140,7 +140,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
     );
 
     let model = newly_created_remote_model(&owner).await;
-    assert_eq!(model["id"], vanora_core::SIGNED_OUT_MODEL_ID);
+    assert_eq!(model["id"], vanora::runtime::SIGNED_OUT_MODEL_ID);
 }
 
 #[test]
@@ -356,7 +356,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
         "start Core: {}",
         fs::read_to_string(startup_log)?
     );
-    let endpoint = vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
         .context("Core did not publish an endpoint")?;
     let url = reqwest::Url::parse(&endpoint.url)?;
     let actual = match url.host() {
@@ -474,7 +474,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
         );
         assert_eq!(
             newly_created_remote_model(&client).await["id"],
-            vanora_core::SIGNED_OUT_MODEL_ID
+            vanora::runtime::SIGNED_OUT_MODEL_ID
         );
         clients.push((paired, device));
     }
@@ -494,7 +494,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     let direct = lan.client(&settings)?;
     assert_eq!(
         newly_created_remote_model(&direct).await["id"],
-        vanora_core::SIGNED_OUT_MODEL_ID
+        vanora::runtime::SIGNED_OUT_MODEL_ID
     );
     revoke(lan_name)?;
     expired(
@@ -505,7 +505,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             .context("revoked direct credentials worked")?,
     );
     assert_eq!(
-        vanora_core::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+        vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
             .context("Core disappeared")?
             .pid,
         endpoint.pid,
@@ -1617,7 +1617,7 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
             })
     );
     let settings = project.1.join(".vanora/settings.json");
-    assert!(vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
+    assert!(vanora::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"].is_null());
 
     stdin
         .write_all(b"{\"type\":\"abort\",\"id\":\"abort\"}\n")
@@ -1626,7 +1626,7 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
     let save = read_scoped_rpc_response(&mut stdout, "save").await;
     assert_eq!(save["success"], true, "{save}");
     assert_eq!(
-        vanora_core::read_settings_value_at(&settings).unwrap()["enabledModels"],
+        vanora::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"],
         json!([format!("{PROVIDER}/{MODEL}:off")]),
     );
     drop(held_request);

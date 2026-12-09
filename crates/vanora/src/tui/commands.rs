@@ -1289,7 +1289,7 @@ fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(
     use std::process::{Command, Stdio};
 
     let mut child = Command::new(tool.program)
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .args(tool.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1640,7 +1640,7 @@ fn read_clipboard_text_with_tools() -> Option<String> {
 
     for tool in clipboard_text_read_tools() {
         let Ok(output) = Command::new(tool.program)
-            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .args(tool.args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1691,7 +1691,7 @@ fn run_clipboard_read_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
 
     let output = Command::new(program)
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -2395,7 +2395,7 @@ pub(crate) fn handle_tui_logout_command(app: &mut App, prompt: &str) -> bool {
         Err(message) => app.status = message,
         Ok(TuiLogoutCommand::List) => login::open_logout(app),
         Ok(TuiLogoutCommand::Provider(reference)) => {
-            let matches = vanora_core::match_login_provider(&reference);
+            let matches = crate::runtime::match_login_provider(&reference);
             match matches.as_slice() {
                 [] => {
                     app.status = format!("Unknown provider {:?}", sanitize_single_line(&reference))
@@ -2548,7 +2548,7 @@ pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prom
         return true;
     };
     let workspace = workspace.to_path_buf();
-    match vanora_core::plugins::project_plugin_trust(&workspace, settings_path) {
+    match crate::runtime::plugins::project_plugin_trust(&workspace, settings_path) {
         Ok(snapshot) => open_project_plugin_trust_picker(app, workspace, snapshot),
         Err(error) => {
             app.status = format!(
@@ -2701,7 +2701,7 @@ pub(crate) fn handle_tui_sandbox_command(
 }
 
 async fn local_sandbox_status(workspace: &Path) -> (Option<String>, String) {
-    match vanora_core::sandbox_admin::SandboxAdmin::from_environment() {
+    match crate::runtime::sandbox_admin::SandboxAdmin::from_environment() {
         Ok(admin) => {
             let report = admin.status(workspace).await.report();
             (Some(report.markdown), report.headline)
@@ -2754,12 +2754,12 @@ pub(crate) fn handle_tui_export_command(
     app.status = "Exporting session…".to_owned();
     clear_submitted_command(app, prompt);
     let format = if output_path.as_deref().is_some_and(is_jsonl_export_path) {
-        vanora_core::SessionExportFormat::Jsonl
+        crate::runtime::SessionExportFormat::Jsonl
     } else {
-        vanora_core::SessionExportFormat::Html
+        crate::runtime::SessionExportFormat::Html
     };
     tokio::spawn(async move {
-        use vanora_core::SessionExportFormat;
+        use crate::runtime::SessionExportFormat;
         let result = match source {
             SessionExportSource::Local(reader) => {
                 tokio::task::spawn_blocking(move || match format {
@@ -2784,10 +2784,12 @@ pub(crate) async fn export_remote_session(
     client: RemoteServerClient,
     id: SessionId,
     output_path: Option<String>,
-    format: vanora_core::SessionExportFormat,
+    format: crate::runtime::SessionExportFormat,
 ) -> Result<PathBuf> {
+    use crate::runtime::{
+        SessionExportFormat, check_export_destination, resolve_session_export_path,
+    };
     use tokio::io::AsyncWriteExt as _;
-    use vanora_core::{SessionExportFormat, check_export_destination, resolve_session_export_path};
 
     let (destination, file) = tokio::task::spawn_blocking(move || {
         let cwd = std::env::current_dir().context("find local export directory")?;
@@ -3062,7 +3064,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::FollowUpMode => queue_mode_label(app.follow_up_mode).to_owned(),
         SettingsRow::Transport => app.preferred_transport.as_str().to_owned(),
         SettingsRow::HttpIdleTimeout => {
-            vanora_core::format_http_idle_timeout(app.http_idle_timeout_ms)
+            crate::runtime::format_http_idle_timeout(app.http_idle_timeout_ms)
         }
         SettingsRow::EditorPadding => app.editor_padding_x.to_string(),
         SettingsRow::OutputPadding => app.output_pad.to_string(),
@@ -3159,16 +3161,17 @@ pub(crate) fn open_model_thinking_picker(app: &mut App) {
 
 /// Open the per-model thinking picker against an explicit settings file.
 pub(crate) fn open_model_thinking_picker_at(app: &mut App, settings_path: PathBuf) {
-    let (overrides, read_error) = match vanora_core::read_model_thinking_levels_at(&settings_path) {
-        Ok(overrides) => (overrides, None),
-        Err(error) => (
-            BTreeMap::new(),
-            Some(format!(
-                "Could not read model thinking overrides: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            )),
-        ),
-    };
+    let (overrides, read_error) =
+        match crate::runtime::read_model_thinking_levels_at(&settings_path) {
+            Ok(overrides) => (overrides, None),
+            Err(error) => (
+                BTreeMap::new(),
+                Some(format!(
+                    "Could not read model thinking overrides: {}",
+                    sanitize_terminal_text(&format!("{error:#}"))
+                )),
+            ),
+        };
     let models = app.model_autocomplete_items.clone();
     let selected = app
         .current_model_value
@@ -3847,7 +3850,7 @@ pub(crate) fn discover_prompt_resources(
     settings_prompt_paths: &[PathBuf],
     settings_skill_paths: &[PathBuf],
 ) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
-    vanora_core::workspace_resources::discover_workspace_catalogs(
+    crate::runtime::workspace_resources::discover_workspace_catalogs(
         tool_dir,
         agent_user_dir.parent(),
         true,
@@ -3990,7 +3993,7 @@ pub(crate) fn handle_tui_reload_command(
                 return true;
             };
             let (templates, skills) =
-                vanora_core::workspace_resources::discover_workspace_catalogs_with_trust(
+                crate::runtime::workspace_resources::discover_workspace_catalogs_with_trust(
                     resources
                         .workspace_trusted
                         .then_some(resources.directory.as_path()),
@@ -4177,7 +4180,7 @@ pub(crate) fn handle_tui_session_info_command(
 /// A local session's own handle on its name, with what reports a change made through it the way
 /// the session's worker reports one.
 pub(crate) struct LiveSessionName<'a> {
-    pub(crate) control: &'a vanora_core::SessionNameHandle,
+    pub(crate) control: &'a crate::runtime::SessionNameHandle,
     pub(crate) tab_id: usize,
     pub(crate) event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
 }

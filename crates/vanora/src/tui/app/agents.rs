@@ -5,10 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use vanora_core::{
+use crate::runtime::{
     SubagentHistoryEntry, SubagentHistoryPage, SubagentStepStatus, TeamSessionHistory,
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
 
@@ -469,7 +469,7 @@ pub(crate) fn workspace_dir_name(workspace: &str) -> Option<String> {
 }
 
 /// Whether `session` carries an explicit human name or first-message title.
-pub(crate) fn team_session_has_name_or_title(session: &vanora_core::TeamSession) -> bool {
+pub(crate) fn team_session_has_name_or_title(session: &crate::runtime::TeamSession) -> bool {
     session
         .name
         .as_deref()
@@ -482,7 +482,7 @@ pub(crate) fn team_session_has_name_or_title(session: &vanora_core::TeamSession)
 
 /// A team session's human-readable name: its name, else the start of its first message, else its
 /// workspace directory name, else a generic label (never a raw session UUID).
-pub(crate) fn team_session_label(session: &vanora_core::TeamSession) -> String {
+pub(crate) fn team_session_label(session: &crate::runtime::TeamSession) -> String {
     session
         .name
         .as_deref()
@@ -521,7 +521,7 @@ pub(crate) fn team_task_owner_label(app: &App, owner: &str) -> String {
 
 /// What a waiting board task waits on, using the dependency task's title instead of its ID.
 pub(crate) fn team_task_dependency_label(
-    tasks: &[vanora_core::TeamTask],
+    tasks: &[crate::runtime::TeamTask],
     depends_on: &[String],
 ) -> String {
     let blocking = depends_on
@@ -636,13 +636,13 @@ impl App {
         }
     }
 
-    pub(crate) fn team_session(&self, id: &str) -> Option<&vanora_core::TeamSession> {
+    pub(crate) fn team_session(&self, id: &str) -> Option<&crate::runtime::TeamSession> {
         self.team_sessions.iter().find(|session| session.id == id)
     }
 
     /// Take in the team as the session reads it: its name, its other members and its board. A
     /// page open on a member that left closes, the way a page on a dropped run does.
-    pub(crate) fn apply_team_snapshot(&mut self, team: vanora_core::TeamSnapshot) {
+    pub(crate) fn apply_team_snapshot(&mut self, team: crate::runtime::TeamSnapshot) {
         self.team_name = team.team;
         self.team_member = team.member;
         self.team_sessions = team.sessions;

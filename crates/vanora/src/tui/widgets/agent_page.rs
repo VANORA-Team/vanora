@@ -8,14 +8,14 @@
 //! its script started; each opens into the agent or the run the reader picks. A team session's
 //! page reads the same way, from the conversation the session saved, after the tasks it owns.
 
-use ratatui::{
-    style::{Modifier, Style},
-    text::Line,
-};
-use vanora_core::{
+use crate::runtime::{
     BackgroundSubagentSnapshot, SubagentHistoryEntry, SubagentHistoryEvent, SubagentNoticeLevel,
     SubagentStepSnapshot, SubagentStepStatus, SubagentToolCall, SubagentToolStatus, TeamSession,
     WorkflowRunSnapshot,
+};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Line,
 };
 
 use crate::tui::{
@@ -700,7 +700,7 @@ fn summary_rows(
             ))
         }
         Some(history) if history.loaded => {
-            if run.status == vanora_core::BackgroundSubagentStatus::Interrupted {
+            if run.status == crate::runtime::BackgroundSubagentStatus::Interrupted {
                 Some((
                     "This run was restored after a restart; what its agent did was not kept."
                         .to_owned(),
@@ -999,7 +999,7 @@ fn process_page(page: &mut Page, process: &crate::tui::BackgroundProcessSnapshot
 /// A team session: the shared tasks it owns, then what it did, read from the conversation it
 /// saved, the way an agent's history reads.
 fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
-    let working = session.status == vanora_core::TeamSessionStatus::Working;
+    let working = session.status == crate::runtime::TeamSessionStatus::Working;
     page.line(title_line(
         if working { "●" } else { "○" },
         if working { "accent" } else { "muted" },

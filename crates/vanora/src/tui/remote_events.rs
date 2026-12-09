@@ -1,7 +1,7 @@
 //! Decode the server's Pi-shaped stream into the events used by the TUI.
 
+use crate::runtime::{AgentEvent, AssistantStreamEvent, ProviderUsage};
 use serde_json::{Map, Value, json};
-use vanora_core::{AgentEvent, AssistantStreamEvent, ProviderUsage};
 
 use super::*;
 

@@ -94,11 +94,11 @@ struct StartArgs {
     model: Option<String>,
     /// Set the host approval policy for new sessions.
     #[arg(long, value_name = "POLICY")]
-    approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
+    approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
 }
 
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
-    let path = vanora_core::daemon::daemon_file_path()?;
+    let path = crate::runtime::daemon::daemon_file_path()?;
     match args.command {
         Command::Start(mut args) => {
             if args.lan && args.listen.is_none() {
@@ -148,7 +148,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
         }
         Command::Tasks { id } => {
             let records =
-                vanora_server::read_local_host_tasks(&super::user_config_dir()?, id.as_deref())?;
+                crate::server::read_local_host_tasks(&super::user_config_dir()?, id.as_deref())?;
             if let Some(id) = id {
                 let task = records
                     .first()
@@ -191,7 +191,7 @@ async fn start_pairing_core(
     requested: Option<SocketAddr>,
     transport: HostTransport,
 ) -> Result<PathBuf> {
-    let path = vanora_core::daemon::daemon_file_path()?;
+    let path = crate::runtime::daemon::daemon_file_path()?;
     let relay = transport == HostTransport::Relay;
     if let Some(address) = requested {
         ensure!(
@@ -240,7 +240,7 @@ async fn start_relay_and_invite(
 ) -> Result<(RelayInvitation, RemoteServerClient)> {
     let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
     if settings.uses_vanora_account() {
-        vanora_core::resolve_vanora_relay_token().await?;
+        crate::runtime::resolve_vanora_relay_token().await?;
     }
     let path =
         start_pairing_core(tool_dir, options.listen_address()?, HostTransport::Relay).await?;
@@ -464,7 +464,7 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
 }
 
 pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
-    let path = vanora_core::daemon::daemon_file_path()?;
+    let path = crate::runtime::daemon::daemon_file_path()?;
     pairing_admin(&path).map(|(_, _, client)| client)
 }
 

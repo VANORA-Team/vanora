@@ -10,8 +10,8 @@ use std::{
     task::{Context as TaskContext, Poll},
 };
 
+use crate::runtime::{SessionImport, SessionSnapshot, plugins::discover_tui_wasm_plugins};
 use tokio::io::AsyncWrite;
-use vanora_core::{SessionImport, SessionSnapshot, plugins::discover_tui_wasm_plugins};
 use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
 use vanora_wasm_host::SessionCtx;
 
@@ -760,7 +760,10 @@ fn recent_messages_from_snapshot(snapshot: &SessionSnapshot, limit: usize) -> Re
         let payload = entry.data.get("payload");
         match kind {
             "user" | "user_with_images" | "user_at" => {
-                if entry.data.get(vanora_core::RPC_BASH_DATA_FIELD).is_some()
+                if entry
+                    .data
+                    .get(crate::runtime::RPC_BASH_DATA_FIELD)
+                    .is_some()
                     || entry
                         .data
                         .get("vanoraRpcBash")

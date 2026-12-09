@@ -1,8 +1,8 @@
 //! Consent and submission for the /bug command.
 
 use super::*;
+use crate::runtime::bug_report::submit_bug_report;
 use crate::tui::{session_share::load_session_snapshot, slash_commands::CommandContext};
-use vanora_core::bug_report::submit_bug_report;
 
 pub(crate) struct BugReportPrompt {
     pub(crate) description: String,

@@ -534,9 +534,9 @@ fn skill_command_parts(prompt: &str) -> Option<(&str, &str)> {
 ///
 /// A failed save reports the error and leaves the settings row value unchanged.
 pub(crate) fn set_http_idle_timeout(app: &mut App, settings_path: &Path, timeout_ms: u64) {
-    match vanora_core::persist_http_idle_timeout_at(settings_path, Some(timeout_ms)) {
+    match crate::runtime::persist_http_idle_timeout_at(settings_path, Some(timeout_ms)) {
         Ok(()) => {
-            vanora_core::configure_http_idle_timeout(timeout_ms);
+            crate::runtime::configure_http_idle_timeout(timeout_ms);
             app.http_idle_timeout_ms = timeout_ms;
             app.status = format!(
                 "HTTP idle timeout: {}",
@@ -564,7 +564,7 @@ pub(crate) fn set_preferred_transport(
     transport: PreferredTransport,
     local_session: bool,
 ) {
-    match vanora_core::persist_preferred_transport_at(settings_path, Some(transport)) {
+    match crate::runtime::persist_preferred_transport_at(settings_path, Some(transport)) {
         Ok(()) if local_session => {
             app.preferred_transport = transport;
             let _ = setting_tx.send(SessionSettingRequest::Transport(transport));
@@ -597,7 +597,7 @@ pub(crate) fn set_install_telemetry(
     enabled: bool,
     local_session: bool,
 ) {
-    match vanora_core::persist_install_telemetry_at(settings_path, Some(enabled)) {
+    match crate::runtime::persist_install_telemetry_at(settings_path, Some(enabled)) {
         Ok(()) if local_session => {
             app.install_telemetry = enabled;
             let _ = setting_tx.send(SessionSettingRequest::InstallTelemetry(enabled));
@@ -697,10 +697,10 @@ fn attach_to_daemon(args: &mut Args) -> Result<()> {
 
 /// Reads the daemon's published endpoint, starting the daemon when the
 /// discovery file is missing or names a process that is gone.
-fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
-    let path = vanora_core::daemon::daemon_file_path()?;
-    if let Ok(Some(endpoint)) = vanora_core::daemon::read_daemon_endpoint(&path)
-        && vanora_core::daemon::endpoint_is_live(endpoint.pid)
+fn resolve_daemon_endpoint() -> Result<crate::runtime::daemon::DaemonEndpoint> {
+    let path = crate::runtime::daemon::daemon_file_path()?;
+    if let Ok(Some(endpoint)) = crate::runtime::daemon::read_daemon_endpoint(&path)
+        && crate::runtime::daemon::endpoint_is_live(endpoint.pid)
     {
         return Ok(endpoint);
     }
@@ -708,7 +708,7 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
     // failure, so this needs no second wait loop.
     let executable = env::current_exe().context("locate the vanora executable")?;
     let output = std::process::Command::new(executable)
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .arg("daemon")
         .arg("start")
         .output()
@@ -719,8 +719,8 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::daemon::DaemonEndpoint> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    vanora_core::daemon::read_daemon_endpoint(&path)?
-        .filter(|endpoint| vanora_core::daemon::endpoint_is_live(endpoint.pid))
+    crate::runtime::daemon::read_daemon_endpoint(&path)?
+        .filter(|endpoint| crate::runtime::daemon::endpoint_is_live(endpoint.pid))
         .context("the Vanora daemon did not publish its endpoint")
 }
 
@@ -753,7 +753,7 @@ async fn run_with_args(
 ) -> Result<()> {
     let _clipboard_owner = SystemClipboard::acquire();
     if let Some(agent_dir) = args.agent_dir.clone() {
-        vanora_core::set_agent_dir_override(Some(agent_dir));
+        crate::runtime::set_agent_dir_override(Some(agent_dir));
     }
     if args.daemon {
         attach_to_daemon(&mut args)?;
@@ -913,7 +913,7 @@ async fn run_with_args(
             }
             let session_id = raw_session
                 .trim()
-                .parse::<vanora_core::SessionId>()
+                .parse::<crate::runtime::SessionId>()
                 .with_context(|| {
                     format!("invalid local --session ID {raw_session:?}; pass a session UUID")
                 })?;
@@ -923,7 +923,7 @@ async fn run_with_args(
         let mut tool_dir = args.tool_dir();
         let user_config_dir = user_config_dir()?;
         let workspace_trust =
-            vanora_core::workspace_trust::WorkspaceTrustStore::new(&user_config_dir);
+            crate::runtime::workspace_trust::WorkspaceTrustStore::new(&user_config_dir);
         let mut trust = workspace_trust.status(&tool_dir)?;
         let mut vanora_settings = if trust.allows_project_resources() {
             VanoraSettings::load(&trust.workspace, &user_config_dir)
@@ -938,8 +938,10 @@ async fn run_with_args(
             // One read serves the working directory, the model selection, and the transcript the
             // tab starts from, instead of parsing the same session three times.
             let mut snapshot = store.load(id);
-            if matches!(snapshot, Err(vanora_core::SessionError::SessionNotFound(_)))
-                && interactive
+            if matches!(
+                snapshot,
+                Err(crate::runtime::SessionError::SessionNotFound(_))
+            ) && interactive
                 && trust.trusted.is_none()
             {
                 // A previously configured project store is only visible after workspace review.
@@ -960,7 +962,7 @@ async fn run_with_args(
             }
             let snapshot = snapshot.with_context(|| format!("load session {id}"))?;
             if !explicit_tool_dir
-                && let Some(cwd) = vanora_core::session_working_directory(&snapshot)
+                && let Some(cwd) = crate::runtime::session_working_directory(&snapshot)
             {
                 tool_dir = cwd;
                 args.tool_dir = Some(tool_dir.clone());
@@ -1050,7 +1052,7 @@ async fn run_with_args(
             .provider
             .clone()
             .or_else(|| env::var("VANORA_PROVIDER").ok());
-        vanora_core::restore_cached_model_catalogs();
+        crate::runtime::restore_cached_model_catalogs();
         let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
         startup_warnings.extend(model_config_warnings);
         let requested_provider = provider_name
@@ -1089,7 +1091,7 @@ async fn run_with_args(
                 let provider = requested_provider
                     .context("select a provider with --provider or VANORA_PROVIDER")?;
                 validate_provider_api(&provider, args.api)?;
-                let mut auth = vanora_core::check_provider_auth(
+                let mut auth = crate::runtime::check_provider_auth(
                     provider.clone(),
                     args.api_key.clone(),
                     args.base_url.as_deref(),
@@ -1098,10 +1100,12 @@ async fn run_with_args(
                 .await?;
                 if provider.id() == "vanora"
                     && auth.configured
-                    && vanora_core::configured_chat_models_for_provider(&provider, &auth, args.api)
-                        .is_empty()
+                    && crate::runtime::configured_chat_models_for_provider(
+                        &provider, &auth, args.api,
+                    )
+                    .is_empty()
                 {
-                    auth = vanora_core::resolve_provider_auth(
+                    auth = crate::runtime::resolve_provider_auth(
                         provider.clone(),
                         args.api_key.clone(),
                         args.base_url.as_deref(),
@@ -1111,18 +1115,19 @@ async fn run_with_args(
                 }
                 if !scope_patterns.is_empty() {
                     explicit_scope_records =
-                        Some(vanora_core::configured_chat_models_for_provider(
+                        Some(crate::runtime::configured_chat_models_for_provider(
                             &provider, &auth, args.api,
                         ));
                 }
-                let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
+                let auth =
+                    crate::runtime::apply_configured_model_auth(&provider, model, auth).await?;
                 let mut autocomplete_models = model_config.chat_models(provider.id())?;
                 if let Some(api) = args.api {
                     autocomplete_models.retain(|candidate| candidate.api == api.as_str());
                 }
                 (provider, model.clone(), auth, autocomplete_models)
             } else {
-                let mut candidates = vanora_core::configured_chat_models_with_diagnostics(
+                let mut candidates = crate::runtime::configured_chat_models_with_diagnostics(
                     requested_provider.clone(),
                     args.api,
                     args.api_key.clone(),
@@ -1140,15 +1145,16 @@ async fn run_with_args(
                         .any(|candidate| candidate.provider.id() == "vanora")
                     && let Ok(vanora_provider) = "vanora".parse::<ProviderKind>()
                 {
-                    let vanora_candidates = vanora_core::configured_chat_models_with_diagnostics(
-                        Some(vanora_provider),
-                        args.api,
-                        None,
-                        args.base_url.as_deref(),
-                        Some(model_config.as_ref()),
-                        |warning| startup_warnings.push(warning),
-                    )
-                    .await;
+                    let vanora_candidates =
+                        crate::runtime::configured_chat_models_with_diagnostics(
+                            Some(vanora_provider),
+                            args.api,
+                            None,
+                            args.base_url.as_deref(),
+                            Some(model_config.as_ref()),
+                            |warning| startup_warnings.push(warning),
+                        )
+                        .await;
                     match vanora_candidates {
                         Ok(extra) => candidates.extend(extra),
                         Err(error) => startup_warnings
@@ -1163,10 +1169,10 @@ async fn run_with_args(
                     &candidates,
                     configured_default_model.as_deref(),
                 )
-                .or_else(|| vanora_core::select_configured_chat_model(&candidates));
+                .or_else(|| crate::runtime::select_configured_chat_model(&candidates));
                 match selected {
                     Some((selected_provider, selected_model)) => {
-                        let auth = vanora_core::apply_configured_model_auth(
+                        let auth = crate::runtime::apply_configured_model_auth(
                             &selected_provider.provider,
                             &selected_model.id,
                             selected_provider.auth.clone(),
@@ -1198,11 +1204,11 @@ async fn run_with_args(
                     // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
                     None => {
                         signed_out = true;
-                        let (provider, model) = vanora_core::signed_out_placeholder_model()?;
+                        let (provider, model) = crate::runtime::signed_out_placeholder_model()?;
                         (
                             provider,
                             model,
-                            vanora_core::ResolvedProviderAuth::default(),
+                            crate::runtime::ResolvedProviderAuth::default(),
                             autocomplete_models,
                         )
                     }
@@ -1229,7 +1235,7 @@ async fn run_with_args(
             .iter()
             .find(|record| record.provider == provider.id() && record.id == model)
             .cloned()
-            .or_else(|| vanora_core::model_catalog::find_model(provider.id(), &model));
+            .or_else(|| crate::runtime::model_catalog::find_model(provider.id(), &model));
         let thinking_autocomplete_items = model_record.as_ref().map_or_else(
             || prompt_model_thinking_items(false, None),
             |record| {
@@ -1294,11 +1300,11 @@ async fn run_with_args(
                 event_tx: event_tx.clone(),
             };
             tokio::spawn(async move {
-                if let Err(error) = vanora_core::refresh_provider_model_catalog_with_diagnostics(
+                if let Err(error) = crate::runtime::refresh_provider_model_catalog_with_diagnostics(
                     &catalog_provider,
                     catalog_key.as_deref(),
                     catalog_base.as_deref(),
-                    Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+                    Duration::from_millis(crate::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
                     |warning| sink.report_warning(warning),
                 )
                 .await
@@ -1351,7 +1357,7 @@ async fn run_with_args(
                 .map(|(_, path)| path),
         );
         let (prompt_templates, skills) =
-            vanora_core::workspace_resources::discover_workspace_catalogs_with_trust(
+            crate::runtime::workspace_resources::discover_workspace_catalogs_with_trust(
                 workspace_trusted.then_some(tool_dir.as_path()),
                 agent_user_dir.parent(),
                 true,
@@ -1365,7 +1371,7 @@ async fn run_with_args(
             let scope_records = explicit_scope_records
                 .as_deref()
                 .unwrap_or(&autocomplete_models);
-            let resolved = vanora_core::resolve_model_scope(&scope_patterns, scope_records);
+            let resolved = crate::runtime::resolve_model_scope(&scope_patterns, scope_records);
             for diagnostic in &resolved.diagnostics {
                 startup_warnings.push(diagnostic.message.clone());
             }
@@ -1544,7 +1550,7 @@ async fn run_with_args(
                     &tui_plugin_workspace,
                     config_dir,
                     &args.plugins,
-                    vanora_core::workspace_trust::WorkspaceTrustStore::new(config_dir)
+                    crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir)
                         .status(&tui_plugin_workspace)
                         .is_ok_and(|status| status.allows_project_resources()),
                     trust_project,
@@ -3717,10 +3723,10 @@ async fn run_with_args(
                                 }
                             } else {
                                 let result = if models.is_empty() {
-                                    vanora_core::clear_enabled_models()
+                                    crate::runtime::clear_enabled_models()
                                 } else {
-                                    vanora_core::persist_enabled_models(
-                                        &vanora_core::scoped_model_patterns(&models),
+                                    crate::runtime::persist_enabled_models(
+                                        &crate::runtime::scoped_model_patterns(&models),
                                     )
                                 };
                                 if result.is_ok()
@@ -4441,7 +4447,7 @@ async fn run_with_args(
 /// Build a secret-free `argv` suitable for OSC 7577 terminal-managed resume.
 fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
     let mut argv = vec!["vanora".to_owned()];
-    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+    if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
         argv.push("--agent-dir".to_owned());
         argv.push(agent_dir.to_string_lossy().into_owned());
     }

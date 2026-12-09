@@ -79,8 +79,8 @@ async fn refresh_model_catalog_items(
 ) -> ModelCatalogRefreshResult {
     // Core's default refresh options are network-enabled and non-forcing; the explicit
     // timeout keeps this interactive refresh bounded like the startup refresh.
-    let timeout = Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS);
-    vanora_core::refresh_provider_model_catalog_with_diagnostics(
+    let timeout = Duration::from_millis(crate::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS);
+    crate::runtime::refresh_provider_model_catalog_with_diagnostics(
         provider,
         None,
         None,

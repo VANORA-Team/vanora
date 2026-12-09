@@ -5,8 +5,8 @@ use super::*;
 #[test]
 fn permissions_picker_shows_the_active_granular_approval_categories() {
     let approval = "granular:rules,project-mcp".parse().unwrap();
-    let axes = vanora_core::permissions::PermissionAxes::new(
-        vanora_core::permissions::SandboxMode::WorkspaceWrite,
+    let axes = crate::runtime::permissions::PermissionAxes::new(
+        crate::runtime::permissions::SandboxMode::WorkspaceWrite,
         approval,
     );
     let description = permission_settings_description(&permission_settings(axes));
@@ -588,14 +588,14 @@ fn settings_http_idle_timeout_cycles_and_persists() {
         let timeout_ms = next_http_idle_timeout(app.http_idle_timeout_ms);
         run::set_http_idle_timeout(&mut app, &path, timeout_ms);
         assert_eq!(app.http_idle_timeout_ms, expected);
-        assert_eq!(vanora_core::http_idle_timeout_ms(), expected);
+        assert_eq!(crate::runtime::http_idle_timeout_ms(), expected);
         assert_eq!(
-            vanora_core::http_idle_timeout_at(&path).unwrap(),
+            crate::runtime::http_idle_timeout_at(&path).unwrap(),
             Some(expected)
         );
         assert_eq!(
             settings_row_value(&app, SettingsRow::HttpIdleTimeout),
-            vanora_core::format_http_idle_timeout(expected)
+            crate::runtime::format_http_idle_timeout(expected)
         );
     }
     assert_eq!(app.status, "HTTP idle timeout: 5 min");
@@ -678,7 +678,7 @@ fn settings_transport_cycles_persists_and_notifies_the_session() {
         run::set_preferred_transport(&mut app, &path, &setting_tx, expected, true);
         assert_eq!(app.preferred_transport, expected);
         assert_eq!(
-            vanora_core::read_preferred_transport_at(&path).unwrap(),
+            crate::runtime::read_preferred_transport_at(&path).unwrap(),
             Some(expected)
         );
         assert_eq!(
@@ -739,7 +739,7 @@ fn settings_transport_persists_without_applying_to_a_remote_session() {
     assert_eq!(app.preferred_transport, PreferredTransport::Auto);
     assert_eq!(settings_row_value(&app, SettingsRow::Transport), "auto");
     assert_eq!(
-        vanora_core::read_preferred_transport_at(&path).unwrap(),
+        crate::runtime::read_preferred_transport_at(&path).unwrap(),
         Some(PreferredTransport::WebsocketCached)
     );
     assert!(setting_rx.try_recv().is_err());
@@ -786,7 +786,7 @@ fn settings_install_telemetry_toggles_persists_and_notifies_the_session() {
         "false"
     );
     assert_eq!(
-        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        crate::runtime::read_install_telemetry_at(&path).unwrap(),
         Some(false)
     );
     match setting_rx.try_recv() {
@@ -803,7 +803,7 @@ fn settings_install_telemetry_toggles_persists_and_notifies_the_session() {
     run::set_install_telemetry(&mut app, &path, &setting_tx, true, true);
     assert!(app.install_telemetry);
     assert_eq!(
-        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        crate::runtime::read_install_telemetry_at(&path).unwrap(),
         Some(true)
     );
     match setting_rx.try_recv() {
@@ -857,7 +857,7 @@ fn settings_install_telemetry_persists_without_applying_to_a_remote_session() {
         "true"
     );
     assert_eq!(
-        vanora_core::read_install_telemetry_at(&path).unwrap(),
+        crate::runtime::read_install_telemetry_at(&path).unwrap(),
         Some(false)
     );
     assert!(setting_rx.try_recv().is_err());
@@ -976,7 +976,7 @@ fn model_thinking_picker_writes_a_level_and_clears_the_override() {
         ModelThinkingStage::Models
     ));
     assert_eq!(
-        vanora_core::read_model_thinking_levels_at(&path).unwrap(),
+        crate::runtime::read_model_thinking_levels_at(&path).unwrap(),
         BTreeMap::from([(
             "anthropic/claude".to_owned(),
             ThinkingSelection::Level(ThinkingLevel::High),
@@ -1009,7 +1009,7 @@ fn model_thinking_picker_writes_a_level_and_clears_the_override() {
     );
 
     assert!(
-        vanora_core::read_model_thinking_levels_at(&path)
+        crate::runtime::read_model_thinking_levels_at(&path)
             .unwrap()
             .is_empty()
     );
@@ -1184,7 +1184,7 @@ fn warnings_picker_enter_toggles_and_persists() {
     );
     assert!(!app.anthropic_extra_usage_warning);
     assert_eq!(
-        vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
+        crate::runtime::read_anthropic_extra_usage_warning_at(&path).unwrap(),
         Some(false)
     );
     assert_eq!(settings_row_value(&app, SettingsRow::Warnings), "off");
@@ -1196,7 +1196,7 @@ fn warnings_picker_enter_toggles_and_persists() {
     );
     assert!(app.anthropic_extra_usage_warning);
     assert_eq!(
-        vanora_core::read_anthropic_extra_usage_warning_at(&path).unwrap(),
+        crate::runtime::read_anthropic_extra_usage_warning_at(&path).unwrap(),
         Some(true)
     );
     assert!(

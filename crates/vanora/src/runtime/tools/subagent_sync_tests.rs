@@ -1,0 +1,1083 @@
+use std::collections::HashSet;
+use std::fs;
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::*;
+use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+use crate::runtime::provider::{ProviderRequestOptions, ProviderTransport};
+use crate::runtime::tool_command::LocalToolCommandExecutor;
+
+fn sse(event: &str, data: serde_json::Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+pub(crate) fn text_response(text: &str) -> Vec<u8> {
+    agent_response(json!({"type": "text", "text": text}), "end_turn").body
+}
+
+fn agent_response(block: Value, stop_reason: &str) -> MockResponse {
+    let body = [
+        sse(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_sync",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": "test-model",
+                    "stop_reason": null,
+                    "usage": {"input_tokens": 1, "output_tokens": 0}
+                }
+            }),
+        ),
+        sse(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        ),
+        sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        sse(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason},
+                "usage": {"output_tokens": 1}
+            }),
+        ),
+        sse("message_stop", json!({"type": "message_stop"})),
+    ]
+    .concat();
+    MockResponse::new(200, body)
+}
+
+fn sync_test_config(root: &Path, transport: Arc<dyn ProviderTransport>) -> SubagentConfig {
+    SubagentConfig {
+        provider: "anthropic".parse().expect("provider"),
+        api: None,
+        model: "test-model".to_owned(),
+        api_key: "test-key".to_owned(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        agent_user_dir: root.join("agents"),
+        agent_project_dir: root.join("project-agents"),
+        plugin_subagent_paths: Vec::new(),
+        subagent_models: Default::default(),
+        fork_messages: Default::default(),
+        request_options: ProviderRequestOptions {
+            http_transport: Some(transport),
+            ..Default::default()
+        },
+        provider_overrides: Default::default(),
+        codemode_mode: crate::runtime::CodeModeMode::On,
+        codemode_inline_budget: None,
+        tool_execution_mode: crate::runtime::ToolExecutionMode::Sequential,
+        system_prompt: "test system prompt".to_owned(),
+        origin: None,
+        team: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn sync_agent_returns_the_child_output() {
+    let transport = MockTransport::with_responses(vec![agent_response(
+        json!({"type":"text", "text":"sync-ok"}),
+        "end_turn",
+    )]);
+    let directory = tempfile::tempdir().expect("temporary workspace");
+    let root = directory.path();
+    let agents = root.join("agents");
+    fs::create_dir_all(&agents).expect("agent directory");
+    fs::write(
+        agents.join("worker.toml"),
+        "name = \"worker\"\ndescription = \"sync test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
+    )
+    .expect("agent definition");
+    let workspace = ToolWorkspace::local(root).expect("tool workspace");
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let cancellation = CancellationToken::new();
+    let result = super::run_subagents(
+        &json!({"agent": "worker", "task": "say hi", "background": false}),
+        root,
+        &workspace,
+        &executor,
+        super::ChildPermission {
+            axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
+            workflow: None,
+            on_task_started: None,
+        },
+        None,
+        &mut HashSet::new(),
+        &config,
+        None,
+        None,
+        &cancellation,
+        &mut SubagentToolMetadata::default(),
+    )
+    .await
+    .expect("sync agent");
+    assert!(!result.1, "{}", result.0);
+    assert!(result.0.contains("sync-ok"), "{}", result.0);
+    assert!(!result.0.contains("Started background"), "{}", result.0);
+}
+
+#[tokio::test]
+async fn direct_agent_writes_to_an_approved_non_git_directory() {
+    let backend = tempfile::tempdir().unwrap();
+    let frontend = tempfile::tempdir().unwrap();
+    let root = backend.path();
+    let frontend = frontend.path().canonicalize().unwrap();
+    let transport = MockTransport::with_responses(vec![
+        agent_response(
+            json!({
+                "type": "tool_use", "id": "write_frontend", "name": "write",
+                "input": {"path":"index.html", "content":"frontend"}
+            }),
+            "tool_use",
+        ),
+        agent_response(
+            json!({"type":"text", "text":"frontend finished"}),
+            "end_turn",
+        ),
+    ]);
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let manager = BackgroundSubagentManager::new();
+    let (interaction, mut requests) = InteractionClient::channel();
+    let permission = || {
+        ChildPermission::inherit(&SessionPermissions::new(
+            crate::runtime::legacy_permission_preset(PermissionMode::Ask),
+            PermissionRules::empty(),
+            false,
+        ))
+    };
+    let cancellation = CancellationToken::new();
+    let mut grants = HashSet::new();
+    let started = run_task_tool(
+        "start",
+        &json!({"agent":"worker","task":"Build the frontend","cwd":frontend,"isolation":"direct"}),
+        root,
+        &workspace,
+        &executor,
+        permission(),
+        Some(&interaction),
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    )
+    .await
+    .unwrap();
+    let id = started.details.as_ref().unwrap()["taskId"]
+        .as_str()
+        .unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let crate::runtime::interaction::InteractionEvent::Request(request) =
+                requests.recv().await.unwrap()
+            {
+                break request;
+            }
+        }
+    })
+    .await
+    .expect("target directory approval");
+    assert!(matches!(
+        request.kind(),
+        InteractionKind::Permission { tool_name, input, .. }
+          if tool_name == "workflow_directory" && input["path"] == json!(frontend)
+    ));
+    let waiting = run_task_tool(
+        "result",
+        &json!({"taskId":id,"timeoutMs":10}),
+        root,
+        &workspace,
+        &executor,
+        permission(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    )
+    .await
+    .unwrap();
+    let waiting = waiting.details.unwrap();
+    assert_eq!(waiting["status"], "running");
+    assert_eq!(waiting["steps"][0]["cwd"], json!(frontend));
+    assert!(
+        waiting["steps"][0]["activity"]
+            .as_str()
+            .unwrap()
+            .contains("approval")
+    );
+    assert!(!frontend.join("index.html").exists());
+    request
+        .respond(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce,
+        ))
+        .unwrap();
+
+    let settled = manager
+        .wait(id, &cancellation, Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        settled.status,
+        BackgroundSubagentStatus::Completed,
+        "{settled:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(frontend.join("index.html")).unwrap(),
+        "frontend"
+    );
+    assert!(!root.join("index.html").exists());
+}
+
+#[tokio::test]
+async fn default_background_subagent_retains_background_approval_channel() {
+    use std::process::Command;
+
+    let build = std::env::current_exe().unwrap();
+    let target = build.parent().unwrap().parent().unwrap();
+    if dunce::canonicalize(target)
+        .unwrap()
+        .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+    {
+        return;
+    }
+    let fixture = tempfile::tempdir_in(target).unwrap();
+    let root = fixture.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("seed.txt"), "seed\n").unwrap();
+    for args in [
+        &["init"][..],
+        &["add", "seed.txt"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let root = root.canonicalize().unwrap();
+    let transport = MockTransport::with_responses(vec![
+        agent_response(
+            json!({
+                "type": "tool_use",
+                "id": "run_bash",
+                "name": "bash",
+                "input": {
+                    "command": "printf 'approved-from-background'",
+                    "sandboxPermissions": "require_escalated",
+                    "justification": "test background worker approval"
+                }
+            }),
+            "tool_use",
+        ),
+        agent_response(json!({"type": "text", "text": "bash finished"}), "end_turn"),
+    ]);
+    let workspace = ToolWorkspace::local(&root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mut config = sync_test_config(&root, transport);
+    config.agent_user_dir = fixture.path().join("data/agents");
+    let manager = BackgroundSubagentManager::new();
+    let (interaction, mut requests) = InteractionClient::channel();
+    let permission = || {
+        ChildPermission::inherit(&SessionPermissions::new(
+            crate::runtime::legacy_permission_preset(PermissionMode::Ask),
+            PermissionRules::empty(),
+            false,
+        ))
+    };
+    let cancellation = CancellationToken::new();
+    let mut grants = HashSet::new();
+    let started = run_task_tool(
+        "start",
+        &json!({"agent": "worker", "task": "Write approved.txt"}),
+        &root,
+        &workspace,
+        &executor,
+        permission(),
+        Some(&interaction),
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    )
+    .await
+    .unwrap();
+    let id = started.details.as_ref().unwrap()["taskId"]
+        .as_str()
+        .unwrap();
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let crate::runtime::interaction::InteractionEvent::Request(request) =
+                requests.recv().await.unwrap()
+            {
+                break request;
+            }
+        }
+    })
+    .await
+    .expect("background subagent approval request");
+    assert!(
+        request.is_background(),
+        "background subagent approval must be tagged is_background()"
+    );
+    request
+        .respond(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce,
+        ))
+        .unwrap();
+    let settled = manager
+        .wait(id, &cancellation, Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.status, BackgroundSubagentStatus::Completed);
+    assert_eq!(settled.steps[0].output.as_deref(), Some("bash finished"));
+}
+
+#[tokio::test]
+async fn builtin_explorer_follows_cwd_in_a_non_git_directory_without_explicit_isolation() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let root = root_dir.path();
+    let target = target_dir.path().canonicalize().unwrap();
+    fs::write(target.join("notes.txt"), "explorer target content").unwrap();
+    let transport = MockTransport::with_responses(vec![
+        agent_response(
+            json!({
+                "type": "tool_use", "id": "read_notes", "name": "read",
+                "input": {"path": "notes.txt"}
+            }),
+            "tool_use",
+        ),
+        agent_response(
+            json!({"type": "text", "text": "found explorer target content"}),
+            "end_turn",
+        ),
+    ]);
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let cancellation = CancellationToken::new();
+    let result = super::run_subagents(
+        &json!({"agent": "explorer", "task": "Read notes.txt", "cwd": target, "background": false}),
+        root,
+        &workspace,
+        &executor,
+        super::ChildPermission {
+            axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+            rules: PermissionRules::empty(),
+            approval_lifetime: CancellationToken::new(),
+            web_search: SearchSession::default(),
+            action_review: ActionReview::default(),
+            multi_user_privacy: false,
+            read_only_subagents_only: false,
+            workflow: None,
+            on_task_started: None,
+        },
+        None,
+        &mut HashSet::new(),
+        &config,
+        None,
+        None,
+        &cancellation,
+        &mut SubagentToolMetadata::default(),
+    )
+    .await
+    .expect("explorer in non-git cwd");
+    assert!(!result.1, "{}", result.0);
+    assert!(
+        result.0.contains("found explorer target content"),
+        "{}",
+        result.0
+    );
+}
+
+#[tokio::test]
+async fn foreground_subagent_cancelled_by_esc_resumes_conversation_and_worktree() {
+    use std::process::Command;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    let build = std::env::current_exe().unwrap();
+    let target = build.parent().unwrap().parent().unwrap();
+    if dunce::canonicalize(target)
+        .unwrap()
+        .starts_with(dunce::canonicalize(std::env::temp_dir()).unwrap())
+    {
+        return;
+    }
+    let fixture = tempfile::tempdir_in(target).unwrap();
+    let repo = fixture.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "seed.txt"]);
+    git(&[
+        "-c",
+        "user.name=Resume Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "initial seed",
+    ]);
+
+    let turn2_started = Arc::new(Notify::new());
+    let turn2_notify = Arc::clone(&turn2_started);
+    let pass1_transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        if messages.len() == 1 {
+            agent_response(
+                json!({
+                    "type": "tool_use",
+                    "id": "write_work_1",
+                    "name": "write",
+                    "input": {"path": "work.txt", "content": "from-pass-1\n"}
+                }),
+                "tool_use",
+            )
+        } else {
+            turn2_notify.notify_one();
+            MockResponse::stalled(200)
+        }
+    });
+
+    let workspace = ToolWorkspace::local(&repo).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mut config = sync_test_config(&repo, pass1_transport);
+    config.agent_user_dir = fixture.path().join("data/agents");
+    let manager = BackgroundSubagentManager::with_persistence(fixture.path().join("tasks.json"));
+    let permission = || ChildPermission {
+        axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        rules: PermissionRules::empty(),
+        approval_lifetime: CancellationToken::new(),
+        web_search: SearchSession::default(),
+        action_review: ActionReview::default(),
+        multi_user_privacy: false,
+        read_only_subagents_only: false,
+        workflow: None,
+        on_task_started: None,
+    };
+
+    let cancellation = CancellationToken::new();
+    let cancel_trigger = cancellation.clone();
+    let cancel_task = tokio::spawn(async move {
+        turn2_started.notified().await;
+        cancel_trigger.cancel();
+    });
+    let mut grants = HashSet::new();
+    let cancelled = run_task_tool(
+        "start",
+        &json!({
+            "agent": "worker",
+            "task": "Write work.txt and finish it",
+            "background": false
+        }),
+        &repo,
+        &workspace,
+        &executor,
+        permission(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    )
+    .await
+    .expect("cancelled foreground agent settles");
+    cancel_task.await.unwrap();
+
+    assert!(cancelled.is_error, "{}", cancelled.content);
+    let details = cancelled.details.as_ref().expect("cancelled details");
+    let task_id = details["taskId"]
+        .as_str()
+        .expect("cancelled taskId")
+        .to_owned();
+    assert_eq!(details["status"], "cancelled");
+    assert!(
+        cancelled
+            .content
+            .contains(&format!("resume: \"{task_id}\"")),
+        "{}",
+        cancelled.content
+    );
+    assert!(
+        !repo.join("work.txt").exists(),
+        "parent repo must stay clean"
+    );
+
+    let seen_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+    let pass2_transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let messages = body["messages"].as_array().unwrap().clone();
+        let call_index = {
+            let mut seen = seen_clone.lock().unwrap();
+            seen.push(Value::Array(messages.clone()));
+            seen.len()
+        };
+        match call_index {
+            1 => agent_response(
+                json!({
+                    "type": "tool_use",
+                    "id": "read_work_resumed",
+                    "name": "read",
+                    "input": {"path": "work.txt"}
+                }),
+                "tool_use",
+            ),
+            2 => {
+                let read_result = messages.last().unwrap().to_string();
+                assert!(
+                    read_result.contains("from-pass-1"),
+                    "reopened worktree should preserve pass-1 file: {read_result}"
+                );
+                agent_response(
+                    json!({
+                        "type": "tool_use",
+                        "id": "commit_resumed",
+                        "name": "bash",
+                        "input": {
+                            "command": "printf 'from-pass-2\\n' > work2.txt && git add work.txt work2.txt && git -c user.name='Resume Test' -c user.email='test@example.invalid' -c commit.gpgsign=false commit -m 'resumed worktree commit'"
+                        }
+                    }),
+                    "tool_use",
+                )
+            }
+            _ => {
+                let last = messages.last().unwrap().to_string();
+                if let Some(id) = last
+                    .split("Process running with session ID ")
+                    .nth(1)
+                    .and_then(|rest| rest.split(['\\', '\n', '"']).next())
+                {
+                    return agent_response(
+                        json!({
+                            "type": "tool_use",
+                            "id": format!("wait_commit_{call_index}"),
+                            "name": "write_stdin",
+                            "input": {"sessionId": id, "yieldMs": 2000}
+                        }),
+                        "tool_use",
+                    );
+                }
+                assert!(
+                    last.contains("resumed worktree commit"),
+                    "commit inside reopened worktree should succeed: {last}"
+                );
+                agent_response(
+                    json!({"type": "text", "text": "resumed-all-done"}),
+                    "end_turn",
+                )
+            }
+        }
+    });
+    config.request_options.http_transport = Some(pass2_transport);
+
+    let resumed = run_task_tool(
+        "start",
+        &json!({"resume": task_id, "background": false}),
+        &repo,
+        &workspace,
+        &executor,
+        permission(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("resumed foreground agent completes");
+
+    assert!(!resumed.is_error, "{}", resumed.content);
+    assert_eq!(
+        resumed.details.as_ref().unwrap()["taskId"],
+        json!(task_id),
+        "resume should keep the original taskId"
+    );
+    assert!(
+        resumed.content.contains("resumed-all-done"),
+        "{}",
+        resumed.content
+    );
+    assert!(resumed.content.contains("work.txt"), "{}", resumed.content);
+    assert!(resumed.content.contains("work2.txt"), "{}", resumed.content);
+    assert!(
+        !resumed.content.contains("fast-forward"),
+        "resetting delivery ref to lastChildTip should avoid non-fast-forward errors: {}",
+        resumed.content
+    );
+
+    let first_resumed_messages = seen_requests.lock().unwrap()[0].clone();
+    let first_resumed_text = first_resumed_messages.to_string();
+    assert!(
+        first_resumed_messages.as_array().unwrap().len() >= 3,
+        "resumed turn must carry prior conversation messages: {first_resumed_text}"
+    );
+    assert!(
+        first_resumed_text.contains("write_work_1"),
+        "resumed turn must retain pass-1 tool_use/tool_result history: {first_resumed_text}"
+    );
+    assert_eq!(
+        manager.snapshot(&task_id).unwrap().status,
+        BackgroundSubagentStatus::Completed
+    );
+    assert!(!repo.join("work.txt").exists());
+}
+
+#[tokio::test]
+async fn chain_subagent_cancelled_midway_skips_completed_step_on_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let step1_started = Arc::new(Notify::new());
+    let step1_notify = Arc::clone(&step1_started);
+    let pass1_transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let first_prompt = body["messages"][0]["content"].to_string();
+        if first_prompt.contains("Collect facts") {
+            agent_response(
+                json!({"type": "text", "text": "step-zero-facts"}),
+                "end_turn",
+            )
+        } else {
+            assert!(
+                first_prompt.contains("step-zero-facts"),
+                "step 1 must receive step 0 output: {first_prompt}"
+            );
+            step1_notify.notify_one();
+            MockResponse::stalled(200)
+        }
+    });
+
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mut config = sync_test_config(root, pass1_transport);
+    let manager = BackgroundSubagentManager::new();
+    let permission = || ChildPermission {
+        axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        rules: PermissionRules::empty(),
+        approval_lifetime: CancellationToken::new(),
+        web_search: SearchSession::default(),
+        action_review: ActionReview::default(),
+        multi_user_privacy: false,
+        read_only_subagents_only: false,
+        workflow: None,
+        on_task_started: None,
+    };
+
+    let cancellation = CancellationToken::new();
+    let cancel_trigger = cancellation.clone();
+    let cancel_task = tokio::spawn(async move {
+        step1_started.notified().await;
+        cancel_trigger.cancel();
+    });
+    let mut grants = HashSet::new();
+    let cancelled = run_task_tool(
+        "start",
+        &json!({
+            "chain": [
+                {"agent": "explorer", "task": "Collect facts"},
+                {"agent": "explorer", "task": "Summarize: {previous}"}
+            ],
+            "background": false
+        }),
+        root,
+        &workspace,
+        &executor,
+        permission(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    )
+    .await
+    .expect("cancelled chain settles");
+    cancel_task.await.unwrap();
+
+    assert!(cancelled.is_error, "{}", cancelled.content);
+    let task_id = cancelled.details.as_ref().unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(cancelled.details.as_ref().unwrap()["status"], "cancelled");
+
+    let resumed_calls = Arc::new(AtomicUsize::new(0));
+    let calls_counter = Arc::clone(&resumed_calls);
+    let pass2_transport = MockTransport::with_handler(move |request| {
+        calls_counter.fetch_add(1, Ordering::SeqCst);
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let messages = body["messages"].to_string();
+        assert!(
+            !messages.contains("Collect facts"),
+            "completed step 0 must not be re-executed on resume: {messages}"
+        );
+        assert!(
+            messages.contains("step-zero-facts"),
+            "resumed step 1 must preserve step 0 output: {messages}"
+        );
+        agent_response(
+            json!({"type": "text", "text": "step-one-summary"}),
+            "end_turn",
+        )
+    });
+    config.request_options.http_transport = Some(pass2_transport);
+
+    let resumed = run_task_tool(
+        "start",
+        &json!({"resume": task_id, "background": false}),
+        root,
+        &workspace,
+        &executor,
+        permission(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("resumed chain completes");
+
+    assert!(!resumed.is_error, "{}", resumed.content);
+    assert_eq!(resumed.details.as_ref().unwrap()["taskId"], json!(task_id));
+    assert_eq!(
+        resumed_calls.load(Ordering::SeqCst),
+        1,
+        "only the incomplete step should invoke the provider"
+    );
+    assert!(
+        resumed.content.contains("step-zero-facts"),
+        "{}",
+        resumed.content
+    );
+    assert!(
+        resumed.content.contains("step-one-summary"),
+        "{}",
+        resumed.content
+    );
+    assert_eq!(
+        manager.snapshot(&task_id).unwrap().status,
+        BackgroundSubagentStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn interrupted_subagent_restored_after_restart_resumes_with_sanitized_tool_call() {
+    use std::sync::Mutex;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let tasks_path = root.join(".vanora/subagents/tasks.json");
+
+    let task_id = {
+        let manager = BackgroundSubagentManager::with_persistence(tasks_path.clone());
+        let spec = crate::runtime::subagent_runtime::BackgroundSubagentStart {
+            kind: crate::runtime::subagent_runtime::BackgroundSubagentKind::Single,
+            tasks: vec![
+                crate::runtime::subagent_runtime::BackgroundSubagentTaskSpec {
+                    agent: "explorer".to_owned(),
+                    prompt: "Inspect notes.txt".to_owned(),
+                    cwd: None,
+                    isolation: None,
+                    owns: Vec::new(),
+                    context: crate::runtime::SubagentContext::Fresh,
+                    schema: None,
+                    model: Some("test-model".to_owned()),
+                    model_source: Some("parent".to_owned()),
+                },
+            ],
+            parent_session_id: None,
+            origin: None,
+        };
+        let registration = manager.begin_run(spec, true).unwrap();
+        let id = registration.run.task_id().to_owned();
+        let step = registration.run.step(0);
+        step.started();
+        step.record_message(&crate::runtime::model::Message::User(
+            "Inspect notes.txt".to_owned(),
+        ));
+        step.record_message(&crate::runtime::model::Message::Assistant {
+            text: "Reading notes.txt".to_owned(),
+            tool_calls: vec![crate::runtime::model::ToolCall {
+                id: "call_crash_1".to_owned(),
+                name: "read".to_owned(),
+                input: json!({"path": "notes.txt"}),
+                arguments_error: None,
+            }],
+            usage: None,
+            stop_reason: Some("toolUse".to_owned()),
+            response_id: None,
+            replay: None,
+        });
+        // Drop without settling to simulate a hard process exit mid-tool-call.
+        id
+    };
+
+    let restored_manager = BackgroundSubagentManager::with_persistence(tasks_path);
+    assert_eq!(
+        restored_manager.snapshot(&task_id).unwrap().status,
+        BackgroundSubagentStatus::Interrupted
+    );
+
+    let seen_body = Arc::new(Mutex::new(None::<Value>));
+    let seen_clone = Arc::clone(&seen_body);
+    let transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        *seen_clone.lock().unwrap() = Some(body);
+        agent_response(
+            json!({"type": "text", "text": "recovered-after-restart"}),
+            "end_turn",
+        )
+    });
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let permission = ChildPermission {
+        axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        rules: PermissionRules::empty(),
+        approval_lifetime: CancellationToken::new(),
+        web_search: SearchSession::default(),
+        action_review: ActionReview::default(),
+        multi_user_privacy: false,
+        read_only_subagents_only: false,
+        workflow: None,
+        on_task_started: None,
+    };
+    let mut grants = HashSet::new();
+    let resumed = run_task_tool(
+        "start",
+        &json!({"resume": task_id, "background": false}),
+        root,
+        &workspace,
+        &executor,
+        permission,
+        None,
+        &mut grants,
+        &config,
+        Some(&restored_manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("restored interrupted subagent resumes cleanly");
+
+    assert!(!resumed.is_error, "{}", resumed.content);
+    assert!(
+        resumed.content.contains("recovered-after-restart"),
+        "{}",
+        resumed.content
+    );
+    let body = seen_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("provider request sent");
+    let serialized = body["messages"].to_string();
+    assert!(
+        serialized.contains("call_crash_1"),
+        "prior tool call should be preserved: {serialized}"
+    );
+    assert!(
+        serialized.contains("\"type\":\"tool_result\"")
+            && serialized.contains("\"tool_use_id\":\"call_crash_1\""),
+        "orphan tool_use must receive a synthetic tool_result: {serialized}"
+    );
+    assert_eq!(
+        restored_manager.snapshot(&task_id).unwrap().status,
+        BackgroundSubagentStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warning() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let seen_systems = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_systems);
+    let transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        if let Some(system) = body.get("system") {
+            seen_clone.lock().unwrap().push(system.to_string());
+        }
+        agent_response(json!({"type": "text", "text": "done-ok"}), "end_turn")
+    });
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let manager = BackgroundSubagentManager::new();
+    let permission = ChildPermission {
+        axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        rules: PermissionRules::empty(),
+        approval_lifetime: CancellationToken::new(),
+        web_search: SearchSession::default(),
+        action_review: ActionReview::default(),
+        multi_user_privacy: false,
+        read_only_subagents_only: false,
+        workflow: None,
+        on_task_started: None,
+    };
+    let mut grants = HashSet::new();
+
+    // Foreground parallel invocation with overlapping owns succeeds and appends warning,
+    // while injecting `<owned_paths>` into the child system prompt.
+    let foreground = run_task_tool(
+        "start",
+        &json!({
+            "background": false,
+            "tasks": [
+                {"agent": "explorer", "task": "check a", "owns": ["crates/a"]},
+                {"agent": "explorer", "task": "check b", "owns": ["crates/a/src/lib.rs"]}
+            ]
+        }),
+        root,
+        &workspace,
+        &executor,
+        permission.clone(),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("foreground parallel run should not be blocked by overlapping owns");
+    assert!(!foreground.is_error, "{}", foreground.content);
+    assert!(
+        foreground.content.contains("done-ok"),
+        "{}",
+        foreground.content
+    );
+    assert!(
+        foreground
+            .content
+            .contains("Warning: overlapping owns paths:"),
+        "{}",
+        foreground.content
+    );
+    let systems = seen_systems.lock().unwrap().clone();
+    assert!(
+        systems
+            .iter()
+            .any(|system| system.contains("<owned_paths>") && system.contains("crates/a")),
+        "child system prompt should include <owned_paths>: {systems:?}"
+    );
+
+    // Background invocation overlapping an already-running task emits warning in receipt.
+    let active = manager
+        .begin_run(
+            crate::runtime::subagent_runtime::BackgroundSubagentStart {
+                kind: crate::runtime::subagent_runtime::BackgroundSubagentKind::Single,
+                tasks: vec![
+                    crate::runtime::subagent_runtime::BackgroundSubagentTaskSpec {
+                        agent: "explorer".to_owned(),
+                        prompt: "hold crates/shared".to_owned(),
+                        cwd: None,
+                        isolation: None,
+                        owns: vec!["crates/shared".to_owned()],
+                        context: crate::runtime::SubagentContext::Fresh,
+                        model: None,
+                        model_source: None,
+                        schema: None,
+                    },
+                ],
+                parent_session_id: None,
+                origin: None,
+            },
+            false,
+        )
+        .expect("active running task");
+    let background = run_task_tool(
+        "start",
+        &json!({
+            "background": true,
+            "agent": "explorer",
+            "task": "check shared",
+            "owns": ["crates/shared/src/lib.rs"]
+        }),
+        root,
+        &workspace,
+        &executor,
+        permission,
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("background run should not be blocked by overlapping owns");
+    assert!(!background.is_error, "{}", background.content);
+    assert!(
+        background
+            .content
+            .contains("Warning: overlapping owns paths:")
+            && background.content.contains(active.run.task_id()),
+        "{}",
+        background.content
+    );
+    drop(active);
+}

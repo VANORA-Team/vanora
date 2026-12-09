@@ -10,7 +10,7 @@ pub(crate) struct SessionPage {
     pub(crate) name: Option<String>,
     pub(crate) file: Option<PathBuf>,
     /// The statistics read; `None` while they load or when reading them failed.
-    pub(crate) stats: Option<vanora_core::SessionStatsSnapshot>,
+    pub(crate) stats: Option<crate::runtime::SessionStatsSnapshot>,
     pub(crate) error: Option<String>,
 }
 
@@ -32,7 +32,7 @@ impl App {
         &mut self,
         name: Option<String>,
         file: Option<PathBuf>,
-        stats: Option<vanora_core::SessionStatsSnapshot>,
+        stats: Option<crate::runtime::SessionStatsSnapshot>,
         error: Option<String>,
     ) {
         match (stats, error) {
@@ -61,7 +61,7 @@ impl App {
 
 /// The session's spend for the status band, or nothing when the statistics carry no usable
 /// amount.
-pub(crate) fn session_cost(stats: &vanora_core::SessionStatsSnapshot) -> f64 {
+pub(crate) fn session_cost(stats: &crate::runtime::SessionStatsSnapshot) -> f64 {
     if stats.cost.is_finite() && stats.cost > 0.0 {
         stats.cost
     } else {

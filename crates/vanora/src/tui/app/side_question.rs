@@ -46,7 +46,7 @@ pub(crate) struct SideQuestionPicker {
 }
 
 /// The tokens and cost a provider reported for an answer.
-fn usage_summary(usage: Option<&vanora_core::ProviderUsage>) -> SideQuestionStatus {
+fn usage_summary(usage: Option<&crate::runtime::ProviderUsage>) -> SideQuestionStatus {
     SideQuestionStatus::Answered {
         tokens: usage.map(|usage| {
             if usage.total_tokens > 0 {
@@ -161,7 +161,7 @@ impl App {
     pub(crate) fn finish_side_question(
         &mut self,
         id: u64,
-        result: std::result::Result<Option<vanora_core::SideAnswer>, String>,
+        result: std::result::Result<Option<crate::runtime::SideAnswer>, String>,
     ) {
         let Some(question) = self.side_question_mut(id) else {
             return;
@@ -186,7 +186,7 @@ impl App {
     pub(crate) fn load_side_question_history(
         &mut self,
         session: Option<String>,
-        records: Vec<vanora_core::SideQuestionRecord>,
+        records: Vec<crate::runtime::SideQuestionRecord>,
     ) {
         if self.side_question_history_session == session {
             return;

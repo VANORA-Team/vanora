@@ -560,7 +560,7 @@ fn plugin_commands_join_slash_autocomplete() {
 fn session_page_rows(
     app: &mut App,
     file: Option<&str>,
-    stats: vanora_core::SessionStatsSnapshot,
+    stats: crate::runtime::SessionStatsSnapshot,
     width: usize,
 ) -> Vec<String> {
     init_test_theme();
@@ -581,9 +581,9 @@ fn row_with<'a>(rows: &'a [String], label: &str) -> &'a str {
 fn session_page_names_the_session_file_or_in_memory_storage() {
     let mut app = test_app();
     app.session_name = Some("demo".to_owned());
-    let stats = vanora_core::SessionStatsSnapshot {
+    let stats = crate::runtime::SessionStatsSnapshot {
         session_id: Some("session-1".to_owned()),
-        ..vanora_core::SessionStatsSnapshot::default()
+        ..crate::runtime::SessionStatsSnapshot::default()
     };
     let rows = session_page_rows(&mut app, Some("/sessions/session-1.jsonl"), stats, 100);
     assert_eq!(rows[0], "• Session");
@@ -598,7 +598,7 @@ fn session_page_names_the_session_file_or_in_memory_storage() {
     let rows = session_page_rows(
         &mut app,
         None,
-        vanora_core::SessionStatsSnapshot::default(),
+        crate::runtime::SessionStatsSnapshot::default(),
         100,
     );
     assert!(
@@ -614,8 +614,8 @@ fn session_page_names_the_session_file_or_in_memory_storage() {
 #[test]
 fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     let mut app = test_app();
-    let stats = vanora_core::SessionStatsSnapshot {
-        tokens: vanora_core::SessionStatsTokens {
+    let stats = crate::runtime::SessionStatsSnapshot {
+        tokens: crate::runtime::SessionStatsTokens {
             input: 1_000,
             output: 200,
             cache_read: 600,
@@ -628,7 +628,7 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
         tool_calls: 5,
         tool_results: 5,
         cost: 1.5,
-        ..vanora_core::SessionStatsSnapshot::default()
+        ..crate::runtime::SessionStatsSnapshot::default()
     };
     let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
@@ -653,12 +653,12 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     let rows = session_page_rows(
         &mut app,
         None,
-        vanora_core::SessionStatsSnapshot {
-            tokens: vanora_core::SessionStatsTokens {
+        crate::runtime::SessionStatsSnapshot {
+            tokens: crate::runtime::SessionStatsTokens {
                 input: 40,
-                ..vanora_core::SessionStatsTokens::default()
+                ..crate::runtime::SessionStatsTokens::default()
             },
-            ..vanora_core::SessionStatsSnapshot::default()
+            ..crate::runtime::SessionStatsSnapshot::default()
         },
         100,
     );
@@ -705,15 +705,15 @@ fn session_page_reads_large_token_counts_with_unit_suffixes() {
     let mut app = test_app();
     app.context_window = Some(1_000_000);
     app.context_percent = Some(12.0);
-    let stats = vanora_core::SessionStatsSnapshot {
-        tokens: vanora_core::SessionStatsTokens {
+    let stats = crate::runtime::SessionStatsSnapshot {
+        tokens: crate::runtime::SessionStatsTokens {
             input: 2_400_000,
             output: 356_000,
             cache_read: 41_600_000,
             cache_write: 1_250_000_000,
             total: 1_294_356_000,
         },
-        ..vanora_core::SessionStatsSnapshot::default()
+        ..crate::runtime::SessionStatsSnapshot::default()
     };
     let rows = session_page_rows(&mut app, None, stats, 100);
     assert!(
@@ -734,9 +734,9 @@ fn session_page_reads_large_token_counts_with_unit_suffixes() {
 
 #[test]
 fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
-    let mut stats = vanora_core::SessionStatsSnapshot {
+    let mut stats = crate::runtime::SessionStatsSnapshot {
         cost: 2.25,
-        ..vanora_core::SessionStatsSnapshot::default()
+        ..crate::runtime::SessionStatsSnapshot::default()
     };
     stats
         .cost_by_model
@@ -755,7 +755,7 @@ fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
         "{rows:?}"
     );
 
-    let stats = vanora_core::SessionStatsSnapshot {
+    let stats = crate::runtime::SessionStatsSnapshot {
         cache_rebilled: 0.125,
         ..stats
     };
@@ -772,15 +772,15 @@ fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
     app.context_window = Some(200_000);
     app.context_percent = Some(39.0);
     let now = i64::try_from(unix_now_ms() / 1_000).unwrap();
-    app.plan_quota = Some(vanora_core::PlanQuota {
+    app.plan_quota = Some(crate::runtime::PlanQuota {
         plan: Some("pro".to_owned()),
         windows: vec![
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 25.0,
                 window_minutes: Some(300),
                 resets_at: Some(now + 2 * 3_600 + 14 * 60),
             },
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 92.0,
                 window_minutes: Some(10_080),
                 resets_at: None,
@@ -790,7 +790,7 @@ fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
     let rows = session_page_rows(
         &mut app,
         None,
-        vanora_core::SessionStatsSnapshot::default(),
+        crate::runtime::SessionStatsSnapshot::default(),
         100,
     );
     assert!(
@@ -860,9 +860,9 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
     app.handle_worker_event(UiEvent::SessionInfoFinished {
         session_name: Some("demo".to_owned()),
         session_file: None,
-        stats: Some(vanora_core::SessionStatsSnapshot {
+        stats: Some(crate::runtime::SessionStatsSnapshot {
             total_messages: 2,
-            ..vanora_core::SessionStatsSnapshot::default()
+            ..crate::runtime::SessionStatsSnapshot::default()
         }),
         error: None,
         uncertain: false,
@@ -1386,7 +1386,7 @@ fn trust_command_rejects_approving_an_unsigned_plugin() {
         picker
             .save(&settings_path)
             .unwrap_err()
-            .is::<vanora_core::plugins::NoVerifiedPluginSignatures>()
+            .is::<crate::runtime::plugins::NoVerifiedPluginSignatures>()
     );
     let value: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -1429,7 +1429,7 @@ fn trust_picker_reports_a_partially_trusted_project() {
     let workspace = tempfile::tempdir().unwrap();
     write_test_project_plugin(workspace.path(), "alpha");
     write_test_project_plugin(workspace.path(), "beta");
-    let hashes = vanora_core::plugins::project_plugin_hashes(workspace.path()).unwrap();
+    let hashes = crate::runtime::plugins::project_plugin_hashes(workspace.path()).unwrap();
     let trusted = [hashes[0].clone()].into_iter().collect::<BTreeMap<_, _>>();
 
     let picker = TrustPicker::new(workspace.path().to_path_buf(), hashes, &trusted);
@@ -1485,7 +1485,7 @@ fn importing_an_exported_session_starts_a_resume() {
     let source_directory = tempfile::tempdir().unwrap();
     let target_directory = tempfile::tempdir().unwrap();
     let source = SessionStore::project(source_directory.path());
-    let metadata = vanora_core::SessionMetadata::new(json!({
+    let metadata = crate::runtime::SessionMetadata::new(json!({
         "provider": "openai",
         "api": "openai-responses",
         "model": "gpt-4o-mini",

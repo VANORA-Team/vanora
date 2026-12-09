@@ -5,14 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use vanora_core::McpServerConfig;
-use vanora_core::{
+use crate::runtime::McpServerConfig;
+use crate::runtime::{
     AgentSession, InteractionClient, SessionId, SessionSnapshot, SessionStore, ThinkingSelection,
     is_signed_out_model, session_additional_workspace_directories, session_working_directory,
 };
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::cli::{
     RunConfigMode, RuntimeArgs, build_run_config, refresh_model_catalog_for_run_config,
@@ -237,7 +237,7 @@ impl SessionFactory {
 
     pub(super) fn delete(&self, id: SessionId) -> Result<()> {
         match self.store.delete_session(id) {
-            Ok(()) | Err(vanora_core::SessionError::SessionNotFound(_)) => Ok(()),
+            Ok(()) | Err(crate::runtime::SessionError::SessionNotFound(_)) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }

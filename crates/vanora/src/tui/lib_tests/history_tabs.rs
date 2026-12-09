@@ -7,7 +7,9 @@ use super::*;
 fn saved_session(directory: &Path, texts: &[&str]) -> (SessionStore, SessionId, Vec<EntryId>) {
     let store = SessionStore::project(directory);
     let id = store
-        .create(vanora_core::SessionMetadata::new(json!({"cwd": directory})))
+        .create(crate::runtime::SessionMetadata::new(
+            json!({"cwd": directory}),
+        ))
         .unwrap()
         .id;
     let entries = texts

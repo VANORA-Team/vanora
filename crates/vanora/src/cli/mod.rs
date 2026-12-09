@@ -14,9 +14,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
-use vanora_core::{
+use crate::runtime::{
     ActionReviewMode, AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient,
     InteractionEvent, InteractionKind, InteractionReceiver, InteractionResponse, McpConfig,
     ModelConfig, PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
@@ -27,6 +25,8 @@ use vanora_core::{
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     search_session_history,
 };
+use anyhow::{Context, Result, bail, ensure};
+use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
 
 mod acp;
 mod computer_use;
@@ -145,7 +145,7 @@ struct RuntimeArgs {
     /// Categories: sandbox-approval, rules, project-mcp, project-agents.
     /// An explicit value overrides --permission-preset.
     #[arg(long, value_name = "POLICY")]
-    approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
+    approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
 
     /// Send calls that leave the sandbox to automatic review before asking.
     #[arg(long)]
@@ -408,7 +408,7 @@ async fn run_sandbox_command(args: SandboxArgs) -> Result<ExitCode> {
 }
 
 async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
-    use vanora_core::sandbox_admin::SandboxAdmin;
+    use crate::runtime::sandbox_admin::SandboxAdmin;
 
     let json_mode = args.json;
     let admin = SandboxAdmin::from_environment()?;
@@ -471,10 +471,10 @@ pub fn main() -> ExitCode {
     // `unshare(CLONE_NEWUSER)` and `fork()` stay single-threaded.
     #[cfg(target_os = "linux")]
     {
-        if vanora_core::is_linux_sandbox_runner_invocation() {
+        if crate::runtime::is_linux_sandbox_runner_invocation() {
             std::process::exit(agent_sandbox::programs::runner::main());
         }
-        vanora_core::register_builtin_linux_runner();
+        crate::runtime::register_builtin_linux_runner();
     }
     diagnostics::install();
     install_tls_crypto_provider();
@@ -574,7 +574,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         .is_some_and(|argument| argument == "workspace-trust")
     {
         let args = WorkspaceTrustArgs::parse_from(argv.into_iter().skip(1));
-        let store = vanora_core::workspace_trust::WorkspaceTrustStore::new(user_config_dir()?);
+        let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user_config_dir()?);
         let rows = match args.action {
             WorkspaceTrustAction::Status => vec![store.status(&args.workspace)?],
             WorkspaceTrustAction::Trust => vec![store.set(&args.workspace, true)?],
@@ -592,7 +592,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let args = ChannelArgs::parse_from(argv.into_iter().skip(1));
         let program = vanora_im::config::adapter_program(&args.adapter)?;
         let status = tokio::process::Command::new(&program)
-            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .kill_on_drop(true)
             .status()
             .await
@@ -691,7 +691,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     }
 
     let args = Args::parse_from(argv);
-    vanora_core::set_agent_dir_override(args.runtime.agent_dir.clone());
+    crate::runtime::set_agent_dir_override(args.runtime.agent_dir.clone());
     if args.mode == Some(RunMode::Acp) {
         return Box::pin(acp::run(args)).await;
     }
@@ -731,7 +731,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let selection = resolve_session_selection(&store, selection)?;
         let output_path = args.export.get(1).map(Path::new);
         let working_directory = tool_dir.as_path();
-        let path = vanora_core::export_saved_session_html(
+        let path = crate::runtime::export_saved_session_html(
             &selection.store,
             selection.id,
             working_directory,
@@ -745,7 +745,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
 }
 
 async fn run_search(args: SearchArgs) -> Result<ExitCode> {
-    vanora_core::set_agent_dir_override(args.agent_dir.clone());
+    crate::runtime::set_agent_dir_override(args.agent_dir.clone());
     let browse = args.query.is_empty();
     ensure!(
         !browse || (io::stdin().is_terminal() && io::stdout().is_terminal()),
@@ -885,7 +885,7 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         }
     }
     let plugin_manager = Arc::new(plugin_manager);
-    vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
+    crate::runtime::plugins::set_global_plugins(Arc::clone(&plugin_manager));
     let templates = runtime_prompt_templates(
         &args.runtime,
         &settings,
@@ -1344,7 +1344,7 @@ fn restore_session_model_selection(
     let snapshot = store
         .load(id)
         .with_context(|| format!("load session {id} model selection"))?;
-    let Some(selection) = vanora_core::persisted_model_selection(&snapshot)? else {
+    let Some(selection) = crate::runtime::persisted_model_selection(&snapshot)? else {
         return Ok(());
     };
     args.provider = Some(selection.provider);
@@ -1410,14 +1410,14 @@ async fn build_run_config(
     let (provider, model, auth) = if let Some(model) = args.model.as_ref() {
         let provider =
             requested_provider.context("select a provider with --provider or VANORA_PROVIDER")?;
-        let auth = vanora_core::resolve_provider_auth(
+        let auth = crate::runtime::resolve_provider_auth(
             provider.clone(),
             args.api_key.clone(),
             args.base_url.as_deref(),
             true,
         )
         .await?;
-        let auth = vanora_core::apply_configured_model_auth(&provider, model, auth).await?;
+        let auth = crate::runtime::apply_configured_model_auth(&provider, model, auth).await?;
         if matches!(mode, RunConfigMode::Acp)
             && provider.is_builtin()
             && !auth.configured
@@ -1428,7 +1428,7 @@ async fn build_run_config(
         }
         (provider, model.clone(), auth)
     } else {
-        let candidates = vanora_core::configured_chat_models_with_config(
+        let candidates = crate::runtime::configured_chat_models_with_config(
             requested_provider.clone(),
             args.api,
             args.api_key.clone(),
@@ -1436,9 +1436,9 @@ async fn build_run_config(
             Some(&model_config),
         )
         .await?;
-        match vanora_core::select_host_chat_model(&candidates, settings) {
+        match crate::runtime::select_host_chat_model(&candidates, settings) {
             Some((selected_provider, selected_model)) => {
-                let auth = vanora_core::apply_configured_model_auth(
+                let auth = crate::runtime::apply_configured_model_auth(
                     &selected_provider.provider,
                     &selected_model.id,
                     selected_provider.auth.clone(),
@@ -1455,11 +1455,11 @@ async fn build_run_config(
                 && args.api.is_none()
                 && env::var_os("VANORA_API_KEY").is_none() =>
             {
-                let (provider, model) = vanora_core::signed_out_placeholder_model()?;
+                let (provider, model) = crate::runtime::signed_out_placeholder_model()?;
                 (
                     provider,
                     model,
-                    vanora_core::ResolvedProviderAuth::default(),
+                    crate::runtime::ResolvedProviderAuth::default(),
                 )
             }
             None if matches!(mode, RunConfigMode::Acp) => {
@@ -1589,7 +1589,7 @@ async fn build_run_config(
             _ => McpConfig::load_default()?,
         },
         scoped_models: Vec::new(),
-        auto_resize_images: vanora_core::image_auto_resize_default_at(
+        auto_resize_images: crate::runtime::image_auto_resize_default_at(
             &user_config_dir.join("settings.json"),
         )
         .ok()
@@ -1679,7 +1679,7 @@ fn resolve_prompt_input(input: &str, description: &str) -> String {
 }
 
 fn user_config_dir() -> Result<PathBuf> {
-    vanora_core::resolve_agent_dir()
+    crate::runtime::resolve_agent_dir()
         .context("cannot locate the home directory for Vanora configuration")
 }
 
@@ -1687,7 +1687,7 @@ fn load_workspace_settings(
     workspace: &Path,
     user_config_dir: &Path,
 ) -> Result<(VanoraSettings, bool)> {
-    let trust = vanora_core::workspace_trust::WorkspaceTrustStore::new(user_config_dir)
+    let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user_config_dir)
         .status(workspace)?;
     let settings = if trust.allows_project_resources() {
         VanoraSettings::load(&trust.workspace, user_config_dir)
@@ -1700,14 +1700,14 @@ fn load_workspace_settings(
 fn workspace_resource_options(
     args: &RuntimeArgs,
     user_config_dir: PathBuf,
-) -> vanora_core::workspace_resources::WorkspaceResourceOptions {
-    vanora_core::workspace_resources::WorkspaceResourceOptions {
+) -> crate::runtime::workspace_resources::WorkspaceResourceOptions {
+    crate::runtime::workspace_resources::WorkspaceResourceOptions {
         cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
         default_prompts: !args.no_prompt_templates,
         default_skills: !args.no_skills,
         extra_prompt_paths: args.prompt_templates.clone(),
         extra_skill_paths: args.skills.clone(),
-        ..vanora_core::workspace_resources::WorkspaceResourceOptions::new(user_config_dir)
+        ..crate::runtime::workspace_resources::WorkspaceResourceOptions::new(user_config_dir)
     }
 }
 
@@ -2260,7 +2260,7 @@ fn apply_resumed_session_working_directory(
     let snapshot = store
         .load(id)
         .with_context(|| format!("load session {id} working directory"))?;
-    if let Some(cwd) = vanora_core::session_working_directory(&snapshot) {
+    if let Some(cwd) = crate::runtime::session_working_directory(&snapshot) {
         args.tool_dir = Some(cwd);
     }
     Ok(())
@@ -2270,11 +2270,11 @@ fn apply_resumed_session_working_directory(
 /// are reported by the shared helper and never block session creation.
 async fn refresh_model_catalog_for_run_config(config: &RunConfig) {
     if !config.provider.is_builtin()
-        || vanora_core::is_signed_out_model(config.provider.id(), &config.model)
+        || crate::runtime::is_signed_out_model(config.provider.id(), &config.model)
     {
         return;
     }
-    vanora_core::refresh_provider_model_catalog(
+    crate::runtime::refresh_provider_model_catalog(
         config.provider.id(),
         (!config.api_key.is_empty()).then_some(config.api_key.as_str()),
         config.base_url.as_deref(),
@@ -2298,11 +2298,11 @@ async fn update_model_catalogs() -> Result<()> {
     }
     let mut refreshed = 0;
     for provider_id in &provider_ids {
-        if vanora_core::refresh_provider_model_catalog_with_timeout(
+        if crate::runtime::refresh_provider_model_catalog_with_timeout(
             provider_id,
             None,
             None,
-            std::time::Duration::from_millis(vanora_core::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+            std::time::Duration::from_millis(crate::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS),
         )
         .await
         {
@@ -2427,7 +2427,7 @@ mod tests {
 
     #[test]
     fn a_form_takes_one_line_per_question() {
-        use vanora_core::{AskAnswer, AskOption, AskQuestion};
+        use crate::runtime::{AskAnswer, AskOption, AskQuestion};
         let kind = InteractionKind::ask(vec![
             AskQuestion {
                 question: "Which database?".to_owned(),
@@ -2621,7 +2621,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let store = SessionStore::project(&directory);
         let snapshot = store
-            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+            .create(crate::runtime::SessionMetadata::new(serde_json::json!({
                 "parentSession": "parent-session-id"
             })))
             .unwrap();
@@ -2686,7 +2686,7 @@ mod tests {
         let project = project.canonicalize().unwrap();
         let store = SessionStore::project(&project);
         let snapshot = store
-            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+            .create(crate::runtime::SessionMetadata::new(serde_json::json!({
                 "cwd": project
             })))
             .unwrap();

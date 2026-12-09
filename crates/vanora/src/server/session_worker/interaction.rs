@@ -1,0 +1,225 @@
+//! Session interactions, reply authorization, and Host coordination handoff.
+
+use std::collections::hash_map::Entry;
+
+use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
+use vanora_protocol::{
+    InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
+    InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcCommand,
+    RpcInputRecord, RpcOutputRecord, RpcResponse,
+};
+
+use crate::server::{
+    sessions::{
+        PendingInteraction, PendingInteractions, SessionEventHub, WorkerRequestAuth,
+        WorkerRpcRequest,
+    },
+    sync::mutex_lock,
+};
+
+fn emit_interaction(
+    events: &SessionEventHub,
+    pending: &PendingInteractions,
+    request: InteractionRequest,
+) {
+    let id = request.id();
+    let kind = request.kind().clone();
+    let mut pending = mutex_lock(pending);
+    if pending.closed || !request.is_pending() {
+        return;
+    }
+    let record = InteractionRequestMessage {
+        message_type: InteractionRequestType::Request,
+        id,
+        kind,
+        deferred: request.is_deferred(),
+    };
+    pending.requests.insert(
+        id,
+        PendingInteraction {
+            request,
+            record: record.clone(),
+        },
+    );
+    let _ = events.publish(RpcOutputRecord::InteractionRequest(record));
+}
+
+pub(super) fn resolve_interaction(
+    interaction_id: u64,
+    response: InteractionResponse,
+    auth: &WorkerRequestAuth,
+    multi_user_privacy: bool,
+    pending: &PendingInteractions,
+    events: &SessionEventHub,
+) -> std::result::Result<InteractionReplyStatus, String> {
+    let mut pending = mutex_lock(pending);
+    let Entry::Occupied(entry) = pending.requests.entry(interaction_id) else {
+        return Ok(InteractionReplyStatus::NotPending);
+    };
+    match entry.get().request.kind() {
+        InteractionKind::Permission {
+            owner_only: true, ..
+        } if !auth.is_owner => {
+            return Err(
+                "permission denied: only the Host Owner may approve high-risk actions in a multi-user session"
+                    .to_owned(),
+            );
+        }
+        InteractionKind::PlanApproval { .. } if multi_user_privacy && !auth.is_owner => {
+            return Err(
+                "permission denied: only the Host Owner may approve plans in a multi-user session"
+                    .to_owned(),
+            );
+        }
+        InteractionKind::Question {
+            target: Some(target),
+            ..
+        } if !target.is_any()
+            && !auth.is_owner
+            && auth.author.as_ref().map(|a| a.id.as_str())
+                != Some(target.participant_id.as_str()) =>
+        {
+            return Err(format!(
+                "permission denied: this question is addressed to {}",
+                target.participant_name
+            ));
+        }
+        _ => {}
+    }
+    if entry.get().request.validate_response(&response).is_err() {
+        return Ok(InteractionReplyStatus::WrongKind);
+    }
+    let status = if entry
+        .remove()
+        .request
+        .respond_authored(response, auth.author.clone())
+        .is_ok()
+    {
+        InteractionReplyStatus::Accepted
+    } else {
+        InteractionReplyStatus::NotPending
+    };
+    let _ = events.publish(RpcOutputRecord::InteractionResolved(
+        InteractionResolvedMessage {
+            message_type: InteractionResolvedType::Resolved,
+            id: interaction_id,
+        },
+    ));
+    Ok(status)
+}
+
+pub(super) fn interaction_reply_response(
+    id: Option<String>,
+    interaction_id: u64,
+    result: std::result::Result<InteractionReplyStatus, String>,
+) -> RpcResponse {
+    match result {
+        Ok(status) => RpcResponse::interaction_reply(id, interaction_id, status),
+        Err(error) => RpcResponse::failure(id, "reply_interaction", error),
+    }
+}
+
+pub(crate) fn is_host_coordination_reply(record: &RpcInputRecord) -> bool {
+    let response = match record {
+        RpcInputRecord::Command(RpcCommand::ReplyInteraction { response, .. }) => response,
+        RpcInputRecord::InteractionResponse(message) => &message.response,
+        _ => return false,
+    };
+    matches!(response, InteractionResponse::HostCoordination(_))
+}
+
+pub(super) fn handle_host_coordination_reply(
+    request: WorkerRpcRequest,
+    pending: &PendingInteractions,
+    events: &SessionEventHub,
+) -> Option<WorkerRpcRequest> {
+    if !is_host_coordination_reply(&request.record) {
+        return Some(request);
+    }
+    let auth = request.auth.clone();
+    // The websocket may have queued this response before a reconnect took
+    // ownership. Keep the owner locked through resolution to order handoff
+    // against acceptance by the waiting tool.
+    let answer = request.host_coordination.as_ref().and_then(|ticket| {
+        ticket.while_active(|| match request.record {
+            RpcInputRecord::InteractionResponse(message) => {
+                let _ = resolve_interaction(
+                    message.id,
+                    message.response,
+                    &auth,
+                    false,
+                    pending,
+                    events,
+                );
+                None
+            }
+            RpcInputRecord::Command(RpcCommand::ReplyInteraction {
+                id,
+                interaction_id,
+                response,
+            }) => Some(RpcOutputRecord::Response(interaction_reply_response(
+                id,
+                interaction_id,
+                resolve_interaction(interaction_id, response, &auth, false, pending, events),
+            ))),
+            _ => unreachable!("matched a Host coordination response"),
+        })
+    });
+    let _ = request
+        .response
+        .send(answer.ok_or_else(|| "This connection does not coordinate Host tasks".to_owned()));
+    None
+}
+
+pub(super) async fn forward_interactions(
+    mut receiver: InteractionReceiver,
+    events: SessionEventHub,
+    pending: PendingInteractions,
+) {
+    while let Some(event) = receiver.recv().await {
+        match event {
+            InteractionEvent::Request(request) => emit_interaction(&events, &pending, request),
+            InteractionEvent::Withdrawn(id) => withdraw_interaction(&events, &pending, id),
+        }
+    }
+}
+
+/// Drop a pending request the agent no longer waits for and tell remote
+/// clients to remove its prompt.
+fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions, id: u64) {
+    let mut pending = mutex_lock(pending);
+    if pending.requests.remove(&id).is_none() {
+        return;
+    }
+    let _ = events.publish(RpcOutputRecord::InteractionResolved(
+        InteractionResolvedMessage {
+            message_type: InteractionResolvedType::Resolved,
+            id,
+        },
+    ));
+}
+
+pub(super) fn close_pending_interactions(
+    pending: &PendingInteractions,
+    events: &SessionEventHub,
+    session_closing: bool,
+) {
+    let mut pending = mutex_lock(pending);
+    pending.closed = session_closing;
+    pending.requests.retain(|id, entry| {
+        if !session_closing
+            && (entry.request.is_deferred() || entry.request.is_background())
+            && entry.request.is_pending()
+        {
+            return true;
+        }
+        let id = *id;
+        let _ = events.publish(RpcOutputRecord::InteractionResolved(
+            InteractionResolvedMessage {
+                message_type: InteractionResolvedType::Resolved,
+                id,
+            },
+        ));
+        false
+    });
+}

@@ -18,7 +18,7 @@ flowchart LR
 
 - **Core**：校验工具参数、执行权限检查、持有桌面控制会话，并将编码后的帧送入模型上下文。
 - **桌面助手**：以目标图形会话的普通用户身份运行，通过私有 stdio 管道（或 Windows 命名管道）与 Core 通信，负责系统授权、目标识别、坐标映射、输入发送、取消以及跨会话控制权仲裁（同一桌面同一时间仅允许一个控制会话）。选定源、窗口句柄、显示连接和授权令牌均留在执行主机。运行不受信任项目时，应使用独立账户或 VM 隔离个人桌面。
-- **命令执行器**：`bash` 支持可选的 `desktopSessionId`，验证归属后从已授权的测试桌面注入启动参数（例如 Linux 的显示 socket 与凭据）。缺少桌面启动能力时返回错误。授权结束时，按生命周期清理该任务启动的进程和临时显示。[命令执行器](../crates/vanora-core/src/tool_command.rs) · [沙箱](sandbox.md)
+- **命令执行器**：`bash` 支持可选的 `desktopSessionId`，验证归属后从已授权的测试桌面注入启动参数（例如 Linux 的显示 socket 与凭据）。缺少桌面启动能力时返回错误。授权结束时，按生命周期清理该任务启动的进程和临时显示。[命令执行器](../crates/vanora/src/runtime/tool_command.rs) · [沙箱](sandbox.md)
 
 ### 桌面来源
 
@@ -27,7 +27,7 @@ flowchart LR
 | 已登录桌面 | 由主机用户在系统选择器或桌面助手中选择窗口、应用或显示器。 | 会话操作者确认用途，桌面用户在系统界面选定来源并授予 OS 权限。 |
 | 专用测试桌面 | 使用主机预配置环境或按任务启动的独立桌面；通过 `targets` 列举窗口并由 `select` 选中。 | 主机配置为指定工作区预授权；任务启动的应用沿用工作区命令与网络约束。 |
 
-`vanora serve` 在执行主机上调用本地桌面助手，远程客户端收到的画面来自执行主机。跨机器验证时，可将任务派发到具备桌面能力的 Vanora Host。[Vanora Server](server.md) · [Host 协调入口](../crates/vanora-core/src/tools/host_coordination.rs)
+`vanora serve` 在执行主机上调用本地桌面助手，远程客户端收到的画面来自执行主机。跨机器验证时，可将任务派发到具备桌面能力的 Vanora Host。[Vanora Server](server.md) · [Host 协调入口](../crates/vanora/src/runtime/tools/host_coordination.rs)
 
 ## 模型工具协议
 
@@ -139,10 +139,10 @@ flowchart LR
 
 ## 权限、集成与记录
 
-- **权限与会话**：默认关闭，在用户设置或 Host 配置中开启，项目设置可进一步收紧。观察与输入分开授权；桌面会话由 `SessionToolRuntime` 串行调度，子 agent、后台脚本和持久运行默认不获得个人桌面授权。计划模式按权限收紧规则撤销授权。[会话运行时](../crates/vanora-core/src/session.rs) · [工具权限](../crates/vanora-core/src/permissions.rs) · [交互协议](../crates/vanora-protocol/src/lib.rs)
+- **权限与会话**：默认关闭，在用户设置或 Host 配置中开启，项目设置可进一步收紧。观察与输入分开授权；桌面会话由 `SessionToolRuntime` 串行调度，子 agent、后台脚本和持久运行默认不获得个人桌面授权。计划模式按权限收紧规则撤销授权。[会话运行时](../crates/vanora/src/runtime/session.rs) · [工具权限](../crates/vanora/src/runtime/permissions.rs) · [交互协议](../crates/vanora-protocol/src/lib.rs)
 - **隐私与剪贴板**：包含个人桌面记录的会话在分享前须单独确认。屏幕文字视为普通应用内容，不能授予工具权限。`type` 的 `paste` 需协议 v7 及独立 `clipboardWrite` 授权（个人桌面单独弹窗确认）；剪贴板已改写但粘贴快捷键未确认时返回 `clipboard_changed`。
 - **诊断**：`vanora computer-use status` 输出助手连接、图形会话与捕获/输入能力。
-- **数据分流**（[工具结果路径](../crates/vanora-core/src/agent.rs) · [TUI 展示](../crates/vanora/src/tui/transcript/recording.rs)）：
+- **数据分流**（[工具结果路径](../crates/vanora/src/runtime/agent.rs) · [TUI 展示](../crates/vanora/src/tui/transcript/recording.rs)）：
   - **模型**：通过 `PiInputContent::Image` 传入有界截图，过期后以摘要替换。首次观察个人桌面时提示画面将发送给当前模型服务。
   - **客户端**：仅向具图像能力且已授权的连接推送临时预览（每个连接仅保留最新帧）；普通广播、回放与导出使用无图摘要。
   - **持久记录**：保存动作类型、目标范围、耗时、结果与授权决定；助手地址、捕获凭据、未导出的原始截图、无障碍正文和 `type` 输入正文仅在运行时保留。

@@ -1,9 +1,9 @@
 //! The local /mcp picker edits the configuration used by the next session.
 
+use crate::runtime::McpConfigFile;
 use anyhow::ensure;
 use serde_json::Map;
 use std::sync::atomic::{AtomicU64, Ordering};
-use vanora_core::McpConfigFile;
 
 use super::*;
 

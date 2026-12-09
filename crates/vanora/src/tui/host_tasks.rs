@@ -4,11 +4,11 @@ mod picker;
 
 use std::{future::Future, io::Write as _, time::SystemTime};
 
+use crate::runtime::{host_capacity, host_task_files};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use vanora_client::RemoteServerHttpError;
-use vanora_core::{host_capacity, host_task_files};
 use vanora_protocol::{
     InteractionRequestMessage,
     host_capacity::HostCapacity,

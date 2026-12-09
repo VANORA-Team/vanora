@@ -817,7 +817,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[role]",
         Session(role_models::handle_command),
     )
-    .arguments(Values(&vanora_core::BUILTIN_AGENT_IDS))
+    .arguments(Values(&crate::runtime::BUILTIN_AGENT_IDS))
     .local_only()
     .requires_settled_session(),
     Command::new(

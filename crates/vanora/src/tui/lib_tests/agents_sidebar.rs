@@ -3,7 +3,7 @@
 //! page reads, shows and steps through what an agent did.
 
 use super::*;
-use vanora_core::{
+use crate::runtime::{
     BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
     SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage, SubagentStepSnapshot,
     SubagentStepStatus, SubagentToolCall, SubagentToolStatus, WorkflowRunSnapshot,
@@ -950,7 +950,7 @@ fn the_workflow_runs_are_listed_again_while_one_runs() {
     // Once it finished, only the agent's workflow tool brings another read.
     app.workflow_runs[0].running = false;
     assert!(!app.workflows_due(start + Duration::from_secs(5)));
-    app.handle_worker_event(UiEvent::Agent(vanora_core::AgentEvent::ToolCallEnd {
+    app.handle_worker_event(UiEvent::Agent(crate::runtime::AgentEvent::ToolCallEnd {
         id: "call".to_owned(),
         name: "workflow".to_owned(),
         content: "Started workflow wf-4".to_owned(),
@@ -961,8 +961,8 @@ fn the_workflow_runs_are_listed_again_while_one_runs() {
     assert!(app.workflows_due(start + Duration::from_secs(5)));
 }
 
-fn team_task(id: &str, title: &str, status: &str, owner: Option<&str>) -> vanora_core::TeamTask {
-    vanora_core::TeamTask {
+fn team_task(id: &str, title: &str, status: &str, owner: Option<&str>) -> crate::runtime::TeamTask {
+    crate::runtime::TeamTask {
         id: id.to_owned(),
         title: title.to_owned(),
         details: String::new(),
@@ -980,20 +980,20 @@ fn team_app() -> App {
     app.team_name = Some("vanora".to_owned());
     app.team_member = Some("lead-session".to_owned());
     app.team_sessions = vec![
-        vanora_core::TeamSession {
+        crate::runtime::TeamSession {
             id: "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned(),
             name: Some("Code reviewer".to_owned()),
             title: None,
             workspace: Some("/work/vanora".to_owned()),
-            status: vanora_core::TeamSessionStatus::Working,
+            status: crate::runtime::TeamSessionStatus::Working,
             updated_at: NOW / 1_000 - 30,
         },
-        vanora_core::TeamSession {
+        crate::runtime::TeamSession {
             id: "2a7d0b31-0000-4000-8000-000000000002".to_owned(),
             name: None,
             title: Some("Fix the flaky retry test".to_owned()),
             workspace: Some("/work/vanora-retry".to_owned()),
-            status: vanora_core::TeamSessionStatus::Idle,
+            status: crate::runtime::TeamSessionStatus::Idle,
             updated_at: NOW / 1_000 - 5,
         },
     ];
@@ -1020,8 +1020,8 @@ fn team_app() -> App {
     app
 }
 
-fn reviewer_history(revision: u64) -> vanora_core::TeamSessionHistory {
-    vanora_core::TeamSessionHistory {
+fn reviewer_history(revision: u64) -> crate::runtime::TeamSessionHistory {
+    crate::runtime::TeamSessionHistory {
         session_id: "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned(),
         name: Some("Code reviewer".to_owned()),
         revision,
@@ -1402,7 +1402,7 @@ fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
     assert_eq!(known, Some(7));
     app.apply_team_history(
         session.clone(),
-        Ok(vanora_core::TeamSessionHistory {
+        Ok(crate::runtime::TeamSessionHistory {
             unchanged: true,
             entries: Vec::new(),
             ..reviewer_history(7)
@@ -1647,20 +1647,20 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
 fn team_labels_and_panel_hide_internal_ids() {
     let mut app = team_app();
     // Unnamed sessions fall back to workspace directory name or "Unnamed session", never UUIDs.
-    app.team_sessions.push(vanora_core::TeamSession {
+    app.team_sessions.push(crate::runtime::TeamSession {
         id: "9c8b7a6d-1234-4567-89ab-cdef01234567".to_owned(),
         name: None,
         title: None,
         workspace: Some("/work/vanora-docs".to_owned()),
-        status: vanora_core::TeamSessionStatus::Idle,
+        status: crate::runtime::TeamSessionStatus::Idle,
         updated_at: NOW / 1_000,
     });
-    app.team_sessions.push(vanora_core::TeamSession {
+    app.team_sessions.push(crate::runtime::TeamSession {
         id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
         name: None,
         title: None,
         workspace: None,
-        status: vanora_core::TeamSessionStatus::Idle,
+        status: crate::runtime::TeamSessionStatus::Idle,
         updated_at: NOW / 1_000,
     });
     app.team_tasks.push(team_task(

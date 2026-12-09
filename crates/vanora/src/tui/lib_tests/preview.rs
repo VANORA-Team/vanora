@@ -338,15 +338,15 @@ fn conversation_app() -> App {
     app.token_speed.first_token(first_token);
     app.token_speed
         .finish(1_240, first_token + Duration::from_secs(20));
-    app.plan_quota = Some(vanora_core::PlanQuota {
+    app.plan_quota = Some(crate::runtime::PlanQuota {
         plan: Some("plus".to_owned()),
         windows: vec![
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 23.0,
                 window_minutes: Some(300),
                 resets_at: None,
             },
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 61.0,
                 window_minutes: Some(10_080),
                 resets_at: None,
@@ -380,14 +380,16 @@ fn preview_gallery() {
 
     // The history search: its results, grouped by session, and the viewer on one match.
     {
-        use vanora_core::{EntryId, SessionId as Id, SessionSearchHit, SessionSearchRole as Role};
+        use crate::runtime::{
+            EntryId, SessionId as Id, SessionSearchHit, SessionSearchRole as Role,
+        };
         let now = crate::tui::unix_now_ms();
         let (retries, older) = (Id::new(), Id::new());
         // The session the viewer opens, saved the way a conversation saves it.
         let directory = tempfile::tempdir().unwrap();
-        let store = vanora_core::SessionStore::project(directory.path());
+        let store = crate::runtime::SessionStore::project(directory.path());
         let footer = store
-            .create(vanora_core::SessionMetadata::new(serde_json::json!({
+            .create(crate::runtime::SessionMetadata::new(serde_json::json!({
                 "cwd": directory.path(),
                 "name": "Even out the footer gap",
             })))
@@ -566,29 +568,29 @@ fn preview_gallery() {
     session.context_window = Some(200_000);
     session.context_percent = Some(39.0);
     let now = i64::try_from(crate::tui::unix_now_ms() / 1_000).unwrap_or_default();
-    session.plan_quota = Some(vanora_core::PlanQuota {
+    session.plan_quota = Some(crate::runtime::PlanQuota {
         plan: Some("pro".to_owned()),
         windows: vec![
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 38.0,
                 window_minutes: Some(300),
                 resets_at: Some(now + 2 * 3_600 + 14 * 60),
             },
-            vanora_core::PlanQuotaWindow {
+            crate::runtime::PlanQuotaWindow {
                 used_percent: 74.0,
                 window_minutes: Some(10_080),
                 resets_at: Some(now + 3 * 86_400 + 4 * 3_600),
             },
         ],
     });
-    let mut stats = vanora_core::SessionStatsSnapshot {
+    let mut stats = crate::runtime::SessionStatsSnapshot {
         session_id: Some("0198d2c4-7a1e-7c3b-9f20-5be1c8a04d11".to_owned()),
         total_messages: 128,
         user_messages: 42,
         assistant_messages: 86,
         tool_calls: 311,
         tool_results: 309,
-        tokens: vanora_core::SessionStatsTokens {
+        tokens: crate::runtime::SessionStatsTokens {
             input: 174_600,
             output: 48_200,
             cache_read: 2_219_300,
@@ -597,7 +599,7 @@ fn preview_gallery() {
         },
         cost: 3.412,
         cache_rebilled: 0.21,
-        ..vanora_core::SessionStatsSnapshot::default()
+        ..crate::runtime::SessionStatsSnapshot::default()
     };
     stats
         .cost_by_model
@@ -617,7 +619,7 @@ fn preview_gallery() {
     // The agents sidebar while a batch and a single delegate work, the page of one agent beside
     // it, and the composer addressed to a run.
     {
-        use vanora_core::{
+        use crate::runtime::{
             BackgroundSubagentKind as Kind, BackgroundSubagentSnapshot as Run,
             BackgroundSubagentStatus as Status, SubagentStepSnapshot as Step,
             SubagentStepStatus as StepStatus, WorkflowRunSnapshot,
@@ -770,7 +772,7 @@ fn preview_gallery() {
         // What the reviewer did so far: its task, a turn of searching and reading, and the tests
         // it runs now.
         let reviewer_history = || {
-            use vanora_core::{
+            use crate::runtime::{
                 SubagentHistoryEntry as Entry, SubagentHistoryEvent as Event, SubagentHistoryPage,
                 SubagentToolCall, SubagentToolStatus as ToolStatus,
             };
@@ -978,25 +980,25 @@ fn preview_gallery() {
         team.team_name = Some("vanora".to_owned());
         team.team_member = Some("lead".to_owned());
         team.team_sessions = vec![
-            vanora_core::TeamSession {
+            crate::runtime::TeamSession {
                 id: member.to_owned(),
                 name: Some("Code reviewer".to_owned()),
                 title: None,
                 workspace: Some("/home/dev/code/vanora".to_owned()),
-                status: vanora_core::TeamSessionStatus::Working,
+                status: crate::runtime::TeamSessionStatus::Working,
                 updated_at: now / 1_000 - 40,
             },
-            vanora_core::TeamSession {
+            crate::runtime::TeamSession {
                 id: "2a7d0b31-0000-4000-8000-000000000002".to_owned(),
                 name: None,
                 title: Some("Fix the flaky retry test".to_owned()),
                 workspace: Some("/home/dev/code/vanora-retry".to_owned()),
-                status: vanora_core::TeamSessionStatus::Idle,
+                status: crate::runtime::TeamSessionStatus::Idle,
                 updated_at: now / 1_000 - 10,
             },
         ];
         let task =
-            |id: &str, title: &str, status: &str, owner: Option<&str>| vanora_core::TeamTask {
+            |id: &str, title: &str, status: &str, owner: Option<&str>| crate::runtime::TeamTask {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 details: String::new(),
@@ -1023,7 +1025,7 @@ fn preview_gallery() {
         read.entries.retain(|entry| entry.turn != 2);
         team.apply_team_history(
             member.to_owned(),
-            Ok(vanora_core::TeamSessionHistory {
+            Ok(crate::runtime::TeamSessionHistory {
                 session_id: member.to_owned(),
                 name: Some("Code reviewer".to_owned()),
                 revision: 1,
@@ -1085,7 +1087,7 @@ fn preview_gallery() {
             ]
             .into_iter()
             .map(
-                |(question, answer, minutes)| vanora_core::SideQuestionRecord {
+                |(question, answer, minutes)| crate::runtime::SideQuestionRecord {
                     question: question.to_owned(),
                     answer: answer.to_owned(),
                     usage: None,
@@ -1106,15 +1108,15 @@ fn preview_gallery() {
     );
     answered.finish_side_question(
         id,
-        Ok(Some(vanora_core::SideAnswer {
+        Ok(Some(crate::runtime::SideAnswer {
             question: "which files did you change so far?".to_owned(),
             text: String::new(),
-            usage: Some(vanora_core::ProviderUsage {
+            usage: Some(crate::runtime::ProviderUsage {
                 input_tokens: 2_900,
                 output_tokens: 180,
                 cache_read_tokens: 26_400,
                 total_tokens: 29_480,
-                cost: Some(vanora_core::ProviderUsageCost {
+                cost: Some(crate::runtime::ProviderUsageCost {
                     total: 0.0041,
                     ..Default::default()
                 }),
@@ -1131,7 +1133,7 @@ fn preview_gallery() {
     history.push_side_question_text(id, "So far I changed three files.");
     history.finish_side_question(
         id,
-        Ok(Some(vanora_core::SideAnswer {
+        Ok(Some(crate::runtime::SideAnswer {
             question: "which files did you change so far?".to_owned(),
             text: String::new(),
             usage: None,
@@ -1154,7 +1156,7 @@ fn preview_gallery() {
     );
     long.finish_side_question(
         id,
-        Ok(Some(vanora_core::SideAnswer {
+        Ok(Some(crate::runtime::SideAnswer {
             question: "walk me through the retry logic".to_owned(),
             text: String::new(),
             usage: None,

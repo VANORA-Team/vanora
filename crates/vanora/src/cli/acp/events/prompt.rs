@@ -1,8 +1,8 @@
 //! ACP prompt blocks translated to native Vanora prompt input.
 
+use crate::runtime::{RawImageContent, parse_image_contents};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use vanora_core::{RawImageContent, parse_image_contents};
 
 pub(in crate::cli::acp) struct Prompt {
     pub(in crate::cli::acp) text: String,

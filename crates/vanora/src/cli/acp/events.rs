@@ -5,12 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
-use serde_json::{Map, Value, json};
-use vanora_core::{
+use crate::runtime::{
     AgentEvent, AssistantStreamEvent, InteractionKind, InteractionRequest, InteractionResponse,
     PermissionDecision, PlanDecision, SessionSnapshot, TodoStatus,
 };
+use anyhow::Result;
+use serde_json::{Map, Value, json};
 use vanora_protocol::ask::AskAnswer;
 
 mod prompt;
@@ -27,7 +27,7 @@ pub(super) struct TurnEvents {
     cwd: PathBuf,
     client: ClientFeatures,
     tools: BTreeMap<String, String>,
-    turn_id: vanora_core::SessionId,
+    turn_id: crate::runtime::SessionId,
     streamed_text: bool,
     streamed_thought: bool,
     stop_reason: Option<&'static str>,
@@ -47,7 +47,7 @@ impl TurnEvents {
             cwd,
             client,
             tools: BTreeMap::new(),
-            turn_id: vanora_core::SessionId::new(),
+            turn_id: crate::runtime::SessionId::new(),
             streamed_text: false,
             streamed_thought: false,
             stop_reason: None,
@@ -59,7 +59,7 @@ impl TurnEvents {
     pub(super) fn map(&mut self, event: AgentEvent) -> Vec<Value> {
         match event {
             AgentEvent::AgentStart => {
-                self.turn_id = vanora_core::SessionId::new();
+                self.turn_id = crate::runtime::SessionId::new();
                 self.stop_reason = None;
                 self.error = None;
                 self.streamed_text = false;
@@ -175,7 +175,7 @@ impl TurnEvents {
                 return vec![json!({"sessionUpdate": "plan", "entries": entries})];
             }
             AgentEvent::CompactionStart { .. } if self.client.compaction => {
-                let id = vanora_core::SessionId::new().to_string();
+                let id = crate::runtime::SessionId::new().to_string();
                 let update = json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": "in_progress"});
                 self.compaction = Some(id);
                 return vec![update];
@@ -496,7 +496,7 @@ pub(super) fn replay(
         match entry.kind.as_str() {
             "message" => {
                 let message_id = entry.id.to_string();
-                let message = vanora_core::session_message_event_value(entry)?;
+                let message = crate::runtime::session_message_event_value(entry)?;
                 updates.extend(message_chunks(&message, Some(&message_id)));
                 if message["role"] == "assistant" {
                     for block in message["content"].as_array().into_iter().flatten() {

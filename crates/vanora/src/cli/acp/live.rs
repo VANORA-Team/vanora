@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+use crate::runtime::{
+    AgentSession, CancellationToken, EditorBuffers, InteractionEvent, InteractionReceiver,
+    InteractionRequest, SessionId, ToolFileSystemFuture,
+};
 use agent_client_protocol::{
     Error, RequestCancellation, RequestCancellationHandle, UntypedMessage, v1::schema,
 };
@@ -14,10 +18,6 @@ use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
     task::{AbortHandle, JoinHandle, JoinSet},
-};
-use vanora_core::{
-    AgentSession, CancellationToken, EditorBuffers, InteractionEvent, InteractionReceiver,
-    InteractionRequest, SessionId, ToolFileSystemFuture,
 };
 
 use super::{
@@ -325,7 +325,7 @@ impl LiveSession {
 
 fn configuration_identity(
     agent: &AgentSession,
-) -> (Option<Value>, vanora_core::ThinkingSelection, bool) {
+) -> (Option<Value>, crate::runtime::ThinkingSelection, bool) {
     (
         agent.model_info().ok(),
         agent.thinking_selection(),

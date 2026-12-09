@@ -231,10 +231,10 @@ foreach ($name in $smokeEnvironment.Keys) {
 }
 
 $repository = Join-Path $PSScriptRoot '..\..\..\..'
-$providerScript = Join-Path $repository 'crates\vanora-core\src\computer_use_transport\fixtures\installed_provider_smoke.py'
+$providerScript = Join-Path $repository 'crates\vanora\src\runtime\computer_use_transport\fixtures\installed_provider_smoke.py'
 Push-Location -LiteralPath $repository
 try {
-    & cargo test --locked -p vanora-core --lib --no-run
+    & cargo test --locked -p vanora --lib --no-run
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not build the installed desktop smoke tests.'
     }
@@ -259,13 +259,13 @@ try {
                 throw 'Packaged desktop provider smoke test failed.'
             }
         }
-        Invoke-DesktopSmoke -Package vanora-core -Filter 'installed_desktop_helper_' -ExpectedTests 2
-        Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::windows_takeover_smoke::installed_windows_takeover_releases_the_native_key' -ExpectedTests 1 -Exact
+        Invoke-DesktopSmoke -Package vanora -Filter 'installed_desktop_helper_' -ExpectedTests 2
+        Invoke-DesktopSmoke -Package vanora -Filter 'runtime::computer_use_transport::installed_tests::windows_takeover_smoke::installed_windows_takeover_releases_the_native_key' -ExpectedTests 1 -Exact
         if ($NativePicker) {
-            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_the_selected_window' -ExpectedTests 1 -Exact
+            Invoke-DesktopSmoke -Package vanora -Filter 'runtime::computer_use_transport::installed_tests::installed_windows_native_picker_scopes_the_selected_window' -ExpectedTests 1 -Exact
         }
         if ($NativePickerDisplayControl) {
-            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_windows_native_picker_scopes_display_control' -ExpectedTests 1 -Exact
+            Invoke-DesktopSmoke -Package vanora -Filter 'runtime::computer_use_transport::installed_tests::installed_windows_native_picker_scopes_display_control' -ExpectedTests 1 -Exact
         }
     }
 
@@ -282,7 +282,7 @@ try {
         $smokeEnvironment.VANORA_DESKTOP_SMOKE_PASTE_EVENTS = [System.IO.Path]::GetTempFileName()
         Set-SmokeEnvironment $smokeEnvironment
         Invoke-SmokeFixture -Source $fixtureScript -Test {
-            Invoke-DesktopSmoke -Package vanora-core -Filter 'computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor' -ExpectedTests 1 -Exact
+            Invoke-DesktopSmoke -Package vanora -Filter 'runtime::computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor' -ExpectedTests 1 -Exact
         }
         Invoke-DesktopSmoke -Package vanora-computer-use -Filter 'windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
     }

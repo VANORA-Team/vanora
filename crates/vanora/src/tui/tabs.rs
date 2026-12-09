@@ -10,7 +10,7 @@ pub(crate) struct Tab {
     pub(crate) git_branch: Option<String>,
     pub(crate) local_resources: Option<LocalTabResources>,
     pub(crate) session_reader: Option<SessionReadHandle>,
-    pub(crate) session_name_control: Option<vanora_core::SessionNameHandle>,
+    pub(crate) session_name_control: Option<crate::runtime::SessionNameHandle>,
     pub(crate) session_store: Option<SessionStore>,
     pub(crate) session_id: Option<SessionId>,
     pub(crate) bash_control: BashControlHandle,
@@ -694,7 +694,7 @@ pub(crate) fn dispatch_worker_event_with_notification(
         .notification_error
         .as_deref()
         .or_else(|| tab.app.program_outcome.error_message());
-    vanora_core::notify_task_completion(
+    crate::runtime::notify_task_completion(
         tab.app.task_completion_notification_mode,
         background,
         Some(prompt.as_str()),

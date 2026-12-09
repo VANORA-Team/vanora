@@ -267,7 +267,7 @@ fn uses_shift_click_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_lin
 fn launch_url(url: &str) -> Result<(), String> {
     if let Some(program) = browser_command_from_env(env::var_os("BROWSER").as_deref())
         && Command::new(program)
-            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -279,7 +279,7 @@ fn launch_url(url: &str) -> Result<(), String> {
     }
     let command = open_command(current_platform(), url);
     Command::new(command.program)
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .args(&command.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

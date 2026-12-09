@@ -432,7 +432,7 @@ impl Transcript {
 
     pub(crate) fn sync_background_processes(
         &mut self,
-        processes: &[vanora_core::BackgroundProcessSnapshot],
+        processes: &[crate::runtime::BackgroundProcessSnapshot],
     ) -> bool {
         let mut changed = false;
         for process in processes {
@@ -457,7 +457,7 @@ impl Transcript {
 
     pub(crate) fn sync_subagent_runs(
         &mut self,
-        runs: &[vanora_core::BackgroundSubagentSnapshot],
+        runs: &[crate::runtime::BackgroundSubagentSnapshot],
     ) -> bool {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
@@ -478,19 +478,19 @@ impl Transcript {
                 continue;
             };
             let status_str = match run.status {
-                vanora_core::BackgroundSubagentStatus::Running => "running",
-                vanora_core::BackgroundSubagentStatus::Cancelling => "cancelling",
-                vanora_core::BackgroundSubagentStatus::Completed => "completed",
-                vanora_core::BackgroundSubagentStatus::Failed => "failed",
-                vanora_core::BackgroundSubagentStatus::Cancelled => "cancelled",
-                vanora_core::BackgroundSubagentStatus::Interrupted => "interrupted",
+                crate::runtime::BackgroundSubagentStatus::Running => "running",
+                crate::runtime::BackgroundSubagentStatus::Cancelling => "cancelling",
+                crate::runtime::BackgroundSubagentStatus::Completed => "completed",
+                crate::runtime::BackgroundSubagentStatus::Failed => "failed",
+                crate::runtime::BackgroundSubagentStatus::Cancelled => "cancelled",
+                crate::runtime::BackgroundSubagentStatus::Interrupted => "interrupted",
             };
             let mut changed = false;
             if details.get("status").and_then(Value::as_str) != Some(status_str) {
                 details["status"] = serde_json::json!(status_str);
                 changed = true;
             }
-            let failed = run.status == vanora_core::BackgroundSubagentStatus::Failed;
+            let failed = run.status == crate::runtime::BackgroundSubagentStatus::Failed;
             if detail.is_error != failed {
                 detail.is_error = failed;
                 changed = true;
@@ -506,7 +506,10 @@ impl Transcript {
         any
     }
 
-    pub(crate) fn sync_workflow_runs(&mut self, runs: &[vanora_core::WorkflowRunSnapshot]) -> bool {
+    pub(crate) fn sync_workflow_runs(
+        &mut self,
+        runs: &[crate::runtime::WorkflowRunSnapshot],
+    ) -> bool {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
             if detail.name != "workflow" || !detail.finished {

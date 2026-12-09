@@ -218,7 +218,7 @@ impl App {
 
     /// The plan quota window the band shows: the one the reader clicked through to, else the one
     /// that runs out first.
-    pub(crate) fn displayed_plan_quota_window(&self) -> Option<&vanora_core::PlanQuotaWindow> {
+    pub(crate) fn displayed_plan_quota_window(&self) -> Option<&crate::runtime::PlanQuotaWindow> {
         let quota = self.plan_quota.as_ref()?;
         self.plan_quota_window
             .and_then(|index| quota.windows.get(index))
@@ -679,7 +679,7 @@ impl App {
         );
     }
 
-    pub(crate) fn apply_context_usage(&mut self, stats: &vanora_core::SessionStatsSnapshot) {
+    pub(crate) fn apply_context_usage(&mut self, stats: &crate::runtime::SessionStatsSnapshot) {
         let Some(usage) = stats.context_usage.as_ref() else {
             return;
         };

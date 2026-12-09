@@ -10,12 +10,12 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail};
-use clap::Parser;
-use vanora_core::{
+use crate::runtime::{
     McpConfig, SessionId, ThinkingSelection,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
 };
+use anyhow::{Context, Result, bail};
+use clap::Parser;
 
 use crate::cli::{
     RunConfigMode, RuntimeArgs, apply_resumed_session_working_directory, build_run_config,
@@ -76,7 +76,7 @@ struct ServeArgs {
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> {
     let mut args = ServeArgs::parse_from(argv);
-    vanora_core::set_agent_dir_override(args.runtime.agent_dir.clone());
+    crate::runtime::set_agent_dir_override(args.runtime.agent_dir.clone());
     validate_session_name(args.name.as_deref())?;
     if args.runtime.no_session {
         bail!("server mode requires a persistent session and cannot use --no-session");
@@ -95,7 +95,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         Err(env::VarError::NotPresent) => (SessionId::new().to_string(), true),
         Err(error) => return Err(error).context("read VANORA_SERVER_TOKEN"),
     };
-    vanora_server::validate_owner_token(&owner_token)?;
+    crate::server::validate_owner_token(&owner_token)?;
     // Read the IM configuration before binding, so a mistake fails fast.
     let im_config = args
         .im
@@ -104,7 +104,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         .transpose()?;
 
     let tls = match (args.tls_cert.as_ref(), args.tls_key.as_ref()) {
-        (Some(cert), Some(key)) => Some(vanora_server::TlsConfig::from_pem_files(cert, key).await?),
+        (Some(cert), Some(key)) => Some(crate::server::TlsConfig::from_pem_files(cert, key).await?),
         (None, None) => None,
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
@@ -151,7 +151,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         }
     }
     let plugin_manager = Arc::new(plugin_manager);
-    vanora_core::plugins::set_global_plugins(Arc::clone(&plugin_manager));
+    crate::runtime::plugins::set_global_plugins(Arc::clone(&plugin_manager));
     let mut config = build_run_config(
         &args.runtime,
         &settings,
@@ -186,7 +186,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         config.thinking_selection = selection;
     }
     let durable_path = user_config_dir.join("durable.sqlite");
-    let durable = vanora_server::DurableManager::open_with_agent(&durable_path, &config, &settings);
+    let durable = crate::server::DurableManager::open_with_agent(&durable_path, &config, &settings);
     let durable = match durable {
         Ok(durable) => Some(durable),
         Err(error) => {
@@ -219,7 +219,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     );
     let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
     let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
-    let sessions = vanora_server::SessionManager::with_prompt_resources_at(
+    let sessions = crate::server::SessionManager::with_prompt_resources_at(
         store,
         user_config_dir.clone(),
         config,
@@ -314,7 +314,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     let grants_database = user_config_dir.join("grants.sqlite");
     let result = match (tls, durable, args.lan_pairing) {
         (Some(tls), durable, true) => {
-            vanora_server::serve_lan(
+            crate::server::serve_lan(
                 listener,
                 sessions,
                 durable,
@@ -325,7 +325,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             .await
         }
         (Some(tls), Some(durable), false) => {
-            vanora_server::serve_tls(
+            crate::server::serve_tls(
                 listener,
                 sessions,
                 durable,
@@ -336,7 +336,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             .await
         }
         (Some(tls), None, false) => {
-            vanora_server::serve_tls_without_durable(
+            crate::server::serve_tls_without_durable(
                 listener,
                 sessions,
                 owner_token,
@@ -346,10 +346,10 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             .await
         }
         (None, Some(durable), false) => {
-            vanora_server::serve(listener, sessions, durable, owner_token, grants_database).await
+            crate::server::serve(listener, sessions, durable, owner_token, grants_database).await
         }
         (None, None, false) => {
-            vanora_server::serve_without_durable(listener, sessions, owner_token, grants_database)
+            crate::server::serve_without_durable(listener, sessions, owner_token, grants_database)
                 .await
         }
         (None, _, true) => bail!("LAN pairing requires TLS"),

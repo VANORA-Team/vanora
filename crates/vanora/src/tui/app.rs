@@ -244,7 +244,7 @@ pub(crate) struct App {
     pub(crate) token_speed: TokenSpeed,
     /// What the account's plan has left, when the current provider reports it; the band shows it
     /// in place of the session's cost.
-    pub(crate) plan_quota: Option<vanora_core::PlanQuota>,
+    pub(crate) plan_quota: Option<crate::runtime::PlanQuota>,
     /// The quota window the reader clicked through to; `None` shows the one that runs out first.
     pub(crate) plan_quota_window: Option<usize>,
     pub(crate) context_window: Option<u64>,
@@ -332,7 +332,7 @@ pub(crate) struct App {
     pub(crate) pending_selection_copy: Option<PendingSelectionCopy>,
     /// What `/btw` asks with; `None` until the session worker offers it, and always for a remote
     /// session.
-    pub(crate) side_question_source: Option<Arc<vanora_core::SideQuestionSource>>,
+    pub(crate) side_question_source: Option<Arc<crate::runtime::SideQuestionSource>>,
     /// The tab's side questions, oldest first: the ones asked here and the ones its session kept.
     pub(crate) side_questions: Vec<SideQuestion>,
     /// The side question the card above the editor shows, until Esc closes it.
@@ -497,7 +497,7 @@ pub(crate) struct App {
     pub(crate) sidebar_preview_scroll_from_bottom: usize,
     /// The local session's handle on its runs, which steers and stops them at once, even
     /// during a turn. A remote tab sends those requests to its Core instead.
-    pub(crate) subagent_control: Option<vanora_core::SubagentControl>,
+    pub(crate) subagent_control: Option<crate::runtime::SubagentControl>,
     /// The run a first stop key asked to stop, and when.
     pub(crate) stop_armed: Option<(String, Instant)>,
     /// The last sidebar entry clicked, and when, which a second click opens.
@@ -1058,7 +1058,7 @@ impl App {
             .and_then(serde_json::Value::as_str);
         let model = model_info.get("id").and_then(serde_json::Value::as_str);
         if let Some((provider, model)) = provider.zip(model) {
-            if vanora_core::is_signed_out_model(provider, model) {
+            if crate::runtime::is_signed_out_model(provider, model) {
                 if !self.needs_login {
                     let available = self
                         .model_autocomplete_items

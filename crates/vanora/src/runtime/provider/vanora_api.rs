@@ -1,0 +1,1333 @@
+//! Models and API key usage from the Vanora API gateway.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
+use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+use crate::runtime::{
+    ModelRecord, PlanQuota, PlanQuotaWindow, model_catalog::parse_provider_catalog,
+};
+
+pub(crate) const ID: &str = "vanora";
+pub(super) const BASE_URL: &str = "https://vanora.dev/v1";
+const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
+pub(super) const CLIENT_ID: &str = "vanora-agent";
+pub(super) const AUTHORIZATION_URL: &str =
+    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth";
+pub(super) const DEVICE_AUTHORIZATION_URL: &str =
+    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth/device";
+pub(super) const TOKEN_URL: &str =
+    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/token";
+const ORIGIN: &str = "https://vanora.dev";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const PLAN_QUOTA_TTL: Duration = Duration::from_secs(60);
+const MAX_CATALOGS: usize = 8;
+const MAX_PLAN_QUOTAS: usize = 16;
+const CACHE_FILE_NAME: &str = "vanora-catalog-cache.json";
+const CACHE_VERSION: u32 = 1;
+
+type Catalog = Arc<[ModelRecord]>;
+
+struct CatalogEntry {
+    credential: [u8; 32],
+    models: Catalog,
+}
+
+struct CatalogStore {
+    loaded_path: Option<PathBuf>,
+    loaded_stamp: Option<CatalogFileStamp>,
+    entries: VecDeque<CatalogEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CatalogFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl CatalogFileStamp {
+    fn from_metadata(metadata: fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        }
+    }
+}
+
+impl CatalogStore {
+    const fn new() -> Self {
+        Self {
+            loaded_path: None,
+            loaded_stamp: None,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn ensure_loaded(&mut self, path: Option<&Path>) {
+        if self.loaded_path.as_deref() != path {
+            self.loaded_path = path.map(Path::to_path_buf);
+            self.loaded_stamp = None;
+            self.entries.clear();
+        }
+        let Some(path) = path else {
+            return;
+        };
+        let stamp = fs::metadata(path).ok().map(CatalogFileStamp::from_metadata);
+        // `vanora update --models` can replace the cache while a TUI or server still
+        // holds the previous catalog. Keep the last usable entries if a read fails.
+        if stamp.is_some()
+            && stamp != self.loaded_stamp
+            && let Some(entries) = read_disk_cache(path)
+        {
+            self.entries = entries;
+            self.loaded_stamp = stamp;
+        }
+    }
+
+    fn current_catalog(&mut self, path: Option<&Path>) -> Option<Vec<ModelRecord>> {
+        self.ensure_loaded(path);
+        let models = self
+            .entries
+            .front()
+            .map(|entry| Arc::clone(&entry.models))?;
+        Some(
+            models
+                .iter()
+                .cloned()
+                .map(|mut model| {
+                    model.cost = Default::default();
+                    model
+                })
+                .collect(),
+        )
+    }
+
+    fn catalog_for_credential(&mut self, path: Option<&Path>, credential: &str) -> Option<Catalog> {
+        self.ensure_loaded(path);
+        let fingerprint = credential_fingerprint(credential);
+        self.entries
+            .iter()
+            .find(|entry| entry.credential == fingerprint)
+            .map(|entry| Arc::clone(&entry.models))
+    }
+
+    fn remember(&mut self, path: Option<&Path>, credential: &str, models: Vec<ModelRecord>) {
+        self.ensure_loaded(path);
+        let fingerprint = credential_fingerprint(credential);
+        self.entries.retain(|entry| entry.credential != fingerprint);
+        self.entries.push_front(CatalogEntry {
+            credential: fingerprint,
+            models: models.into(),
+        });
+        self.entries.truncate(MAX_CATALOGS);
+        if let Some(path) = path
+            && let Ok(stamp) = write_disk_cache(path, &self.entries)
+        {
+            self.loaded_stamp = stamp;
+        }
+    }
+
+    fn forget(&mut self, path: Option<&Path>) {
+        self.entries.clear();
+        self.loaded_path = None;
+        self.loaded_stamp = None;
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiskCatalogCache {
+    version: u32,
+    entries: Vec<DiskCatalogEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiskCatalogEntry {
+    credential: String,
+    models: Vec<ModelRecord>,
+}
+
+static CATALOGS: Mutex<CatalogStore> = Mutex::new(CatalogStore::new());
+
+fn cache_path() -> Option<PathBuf> {
+    crate::runtime::resolve_agent_dir()
+        .ok()
+        .map(|directory| directory.join(CACHE_FILE_NAME))
+}
+
+/// Key cached Vanora catalogs by OAuth session ID when available so rotating
+/// short-lived access tokens continue hitting the same cached catalog, and by
+/// a salted SHA-256 digest for API keys so distinct keys stay isolated without
+/// writing raw credentials to disk.
+fn credential_fingerprint(credential: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    if let Some(session_id) = oauth_session_id(credential) {
+        hasher.update(b"oauth-sid:");
+        hasher.update(session_id.as_bytes());
+    } else {
+        hasher.update(b"api-key:");
+        hasher.update(credential.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0_u8; 32];
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        *slot = (nibble(chunk[0])? << 4) | nibble(chunk[1])?;
+    }
+    Some(out)
+}
+
+fn read_disk_cache(path: &Path) -> Option<VecDeque<CatalogEntry>> {
+    let bytes = fs::read(path).ok()?;
+    let cache: DiskCatalogCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.version != CACHE_VERSION {
+        return None;
+    }
+    let mut entries = VecDeque::new();
+    for entry in cache.entries.into_iter().take(MAX_CATALOGS) {
+        let Some(credential) = decode_hex_32(&entry.credential) else {
+            continue;
+        };
+        entries.push_back(CatalogEntry {
+            credential,
+            models: entry.models.into(),
+        });
+    }
+    Some(entries)
+}
+
+fn write_disk_cache(
+    path: &Path,
+    entries: &VecDeque<CatalogEntry>,
+) -> Result<Option<CatalogFileStamp>> {
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    fs::create_dir_all(parent)?;
+    let payload = DiskCatalogCache {
+        version: CACHE_VERSION,
+        entries: entries
+            .iter()
+            .map(|entry| DiskCatalogEntry {
+                credential: encode_hex_32(&entry.credential),
+                models: entry.models.to_vec(),
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&payload)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    let stamp = temp
+        .as_file()
+        .metadata()
+        .ok()
+        .map(CatalogFileStamp::from_metadata);
+    temp.persist(path)?;
+    Ok(stamp)
+}
+
+/// The synchronous picker can identify models without resolving a credential.
+pub(super) fn current_catalog() -> Option<Vec<ModelRecord>> {
+    let path = cache_path();
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .current_catalog(path.as_deref())
+}
+
+/// Resolve metadata and prices only for the credential that fetched them.
+pub(crate) fn catalog_for_credential(credential: &str) -> Option<Catalog> {
+    let path = cache_path();
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .catalog_for_credential(path.as_deref(), credential)
+}
+
+pub(super) fn remember_catalog(credential: &str, models: Vec<ModelRecord>) {
+    let path = cache_path();
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remember(path.as_deref(), credential, models);
+}
+
+pub(super) fn forget_catalogs() {
+    let path = cache_path();
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .forget(path.as_deref());
+    plan_quotas().clear();
+}
+
+/// Credential handle used to query Vanora's subscription plan quota.
+#[derive(Clone)]
+pub(super) enum PlanAuth {
+    OAuth {
+        session_id: String,
+        fallback_token: String,
+        fingerprint: [u8; 32],
+    },
+    ApiKey {
+        key: String,
+        fingerprint: [u8; 32],
+    },
+}
+
+#[derive(Default)]
+struct PlanQuotaEntry {
+    fetched_at: Option<Instant>,
+    fetching: bool,
+    quota: Option<PlanQuota>,
+}
+
+static PLAN_QUOTAS: OnceLock<Mutex<HashMap<[u8; 32], PlanQuotaEntry>>> = OnceLock::new();
+
+fn plan_quotas() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], PlanQuotaEntry>> {
+    PLAN_QUOTAS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PlanAuth {
+    fn fingerprint(&self) -> [u8; 32] {
+        match self {
+            Self::OAuth { fingerprint, .. } | Self::ApiKey { fingerprint, .. } => *fingerprint,
+        }
+    }
+
+    fn is_api_key(&self) -> bool {
+        matches!(self, Self::ApiKey { .. })
+    }
+
+    async fn resolve_credential(&self) -> String {
+        match self {
+            Self::OAuth {
+                session_id,
+                fallback_token,
+                ..
+            } => super::credentials::live_vanora_token(session_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| fallback_token.clone()),
+            Self::ApiKey { key, .. } => key.clone(),
+        }
+    }
+}
+
+/// Build a plan-quota handle when `api_key` targets the official Vanora gateway.
+pub(super) fn plan_auth(api_key: &str, base_url: Option<&str>) -> Option<PlanAuth> {
+    if api_key.is_empty() {
+        return None;
+    }
+    let origin = Url::parse(ORIGIN).expect("Vanora gateway has a valid origin");
+    let default_gateway = base_url
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .is_none_or(|base| Url::parse(base).is_ok_and(|parsed| parsed.origin() == origin.origin()));
+    if !default_gateway {
+        return None;
+    }
+    let fingerprint = credential_fingerprint(api_key);
+    if let Some(session_id) = oauth_session_id(api_key) {
+        Some(PlanAuth::OAuth {
+            session_id,
+            fallback_token: api_key.to_owned(),
+            fingerprint,
+        })
+    } else {
+        Some(PlanAuth::ApiKey {
+            key: api_key.to_owned(),
+            fingerprint,
+        })
+    }
+}
+
+/// The account's plan quota as last fetched, when one has been.
+pub(super) fn plan_quota(auth: &PlanAuth) -> Option<PlanQuota> {
+    plan_quotas().get(&auth.fingerprint())?.quota.clone()
+}
+
+/// A future that reads the account's plan quota now, reusing a fresh cached value when available.
+pub(super) fn plan_quota_fetch(auth: &PlanAuth) -> BoxFuture<'static, Option<PlanQuota>> {
+    let auth = auth.clone();
+    let key = auth.fingerprint();
+    Box::pin(async move {
+        {
+            let quotas = plan_quotas();
+            if let Some(entry) = quotas.get(&key)
+                && entry
+                    .fetched_at
+                    .is_some_and(|fetched| fetched.elapsed() < PLAN_QUOTA_TTL)
+            {
+                return entry.quota.clone();
+            }
+        }
+        let fetched = fetch_plan_quota(&auth).await;
+        let mut quotas = plan_quotas();
+        evict_stale_plan_quotas(&mut quotas, key);
+        let entry = quotas.entry(key).or_default();
+        entry.fetched_at = Some(Instant::now());
+        if let Ok(quota) = fetched {
+            entry.quota = quota;
+        }
+        entry.quota.clone()
+    })
+}
+
+/// Fetch the account's plan quota in the background when the cached entry has gone stale.
+pub(super) fn refresh_plan_quota(auth: &PlanAuth) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let auth = auth.clone();
+    let key = auth.fingerprint();
+    {
+        let mut quotas = plan_quotas();
+        evict_stale_plan_quotas(&mut quotas, key);
+        let entry = quotas.entry(key).or_default();
+        if entry.fetching
+            || entry
+                .fetched_at
+                .is_some_and(|fetched| fetched.elapsed() < PLAN_QUOTA_TTL)
+        {
+            return;
+        }
+        entry.fetching = true;
+    }
+    runtime.spawn(async move {
+        let fetched = fetch_plan_quota(&auth).await;
+        let mut quotas = plan_quotas();
+        let entry = quotas.entry(key).or_default();
+        entry.fetching = false;
+        entry.fetched_at = Some(Instant::now());
+        if let Ok(quota) = fetched {
+            entry.quota = quota;
+        }
+    });
+}
+
+fn evict_stale_plan_quotas(quotas: &mut HashMap<[u8; 32], PlanQuotaEntry>, keep: [u8; 32]) {
+    if quotas.len() < MAX_PLAN_QUOTAS || quotas.contains_key(&keep) {
+        return;
+    }
+    if let Some(oldest) = quotas
+        .iter()
+        .filter(|(key, entry)| **key != keep && !entry.fetching)
+        .min_by_key(|(_, entry)| entry.fetched_at)
+        .map(|(key, _)| *key)
+    {
+        quotas.remove(&oldest);
+    }
+}
+
+async fn fetch_plan_quota(auth: &PlanAuth) -> Result<Option<PlanQuota>> {
+    let credential = auth.resolve_credential().await;
+    if credential.is_empty() {
+        return Ok(None);
+    }
+    let response = super::http_client::shared_provider_client()?
+        .get(format!("{ORIGIN}/api/subscription/self"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(&credential)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .context("request Vanora API /api/subscription/self")?;
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        bail!("Vanora API /api/subscription/self returned {status}");
+    }
+    let payload: Value = response
+        .json()
+        .await
+        .context("decode Vanora API /api/subscription/self response")?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    Ok(parse_plan_quota(&payload, auth.is_api_key(), now_secs))
+}
+
+#[derive(Deserialize)]
+struct SubscriptionSelfData {
+    #[serde(default)]
+    billing_preference: Option<String>,
+    #[serde(default)]
+    subscriptions: Vec<SubscriptionItem>,
+}
+
+#[derive(Deserialize)]
+struct SubscriptionItem {
+    #[serde(default)]
+    plan_title: Option<String>,
+    #[serde(default)]
+    vanora_client_only: Option<bool>,
+    #[serde(default)]
+    usable_in_current_client: Option<bool>,
+    #[serde(default)]
+    quota_reset_period: Option<String>,
+    #[serde(default)]
+    quota_reset_custom_seconds: Option<u64>,
+    subscription: SubscriptionRecord,
+}
+
+#[derive(Deserialize)]
+struct SubscriptionRecord {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    start_time: Option<i64>,
+    #[serde(default)]
+    end_time: Option<i64>,
+    #[serde(default)]
+    last_reset_time: Option<i64>,
+    #[serde(default)]
+    next_reset_time: Option<i64>,
+    #[serde(default)]
+    unlimited_quota: Option<bool>,
+    #[serde(default)]
+    amount_used_display: Option<f64>,
+    #[serde(default)]
+    amount_total_display: Option<f64>,
+    #[serde(default)]
+    amount_remaining_display: Option<f64>,
+    #[serde(default)]
+    remaining_display: Option<f64>,
+    #[serde(default)]
+    amount_used: Option<f64>,
+    #[serde(default)]
+    amount_total: Option<f64>,
+    #[serde(default)]
+    vanora_client_only: Option<bool>,
+    #[serde(default)]
+    quota_reset_period: Option<String>,
+    #[serde(default)]
+    quota_reset_custom_seconds: Option<u64>,
+}
+
+fn parse_plan_quota(payload: &Value, is_api_key: bool, now_secs: i64) -> Option<PlanQuota> {
+    let data = payload.get("data").unwrap_or(payload);
+    let self_data: SubscriptionSelfData = serde_json::from_value(data.clone()).ok()?;
+    if self_data
+        .billing_preference
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|pref| pref.eq_ignore_ascii_case("wallet_only"))
+    {
+        return None;
+    }
+
+    for item in self_data.subscriptions {
+        let sub = item.subscription;
+        if !sub
+            .status
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|status| status.eq_ignore_ascii_case("active"))
+        {
+            continue;
+        }
+        if let Some(end_time) = sub.end_time.filter(|ts| *ts > 0)
+            && now_secs > 0
+            && end_time <= now_secs
+        {
+            continue;
+        }
+        if item.usable_in_current_client == Some(false) {
+            continue;
+        }
+        let client_only = item
+            .vanora_client_only
+            .or(sub.vanora_client_only)
+            .unwrap_or(false);
+        if is_api_key && client_only {
+            continue;
+        }
+        if sub.unlimited_quota == Some(true) {
+            continue;
+        }
+        let Some(used_percent) = subscription_used_percent(&sub) else {
+            continue;
+        };
+        let reset_period = sub
+            .quota_reset_period
+            .as_deref()
+            .or(item.quota_reset_period.as_deref())
+            .map(str::trim);
+        let custom_seconds = sub
+            .quota_reset_custom_seconds
+            .or(item.quota_reset_custom_seconds);
+        let window_minutes = match reset_period {
+            Some(period) if period.eq_ignore_ascii_case("daily") => Some(1_440),
+            Some(period) if period.eq_ignore_ascii_case("weekly") => Some(10_080),
+            Some(period) if period.eq_ignore_ascii_case("monthly") => Some(43_200),
+            Some(period) if period.eq_ignore_ascii_case("custom") => custom_seconds
+                .filter(|seconds| *seconds > 0)
+                .or_else(|| {
+                    let next = sub.next_reset_time.filter(|ts| *ts > 0)?;
+                    let anchor = sub
+                        .last_reset_time
+                        .filter(|ts| *ts > 0)
+                        .or_else(|| sub.start_time.filter(|ts| *ts > 0))?;
+                    u64::try_from(next.checked_sub(anchor)?).ok()
+                })
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| seconds.div_ceil(60)),
+            _ => None,
+        };
+        let resets_at = sub
+            .next_reset_time
+            .filter(|ts| *ts > 0)
+            .or_else(|| sub.end_time.filter(|ts| *ts > 0));
+        let plan = item
+            .plan_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned);
+        return Some(PlanQuota {
+            plan,
+            windows: vec![PlanQuotaWindow {
+                used_percent,
+                window_minutes,
+                resets_at,
+            }],
+        });
+    }
+    None
+}
+
+fn subscription_used_percent(sub: &SubscriptionRecord) -> Option<f64> {
+    if let Some(total) = sub
+        .amount_total_display
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        if let Some(used) = sub.amount_used_display.filter(|value| value.is_finite()) {
+            return Some((used / total * 100.0).clamp(0.0, 100.0));
+        }
+        if let Some(remaining) = sub
+            .amount_remaining_display
+            .or(sub.remaining_display)
+            .filter(|value| value.is_finite())
+        {
+            return Some(((total - remaining) / total * 100.0).clamp(0.0, 100.0));
+        }
+        return None;
+    }
+    let total = sub
+        .amount_total
+        .filter(|value| value.is_finite() && *value > 0.0)?;
+    let used = sub
+        .amount_used
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    Some((used / total * 100.0).clamp(0.0, 100.0))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TokenResponse {
+    pub(super) access_token: String,
+    pub(super) refresh_token: Option<String>,
+    expires_in: u64,
+}
+
+impl TokenResponse {
+    pub(super) fn expiry_ms(&self) -> Result<u64> {
+        if self.expires_in == 0 || self.access_token.is_empty() {
+            bail!("Vanora OAuth response has an empty or expired access token");
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let expires = now
+            .as_millis()
+            .saturating_add(u128::from(self.expires_in).saturating_mul(1000));
+        expires
+            .try_into()
+            .context("Vanora OAuth expiry is out of range")
+    }
+}
+
+/// Identify access tokens from the same Vanora login after a token rotation.
+pub(crate) fn oauth_session_id(token: &str) -> Option<String> {
+    let claims = token.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+    if claims.get("iss")?.as_str()? != ISSUER || claims.get("azp")?.as_str()? != CLIENT_ID {
+        return None;
+    }
+    claims
+        .get("sid")?
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) async fn models(credential: &str) -> Result<Vec<ModelRecord>> {
+    let payload = get_json("/v1/config", credential).await?;
+    parse_models(payload)
+}
+
+pub(crate) async fn refresh_catalog(credential: &str) -> Result<()> {
+    let models = models(credential).await?;
+    remember_catalog(credential, models);
+    Ok(())
+}
+
+fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GatewayConfig {
+        base_url: Option<String>,
+        models: Vec<Value>,
+    }
+
+    let config: GatewayConfig =
+        serde_json::from_value(payload).context("decode Vanora API model config")?;
+    let base_url = config.base_url.as_deref().unwrap_or(BASE_URL);
+    let endpoint = Url::parse(base_url).context("invalid Vanora API config baseUrl")?;
+    let origin = Url::parse(ORIGIN).expect("Vanora gateway has a valid origin");
+    // Requests reuse the credential that retrieved the catalog.
+    if endpoint.origin() != origin.origin()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        bail!("Vanora API config baseUrl must be a gateway URL");
+    }
+    let base_url = endpoint.as_str().trim_end_matches('/');
+    let google_url = origin.join("/v1beta")?;
+    let chat_entries = config
+        .models
+        .into_iter()
+        .filter_map(|mut model| {
+            let entry = model.as_object_mut()?;
+            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let api = entry.get("api")?.as_str()?;
+            let endpoint = match api {
+                "openai-completions" | "openai-responses" | "anthropic-messages" => base_url,
+                "google-generative-ai" => google_url.as_str(),
+                _ => return None,
+            };
+            entry.insert("baseUrl".to_owned(), Value::String(endpoint.to_owned()));
+            entry.remove("headers");
+            if entry.get("cost").is_some_and(Value::is_null) {
+                entry.remove("cost");
+            }
+            Some(model)
+        })
+        .collect::<Vec<_>>();
+    parse_provider_catalog(ID, Value::Array(chat_entries))
+}
+
+pub(super) async fn api_key_summary(credential: &str) -> Result<String> {
+    let (token_result, user_result) = tokio::join!(
+        get_json("/api/usage/token/", credential),
+        get_json("/api/user/self", credential),
+    );
+    let payload = token_result?;
+    let usage: KeyUsage = serde_json::from_value(
+        payload
+            .get("data")
+            .cloned()
+            .context("Vanora API usage has no data")?,
+    )
+    .context("decode Vanora API key usage")?;
+    let wallet = user_result
+        .ok()
+        .and_then(|payload| payload.get("data").cloned())
+        .and_then(|data| serde_json::from_value::<UserBalanceSummary>(data).ok())
+        .and_then(UserBalanceSummary::wallet_balance);
+    Ok(usage.summary(wallet))
+}
+
+async fn get_json(path: &str, credential: &str) -> Result<Value> {
+    if credential.is_empty() {
+        bail!("Vanora API requires a credential");
+    }
+    let response = super::http_client::shared_provider_client()?
+        .get(format!("{ORIGIN}{path}"))
+        .header(reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(credential)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .await
+        .with_context(|| format!("request Vanora API {path}"))?;
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        bail!("Vanora API rejected the credential ({status}); sign in again with /login vanora");
+    }
+    if !status.is_success() {
+        bail!("Vanora API {path} returned {status}");
+    }
+    response
+        .json()
+        .await
+        .with_context(|| format!("decode Vanora API {path} response"))
+}
+
+#[derive(Deserialize)]
+struct KeyUsage {
+    name: Option<String>,
+    currency: Option<String>,
+    remaining_amount: Option<f64>,
+    remaining: Option<Remaining>,
+    expires_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Remaining {
+    currency: String,
+    key: Option<f64>,
+    wallet: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct UserBalanceSummary {
+    display_currency: Option<String>,
+    balance_amount: Option<f64>,
+}
+
+impl UserBalanceSummary {
+    fn wallet_balance(self) -> Option<(String, f64)> {
+        let currency = self
+            .display_currency
+            .filter(|currency| !currency.trim().is_empty())?;
+        let amount = self.balance_amount.filter(|amount| amount.is_finite())?;
+        Some((currency, amount))
+    }
+}
+
+impl KeyUsage {
+    fn summary(self, wallet: Option<(String, f64)>) -> String {
+        let mut parts = Vec::new();
+        if let Some(name) = self.name.filter(|name| !name.trim().is_empty()) {
+            parts.push(format!("Key: {name}"));
+        }
+        let mut has_wallet = false;
+        if let (Some(currency), Some(key)) = (
+            self.currency
+                .as_deref()
+                .map(str::trim)
+                .filter(|currency| !currency.is_empty()),
+            self.remaining_amount.filter(|amount| amount.is_finite()),
+        ) {
+            parts.push(format!("Key balance: {currency} {key}"));
+        } else if let Some(remaining) = self.remaining {
+            if let Some(key) = remaining.key {
+                parts.push(format!("Key balance: {} {key}", remaining.currency));
+            }
+            if let Some(wallet_amount) = remaining.wallet {
+                parts.push(format!("Wallet: {} {wallet_amount}", remaining.currency));
+                has_wallet = true;
+            }
+        }
+        if !has_wallet && let Some((currency, wallet_amount)) = wallet {
+            parts.push(format!("Wallet: {currency} {wallet_amount}"));
+        }
+        if let Some(expires_at) = self.expires_at.filter(|expires_at| *expires_at > 0)
+            && let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
+        {
+            let remaining = expires_at.saturating_sub(now.as_secs());
+            match remaining {
+                0 => parts.push("Key expired".to_owned()),
+                1..=3599 => parts.push("Key expires in under an hour".to_owned()),
+                3600..=86399 => parts.push(format!("Key expires in {}h", remaining / 3600)),
+                _ => parts.push(format!("Key expires in {}d", remaining / 86_400)),
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn vanora_config_loads_enabled_chat_models_and_advertised_metadata() {
+        let models = parse_models(json!({
+            "baseUrl": "https://vanora.dev/gateway/v1/",
+            "models": [
+                {
+                    "id": "z-ai/glm-5.3-flash",
+                    "type": "chat",
+                    "api": "openai-completions",
+                    "enabled": true,
+                    "reasoning": true,
+                    "thinkingLevelMap": { "off": null, "medium": null, "high": "high" },
+                    "input": ["text", "image"],
+                    "maxTokens": 131072
+                },
+                { "id": "disabled", "type": "chat", "api": "openai-completions", "enabled": false },
+                { "id": "image", "type": "image", "api": "openai-completions" },
+                { "id": "gemini", "api": "google-generative-ai", "cost": null }
+            ],
+            "profiles": [{ "id": "profile-without-a-model" }]
+        }))
+        .unwrap();
+
+        let [gemini, glm] = models.as_slice() else {
+            panic!("expected two chat models");
+        };
+        assert_eq!(gemini.id, "gemini");
+        assert_eq!(gemini.api, "google-generative-ai");
+        assert_eq!(
+            gemini.base_url.as_deref(),
+            Some("https://vanora.dev/v1beta")
+        );
+        assert_eq!(gemini.cost, Default::default());
+        assert_eq!(glm.id, "z-ai/glm-5.3-flash");
+        assert_eq!(
+            glm.base_url.as_deref(),
+            Some("https://vanora.dev/gateway/v1")
+        );
+        assert_eq!(glm.max_output_tokens, 131072);
+        assert_eq!(glm.cost, Default::default());
+        assert!(glm.capabilities.reasoning);
+        let levels = glm.thinking_level_map.as_ref().unwrap();
+        assert_eq!(levels["medium"], None);
+        assert_eq!(levels["high"].as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn vanora_config_uses_the_default_endpoint_for_legacy_payloads() {
+        let models = parse_models(json!({
+            "models": [{ "id": "legacy", "api": "openai-responses" }]
+        }))
+        .unwrap();
+        assert_eq!(models[0].base_url.as_deref(), Some(BASE_URL));
+        assert!(
+            parse_models(json!({
+                "baseUrl": "https://other.example/v1",
+                "models": []
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn vanora_catalog_persists_on_disk_and_survives_oauth_token_rotation() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_file = directory.path().join(CACHE_FILE_NAME);
+        let models = parse_models(json!({
+            "models": [{ "id": "cached-vanora-model", "api": "openai-responses" }]
+        }))
+        .unwrap();
+
+        let make_jwt = |sid: &str, token_version: &str| {
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": ISSUER,
+                    "azp": CLIENT_ID,
+                    "sid": sid,
+                    "jti": token_version
+                }))
+                .unwrap(),
+            );
+            format!("header.{payload}.sig")
+        };
+        let oauth_v1 = make_jwt("session-1", "v1");
+        let oauth_v2 = make_jwt("session-1", "v2");
+
+        let mut writer = CatalogStore::new();
+        writer.remember(Some(&cache_file), &oauth_v1, models.clone());
+        assert!(cache_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let raw = fs::read_to_string(&cache_file).unwrap();
+        assert!(
+            !raw.contains(&oauth_v1),
+            "disk cache must never store raw credentials"
+        );
+
+        let mut reader = CatalogStore::new();
+        let loaded = reader
+            .catalog_for_credential(Some(&cache_file), &oauth_v2)
+            .expect("rotated OAuth token with same session ID hits persisted cache");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "cached-vanora-model");
+        assert!(
+            reader
+                .catalog_for_credential(Some(&cache_file), "sk-different-api-key")
+                .is_none(),
+            "distinct API keys stay isolated"
+        );
+
+        reader.forget(Some(&cache_file));
+        assert!(!cache_file.exists());
+        assert!(
+            reader
+                .catalog_for_credential(Some(&cache_file), &oauth_v2)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vanora_catalog_reloads_when_another_process_replaces_the_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CACHE_FILE_NAME);
+        let credential = "fixture-key";
+        let models = |api| {
+            parse_models(json!({
+                "models": [{ "id": "current-model", "api": api }]
+            }))
+            .unwrap()
+        };
+        let mut reader = CatalogStore::new();
+        let mut writer = CatalogStore::new();
+        writer.remember(Some(&path), credential, models("openai-completions"));
+        let cached_api = |reader: &mut CatalogStore| {
+            reader
+                .catalog_for_credential(Some(&path), credential)
+                .unwrap()[0]
+                .api
+                .clone()
+        };
+        assert_eq!(cached_api(&mut reader), "openai-completions");
+
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(cached_api(&mut reader), "openai-completions");
+
+        writer.remember(Some(&path), credential, models("openai-responses"));
+        assert_eq!(cached_api(&mut reader), "openai-responses");
+
+        // Equal-length atomic replacements within the same timestamp tick must
+        // still invalidate the cache stamp on Unix via inode identity.
+        #[cfg(unix)]
+        {
+            let before_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
+            let renamed = parse_models(json!({
+                "models": [{ "id": "current-mode2", "api": "openai-responses" }]
+            }))
+            .unwrap();
+            writer.remember(Some(&path), credential, renamed);
+            let after_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
+            assert_eq!(before_stamp.len, after_stamp.len);
+            assert_ne!(before_stamp.ino, after_stamp.ino);
+            assert_ne!(before_stamp, after_stamp);
+            assert_eq!(
+                reader
+                    .catalog_for_credential(Some(&path), credential)
+                    .unwrap()[0]
+                    .id,
+                "current-mode2"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_auth_supports_oauth_and_api_key_only_on_default_gateway() {
+        let make_jwt = |sid: &str, token_version: &str| {
+            let payload = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": ISSUER,
+                    "azp": CLIENT_ID,
+                    "sid": sid,
+                    "jti": token_version
+                }))
+                .unwrap(),
+            );
+            format!("header.{payload}.sig")
+        };
+
+        let oauth_v1 = plan_auth(&make_jwt("sid-42", "v1"), Some(BASE_URL)).unwrap();
+        let oauth_v2 =
+            plan_auth(&make_jwt("sid-42", "v2"), Some("https://vanora.dev/v1beta")).unwrap();
+        assert!(!oauth_v1.is_api_key());
+        assert_eq!(oauth_v1.fingerprint(), oauth_v2.fingerprint());
+
+        let api_key = plan_auth("sk-vanora-key", None).unwrap();
+        assert!(api_key.is_api_key());
+        assert_ne!(api_key.fingerprint(), oauth_v1.fingerprint());
+
+        assert!(plan_auth("", Some(BASE_URL)).is_none());
+        assert!(plan_auth("sk-vanora-key", Some("https://proxy.example/v1")).is_none());
+    }
+
+    #[test]
+    fn parse_plan_quota_reads_display_and_legacy_subscription_fields() {
+        let now = 1_764_000_000;
+        let payload = json!({
+            "data": {
+                "billing_preference": "wallet_first",
+                "subscriptions": [
+                    {
+                        "plan_title": "Plus",
+                        "vanora_client_only": false,
+                        "quota_reset_period": "weekly",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 86_400 * 30,
+                            "next_reset_time": now + 86_400 * 5,
+                            "unlimited_quota": false,
+                            "amount_used_display": 5.0,
+                            "amount_total_display": 20.0
+                        }
+                    }
+                ]
+            }
+        });
+
+        let quota = parse_plan_quota(&payload, true, now).expect("plan quota for API key");
+        assert_eq!(quota.plan.as_deref(), Some("Plus"));
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].label(), "7d");
+        assert!((quota.windows[0].used_percent - 25.0).abs() < 1e-9);
+        assert!((quota.windows[0].remaining_percent() - 75.0).abs() < 1e-9);
+        assert_eq!(quota.windows[0].resets_at, Some(now + 86_400 * 5));
+
+        let remaining_only = json!({
+            "data": {
+                "billing_preference": "subscription_first",
+                "subscriptions": [
+                    {
+                        "plan_title": "Pro",
+                        "usable_in_current_client": true,
+                        "subscription": {
+                            "status": "active",
+                            "start_time": now,
+                            "end_time": now + 86_400,
+                            "next_reset_time": now + 18_000,
+                            "amount_total_display": 50.0,
+                            "amount_remaining_display": 10.0,
+                            "quota_reset_period": "custom"
+                        }
+                    }
+                ]
+            }
+        });
+        let quota =
+            parse_plan_quota(&remaining_only, false, now).expect("amount_remaining_display");
+        assert_eq!(quota.plan.as_deref(), Some("Pro"));
+        assert_eq!(quota.windows[0].label(), "5h");
+        assert!((quota.windows[0].used_percent - 80.0).abs() < 1e-9);
+        assert_eq!(quota.windows[0].resets_at, Some(now + 18_000));
+
+        let unusable = json!({
+            "data": {
+                "subscriptions": [
+                    {
+                        "plan_title": "Client Only",
+                        "usable_in_current_client": false,
+                        "quota_reset_period": "never",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 3_600,
+                            "amount_used_display": 1.0,
+                            "amount_total_display": 20.0
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(parse_plan_quota(&unusable, false, now).is_none());
+
+        let legacy = json!({
+            "data": {
+                "subscriptions": [
+                    {
+                        "plan_title": "Legacy",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 7_200,
+                            "amount_used": 12_000_000,
+                            "amount_total": 10_000_000
+                        }
+                    }
+                ]
+            }
+        });
+        let quota = parse_plan_quota(&legacy, true, now).expect("legacy amount fallback");
+        assert_eq!(quota.windows[0].label(), "plan");
+        assert!((quota.windows[0].used_percent - 100.0).abs() < 1e-9);
+        assert_eq!(quota.windows[0].resets_at, Some(now + 7_200));
+    }
+
+    #[test]
+    fn parse_plan_quota_respects_wallet_only_client_only_expiry_and_unlimited() {
+        let now = 1_764_000_000;
+        let wallet_only = json!({
+            "data": {
+                "billing_preference": "wallet_only",
+                "subscriptions": [
+                    {
+                        "plan_title": "Plus",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 3_600,
+                            "amount_used_display": 1.0,
+                            "amount_total_display": 10.0
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(parse_plan_quota(&wallet_only, false, now).is_none());
+
+        let client_only = json!({
+            "data": {
+                "subscriptions": [
+                    {
+                        "plan_title": "Desktop Plus",
+                        "vanora_client_only": true,
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 3_600,
+                            "amount_used_display": 2.0,
+                            "amount_total_display": 10.0
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(parse_plan_quota(&client_only, true, now).is_none());
+        assert_eq!(
+            parse_plan_quota(&client_only, false, now)
+                .and_then(|quota| quota.plan)
+                .as_deref(),
+            Some("Desktop Plus")
+        );
+
+        let skipped = json!({
+            "data": {
+                "subscriptions": [
+                    {
+                        "plan_title": "Expired",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now - 1,
+                            "amount_used_display": 2.0,
+                            "amount_total_display": 10.0
+                        }
+                    },
+                    {
+                        "plan_title": "Unlimited",
+                        "subscription": {
+                            "status": "active",
+                            "end_time": now + 3_600,
+                            "unlimited_quota": true
+                        }
+                    },
+                    {
+                        "plan_title": "Cancelled",
+                        "subscription": {
+                            "status": "cancelled",
+                            "end_time": now + 3_600,
+                            "amount_used_display": 2.0,
+                            "amount_total_display": 10.0
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(parse_plan_quota(&skipped, false, now).is_none());
+    }
+
+    #[test]
+    fn key_usage_summary_supports_current_and_legacy_payloads() {
+        let current: KeyUsage = serde_json::from_value(json!({
+            "name": "Example App",
+            "currency": "USD",
+            "remaining_amount": 8.72,
+            "expires_at": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            current.summary(Some(("USD".to_owned(), 148.61))),
+            "Key: Example App · Key balance: USD 8.72 · Wallet: USD 148.61"
+        );
+
+        let unlimited: KeyUsage = serde_json::from_value(json!({
+            "name": "Shared Key",
+            "currency": "USD",
+            "remaining_amount": null,
+            "expires_at": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            unlimited.summary(Some(("USD".to_owned(), 42.5))),
+            "Key: Shared Key · Wallet: USD 42.5"
+        );
+
+        let legacy: KeyUsage = serde_json::from_value(json!({
+            "name": "Legacy",
+            "remaining": { "currency": "USD", "key": 5.0, "wallet": 20.0 },
+            "expires_at": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.summary(Some(("USD".to_owned(), 99.0))),
+            "Key: Legacy · Key balance: USD 5 · Wallet: USD 20"
+        );
+    }
+}

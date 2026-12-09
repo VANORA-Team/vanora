@@ -12,16 +12,16 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result};
-use serde_json::{Value, json};
-use vanora_core::{
+use crate::runtime::{
     TaskCompletionNotificationMode, edit_settings_value_at, read_settings_value_at,
     set_settings_value_at,
 };
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
 
-pub(crate) use vanora_core::plugins::merge_trusted_plugins;
+pub(crate) use crate::runtime::plugins::merge_trusted_plugins;
 #[cfg(test)]
-use vanora_core::plugins::{remove_trusted_plugins, trusted_plugin_hashes};
+use crate::runtime::plugins::{remove_trusted_plugins, trusted_plugin_hashes};
 
 use crate::tui::SessionTreeFilter;
 

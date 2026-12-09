@@ -1409,7 +1409,7 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
     assert_eq!(picker.query.as_str(), "old");
 
     store
-        .create_with_id(id, vanora_core::SessionMetadata::default(), None)
+        .create_with_id(id, crate::runtime::SessionMetadata::default(), None)
         .unwrap();
     rename_picked_session(&mut tabs, 0, &store, id, "renamed");
     let picker = tabs[0].app.session_picker.as_ref().unwrap();
@@ -1435,7 +1435,7 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
     let store = SessionStore::project(directory.path());
     let mut created = Vec::new();
     for name in ["older", "newer"] {
-        let metadata = vanora_core::SessionMetadata::new(json!({
+        let metadata = crate::runtime::SessionMetadata::new(json!({
             "provider": "openai",
             "api": "openai-responses",
             "model": "gpt-4o-mini",
@@ -1453,12 +1453,12 @@ fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
         created.push(session.id);
     }
     let empty = store
-        .create(vanora_core::SessionMetadata::default())
+        .create(crate::runtime::SessionMetadata::default())
         .unwrap();
     let setup_only = store
         .create_with_id(
             SessionId::new(),
-            vanora_core::SessionMetadata::new(json!({"name": "Named but empty"})),
+            crate::runtime::SessionMetadata::new(json!({"name": "Named but empty"})),
             Some(("model_change".into(), json!({"modelId": "gpt-4o-mini"}))),
         )
         .unwrap();
@@ -1630,7 +1630,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     let previous = tempfile::tempdir().unwrap();
     let store = SessionStore::project(workspace.path());
     let session = store
-        .create(vanora_core::SessionMetadata::new(json!({
+        .create(crate::runtime::SessionMetadata::new(json!({
             "provider": "openai",
             "api": "openai-responses",
             "model": "gpt-4o-mini",
@@ -1705,7 +1705,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
             .is_none()
     );
 
-    vanora_core::workspace_trust::WorkspaceTrustStore::new(workspace.path())
+    crate::runtime::workspace_trust::WorkspaceTrustStore::new(workspace.path())
         .set(previous.path(), true)
         .unwrap();
     let loaded = mode
@@ -1715,7 +1715,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4o-mini");
     assert_eq!(
         loaded.settings.tool_dir,
-        vanora_core::workspace_trust::resolve_workspace(previous.path()).unwrap()
+        crate::runtime::workspace_trust::resolve_workspace(previous.path()).unwrap()
     );
     assert!(
         loaded
@@ -1876,7 +1876,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     open_new_tab(&mut tabs, &mut active, &mode, &event_tx, &mut next).await;
     assert_eq!(tabs.len(), 3);
     let expected_workspace =
-        vanora_core::workspace_trust::resolve_workspace(previous.path()).unwrap();
+        crate::runtime::workspace_trust::resolve_workspace(previous.path()).unwrap();
     let draft = tabs.pop().unwrap();
     assert_eq!(
         draft.local_resources.as_ref().unwrap().directory,
@@ -2005,7 +2005,7 @@ fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     tabs[0].setting_tx = setting_tx;
     let (event_tx, _) = mpsc::unbounded_channel();
-    let title = vanora_core::SessionTitle {
+    let title = crate::runtime::SessionTitle {
         title: "Fix the flaky retry test".to_owned(),
         usage: None,
         provider: "openai".to_owned(),
@@ -3039,7 +3039,7 @@ fn remote_tree_command_requests_get_tree_through_the_session_task() {
 /// and `/export` use. Nothing here may run on the event loop.
 fn stored_session_reader(directory: &Path) -> (SessionReadHandle, SessionId, SessionStore) {
     let store = SessionStore::project(directory);
-    let metadata = vanora_core::SessionMetadata::new(json!({
+    let metadata = crate::runtime::SessionMetadata::new(json!({
         "provider": "openai",
         "api": "openai-responses",
         "model": "gpt-4o-mini",
@@ -3053,9 +3053,9 @@ fn stored_session_reader(directory: &Path) -> (SessionReadHandle, SessionId, Ses
             json!({"type": "user", "payload": "first"}),
         )
         .unwrap();
-    let config = vanora_core::RunConfig {
+    let config = crate::runtime::RunConfig {
         provider: "openai".parse().unwrap(),
-        api: Some(vanora_core::ProviderApi::OpenAiResponses),
+        api: Some(crate::runtime::ProviderApi::OpenAiResponses),
         model: "gpt-4o-mini".into(),
         api_key: "test-key".into(),
         api_key_override: None,
@@ -3225,7 +3225,7 @@ fn jsonl_export_shows_the_path_as_text() {
     let mut app = test_app();
     let path = std::env::current_dir().unwrap().join("export.jsonl");
     app.handle_worker_event(UiEvent::ExportFinished {
-        format: vanora_core::SessionExportFormat::Jsonl,
+        format: crate::runtime::SessionExportFormat::Jsonl,
         result: Ok(path.clone()),
     });
 
@@ -3240,8 +3240,8 @@ fn jsonl_export_shows_the_path_as_text() {
 
 #[tokio::test]
 async fn remote_export_replaces_the_destination_only_after_a_complete_download() {
+    use crate::runtime::SessionExportFormat;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use vanora_core::SessionExportFormat;
 
     let directory = tempfile::tempdir().expect("export directory");
     let destination = directory.path().join("remote.html");
@@ -3339,7 +3339,7 @@ fn a_failed_last_message_read_reports_the_reason() {
 fn a_failed_export_reports_the_reason() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::ExportFinished {
-        format: vanora_core::SessionExportFormat::Html,
+        format: crate::runtime::SessionExportFormat::Html,
         result: Err("disk full".to_owned()),
     });
     assert_eq!(app.status, "Could not export session: disk full");

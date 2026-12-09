@@ -81,8 +81,8 @@ fn question_interaction() -> UiInteractionRequest {
     }
 }
 
-fn test_local_session(directory: &std::path::Path) -> vanora_core::AgentSession {
-    vanora_core::AgentSession::new(vanora_core::RunConfig {
+fn test_local_session(directory: &std::path::Path) -> crate::runtime::AgentSession {
+    crate::runtime::AgentSession::new(crate::runtime::RunConfig {
         provider: "openai".parse().unwrap(),
         api: None,
         model: "gpt-4o-mini".into(),

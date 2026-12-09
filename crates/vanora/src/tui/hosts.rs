@@ -1522,7 +1522,7 @@ impl Hosts {
                             RelaySettings::from_configured_url(options.relay_url.as_deref())?;
                         let (name, credentials) = RelayPairingCode::parse(&link)?
                             .pair(&settings, device, || {
-                                Box::pin(vanora_core::resolve_vanora_relay_token())
+                                Box::pin(crate::runtime::resolve_vanora_relay_token())
                             })
                             .await?;
                         (name, PairedHost::Relay(credentials))
@@ -1622,7 +1622,7 @@ impl PairedHost {
                 let options = RemoteOptions::load()?;
                 let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
                 credentials.client(&settings, || {
-                    Box::pin(vanora_core::resolve_vanora_relay_token())
+                    Box::pin(crate::runtime::resolve_vanora_relay_token())
                 })
             }
         }
@@ -2242,8 +2242,8 @@ mod tests {
     fn cancelling_pending_workspace_trust_prompt_clears_search_open_and_loading_status() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         app.search_open = Some(crate::tui::history_search::HistoryPick {
-            session_id: vanora_core::SessionId::new(),
-            entry_id: vanora_core::EntryId::new(),
+            session_id: crate::runtime::SessionId::new(),
+            entry_id: crate::runtime::EntryId::new(),
             query: "hello".to_owned(),
         });
         app.status = "Opening session...".to_owned();

@@ -560,7 +560,7 @@ fn clip_with_ellipsis(text: &str, width: usize) -> String {
 /// names its place instead. A question the agent keeps working past says so.
 fn question_panel_title(
     app: &App,
-    questions: &[vanora_core::AskQuestion],
+    questions: &[crate::runtime::AskQuestion],
     current: usize,
     deferred: bool,
     inner: usize,
@@ -687,7 +687,7 @@ fn own_answer_row_line(
 /// view while words are typed, since an option and the reader's own words answer together.
 fn question_panel_body(
     app: &App,
-    questions: &[vanora_core::AskQuestion],
+    questions: &[crate::runtime::AskQuestion],
     current: usize,
     deferred: bool,
     inner: usize,
@@ -2274,7 +2274,7 @@ mod tests {
     #[test]
     fn a_short_question_exposes_the_entire_question_and_option_description() {
         init_test_theme();
-        let mut question = vanora_core::AskQuestion::with_choices(
+        let mut question = crate::runtime::AskQuestion::with_choices(
             format!("{}\nQuestion end", "Long question. ".repeat(20)),
             &["Example option".to_owned()],
         );
@@ -2356,7 +2356,7 @@ mod tests {
 
         // 2. Targeted question addressed to Bob is read-only for Alice, answerable by Bob and Owner.
         let mut targeted = waiting_on(InteractionKind::ask_targeted(
-            vec![vanora_core::AskQuestion::with_choices(
+            vec![crate::runtime::AskQuestion::with_choices(
                 "Which region?",
                 &["us-east".to_owned(), "eu-west".to_owned()],
             )],

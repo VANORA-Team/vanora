@@ -9,8 +9,8 @@ The root GPL text also accompanies Tenon in the release package.
 
 ## Session transcript storage
 
-The former `vanora-session` crate's [JSONL transcript implementation](crates/vanora-core/src/storage/transcript)
-retains its [MIT license](crates/vanora-core/src/storage/transcript/LICENSE).
+The former `vanora-session` crate's [JSONL transcript implementation](crates/vanora/src/runtime/storage/transcript)
+retains its [MIT license](crates/vanora/src/runtime/storage/transcript/LICENSE).
 Release packages include the text as `third-party-licenses/vanora-session.txt`.
 
 ## Lovely Mermaid

@@ -2,9 +2,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::runtime::plugins::{PluginLoadConfig, PluginManager};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde::Deserialize;
-use vanora_core::plugins::{PluginLoadConfig, PluginManager};
 
 use super::*;
 

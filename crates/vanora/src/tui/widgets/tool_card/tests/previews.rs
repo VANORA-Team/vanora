@@ -880,11 +880,11 @@ fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title(
         texts(&settled_lines)
     );
     assert!(
-        !transcript.sync_background_processes(&[vanora_core::BackgroundProcessSnapshot {
+        !transcript.sync_background_processes(&[crate::runtime::BackgroundProcessSnapshot {
             session_id: "cmd-99-0".to_owned(),
             command: "cargo test --workspace".to_owned(),
             working_directory: "/tmp".to_owned(),
-            status: vanora_core::BackgroundProcessStatus::Exited,
+            status: crate::runtime::BackgroundProcessStatus::Exited,
             exit_code: Some(101),
             timed_out: false,
             started_at_ms: 1,

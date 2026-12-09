@@ -24,13 +24,13 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 | Path | Contents |
 | --- | --- |
-| `crates/vanora-core` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
-| `crates/vanora-core/src/storage` | JSONL session transcripts and the separate SQLite durable task journal |
+| `crates/vanora/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
+| `crates/vanora/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
 | `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
 | `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/vanora-tui-sdk` | Reusable terminal runtime and widgets |
-| `crates/vanora-server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
+| `crates/vanora/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
 | `crates/vanora-client` | Client of the server API used by other front ends |
 | `crates/vanora-protocol` | Command and durable-run types shared across crates |
 | `crates/vanora-browser` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
@@ -59,7 +59,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   and use the keymap when dispatching them.
 - `.merge-files` lists files that are merged across a rewrite and therefore need
   coordinated edits:
-  `crates/vanora-core/src/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
+  `crates/vanora/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
   `crates/vanora/src/tui/{commands,input,mod}.rs`. Edit these deliberately; do not
   restructure them casually.
 - Keep changes inside the workspace. `.git` internals and `.env` files are off
@@ -91,7 +91,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   in `crates/vanora/tests/local_sessions.rs`, for provider-dependent tests.
 - For TUI rendering changes, run
   `cargo test --release -p vanora perf_bench -- --ignored --nocapture --test-threads=1`.
-- Use `cargo build --release --locked --package vanora` to verify the release
+- Use `cargo build --release --locked -p vanora --bin vanora` to verify the release
   binary. For fast local builds without the AWS and Google providers, use
   `cargo build -p vanora --no-default-features`.
 

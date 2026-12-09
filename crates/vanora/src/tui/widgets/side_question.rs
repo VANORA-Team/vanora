@@ -254,14 +254,14 @@ mod tests {
         app.push_side_question_text(id, "It reads **config.toml** first.\n\nThen the defaults.");
         app.finish_side_question(
             id,
-            Ok(Some(vanora_core::SideAnswer {
+            Ok(Some(crate::runtime::SideAnswer {
                 question: "what does it read?".to_owned(),
                 text: String::new(),
-                usage: Some(vanora_core::ProviderUsage {
+                usage: Some(crate::runtime::ProviderUsage {
                     input_tokens: 1_150,
                     output_tokens: 50,
                     total_tokens: 1_200,
-                    cost: Some(vanora_core::ProviderUsageCost {
+                    cost: Some(crate::runtime::ProviderUsageCost {
                         total: 0.0042,
                         ..Default::default()
                     }),
@@ -294,7 +294,7 @@ mod tests {
             app.push_side_question_text(id, "done");
             app.finish_side_question(
                 id,
-                Ok(Some(vanora_core::SideAnswer {
+                Ok(Some(crate::runtime::SideAnswer {
                     question: question.to_owned(),
                     text: "done".to_owned(),
                     usage: None,

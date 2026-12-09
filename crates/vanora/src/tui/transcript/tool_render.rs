@@ -498,7 +498,7 @@ fn agent_call_summary(input: &Value) -> Option<String> {
 
 /// The questions an `ask` call put to the user, read from its input. A call recorded before forms
 /// existed carried one `question` with plain `choices`.
-pub(crate) fn ask_questions(input: &Value) -> Vec<vanora_core::AskQuestion> {
+pub(crate) fn ask_questions(input: &Value) -> Vec<crate::runtime::AskQuestion> {
     if let Some(questions) = input
         .get("questions")
         .and_then(|questions| serde_json::from_value(questions.clone()).ok())
@@ -519,7 +519,9 @@ pub(crate) fn ask_questions(input: &Value) -> Vec<vanora_core::AskQuestion> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    vec![vanora_core::AskQuestion::with_choices(question, &choices)]
+    vec![crate::runtime::AskQuestion::with_choices(
+        question, &choices,
+    )]
 }
 
 /// The tool card title line in pi's segmented call style: the tool name bold, paths and patterns

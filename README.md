@@ -31,7 +31,7 @@ The three submodules are public. For an existing checkout, initialize them with
 ```sh
 git clone --recurse-submodules https://github.com/VANORA-Team/vanora.git
 cd vanora
-cargo build --release --locked --package vanora
+cargo build --release --locked -p vanora --bin vanora
 ```
 
 On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). Windows launches its AppContainer on demand under the current user.
@@ -148,20 +148,20 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins direct dependency versions and uses `ring` for TLS. Product builds use the root `Cargo.lock` and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The TUI, CLI, and server are modules in the `vanora` application and use its shared runtime. The IM bridge connects through the same session API. The workspace pins direct dependency versions and uses `ring` for TLS. Product builds use the root `Cargo.lock` and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/architecture-overview-light.svg" />
-  <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora shared Rust runtime architecture connecting all frontends through vanora-core." />
+  <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora architecture connecting all frontends through the application runtime." />
 </picture>
 
 | Layer | Crates |
 | :--- | :--- |
-| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [`vanora-core`](crates/vanora-core), including [transcript and durable storage](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
+| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [shared runtime](crates/vanora/src/runtime), including [transcript and durable storage](crates/vanora/src/runtime/storage) · [`vanora-protocol`](crates/vanora-protocol) |
 | **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · `vanora-tui-sdk` *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
-| **Server, Client & IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **Server, Client & IM** | [`src/server`](crates/vanora/src/server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *(submodule)* |
 
 ## Docs & License

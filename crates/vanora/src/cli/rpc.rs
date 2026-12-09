@@ -6,19 +6,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result};
-use serde::Serialize;
-use serde_json::json;
-use tokio::sync::mpsc;
-use vanora_core::session_rpc::permissions::{
+use crate::runtime::session_rpc::permissions::{
     apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
     rpc_permission_settings,
 };
-use vanora_core::session_rpc::{
+use crate::runtime::session_rpc::{
     SessionHistoryFormat, reload_workspace_response, session_history_response,
     session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
-use vanora_core::{
+use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
     BrowserControl, CancellationToken, InteractionIdAllocator, ManualCompactionResult,
     ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
@@ -26,6 +22,10 @@ use vanora_core::{
     SideQuestionSource, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
     parse_image_contents,
 };
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::mpsc;
 use vanora_protocol::{
     CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
     PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
@@ -327,7 +327,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
     spawn_input_reader(input_sender.clone());
     let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
     let (interaction_client, receiver) =
-        vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
+        crate::runtime::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
     queue.enable_background_input();
     agent.set_interaction_client(interaction_client.clone());
     spawn_interaction_writer(receiver, Arc::clone(&output), Arc::clone(&pending));
@@ -491,7 +491,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         images,
                     }
                 } else if let RpcCommand::SetGoal { id, input } = command {
-                    let starts_goal = vanora_core::goal_action_starts_run(&input);
+                    let starts_goal = crate::runtime::goal_action_starts_run(&input);
                     match agent.apply_goal_action(&input) {
                         Ok(result) => {
                             if result.objective_text.is_none() {
@@ -1142,7 +1142,7 @@ async fn handle_idle_command(
             fast,
         } => {
             let previous = agent.thinking_selection();
-            let speed = vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default());
+            let speed = crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default());
             match agent
                 .set_model_with_speed(&provider, &model_id, speed)
                 .await
@@ -1318,7 +1318,7 @@ async fn handle_idle_command(
             model_snapshot,
         ),
         RpcCommand::Fork { id, entry_id } => {
-            let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
+            let entry_id = match entry_id.parse::<crate::runtime::EntryId>() {
                 Ok(entry_id) => entry_id,
                 Err(error) => return write_failure(output, id, "fork", error.to_string()),
             };
@@ -1426,7 +1426,7 @@ enum CliRunInput {
         images: Vec<RawImageContent>,
     },
     GoalContinuation,
-    Background(vanora_core::BackgroundInput),
+    Background(crate::runtime::BackgroundInput),
 }
 
 struct CliRunTurnParams<'a> {
@@ -1608,8 +1608,8 @@ async fn run_turn(
                                 handle_interaction_response(message.id, message.response, &pending, &output)?;
                             }
                             Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
-                                if vanora_core::session_rpc::is_fresh_undo(&command) {
-                                    if let Some(reply) = vanora_core::session_rpc::undo_queued_prompt_response(&command, &queue) {
+                                if crate::runtime::session_rpc::is_fresh_undo(&command) {
+                                    if let Some(reply) = crate::runtime::session_rpc::undo_queued_prompt_response(&command, &queue) {
                                         queue_updates.emit_if_changed(&output, false)?;
                                         write_response(&output, reply)?;
                                     } else {
@@ -1737,7 +1737,7 @@ async fn run_turn(
 
 struct CliHandleRunningCommandParams<'a> {
     command: RpcCommand,
-    goal_control: &'a vanora_core::SessionGoalControl,
+    goal_control: &'a crate::runtime::SessionGoalControl,
     queue: &'a AgentQueueHandle,
     queue_updates: &'a QueueUpdateEmitter,
     output: &'a Output,
@@ -1755,8 +1755,8 @@ struct CliHandleRunningCommandParams<'a> {
     abort_ids: &'a mut Vec<Option<String>>,
     model_snapshot: &'a RpcModelSnapshot,
     deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
-    pending_switch: &'a vanora_core::PendingSwitchHandle,
-    subagent_control: &'a vanora_core::SubagentControl,
+    pending_switch: &'a crate::runtime::PendingSwitchHandle,
+    subagent_control: &'a crate::runtime::SubagentControl,
     permission_preset: Option<RpcPermissionPreset>,
     permission: Option<PermissionSettings>,
 }
@@ -1800,7 +1800,7 @@ async fn queue_streaming_prompt(
 
 fn write_image_auto_resize_response(
     output: &Output,
-    control: Option<&vanora_core::ImageAutoResizeHandle>,
+    control: Option<&crate::runtime::ImageAutoResizeHandle>,
     id: Option<String>,
     enabled: bool,
     save_default: bool,
@@ -1857,7 +1857,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         | RpcCommand::LeaveTeam { .. }
         | RpcCommand::GetTeamSession { .. }) => write_response(
             output,
-            vanora_core::session_rpc::subagent_control_response(&command, subagent_control)
+            crate::runtime::session_rpc::subagent_control_response(&command, subagent_control)
                 .expect("matched subagent control request"),
         ),
         command @ RpcCommand::GetScopedModels { .. } => write_response(
@@ -2084,7 +2084,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         } => match pending_switch.request_model_with_speed(
             &provider,
             &model_id,
-            vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default()),
+            crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default()),
         ) {
             Ok(mut model) => {
                 model["pending"] = json!(true);
@@ -2335,13 +2335,13 @@ fn session_read_with_handle(
 /// Pi's SessionEntry timestamp representation. Values outside the JavaScript
 /// Date range stay in the original Vanora shape.
 pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
-    vanora_core::pi_iso_timestamp(timestamp_ms)
+    crate::runtime::pi_iso_timestamp(timestamp_ms)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_core::session_rpc::permissions::updated_permission_axes;
+    use crate::runtime::session_rpc::permissions::updated_permission_axes;
 
     #[test]
     fn preset_commands_reject_the_custom_label() {
@@ -2351,7 +2351,7 @@ mod tests {
         assert_eq!(
             permission_preset_from_command(vanora_protocol::PermissionPreset::ReadOnly)
                 .expect("a bundle preset maps"),
-            vanora_core::permissions::PermissionPreset::ReadOnly
+            crate::runtime::permissions::PermissionPreset::ReadOnly
         );
     }
 
@@ -2363,13 +2363,13 @@ mod tests {
             estimated_tokens_after: 20,
             first_kept_entry_id: None,
             retained_messages: 1,
-            usage: Some(vanora_core::ProviderUsage {
+            usage: Some(crate::runtime::ProviderUsage {
                 input_tokens: 100,
                 output_tokens: 5,
                 cache_read_tokens: 3,
                 cache_write_tokens: 2,
                 total_tokens: 110,
-                ..vanora_core::ProviderUsage::default()
+                ..crate::runtime::ProviderUsage::default()
             }),
         })
         .unwrap();
@@ -2422,9 +2422,9 @@ mod tests {
 
     #[test]
     fn apply_permission_settings_preserves_axes_for_custom_preset() {
-        let initial = vanora_core::permissions::PermissionAxes {
-            sandbox_mode: vanora_core::permissions::SandboxMode::ReadOnly,
-            approval: vanora_core::permissions::ApprovalPolicy::Never,
+        let initial = crate::runtime::permissions::PermissionAxes {
+            sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,
+            approval: crate::runtime::permissions::ApprovalPolicy::Never,
             auto_review: false,
         };
         let updated = updated_permission_axes(

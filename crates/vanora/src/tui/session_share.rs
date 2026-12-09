@@ -1,8 +1,8 @@
 //! Share the session visible in the current tab.
 
 use super::*;
+use crate::runtime::{SessionImport, SessionSnapshot, session_share::share_session};
 use crate::tui::slash_commands::CommandContext;
-use vanora_core::{SessionImport, SessionSnapshot, session_share::share_session};
 
 pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) -> bool {
     let argument = argument.trim();

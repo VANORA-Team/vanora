@@ -85,7 +85,7 @@ pub(crate) struct Args {
     /// Categories: sandbox-approval, rules, project-mcp, project-agents.
     /// An explicit value overrides --permission-preset.
     #[arg(long, value_name = "POLICY")]
-    pub(crate) approval_policy: Option<vanora_core::permissions::ApprovalPolicy>,
+    pub(crate) approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
 
     /// Send calls that leave the sandbox to automatic review before asking.
     #[arg(long)]
@@ -93,7 +93,7 @@ pub(crate) struct Args {
 
     /// Resume a session stored under `~/.vanora/sessions`.
     #[arg(long)]
-    pub(crate) resume: Option<vanora_core::SessionId>,
+    pub(crate) resume: Option<crate::runtime::SessionId>,
 
     /// Connect to a Vanora server instead of running a local agent.
     #[arg(long)]

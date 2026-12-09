@@ -573,7 +573,7 @@ async fn reads_editor_buffer_and_refuses_to_overwrite_its_unsaved_changes() {
 #[cfg(unix)]
 #[tokio::test]
 async fn trusted_editor_can_forward_a_stdio_mcp_server_without_echoing_its_environment() {
-    use vanora_core::workspace_trust::WorkspaceTrustStore;
+    use vanora::runtime::workspace_trust::WorkspaceTrustStore;
 
     let project = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();

@@ -27,7 +27,7 @@ fn shell_quote_arg(value: &str) -> String {
 /// Format the local CLI resume command, preserving `--agent-dir` when an
 /// explicit agent directory override or environment variable is active.
 pub(crate) fn format_resume_command(session_id: &str) -> String {
-    if let Some(agent_dir) = vanora_core::explicit_agent_dir() {
+    if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
         let dir = shell_quote_arg(&agent_dir.to_string_lossy());
         format!("vanora --agent-dir {dir} --resume {session_id}")
     } else {
@@ -214,7 +214,7 @@ fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::pr
         // file name and split a path with a space in two.
         let shell = env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
         std::process::Command::new(shell)
-            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .raw_arg(format!("/d /s /c \"{command} \"{}\"\"", path.display()))
             .status()
     }
@@ -223,7 +223,7 @@ fn external_editor_status(command: &str, path: &Path) -> std::io::Result<std::pr
         let mut parts = command.split_whitespace();
         let program = parts.next().unwrap_or(command);
         std::process::Command::new(program)
-            .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+            .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .args(parts)
             .arg(path)
             .status()
@@ -325,7 +325,7 @@ fn probe_tmux_hyperlinks() -> bool {
     use std::process::{Command, Stdio};
 
     let mut child = match Command::new("tmux")
-        .env_remove(vanora_core::OSC7577_TOKEN_ENV)
+        .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .args(["display-message", "-p", "#{client_termfeatures}"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
