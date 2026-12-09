@@ -145,7 +145,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-TUI、CLI、服务端和 IM 桥接共用 `vanora-core`。工作区锁定直接依赖版本，TLS 使用 `ring`。构建使用 `Cargo.lock` 和三个固定版本的 Git 子模块。
+TUI、CLI、服务端和 IM 桥接共用 `vanora-core`。工作区锁定直接依赖版本，TLS 使用 `ring`。产品构建使用根目录的 `Cargo.lock` 和三个固定版本的 Git 子模块。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />

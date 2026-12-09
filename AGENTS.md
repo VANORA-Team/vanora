@@ -16,6 +16,9 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   provider dependencies.
 - The Sandbox, TUI SDK, and Tenon submodules have separate Cargo manifests.
   Initialize pinned dependencies with `git submodule update --init --recursive`.
+- Plugin and adapter examples use `examples/Cargo.toml` and their own lockfile.
+  Use `--manifest-path examples/Cargo.toml` for workspace checks on examples,
+  and keep their shared dependency pins in sync with the product workspace.
 
 ## Layout
 
@@ -36,7 +39,8 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
 | `crates/tenon` | Plugin lifecycle and composition library |
 | `crates/vanora-plugin-sdk`, `crates/vanora-wasm-host` | Plugin guest API and Wasm host |
-| `docs/`, `examples/` | Feature guides, example plugins, and prompts |
+| `docs/` | Feature guides |
+| `examples/` | Separate plugin and adapter workspace, plus example configurations and prompts |
 
 ## Working on changes
 
@@ -93,8 +97,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ### CI
 
-[CI](.github/workflows/ci.yml) runs `cargo test --workspace --locked` and defines
-platform-specific submodule checks. CI treats Clippy warnings as errors.
+[CI](.github/workflows/ci.yml) tests both the product and example workspaces with
+`--workspace --locked` and defines platform-specific submodule checks. CI treats
+Clippy warnings as errors.
 Run the full workspace test suite locally only when the scope of the change
 warrants it or the user explicitly requests it.
 

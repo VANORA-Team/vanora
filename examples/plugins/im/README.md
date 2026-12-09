@@ -10,16 +10,17 @@ to the Vanora IM bridge using the `vanora_im::channel` protocol.
 | [Feishu and Lark](feishu) | `vanora-channel-feishu` | `/im feishu` or `/im lark` |
 | [WeCom](wecom) | `vanora-channel-wecom` | `/im wecom` |
 
-From the repository root, build the plugin you want. For Telegram on Linux or
-macOS, run:
+Build the adapter from the separate `examples/` workspace. This builds the
+adapter with the channel API, not the Vanora application. From the repository
+root, for Telegram on Linux or macOS, run:
 
 ```sh
-cargo build --release --locked -p vanora-channel-telegram
+cargo build --release --locked --manifest-path examples/Cargo.toml -p vanora-channel-telegram
 mkdir -p ~/.vanora/im/plugins
-install -m 755 target/release/vanora-channel-telegram ~/.vanora/im/plugins/
+install -m 755 examples/target/release/vanora-channel-telegram ~/.vanora/im/plugins/
 ```
 
-On Windows, copy the emitted `.exe` from `target/release/` into
+On Windows, copy the emitted `.exe` from `examples/target/release/` into
 `%USERPROFILE%\.vanora\im\plugins\`. You can also place the plugin in the
 same directory as the Vanora executable on any platform.
 

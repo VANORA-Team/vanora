@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "plugins/grill-me",
+    "plugins/im/discord",
+    "plugins/im/feishu",
+    "plugins/im/telegram",
+    "plugins/im/wecom",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[workspace.dependencies]
+# Cargo workspaces cannot inherit pins across workspace roots. Keep the
+# shared pins here aligned with the product workspace when updating them.
+aes = "=0.9.3"
+anyhow = "=1.0.104"
+axum = { version = "=0.8.9", features = ["ws"] }
+base64 = "=0.22.1"
+cbc = "=0.2.1"
+futures-util = { version = "=0.3.34", features = ["sink"] }
+# Require ring-compatible TLS through the features in the example manifests.
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha1 = "=0.10.7"
+sha2 = "=0.11.1"
+tempfile = "=3.27.0"
+tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "io-std", "net", "signal"] }
+tokio-tungstenite = "=0.29.0"
+wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
+wat = "=1.263.0"
+wit-component = "=0.263.0"
+wit-parser = "=0.263.0"
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

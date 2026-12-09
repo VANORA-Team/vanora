@@ -42,6 +42,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check formatting in the example workspace
+        run: cargo fmt --manifest-path examples/Cargo.toml --all -- --check
       - name: Verify the packaged plugin SDK builds for Wasm
         run: cargo package --locked -p vanora-plugin-sdk --target wasm32-unknown-unknown
       - name: Scan source and new commits for credentials
@@ -69,9 +71,13 @@ jobs:
         run: |
           cargo install --locked cargo-audit --version 0.23.0
           cargo audit
+          cargo audit --file examples/Cargo.lock
       - name: Run Clippy on proposed changes
         if: github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run example Clippy on proposed changes
+        if: github.event_name == 'pull_request' || github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: cargo clippy --manifest-path examples/Cargo.toml --target-dir target --workspace --all-targets --locked -- -D warnings
 
   # macOS
   macos-checks:
@@ -100,6 +106,12 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Run example workspace Clippy
+        run: cargo clippy --manifest-path examples/Cargo.toml --target-dir target --workspace --all-targets --locked -- -D warnings
+
+      - name: Run example workspace tests
+        run: cargo test --manifest-path examples/Cargo.toml --target-dir target --workspace --locked
 
       - name: Run macOS sandbox Clippy
         run: >-
@@ -226,6 +238,12 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Run example workspace Clippy
+        run: cargo clippy --manifest-path examples/Cargo.toml --target-dir target --workspace --all-targets --locked -- -D warnings
+
+      - name: Run example workspace tests
+        run: cargo test --manifest-path examples/Cargo.toml --target-dir target --workspace --locked
 
       # The sandbox submodule is its own Cargo workspace, excluded from this
       # one, and its repository's CI only builds releases, so its tests run
@@ -385,6 +403,12 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Run example workspace Clippy
+        run: cargo clippy --manifest-path examples/Cargo.toml --target-dir target --workspace --all-targets --locked -- -D warnings
+
+      - name: Run example workspace tests
+        run: cargo test --manifest-path examples/Cargo.toml --target-dir target --workspace --locked
 
       - name: Run Windows sandbox Clippy
         run: >-

@@ -148,7 +148,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins direct dependency versions and uses `ring` for TLS. Builds use `Cargo.lock` and three pinned Git submodules.
+The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins direct dependency versions and uses `ring` for TLS. Product builds use the root `Cargo.lock` and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />

@@ -46,17 +46,18 @@ Demonstrates a chat-driven design stress-test interview across TUI, headless CLI
 
 ## Building & Testing
 
-Run native SDK unit tests and the `wasmtime` component integration suite:
+This example uses the standalone `examples/` workspace. From the repository
+root, run the native SDK unit tests and the `wasmtime` component checks:
 
 ```sh
-cargo test -p vanora-plugin-grill-me
+cargo test --locked --manifest-path examples/Cargo.toml -p vanora-plugin-grill-me
 ```
 
 When compiling from Rust directly to `wasm32-wasip2`:
 
 ```sh
-cargo build --release -p vanora-plugin-grill-me --target wasm32-wasip2
-cp target/wasm32-wasip2/release/vanora_plugin_grill_me.wasm examples/plugins/grill-me/plugin.wasm
+cargo build --release --locked --manifest-path examples/Cargo.toml -p vanora-plugin-grill-me --target wasm32-wasip2
+cp examples/target/wasm32-wasip2/release/vanora_plugin_grill_me.wasm examples/plugins/grill-me/plugin.wasm
 ```
 
 ## Acceptance Criteria
