@@ -5021,6 +5021,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "agent-sandbox",
+ "anyhow",
+ "arboard",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "crossterm",
+ "fs2",
+ "gethostname",
+ "if-addrs",
+ "image",
+ "log",
+ "palette",
+ "portable-pty",
+ "qrcode",
+ "ratatui",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "rquickjs",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+ "vanora-client",
+ "vanora-computer-use",
+ "vanora-core",
+ "vanora-im",
+ "vanora-protocol",
+ "vanora-server",
+ "vanora-tui-sdk",
+ "vanora-wasm-host",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
 name = "vanora-browser"
 version = "0.1.0"
 dependencies = [
@@ -5100,46 +5151,6 @@ dependencies = [
  "sha1",
  "tokio",
  "vanora-im",
-]
-
-[[package]]
-name = "vanora-cli"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "agent-sandbox",
- "anyhow",
- "base64 0.22.1",
- "clap",
- "crossterm",
- "fs2",
- "gethostname",
- "if-addrs",
- "image",
- "log",
- "portable-pty",
- "rcgen",
- "reqwest 0.12.28",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "time",
- "tokio",
- "toml",
- "url",
- "vanora-client",
- "vanora-computer-use",
- "vanora-core",
- "vanora-im",
- "vanora-protocol",
- "vanora-server",
- "vanora-tui",
- "vanora-wasm-host",
- "windows-sys 0.61.2",
- "zstd",
 ]
 
 [[package]]
@@ -5311,41 +5322,6 @@ dependencies = [
  "vanora-client",
  "vanora-core",
  "vanora-protocol",
- "vanora-wasm-host",
-]
-
-[[package]]
-name = "vanora-tui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "axum",
- "base64 0.22.1",
- "clap",
- "crossterm",
- "if-addrs",
- "image",
- "log",
- "palette",
- "qrcode",
- "ratatui",
- "regex",
- "rquickjs",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "unicode-segmentation",
- "unicode-width",
- "url",
- "uuid",
- "vanora-client",
- "vanora-core",
- "vanora-im",
- "vanora-protocol",
- "vanora-tui-sdk",
  "vanora-wasm-host",
 ]
 

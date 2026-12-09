@@ -30,7 +30,7 @@
 ```sh
 git clone --recurse-submodules https://github.com/VANORA-Team/vanora.git
 cd vanora
-cargo build --release --locked --package vanora-cli
+cargo build --release --locked --package vanora
 ```
 
 在 Linux 与 Windows 上，`vanora` / `vanora.exe` 内置沙箱运行时。Windows 按需以当前用户启动 AppContainer。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
@@ -49,7 +49,7 @@ vanora serve --listen 127.0.0.1:7717 --im   # 多会话服务端 + IM 桥接
 ```
 
 > [!TIP]
-> 本地开发暂不需要 AWS Bedrock 或 Google Vertex AI 时，可跳过默认特性加速编译：`cargo build -p vanora-cli --no-default-features`。
+> 本地开发暂不需要 AWS Bedrock 或 Google Vertex AI 时，可跳过默认特性加速编译：`cargo build -p vanora --no-default-features`。
 
 ## 用 Rust 编写，_开箱即用_。
 
@@ -155,8 +155,8 @@ TUI、CLI、服务端和 IM 桥接共用 `vanora-core`。工作区锁定直接�
 
 | 分层 | Crate |
 | :--- | :--- |
-| **核心运行时与 CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core)，包含[会话记录与持久任务存储](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
-| **终端界面** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *（子模块）* |
+| **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [`vanora-core`](crates/vanora-core)，包含[会话记录与持久任务存储](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
+| **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · `vanora-tui-sdk` *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **服务端、客户端与 IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *（子模块）* |

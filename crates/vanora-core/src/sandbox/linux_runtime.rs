@@ -105,7 +105,7 @@ fn fd_is_socket(fd: std::os::fd::RawFd) -> bool {
 }
 
 /// Marks the current process executable as carrying the built-in Linux sandbox
-/// runner dispatch. Called by `vanora-cli`'s `main()`, not by test harnesses.
+/// runner dispatch. Called by the `vanora` CLI's `main()`, not by test harnesses.
 #[cfg(target_os = "linux")]
 pub fn register_builtin_linux_runner() {
     BUILTIN_LINUX_RUNNER.store(true, Ordering::Relaxed);

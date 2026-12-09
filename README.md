@@ -31,7 +31,7 @@ The three submodules are public. For an existing checkout, initialize them with
 ```sh
 git clone --recurse-submodules https://github.com/VANORA-Team/vanora.git
 cd vanora
-cargo build --release --locked --package vanora-cli
+cargo build --release --locked --package vanora
 ```
 
 On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). Windows launches its AppContainer on demand under the current user.
@@ -50,7 +50,7 @@ vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 ```
 
 > [!TIP]
-> Skip AWS Bedrock and Google Vertex SDKs for a faster local build: `cargo build -p vanora-cli --no-default-features`.
+> Skip AWS Bedrock and Google Vertex SDKs for a faster local build: `cargo build -p vanora --no-default-features`.
 
 ## Built in Rust, _batteries included_.
 
@@ -158,8 +158,8 @@ The TUI, CLI, server, and IM bridge share `vanora-core`. The workspace pins dire
 
 | Layer | Crates |
 | :--- | :--- |
-| **Runtime & CLI** | [`vanora-cli`](crates/vanora-cli) · [`vanora-core`](crates/vanora-core), including [transcript and durable storage](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
-| **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · `vanora-tui-sdk` *(submodule)* |
+| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [`vanora-core`](crates/vanora-core), including [transcript and durable storage](crates/vanora-core/src/storage) · [`vanora-protocol`](crates/vanora-protocol) |
+| **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · `vanora-tui-sdk` *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
 | **Server, Client & IM** | [`vanora-server`](crates/vanora-server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *(submodule)* |

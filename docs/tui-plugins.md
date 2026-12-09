@@ -154,7 +154,7 @@ open.
 
 ## Capabilities and permissions
 
-Host queries and draft mutations are brokered by `vanora-tui` based on manifest
+Host queries and draft mutations are brokered by `crates/vanora/src/tui` based on manifest
 declarations and session state:
 
 | Capability / Operation | Required manifest declarations | Behavior |

@@ -1,7 +1,7 @@
 [workspace]
 members = [
+    "crates/vanora",
     "crates/vanora-browser",
-    "crates/vanora-cli",
     "crates/vanora-client",
     "crates/vanora-computer-use",
     "crates/vanora-core",
@@ -9,7 +9,6 @@ members = [
     "crates/vanora-plugin-sdk",
     "crates/vanora-protocol",
     "crates/vanora-server",
-    "crates/vanora-tui",
     "crates/vanora-wasm-host",
     "examples/plugins/grill-me",
     "examples/plugins/im/discord",
@@ -17,7 +16,7 @@ members = [
     "examples/plugins/im/telegram",
     "examples/plugins/im/wecom",
 ]
-default-members = ["crates/vanora-cli"]
+default-members = ["crates/vanora"]
 exclude = ["crates/vanora-sandbox", "crates/vanora-tui-sdk", "crates/tenon"]
 resolver = "3"
 

@@ -222,7 +222,7 @@ impl McpCallContext {
     }
 }
 
-/// Session execution backend supplied by the frontend (`vanora-cli`).
+/// Session execution backend supplied by the frontend (`vanora` CLI).
 pub trait McpAgentBackend: Send + Sync + 'static {
     /// Process-level sandbox ceiling advertised in tool annotations and enforced on calls.
     fn max_sandbox_mode(&self) -> SandboxMode;

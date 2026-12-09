@@ -193,7 +193,7 @@ focusing opens a full page.
 ╭─ Agents · 3 working · 1 new ─────────╮
 │ RUNNING ────────────────────────── 3 │
 │ ▸ ● fixer: Even out the footer g… 40s│
-│   ↳ edit crates/vanora-tui/src/widge…│
+│   ↳ edit crates/vanora/src/tui/widge…│
 │   ● batch 3 agents: Revie… 1/3 1m 35s│
 │   ├ ▾ ● reviewer               1m 35s│
 │   │ │ › Review the status band layout│

@@ -53,10 +53,10 @@ tools:
 
 ## Building from source
 
-Building `vanora-cli` includes the OS sandbox runtime on Linux and Windows:
+Building the `vanora` package includes the OS sandbox runtime on Linux and Windows:
 
 ```sh
-cargo build --release --locked -p vanora-cli
+cargo build --release --locked -p vanora
 ```
 
 - **Linux:** `target/release/vanora` dispatches the sandbox runner in-binary

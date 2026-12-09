@@ -1,10 +1,11 @@
 # Vanora TUI SDK
 
 `crates/vanora-tui-sdk` is a pinned Git submodule with its own Cargo manifest,
-lockfile, examples, and tests, consumed by `vanora-tui` via a path dependency.
+lockfile, examples, and tests, consumed by the `vanora` package's TUI module
+(`crates/vanora/src/tui`) via a path dependency.
 
 The SDK provides terminal I/O, frame scheduling, rendering, and reusable
-widgets. `vanora-tui` holds session state, transcript/composer logic, slash
+widgets. `crates/vanora/src/tui` holds session state, transcript/composer logic, slash
 commands, and the plugin host (see [TUI plugins](tui-plugins.md)).
 
 ## Check out and test

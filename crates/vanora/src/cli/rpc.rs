@@ -1,0 +1,2441 @@
+//! Pi-style stdio JSONL frontend for the shared Vanora session runtime.
+
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+use vanora_core::session_rpc::permissions::{
+    apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
+    rpc_permission_settings,
+};
+use vanora_core::session_rpc::{
+    SessionHistoryFormat, reload_workspace_response, session_history_response,
+    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
+};
+use vanora_core::{
+    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
+    BrowserControl, CancellationToken, InteractionIdAllocator, ManualCompactionResult,
+    ModelCycleDirection, PromptBehavior, QueueMode, RawImageContent, RetryControlHandle,
+    RpcBashExecutionHandle, SessionForkPosition, SessionNameHandle, SessionReadHandle,
+    SideQuestionSource, TaskCompletionNotificationMode, ThinkingLevel, ThinkingSelection,
+    parse_image_contents,
+};
+use vanora_protocol::{
+    CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
+    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcResponse, RpcThinkingLevel, StreamingBehavior,
+};
+
+use crate::cli::TaskNotificationTracker;
+use crate::cli::json_events::{PiJsonEventMapper, pi_usage};
+
+mod browser;
+mod interaction;
+mod model;
+mod session_switch;
+mod side_question;
+mod stdio;
+
+use browser::handle_browser_request;
+use interaction::{
+    PendingInteractionState, PendingInteractions, close_pending_interactions,
+    handle_interaction_response, spawn_interaction_writer,
+};
+use model::{
+    PendingModelScope, RpcModelSnapshot, apply_model_scope_update, defer_model_scope_update,
+    flush_model_scope_updates, model_read_response,
+};
+use session_switch::{
+    PendingSwitchSession, complete_switch_session, resolve_switch_target, respond_switch_session,
+};
+pub(crate) use session_switch::{SessionSwitchContext, settle_outgoing_session};
+use side_question::SideQuestionManager;
+use stdio::{InputRecord, Output, spawn_input_reader, write_failure, write_record, write_response};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonlRpcSessionState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<serde_json::Value>,
+    thinking_level: RpcThinkingLevel,
+    is_streaming: bool,
+    is_compacting: bool,
+    steering_mode: RpcQueueMode,
+    follow_up_mode: RpcQueueMode,
+    /// Vanora's in-memory session has no persistent identifier; represent that
+    /// honestly while retaining Pi's required field in the JSONL response.
+    session_id: Option<String>,
+    /// Absolute JSONL path for a persistent session; omitted for in-memory ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_name: Option<String>,
+    auto_compaction_enabled: bool,
+    message_count: usize,
+    pending_message_count: usize,
+    // Vanora-specific state extensions retained for existing clients.
+    is_busy: bool,
+    auto_retry_enabled: bool,
+    auto_resize_images: bool,
+    goal: serde_json::Value,
+    todos: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_preset: Option<RpcPermissionPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission: Option<PermissionSettings>,
+}
+
+struct PendingNewSession {
+    id: Option<String>,
+    parent_session: Option<String>,
+}
+
+struct PendingManualCompaction {
+    id: Option<String>,
+    custom_instructions: Option<String>,
+}
+
+fn reserve_pending_new_session(
+    pending: &mut Option<PendingNewSession>,
+    id: Option<String>,
+    parent_session: Option<String>,
+) -> std::result::Result<(), ()> {
+    if pending.is_some() {
+        return Err(());
+    }
+    *pending = Some(PendingNewSession { id, parent_session });
+    Ok(())
+}
+
+#[derive(Clone)]
+struct QueueUpdateEmitter {
+    queue: AgentQueueHandle,
+    last_contents: Arc<Mutex<(Vec<String>, Vec<String>)>>,
+}
+
+impl QueueUpdateEmitter {
+    fn new(queue: AgentQueueHandle) -> Self {
+        let snapshot = queue.snapshot();
+        Self {
+            queue,
+            last_contents: Arc::new(Mutex::new((snapshot.steering, snapshot.follow_up))),
+        }
+    }
+
+    fn emit_if_changed(&self, output: &Output, force: bool) -> Result<()> {
+        let snapshot = self.queue.snapshot();
+        let event = {
+            let mut last_contents = lock(&self.last_contents);
+            if !force
+                && last_contents.0 == snapshot.steering
+                && last_contents.1 == snapshot.follow_up
+            {
+                None
+            } else {
+                *last_contents = (snapshot.steering.clone(), snapshot.follow_up.clone());
+                Some(json!({
+                    "type": "queue_update",
+                    "steering": snapshot.steering,
+                    "followUp": snapshot.follow_up,
+                }))
+            }
+        };
+        if let Some(event) = event {
+            write_record(output, &RpcOutputRecord::Event(event))?;
+        }
+        Ok(())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn effective_thinking_level(agent: &AgentSession) -> RpcThinkingLevel {
+    rpc_effective_thinking_level(agent.thinking_selection(), agent.model_info().ok().as_ref())
+}
+
+fn write_export_html_response(
+    output: &Output,
+    id: Option<String>,
+    output_path: Option<&str>,
+    reader: Option<&SessionReadHandle>,
+) -> Result<()> {
+    let Some(reader) = reader else {
+        return write_failure(
+            output,
+            id,
+            "export_html",
+            "cannot export an in-memory session to HTML",
+        );
+    };
+    match reader.export_html(output_path) {
+        Ok(path) => write_response(
+            output,
+            RpcResponse::success(
+                id,
+                "export_html",
+                Some(json!({ "path": path.to_string_lossy().into_owned() })),
+            ),
+        ),
+        Err(error) => write_failure(output, id, "export_html", format!("{error:#}")),
+    }
+}
+
+fn core_queue_mode(mode: RpcQueueMode) -> QueueMode {
+    match mode {
+        RpcQueueMode::All => QueueMode::All,
+        RpcQueueMode::OneAtATime => QueueMode::OneAtATime,
+    }
+}
+
+fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
+    match mode {
+        QueueMode::All => RpcQueueMode::All,
+        QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+fn core_cycle_direction(direction: RpcCycleDirection) -> ModelCycleDirection {
+    match direction {
+        RpcCycleDirection::Forward => ModelCycleDirection::Forward,
+        RpcCycleDirection::Backward => ModelCycleDirection::Backward,
+    }
+}
+
+fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
+    match level {
+        RpcThinkingLevel::Off => ThinkingSelection::Off,
+        RpcThinkingLevel::Minimal => ThinkingSelection::Level(ThinkingLevel::Minimal),
+        RpcThinkingLevel::Low => ThinkingSelection::Level(ThinkingLevel::Low),
+        RpcThinkingLevel::Medium => ThinkingSelection::Level(ThinkingLevel::Medium),
+        RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
+        RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
+        RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+    }
+}
+
+fn rpc_thinking_level(selection: ThinkingSelection) -> RpcThinkingLevel {
+    match selection {
+        ThinkingSelection::Unspecified => RpcThinkingLevel::Medium,
+        ThinkingSelection::Off => RpcThinkingLevel::Off,
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => RpcThinkingLevel::Minimal,
+        ThinkingSelection::Level(ThinkingLevel::Low) => RpcThinkingLevel::Low,
+        ThinkingSelection::Level(ThinkingLevel::Medium) => RpcThinkingLevel::Medium,
+        ThinkingSelection::Level(ThinkingLevel::High) => RpcThinkingLevel::High,
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => RpcThinkingLevel::Xhigh,
+        ThinkingSelection::Level(ThinkingLevel::Max) => RpcThinkingLevel::Max,
+    }
+}
+
+/// Resolve `Unspecified` to Pi's effective startup level for the selected
+/// model: the default medium level when it supports reasoning, otherwise off.
+fn rpc_effective_thinking_level(
+    selection: ThinkingSelection,
+    model: Option<&serde_json::Value>,
+) -> RpcThinkingLevel {
+    match selection {
+        ThinkingSelection::Unspecified => {
+            if model
+                .and_then(|model| model.get("reasoning"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                RpcThinkingLevel::Medium
+            } else {
+                RpcThinkingLevel::Off
+            }
+        }
+        selection => rpc_thinking_level(selection),
+    }
+}
+
+fn thinking_level_changed_event(level: RpcThinkingLevel) -> serde_json::Value {
+    json!({"type": "thinking_level_changed", "level": level})
+}
+
+fn write_thinking_level_change(
+    output: &Output,
+    previous: ThinkingSelection,
+    current: ThinkingSelection,
+) -> Result<()> {
+    let level = rpc_thinking_level(current);
+    if rpc_thinking_level(previous) == level {
+        return Ok(());
+    }
+    write_record(
+        output,
+        &RpcOutputRecord::Event(thinking_level_changed_event(level)),
+    )
+}
+
+fn respond_new_session(
+    agent: &mut AgentSession,
+    output: &Output,
+    pending: &PendingInteractions,
+    id: Option<String>,
+    parent_session: Option<String>,
+    queue_updates: &QueueUpdateEmitter,
+    model_snapshot: &mut RpcModelSnapshot,
+) -> Result<()> {
+    let result = agent.new_session(parent_session.as_deref());
+    queue_updates.emit_if_changed(output, false)?;
+    match result {
+        Ok(_) => {
+            close_pending_interactions(pending, output, true)?;
+            agent.set_scoped_models(model_snapshot.default_scoped_models());
+            model_snapshot.refresh_active(agent);
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "new_session",
+                    Some(serde_json::to_value(vanora_protocol::NewSessionResult {
+                        cancelled: false,
+                        session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                    })?),
+                ),
+            )
+        }
+        Err(error) => write_failure(output, id, "new_session", format!("{error:#}")),
+    }
+}
+
+/// Run one headless JSONL RPC process over stdin/stdout.
+pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
+    let mut model_snapshot = RpcModelSnapshot::new(agent, &switch_context.config.agent_user_dir);
+    let mut deferred_model_scope = VecDeque::new();
+    model_snapshot.refresh(agent).await;
+    let mut queue = agent.queue_handle();
+    let mut queue_updates = QueueUpdateEmitter::new(queue.clone());
+    let mut retry_control = agent.retry_control_handle();
+    let mut bash_control = agent.bash_control_handle();
+    let mut session_name = agent.session_name_control_handle();
+    let mut session_reader = agent.session_read_handle();
+    let output = Arc::new(Mutex::new(io::stdout()));
+    let (input_sender, mut input_receiver) = mpsc::unbounded_channel();
+    let mut browser_control = agent.enable_browser_control();
+    let mut side_questions = SideQuestionManager::default();
+    spawn_input_reader(input_sender.clone());
+    let pending = Arc::new(Mutex::new(PendingInteractionState::default()));
+    let (interaction_client, receiver) =
+        vanora_core::InteractionClient::channel_with_allocator(InteractionIdAllocator::new());
+    queue.enable_background_input();
+    agent.set_interaction_client(interaction_client.clone());
+    spawn_interaction_writer(receiver, Arc::clone(&output), Arc::clone(&pending));
+
+    loop {
+        let next = tokio::select! {
+            text = queue.next_background_input() => {
+                Ok(CliRunInput::Background(text))
+            }
+            record = input_receiver.recv() => Err(record),
+        };
+        let turn = match next {
+            Ok(turn) => turn,
+            Err(Some(InputRecord::Browser(request))) => {
+                handle_browser_request(&browser_control, request, &output)?;
+                continue;
+            }
+            Err(Some(InputRecord::SideQuestion(request))) => {
+                let source = agent.side_question_source();
+                side_questions.handle(
+                    request,
+                    source,
+                    session_reader.as_ref(),
+                    &input_sender,
+                    &output,
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::SideQuestionFinished {
+                question_id,
+                generation,
+                cancelled_flag,
+                result,
+            })) => {
+                side_questions.finish(question_id, generation, cancelled_flag, result, &output)?;
+                side_questions.flush_to_agent(agent);
+                session_reader = agent.session_read_handle();
+                continue;
+            }
+            Err(Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message)))) => {
+                handle_interaction_response(message.id, message.response, &pending, &output)?;
+                continue;
+            }
+            Err(Some(InputRecord::Record(RpcInputRecord::Command(
+                RpcCommand::ReplyInteraction {
+                    id,
+                    interaction_id,
+                    response,
+                },
+            )))) => {
+                let status =
+                    handle_interaction_response(interaction_id, response, &pending, &output)?;
+                write_response(
+                    &output,
+                    RpcResponse::interaction_reply(id, interaction_id, status),
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::Record(RpcInputRecord::Command(command)))) => {
+                if let RpcCommand::SwitchSession { id, session_path } = command {
+                    side_questions.cancel_all();
+                    side_questions.flush_to_agent(agent);
+                    let _ = browser_control.stop().await;
+                    if respond_switch_session(
+                        agent,
+                        &switch_context,
+                        &output,
+                        id,
+                        &session_path,
+                        model_snapshot.default_scoped_models(),
+                    )
+                    .await?
+                    {
+                        queue = agent.queue_handle();
+                        close_pending_interactions(&pending, &output, true)?;
+                        queue.enable_background_input();
+                        agent.set_interaction_client(interaction_client.clone());
+                        browser_control = agent.enable_browser_control();
+                        queue_updates = QueueUpdateEmitter::new(queue.clone());
+                        retry_control = agent.retry_control_handle();
+                        bash_control = agent.bash_control_handle();
+                        session_name = agent.session_name_control_handle();
+                        model_snapshot.refresh(agent).await;
+                    }
+                    session_reader = agent.session_read_handle();
+                    continue;
+                } else if let RpcCommand::Compact {
+                    id,
+                    custom_instructions,
+                } = command
+                {
+                    let bash_executor = agent.rpc_bash_execution_handle();
+                    let side_source = agent.side_question_source();
+                    let compact_eof = run_compact(CliRunCompactParams {
+                        agent,
+                        queue: &queue,
+                        id,
+                        custom_instructions,
+                        pending: &pending,
+                        output: &output,
+                        model_snapshot: &model_snapshot,
+                        session_reader: session_reader.as_ref(),
+                        session_name: &session_name,
+                        bash_control: &bash_control,
+                        bash_executor,
+                        input_sender: input_sender.clone(),
+                        input: &mut input_receiver,
+
+                        browser_control: &browser_control,
+                        side_questions: &mut side_questions,
+                        side_source,
+                        deferred_model_scope: &mut deferred_model_scope,
+                    })
+                    .await?;
+                    side_questions.flush_to_agent(agent);
+                    flush_model_scope_updates(
+                        agent,
+                        &mut model_snapshot,
+                        &output,
+                        &mut deferred_model_scope,
+                    )
+                    .await?;
+                    if compact_eof {
+                        break;
+                    }
+                    session_reader = agent.session_read_handle();
+                    flush_rpc_bash_results(agent, &output)?;
+                    continue;
+                } else if let RpcCommand::Bash {
+                    id,
+                    command,
+                    exclude_from_context,
+                } = command
+                {
+                    spawn_rpc_bash(
+                        agent.rpc_bash_execution_handle(),
+                        input_sender.clone(),
+                        Arc::clone(&output),
+                        id,
+                        command,
+                        exclude_from_context,
+                    );
+                    continue;
+                } else if let RpcCommand::Prompt {
+                    id,
+                    message,
+                    images,
+                    ..
+                } = command
+                {
+                    let images = match parse_image_contents(&images) {
+                        Ok(images) => images,
+                        Err(error) => {
+                            write_failure(&output, id, "prompt", format!("{error:#}"))?;
+                            continue;
+                        }
+                    };
+                    CliRunInput::Prompt {
+                        id,
+                        message,
+                        images,
+                    }
+                } else if let RpcCommand::SetGoal { id, input } = command {
+                    let starts_goal = vanora_core::goal_action_starts_run(&input);
+                    match agent.apply_goal_action(&input) {
+                        Ok(result) => {
+                            if result.objective_text.is_none() {
+                                write_session_run_event(
+                                    &output,
+                                    &mut PiJsonEventMapper::with_vanora_extensions(),
+                                    &model_snapshot,
+                                    AgentEvent::GoalTodoStateChanged {
+                                        goal: result.goal.clone(),
+                                        todos: agent.todo_state().clone(),
+                                    },
+                                )?;
+                            }
+                            write_response(
+                                &output,
+                                RpcResponse::success(id, "set_goal", Some(result.into_rpc_data())),
+                            )?;
+                        }
+                        Err(error) => {
+                            write_failure(&output, id, "set_goal", format!("{error:#}"))?;
+                            continue;
+                        }
+                    }
+                    if !starts_goal
+                        || agent.goal_state().active().is_none()
+                        || agent.plan_state().is_active()
+                    {
+                        continue;
+                    }
+                    CliRunInput::GoalContinuation
+                } else {
+                    handle_idle_command(
+                        command,
+                        agent,
+                        &queue,
+                        &queue_updates,
+                        &output,
+                        &pending,
+                        &mut model_snapshot,
+                    )
+                    .await?;
+                    session_reader = agent.session_read_handle();
+                    continue;
+                }
+            }
+            Err(Some(InputRecord::BashFinished { id, result })) => {
+                flush_rpc_bash_results(agent, &output)?;
+                write_bash_result(&output, id, result)?;
+                session_reader = agent.session_read_handle();
+                continue;
+            }
+            Err(Some(InputRecord::UnknownCommand { id, command })) => {
+                write_failure(
+                    &output,
+                    id,
+                    command.clone(),
+                    format!("unsupported command: {command}"),
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::ParseError(error))) => {
+                write_failure(
+                    &output,
+                    None,
+                    "parse",
+                    format!("failed to parse command: {error}"),
+                )?;
+                continue;
+            }
+            Err(Some(InputRecord::ReadError(error))) => {
+                write_failure(
+                    &output,
+                    None,
+                    "input",
+                    format!("could not read stdin: {error}"),
+                )?;
+                break;
+            }
+            Err(Some(InputRecord::Eof) | None) => break,
+        };
+        let bash_executor = agent.rpc_bash_execution_handle();
+        let side_source = agent.side_question_source();
+        let turn_result = run_turn(CliRunTurnParams {
+            agent,
+            queue: queue.clone(),
+            queue_updates: &queue_updates,
+            turn,
+            output: Arc::clone(&output),
+            pending: Arc::clone(&pending),
+            session_reader: session_reader.clone(),
+            retry_control: retry_control.clone(),
+            session_name: session_name.clone(),
+            bash_control: bash_control.clone(),
+            bash_executor,
+            input_sender: input_sender.clone(),
+            input: &mut input_receiver,
+
+            browser_control: &browser_control,
+            side_questions: &mut side_questions,
+            side_source,
+            deferred_model_scope: &mut deferred_model_scope,
+            model_snapshot: &model_snapshot,
+            notification_mode: switch_context.task_completion_notification_mode,
+        })
+        .await;
+        close_pending_interactions(&pending, &output, false)?;
+        let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
+        side_questions.flush_to_agent(agent);
+        model_snapshot.refresh_active(agent);
+        // Apply settings to the outgoing session before honoring any
+        // requested session switch.
+        flush_model_scope_updates(
+            agent,
+            &mut model_snapshot,
+            &output,
+            &mut deferred_model_scope,
+        )
+        .await?;
+        if let Some(new_session) = new_session {
+            side_questions.cancel_all();
+            respond_new_session(
+                agent,
+                &output,
+                &pending,
+                new_session.id,
+                new_session.parent_session,
+                &queue_updates,
+                &mut model_snapshot,
+            )?;
+        }
+        if let Some(manual_compaction) = manual_compaction {
+            let bash_executor = agent.rpc_bash_execution_handle();
+            let side_source = agent.side_question_source();
+            let compact_eof = run_compact(CliRunCompactParams {
+                agent,
+                queue: &queue,
+                id: manual_compaction.id,
+                custom_instructions: manual_compaction.custom_instructions,
+                pending: &pending,
+                output: &output,
+                model_snapshot: &model_snapshot,
+                session_reader: session_reader.as_ref(),
+                session_name: &session_name,
+                bash_control: &bash_control,
+                bash_executor,
+                input_sender: input_sender.clone(),
+                input: &mut input_receiver,
+
+                browser_control: &browser_control,
+                side_questions: &mut side_questions,
+                side_source,
+                deferred_model_scope: &mut deferred_model_scope,
+            })
+            .await?;
+            side_questions.flush_to_agent(agent);
+            flush_model_scope_updates(
+                agent,
+                &mut model_snapshot,
+                &output,
+                &mut deferred_model_scope,
+            )
+            .await?;
+            if compact_eof {
+                break;
+            }
+        }
+        if let Some(pending_session_switch) = pending_session_switch {
+            side_questions.cancel_all();
+            let _ = browser_control.stop().await;
+            if complete_switch_session(
+                agent,
+                &switch_context,
+                &output,
+                pending_session_switch.id,
+                &pending_session_switch.target,
+                true,
+                model_snapshot.default_scoped_models(),
+            )
+            .await?
+            {
+                queue = agent.queue_handle();
+                close_pending_interactions(&pending, &output, true)?;
+                queue.enable_background_input();
+                agent.set_interaction_client(interaction_client.clone());
+                browser_control = agent.enable_browser_control();
+                queue_updates = QueueUpdateEmitter::new(queue.clone());
+                retry_control = agent.retry_control_handle();
+                bash_control = agent.bash_control_handle();
+                session_name = agent.session_name_control_handle();
+                model_snapshot.refresh(agent).await;
+            }
+        }
+        if eof {
+            break;
+        }
+        flush_rpc_bash_results(agent, &output)?;
+        session_reader = agent.session_read_handle();
+    }
+
+    queue.abort();
+    side_questions.cancel_all();
+    let _ = browser_control.stop().await;
+    queue.wait_for_idle().await;
+    bash_control.abort_bash();
+    bash_control.wait_for_idle().await;
+    flush_rpc_bash_results(agent, &output)?;
+    while let Ok(record) = input_receiver.try_recv() {
+        if let InputRecord::BashFinished { id, result } = record {
+            write_bash_result(&output, id, result)?;
+        }
+    }
+    close_pending_interactions(&pending, &output, true)?;
+    agent.clear_interaction_client();
+    Ok(())
+}
+
+fn spawn_rpc_bash(
+    executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
+    output: Output,
+    id: Option<String>,
+    command: String,
+    exclude_from_context: bool,
+) {
+    let bash_task = executor.start(command, exclude_from_context);
+    tokio::spawn(async move {
+        let event_id = id.clone();
+        let event_output = Arc::clone(&output);
+        let mut on_output = |delta: &str| -> Result<()> {
+            let mut event = json!({
+                "type": "bash_execution_update",
+                "delta": delta,
+            });
+            if let Some(id) = &event_id {
+                event["id"] = json!(id);
+            }
+            write_record(&event_output, &RpcOutputRecord::Event(event))
+        };
+        let result = bash_task
+            .execute_and_record(&mut on_output)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        let _ = input_sender.send(InputRecord::BashFinished { id, result });
+    });
+}
+
+fn write_bash_result(
+    output: &Output,
+    id: Option<String>,
+    result: std::result::Result<BashExecutionResult, String>,
+) -> Result<()> {
+    match result {
+        Ok(result) => write_response(
+            output,
+            RpcResponse::success(id, "bash", Some(serde_json::to_value(result)?)),
+        ),
+        Err(error) => write_failure(output, id, "bash", error),
+    }
+}
+
+fn write_session_info_changed(output: &Output, name: Option<String>) -> Result<()> {
+    let mut mapper = PiJsonEventMapper::with_vanora_extensions();
+    for event in mapper.map(AgentEvent::SessionInfoChanged { name })? {
+        write_record(output, &RpcOutputRecord::Event(event))?;
+    }
+    Ok(())
+}
+
+fn flush_rpc_bash_results(agent: &mut AgentSession, output: &Output) -> Result<()> {
+    let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
+    let mut sink = |event: AgentEvent| -> Result<()> {
+        for value in event_mapper.map(event)? {
+            write_record(output, &RpcOutputRecord::Event(value))?;
+        }
+        Ok(())
+    };
+    agent.flush_rpc_bash_results(&mut sink)?;
+    Ok(())
+}
+
+struct CliRunCompactParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: &'a AgentQueueHandle,
+    id: Option<String>,
+    custom_instructions: Option<String>,
+    pending: &'a PendingInteractions,
+    output: &'a Output,
+    model_snapshot: &'a RpcModelSnapshot,
+    session_reader: Option<&'a SessionReadHandle>,
+    session_name: &'a SessionNameHandle,
+    bash_control: &'a BashControlHandle,
+    bash_executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
+    input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    browser_control: &'a BrowserControl,
+    side_questions: &'a mut SideQuestionManager,
+    side_source: Result<SideQuestionSource>,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
+}
+
+async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
+    let CliRunCompactParams {
+        agent,
+        queue,
+        id,
+        custom_instructions,
+        pending,
+        output,
+        model_snapshot,
+        session_reader,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        input,
+        browser_control,
+        side_questions,
+        side_source,
+        deferred_model_scope,
+    } = params;
+    model_snapshot.remember_model(agent.model_info().ok());
+    let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
+    let permission = Some(rpc_permission_settings(agent.permission_axes()));
+    let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
+    let mut sink = |event| {
+        for value in event_mapper.map(event)? {
+            write_record(output, &RpcOutputRecord::Event(value))?;
+        }
+        Ok(())
+    };
+    let compact_future = agent.compact_with_events(custom_instructions.as_deref(), &mut sink);
+    tokio::pin!(compact_future);
+    let mut abort_ids = Vec::new();
+    let mut eof = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut compact_future => break result,
+            input_record = input.recv(), if !eof => {
+                match input_record {
+                    Some(InputRecord::Browser(request)) => {
+                        handle_browser_request(browser_control, request, output)?;
+                    }
+                    Some(InputRecord::SideQuestion(request)) => {
+                        let cloned_source = side_source.as_ref().cloned().map_err(|err| anyhow::anyhow!("{err:#}"));
+                        side_questions.handle(
+                            request,
+                            cloned_source,
+                            session_reader,
+                            &input_sender,
+                            output,
+                        )?;
+                    }
+                    Some(InputRecord::SideQuestionFinished {
+                        question_id,
+                        generation,
+                        cancelled_flag,
+                        result,
+                    }) => {
+                        side_questions.finish(question_id, generation, cancelled_flag, result, output)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
+                        handle_interaction_response(message.id, message.response, pending, output)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }))) => {
+                        let status = handle_interaction_response(interaction_id, response, pending, output)?;
+                        write_response(output, RpcResponse::interaction_reply(id, interaction_id, status))?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Compact { id, .. }))) => {
+                        write_failure(
+                            output,
+                            id,
+                            "compact",
+                            "cannot compact while the session is running; retry after it settles",
+                        )?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Abort { id }))) => {
+                        queue.abort();
+                        abort_ids.push(id);
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortRetry { id }))) => {
+                        write_response(output, RpcResponse::success(id, "abort_retry", None))?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::AbortBash { id }))) => {
+                        bash_control.abort_bash();
+                        write_response(output, RpcResponse::success(id, "abort_bash", None))?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::Bash { id, command, exclude_from_context }))) => {
+                        spawn_rpc_bash(
+                            bash_executor.clone(),
+                            input_sender.clone(),
+                            Arc::clone(output),
+                            id,
+                            command,
+                            exclude_from_context,
+                        );
+                    }
+                    Some(InputRecord::BashFinished { id, result }) => {
+                        write_bash_result(output, id, result)?;
+                    }
+                    Some(InputRecord::UnknownCommand { id, command }) => {
+                        write_failure(
+                            output,
+                            id,
+                            command.clone(),
+                            format!("unsupported command: {command}"),
+                        )?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetSessionName { id, name }))) => {
+                        match session_name.set(&name) {
+                            Ok(()) => {
+                                write_session_info_changed(output, session_name.get())?;
+                                write_response(output, RpcResponse::success(id, "set_session_name", None))?;
+                            }
+                            Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}"))?,
+                        }
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::ExportHtml { id, output_path }))) => {
+                        write_export_html_response(output, id, output_path.as_deref(), session_reader)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(command @ (
+                        RpcCommand::GetState { .. }
+                        | RpcCommand::GetMessages { .. }
+                        | RpcCommand::GetForkMessages { .. }
+                        | RpcCommand::GetEntries { .. }
+                        | RpcCommand::GetTree { .. }
+                        | RpcCommand::GetHtmlPreview { .. }
+                        | RpcCommand::GetLastAssistantText { .. }
+                        | RpcCommand::GetSessionStats { .. }
+                        | RpcCommand::GetCommands { .. }
+                        | RpcCommand::GetAvailableModels { .. }
+                        | RpcCommand::GetScopedModels { .. }
+                        | RpcCommand::GetAvailableThinkingLevels { .. }
+                    )))) => {
+                        let response = model_read_response(&command, model_snapshot).or_else(|| {
+                            session_read_response(
+                                &command,
+                                session_reader,
+                                queue,
+                                SessionReadOptions {
+                                    is_compacting: true,
+                                    active_model: model_snapshot.active_model(),
+                                    permission_preset,
+                                    permission,
+                                    ..SessionReadOptions::default()
+                                },
+                            )
+                        }).expect("matched session read command");
+                        write_response(output, response)?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(RpcCommand::SetScopedModels { id, models, save_default }))) => {
+                        defer_model_scope_update(output, deferred_model_scope, PendingModelScope { id, models, save_default })?;
+                    }
+                    Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                        write_failure(
+                            output,
+                            command.id().map(str::to_owned),
+                            command.command_name(),
+                            "cannot modify the session while compaction is running; retry after it settles",
+                        )?;
+                    }
+                    Some(InputRecord::ParseError(error)) => write_failure(
+                        output,
+                        None,
+                        "parse",
+                        format!("failed to parse command: {error}"),
+                    )?,
+                    Some(InputRecord::ReadError(error)) => {
+                        write_failure(
+                            output,
+                            None,
+                            "input",
+                            format!("could not read stdin: {error}"),
+                        )?;
+                        queue.abort();
+                        eof = true;
+                    }
+                    Some(InputRecord::Eof) | None => {
+                        queue.abort();
+                        eof = true;
+                    }
+                }
+            }
+        }
+    };
+
+    match result {
+        Ok(result) => write_response(
+            output,
+            RpcResponse::success(id, "compact", Some(compact_result_value(result)?)),
+        )?,
+        Err(error) => write_failure(output, id, "compact", format!("{error:#}"))?,
+    }
+    for id in abort_ids {
+        write_response(output, RpcResponse::success(id, "abort", None))?;
+    }
+    Ok(eof)
+}
+
+fn compact_result_value(result: ManualCompactionResult) -> Result<serde_json::Value> {
+    let usage = result.usage.as_ref().map(pi_usage);
+    Ok(serde_json::to_value(CompactResult {
+        summary: result.summary,
+        tokens_before: result.tokens_before,
+        estimated_tokens_after: result.estimated_tokens_after,
+        first_kept_entry_id: result.first_kept_entry_id,
+        retained_messages: result.retained_messages,
+        usage,
+    })?)
+}
+
+async fn handle_idle_command(
+    command: RpcCommand,
+    agent: &mut AgentSession,
+    queue: &AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
+    output: &Output,
+    pending: &PendingInteractions,
+    model_snapshot: &mut RpcModelSnapshot,
+) -> Result<()> {
+    match command {
+        command @ RpcCommand::GetScopedModels { .. } => {
+            model_snapshot.refresh(agent).await;
+            write_response(
+                output,
+                model_read_response(&command, model_snapshot).expect("model scope read command"),
+            )
+        }
+        RpcCommand::SetScopedModels {
+            id,
+            models,
+            save_default,
+        } => {
+            apply_model_scope_update(
+                agent,
+                model_snapshot,
+                output,
+                PendingModelScope {
+                    id,
+                    models,
+                    save_default,
+                },
+            )
+            .await
+        }
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            queue_updates.emit_if_changed(output, false)?;
+            let data = json!({ "disposition": disposition });
+            write_response(output, RpcResponse::success(id, "steer", Some(data)))
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+            ..
+        } => {
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            queue_updates.emit_if_changed(output, false)?;
+            let data = json!({ "disposition": disposition });
+            write_response(output, RpcResponse::success(id, "follow_up", Some(data)))
+        }
+        RpcCommand::Abort { id } => {
+            queue.abort();
+            write_response(output, RpcResponse::success(id, "abort", None))
+        }
+        RpcCommand::ReplyInteraction {
+            id, interaction_id, ..
+        } => write_response(
+            output,
+            RpcResponse::interaction_reply(id, interaction_id, InteractionReplyStatus::NotPending),
+        ),
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            queue_updates.emit_if_changed(output, true)?;
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "clear_queue",
+                    Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+                ),
+            )
+        }
+        RpcCommand::SetSteeringMode { id, mode } => {
+            queue.set_steering_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_steering_mode", None))
+        }
+        RpcCommand::SetFollowUpMode { id, mode } => {
+            queue.set_follow_up_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
+        }
+        RpcCommand::SetThinkingLevel { id, level } => {
+            let previous = agent.thinking_selection();
+            match agent.set_thinking_selection(core_thinking_selection(level)) {
+                Ok(()) => {
+                    write_thinking_level_change(output, previous, agent.thinking_selection())?;
+                    write_response(output, RpcResponse::success(id, "set_thinking_level", None))
+                }
+                Err(error) => write_failure(output, id, "set_thinking_level", format!("{error:#}")),
+            }
+        }
+        RpcCommand::CycleThinkingLevel { id } => {
+            let previous = agent.thinking_selection();
+            match agent.cycle_thinking_level() {
+                Ok(level) => {
+                    write_thinking_level_change(output, previous, agent.thinking_selection())?;
+                    write_response(
+                        output,
+                        RpcResponse::success(
+                            id,
+                            "cycle_thinking_level",
+                            level.map(|level| json!({"level": level})),
+                        ),
+                    )
+                }
+                Err(error) => {
+                    write_failure(output, id, "cycle_thinking_level", format!("{error:#}"))
+                }
+            }
+        }
+        RpcCommand::SetModel {
+            id,
+            provider,
+            model_id,
+            fast,
+        } => {
+            let previous = agent.thinking_selection();
+            let speed = vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default());
+            match agent
+                .set_model_with_speed(&provider, &model_id, speed)
+                .await
+            {
+                Ok(model) => {
+                    write_thinking_level_change(output, previous, agent.thinking_selection())?;
+                    model_snapshot.refresh(agent).await;
+                    write_response(output, RpcResponse::success(id, "set_model", Some(model)))
+                }
+                Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
+            }
+        }
+        RpcCommand::CycleModel { id, direction } => {
+            let previous = agent.thinking_selection();
+            match agent
+                .cycle_model_with_direction(core_cycle_direction(direction))
+                .await
+            {
+                Ok(result) => {
+                    write_thinking_level_change(output, previous, agent.thinking_selection())?;
+                    model_snapshot.refresh(agent).await;
+                    write_response(output, RpcResponse::success(id, "cycle_model", result))
+                }
+                Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
+            }
+        }
+        command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
+            output,
+            model_read_response(&command, model_snapshot).expect("matched model read command"),
+        ),
+        RpcCommand::SetAutoCompaction { id, enabled } => {
+            match agent.set_auto_compaction_enabled(enabled) {
+                Ok(()) => write_response(
+                    output,
+                    RpcResponse::success(id, "set_auto_compaction", None),
+                ),
+                Err(error) => {
+                    write_failure(output, id, "set_auto_compaction", format!("{error:#}"))
+                }
+            }
+        }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => write_image_auto_resize_response(
+            output,
+            Some(agent.image_auto_resize()),
+            id,
+            enabled,
+            save_default,
+        ),
+        RpcCommand::SetAutoRetry { id, enabled } => match agent.set_auto_retry_enabled(enabled) {
+            Ok(()) => write_response(output, RpcResponse::success(id, "set_auto_retry", None)),
+            Err(error) => write_failure(output, id, "set_auto_retry", format!("{error:#}")),
+        },
+        RpcCommand::AbortRetry { id } => {
+            agent.retry_control_handle().abort_retry();
+            write_response(output, RpcResponse::success(id, "abort_retry", None))
+        }
+        RpcCommand::AbortBash { id } => {
+            agent.bash_control_handle().abort_bash();
+            write_response(output, RpcResponse::success(id, "abort_bash", None))
+        }
+        RpcCommand::SetSessionName { id, name } => match agent.set_session_name(&name) {
+            Ok(()) => {
+                write_session_info_changed(output, agent.session_name())?;
+                write_response(output, RpcResponse::success(id, "set_session_name", None))
+            }
+            Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
+        },
+        RpcCommand::ReloadWorkspaceResources { id } => {
+            write_response(output, reload_workspace_response(agent, id, true).await)
+        }
+        command @ (RpcCommand::GetTeam { .. }
+        | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::StopWorkflow { .. }
+        | RpcCommand::GetProcesses { .. }
+        | RpcCommand::StopProcess { .. }
+        | RpcCommand::SendTeamMessage { .. }
+        | RpcCommand::SendSubagentMessage { .. }
+        | RpcCommand::StopSubagent { .. }
+        | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::JoinTeam { .. }
+        | RpcCommand::LeaveTeam { .. }
+        | RpcCommand::GetTeamSession { .. }) => write_response(
+            output,
+            session_runtime_response(&command, agent).expect("matched session runtime command"),
+        ),
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => {
+            let previous_thinking = effective_thinking_level(agent);
+            let response = session_tree_mutation_response(&command, agent)
+                .await
+                .expect("matched session tree mutation");
+            let event = session_tree_change_event(&response);
+            queue_updates.emit_if_changed(output, false)?;
+            write_response(output, response)?;
+            if let Some(event) = event {
+                close_pending_interactions(pending, output, false)?;
+                model_snapshot.refresh_active(agent);
+                let thinking_level = effective_thinking_level(agent);
+                if thinking_level != previous_thinking {
+                    write_record(
+                        output,
+                        &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                    )?;
+                }
+                write_record(output, &RpcOutputRecord::Event(event))?;
+            }
+            Ok(())
+        }
+        RpcCommand::SetPlan { id, input } => match agent.apply_plan_action(&input) {
+            Ok(plan) => write_response(
+                output,
+                RpcResponse::success(id, "set_plan", Some(json!(plan))),
+            ),
+            Err(error) => write_failure(output, id, "set_plan", format!("{error:#}")),
+        },
+        RpcCommand::SetPermissionPreset { id, preset } => {
+            let result = permission_preset_from_command(preset)
+                .and_then(|preset| agent.set_permission_preset(preset));
+            match result {
+                Ok(()) => write_response(
+                    output,
+                    RpcResponse::success(id, "set_permission_preset", None),
+                ),
+                Err(error) => {
+                    write_failure(output, id, "set_permission_preset", format!("{error:#}"))
+                }
+            }
+        }
+        RpcCommand::SetPermissions {
+            id,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        } => match apply_permission_settings(
+            agent,
+            preset,
+            sandbox_mode,
+            approval_policy,
+            auto_review,
+        ) {
+            Ok(()) => write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "set_permissions",
+                    Some(json!({
+                        "preset": rpc_permission_preset(agent.permission_preset()),
+                        "permission": rpc_permission_settings(agent.permission_axes()),
+                    })),
+                ),
+            ),
+            Err(error) => write_failure(output, id, "set_permissions", format!("{error:#}")),
+        },
+        RpcCommand::ExportHtml { id, output_path } => {
+            let reader = agent.session_read_handle();
+            write_export_html_response(output, id, output_path.as_deref(), reader.as_ref())
+        }
+        RpcCommand::NewSession { id, parent_session } => respond_new_session(
+            agent,
+            output,
+            pending,
+            id,
+            parent_session,
+            queue_updates,
+            model_snapshot,
+        ),
+        RpcCommand::Fork { id, entry_id } => {
+            let entry_id = match entry_id.parse::<vanora_core::EntryId>() {
+                Ok(entry_id) => entry_id,
+                Err(error) => return write_failure(output, id, "fork", error.to_string()),
+            };
+            let previous_thinking = effective_thinking_level(agent);
+            let result = agent
+                .fork_session(Some(entry_id), SessionForkPosition::Before)
+                .await;
+            queue_updates.emit_if_changed(output, false)?;
+            match result {
+                Ok(result) => {
+                    close_pending_interactions(pending, output, true)?;
+                    model_snapshot.refresh_active(agent);
+                    let thinking_level = effective_thinking_level(agent);
+                    if thinking_level != previous_thinking {
+                        write_record(
+                            output,
+                            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                        )?;
+                    }
+                    let mut data = json!({
+                        "cancelled": false,
+                        "sessionId": result.session_id.to_string(),
+                    });
+                    if let Some(text) = result.selected_text {
+                        data["text"] = json!(text);
+                    }
+                    if !result.selected_images.is_empty() {
+                        data["selectedImages"] = json!(result.selected_images);
+                    }
+                    write_response(output, RpcResponse::success(id, "fork", Some(data)))
+                }
+                Err(error) => write_failure(output, id, "fork", format!("{error:#}")),
+            }
+        }
+        RpcCommand::Clone { id } => {
+            let previous_thinking = effective_thinking_level(agent);
+            let result = agent.fork_session(None, SessionForkPosition::At).await;
+            queue_updates.emit_if_changed(output, false)?;
+            match result {
+                Ok(result) => {
+                    close_pending_interactions(pending, output, true)?;
+                    model_snapshot.refresh_active(agent);
+                    let thinking_level = effective_thinking_level(agent);
+                    if thinking_level != previous_thinking {
+                        write_record(
+                            output,
+                            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
+                        )?;
+                    }
+                    write_response(
+                        output,
+                        RpcResponse::success(
+                            id,
+                            "clone",
+                            Some(json!({
+                                "cancelled": false,
+                                "sessionId": result.session_id.to_string(),
+                            })),
+                        ),
+                    )
+                }
+                Err(error) => write_failure(output, id, "clone", format!("{error:#}")),
+            }
+        }
+        command @ (RpcCommand::GetState { .. }
+        | RpcCommand::GetMessages { .. }
+        | RpcCommand::GetForkMessages { .. }
+        | RpcCommand::GetEntries { .. }
+        | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
+        | RpcCommand::GetLastAssistantText { .. }
+        | RpcCommand::GetSessionStats { .. }
+        | RpcCommand::GetCommands { .. }) => write_response(
+            output,
+            session_read_response(
+                &command,
+                agent.session_read_handle().as_ref(),
+                queue,
+                SessionReadOptions {
+                    active_model: agent.model_info().ok(),
+                    context_usage: agent.context_usage(),
+                    permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
+                    permission: Some(rpc_permission_settings(agent.permission_axes())),
+                    ..SessionReadOptions::default()
+                },
+            )
+            .expect("matched session read command"),
+        ),
+        RpcCommand::Prompt { .. } => {
+            unreachable!("prompt commands are handled by the session loop")
+        }
+        unsupported => write_failure(
+            output,
+            unsupported.id().map(str::to_owned),
+            unsupported.command_name(),
+            "this command is not implemented by the current headless runtime",
+        ),
+    }
+}
+
+enum CliRunInput {
+    Prompt {
+        id: Option<String>,
+        message: String,
+        images: Vec<RawImageContent>,
+    },
+    GoalContinuation,
+    Background(vanora_core::BackgroundInput),
+}
+
+struct CliRunTurnParams<'a> {
+    agent: &'a mut AgentSession,
+    queue: AgentQueueHandle,
+    queue_updates: &'a QueueUpdateEmitter,
+    turn: CliRunInput,
+    output: Output,
+    pending: PendingInteractions,
+    session_reader: Option<SessionReadHandle>,
+    retry_control: RetryControlHandle,
+    session_name: SessionNameHandle,
+    bash_control: BashControlHandle,
+    bash_executor: RpcBashExecutionHandle,
+    input_sender: mpsc::UnboundedSender<InputRecord>,
+    input: &'a mut mpsc::UnboundedReceiver<InputRecord>,
+    browser_control: &'a BrowserControl,
+    side_questions: &'a mut SideQuestionManager,
+    side_source: Result<SideQuestionSource>,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
+    model_snapshot: &'a RpcModelSnapshot,
+    notification_mode: TaskCompletionNotificationMode,
+}
+
+fn write_session_run_event(
+    output: &Output,
+    event_mapper: &mut PiJsonEventMapper,
+    model_snapshot: &RpcModelSnapshot,
+    event: AgentEvent,
+) -> Result<()> {
+    // The generic Pi output mapper omits Vanora's applied session switches.
+    // RPC clients need the applied model, including an in-memory speed change.
+    if let AgentEvent::SessionModelChanged { model } = &event {
+        model_snapshot.remember_model(Some(model.clone()));
+        return write_record(
+            output,
+            &RpcOutputRecord::Event(serde_json::to_value(event)?),
+        );
+    }
+
+    for value in event_mapper.map(event)? {
+        write_record(output, &RpcOutputRecord::Event(value))?;
+    }
+    Ok(())
+}
+
+async fn run_turn(
+    params: CliRunTurnParams<'_>,
+) -> Result<(
+    bool,
+    Option<PendingNewSession>,
+    Option<PendingManualCompaction>,
+    Option<PendingSwitchSession>,
+)> {
+    let CliRunTurnParams {
+        agent,
+        queue,
+        queue_updates,
+        turn,
+        output,
+        pending,
+        session_reader,
+        retry_control,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        input,
+        browser_control,
+        side_questions,
+        side_source,
+        deferred_model_scope,
+        model_snapshot,
+        notification_mode,
+    } = params;
+    model_snapshot.remember_model(agent.model_info().ok());
+    let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
+    let permission = Some(rpc_permission_settings(agent.permission_axes()));
+    let cancellation = CancellationToken::new();
+    let mut pending_undo = Vec::new();
+    let mut abort_ids = Vec::new();
+    let goal_control = agent.begin_live_goals();
+    let pending_switch = agent.pending_switch_handle();
+    let subagent_control = agent.subagent_control();
+    let prompt = match &turn {
+        CliRunInput::Prompt { id, message, .. } => Some((id.clone(), message.clone())),
+        CliRunInput::GoalContinuation | CliRunInput::Background(_) => None,
+    };
+    let (result, accepted, eof, new_session, manual_compaction, pending_session_switch) = {
+        let mut accepted = prompt.is_none();
+        let mut eof = false;
+        let mut new_session = None;
+        let mut manual_compaction = None;
+        let mut pending_session_switch = None;
+        let mut notification = TaskNotificationTracker::default();
+        let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
+        let mut sink = |event: AgentEvent| -> Result<()> {
+            notification.observe(&event);
+            if let (Some((_, message)), AgentEvent::AgentSettled { aborted }) = (&prompt, &event) {
+                notification.notify(Some(message), notification_mode, *aborted, true);
+            }
+            if matches!(&event, AgentEvent::MessageStart { message } if message.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+            {
+                queue_updates.emit_if_changed(&output, false)?;
+            }
+            if !accepted
+                && matches!(&event, AgentEvent::AgentStart)
+                && let Some((id, _)) = &prompt
+            {
+                write_response(
+                    &output,
+                    RpcResponse::success(
+                        id.clone(),
+                        "prompt",
+                        Some(json!({ "disposition": "started" })),
+                    ),
+                )?;
+                accepted = true;
+            }
+            write_session_run_event(&output, &mut event_mapper, model_snapshot, event)
+        };
+
+        let result = {
+            let turn_future = async {
+                match turn {
+                    CliRunInput::Prompt {
+                        message, images, ..
+                    } => {
+                        agent
+                            .prompt_with_raw_images_with_cancel(
+                                message,
+                                images,
+                                &cancellation,
+                                &mut sink,
+                            )
+                            .await
+                    }
+                    CliRunInput::Background(text) => {
+                        agent
+                            .prompt_from_background(text, &cancellation, &mut sink)
+                            .await
+                    }
+                    CliRunInput::GoalContinuation => agent
+                        .continue_goal(&cancellation, &mut sink)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            tokio::pin!(turn_future);
+            let mut input_closed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut turn_future => break result,
+                    next = input.recv(), if !input_closed => {
+                        match next {
+                            Some(InputRecord::Browser(request)) => {
+                                handle_browser_request(browser_control, request, &output)?;
+                            }
+                            Some(InputRecord::SideQuestion(request)) => {
+                                let cloned_source = side_source.as_ref().cloned().map_err(|err| anyhow::anyhow!("{err:#}"));
+                                side_questions.handle(
+                                    request,
+                                    cloned_source,
+                                    session_reader.as_ref(),
+                                    &input_sender,
+                                    &output,
+                                )?;
+                            }
+                            Some(InputRecord::SideQuestionFinished {
+                                question_id,
+                                generation,
+                                cancelled_flag,
+                                result,
+                            }) => {
+                                side_questions.finish(question_id, generation, cancelled_flag, result, &output)?;
+                            }
+                            Some(InputRecord::Record(RpcInputRecord::InteractionResponse(message))) => {
+                                handle_interaction_response(message.id, message.response, &pending, &output)?;
+                            }
+                            Some(InputRecord::Record(RpcInputRecord::Command(command))) => {
+                                if vanora_core::session_rpc::is_fresh_undo(&command) {
+                                    if let Some(reply) = vanora_core::session_rpc::undo_queued_prompt_response(&command, &queue) {
+                                        queue_updates.emit_if_changed(&output, false)?;
+                                        write_response(&output, reply)?;
+                                    } else {
+                                        pending_undo.push(command);
+                                        cancellation.cancel();
+                                    }
+                                    continue;
+                                }
+                                let is_new_session = matches!(&command, RpcCommand::NewSession { .. });
+                                let is_session_switch = matches!(&command, RpcCommand::SwitchSession { .. });
+                                handle_running_command(CliHandleRunningCommandParams {
+                                    command,
+                                    goal_control: &goal_control,
+                                    queue: &queue,
+                                    queue_updates,
+                                    output: &output,
+                                    pending: &pending,
+                                    session_reader: session_reader.as_ref(),
+                                    retry_control: &retry_control,
+                                    session_name: &session_name,
+                                    bash_control: &bash_control,
+                                    bash_executor: &bash_executor,
+                                    input_sender: &input_sender,
+                                    pending_new_session: &mut new_session,
+                                    pending_manual_compaction: &mut manual_compaction,
+                                    pending_session_switch: &mut pending_session_switch,
+                                    cancellation: &cancellation,
+                                    abort_ids: &mut abort_ids,
+                                    model_snapshot,
+                                    deferred_model_scope,
+                                    pending_switch: &pending_switch,
+                                    subagent_control: &subagent_control,
+                                    permission_preset,
+                                    permission,
+                                }).await?;
+                                if (is_new_session && new_session.is_some())
+                                    || (is_session_switch && pending_session_switch.is_some())
+                                {
+                                    cancellation.cancel();
+                                    close_pending_interactions(&pending, &output, false)?;
+                                    input_closed = true;
+                                }
+                            }
+                            Some(InputRecord::BashFinished { id, result }) => {
+                                write_bash_result(&output, id, result)?;
+                            }
+                            Some(InputRecord::UnknownCommand { id, command }) => {
+                                write_failure(
+                                    &output,
+                                    id,
+                                    command.clone(),
+                                    format!("unsupported command: {command}"),
+                                )?;
+                            }
+                            Some(InputRecord::ParseError(error)) => {
+                                write_failure(&output, None, "parse", format!("failed to parse command: {error}"))?;
+                            }
+                            Some(InputRecord::ReadError(error)) => {
+                                cancellation.cancel();
+                                close_pending_interactions(&pending, &output, false)?;
+                                write_failure(&output, None, "input", format!("could not read stdin: {error}"))?;
+                                eof = true;
+                                input_closed = true;
+                            }
+                            Some(InputRecord::Eof) | None => {
+                                cancellation.cancel();
+                                close_pending_interactions(&pending, &output, false)?;
+                                eof = true;
+                                input_closed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        drop(sink);
+        (
+            result,
+            accepted,
+            eof,
+            new_session,
+            manual_compaction,
+            pending_session_switch,
+        )
+    };
+
+    drop(goal_control);
+    queue.wait_for_idle().await;
+    if let Some((id, _)) = prompt {
+        if !accepted {
+            match &result {
+                Ok(()) => write_response(
+                    &output,
+                    RpcResponse::success(id, "prompt", Some(json!({ "disposition": "started" }))),
+                )?,
+                Err(error) => write_failure(&output, id, "prompt", format!("{error:#}"))?,
+            }
+        }
+    } else if let Err(error) = result {
+        write_record(
+            &output,
+            &RpcOutputRecord::Event(json!({
+                "type": "error",
+                "message": format!("goal continuation failed: {error:#}"),
+            })),
+        )?;
+    }
+    // Reply for this run before the input loop can start another prompt.
+    for id in abort_ids {
+        write_response(&output, RpcResponse::success(id, "abort", None))?;
+    }
+    for command in pending_undo {
+        let reply = session_tree_mutation_response(&command, agent)
+            .await
+            .expect("matched undo command");
+        let event = session_tree_change_event(&reply);
+        queue_updates.emit_if_changed(&output, false)?;
+        write_response(&output, reply)?;
+        if let Some(event) = event {
+            write_record(&output, &RpcOutputRecord::Event(event))?;
+        }
+    }
+    Ok((eof, new_session, manual_compaction, pending_session_switch))
+}
+
+struct CliHandleRunningCommandParams<'a> {
+    command: RpcCommand,
+    goal_control: &'a vanora_core::SessionGoalControl,
+    queue: &'a AgentQueueHandle,
+    queue_updates: &'a QueueUpdateEmitter,
+    output: &'a Output,
+    pending: &'a PendingInteractions,
+    session_reader: Option<&'a SessionReadHandle>,
+    retry_control: &'a RetryControlHandle,
+    session_name: &'a SessionNameHandle,
+    bash_control: &'a BashControlHandle,
+    bash_executor: &'a RpcBashExecutionHandle,
+    input_sender: &'a mpsc::UnboundedSender<InputRecord>,
+    pending_new_session: &'a mut Option<PendingNewSession>,
+    pending_manual_compaction: &'a mut Option<PendingManualCompaction>,
+    pending_session_switch: &'a mut Option<PendingSwitchSession>,
+    cancellation: &'a CancellationToken,
+    abort_ids: &'a mut Vec<Option<String>>,
+    model_snapshot: &'a RpcModelSnapshot,
+    deferred_model_scope: &'a mut VecDeque<PendingModelScope>,
+    pending_switch: &'a vanora_core::PendingSwitchHandle,
+    subagent_control: &'a vanora_core::SubagentControl,
+    permission_preset: Option<RpcPermissionPreset>,
+    permission: Option<PermissionSettings>,
+}
+
+/// Queue a prompt typed while a turn is already running and report how the
+/// queue took it.
+///
+/// Both prompt turns and goal continuations route user prompts here so typed
+/// input is steered or followed up instead of waiting for the turn to settle.
+async fn queue_streaming_prompt(
+    id: Option<String>,
+    message: String,
+    images: Vec<serde_json::Value>,
+    streaming_behavior: Option<StreamingBehavior>,
+    queue: &AgentQueueHandle,
+    queue_updates: &QueueUpdateEmitter,
+    output: &Output,
+) -> Result<()> {
+    let images = match parse_image_contents(&images) {
+        Ok(images) => images,
+        Err(error) => return write_failure(output, id, "prompt", format!("{error:#}")),
+    };
+    let behavior = streaming_behavior.map(|behavior| match behavior {
+        StreamingBehavior::Steer => PromptBehavior::Steer,
+        StreamingBehavior::FollowUp => PromptBehavior::FollowUp,
+    });
+    match queue
+        .prompt_with_raw_images(message, images, behavior)
+        .await
+    {
+        Ok(disposition) => {
+            queue_updates.emit_if_changed(output, false)?;
+            write_response(
+                output,
+                RpcResponse::success(id, "prompt", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        Err(error) => write_failure(output, id, "prompt", format!("{error:#}")),
+    }
+}
+
+fn write_image_auto_resize_response(
+    output: &Output,
+    control: Option<&vanora_core::ImageAutoResizeHandle>,
+    id: Option<String>,
+    enabled: bool,
+    save_default: bool,
+) -> Result<()> {
+    let command = vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
+    let result = control
+        .context("image resizing requires a live session")
+        .and_then(|control| control.set(enabled, save_default));
+    match result {
+        Ok(_) => write_response(output, RpcResponse::success(id, command, None)),
+        Err(error) => write_failure(output, id, command, format!("{error:#}")),
+    }
+}
+
+async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Result<()> {
+    let CliHandleRunningCommandParams {
+        command,
+        goal_control,
+        queue,
+        queue_updates,
+        output,
+        pending,
+        session_reader,
+        retry_control,
+        session_name,
+        bash_control,
+        bash_executor,
+        input_sender,
+        pending_new_session,
+        pending_manual_compaction,
+        pending_session_switch,
+        cancellation,
+        abort_ids,
+        model_snapshot,
+        deferred_model_scope,
+        pending_switch,
+        subagent_control,
+        permission_preset,
+        permission,
+    } = params;
+    match command {
+        // Agents are usually watched, steered or stopped while the turn that
+        // started them goes on, so these are answered at once from the
+        // session's registries.
+        command @ (RpcCommand::SendSubagentMessage { .. }
+        | RpcCommand::StopSubagent { .. }
+        | RpcCommand::GetSubagentHistory { .. }
+        | RpcCommand::GetWorkflows { .. }
+        | RpcCommand::StopWorkflow { .. }
+        | RpcCommand::GetProcesses { .. }
+        | RpcCommand::StopProcess { .. }
+        | RpcCommand::GetTeam { .. }
+        | RpcCommand::JoinTeam { .. }
+        | RpcCommand::LeaveTeam { .. }
+        | RpcCommand::GetTeamSession { .. }) => write_response(
+            output,
+            vanora_core::session_rpc::subagent_control_response(&command, subagent_control)
+                .expect("matched subagent control request"),
+        ),
+        command @ RpcCommand::GetScopedModels { .. } => write_response(
+            output,
+            model_read_response(&command, model_snapshot).expect("model scope read command"),
+        ),
+        RpcCommand::SetScopedModels {
+            id,
+            models,
+            save_default,
+        } => defer_model_scope_update(
+            output,
+            deferred_model_scope,
+            PendingModelScope {
+                id,
+                models,
+                save_default,
+            },
+        ),
+        RpcCommand::ReplyInteraction {
+            id,
+            interaction_id,
+            response,
+        } => {
+            let status = handle_interaction_response(interaction_id, response, pending, output)?;
+            write_response(
+                output,
+                RpcResponse::interaction_reply(id, interaction_id, status),
+            )
+        }
+        RpcCommand::Prompt {
+            id,
+            message,
+            images,
+            streaming_behavior,
+            ..
+        } => {
+            queue_streaming_prompt(
+                id,
+                message,
+                images,
+                streaming_behavior,
+                queue,
+                queue_updates,
+                output,
+            )
+            .await
+        }
+        RpcCommand::Steer {
+            id,
+            message,
+            images,
+        } => {
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            let disposition = match queue.steer_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => return write_failure(output, id, "steer", format!("{error:#}")),
+            };
+            queue_updates.emit_if_changed(output, false)?;
+            write_response(
+                output,
+                RpcResponse::success(id, "steer", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        RpcCommand::FollowUp {
+            id,
+            message,
+            images,
+            ..
+        } => {
+            let images = match parse_image_contents(&images) {
+                Ok(images) => images,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            let disposition = match queue.follow_up_with_raw_images(message, images).await {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    return write_failure(output, id, "follow_up", format!("{error:#}"));
+                }
+            };
+            queue_updates.emit_if_changed(output, false)?;
+            write_response(
+                output,
+                RpcResponse::success(id, "follow_up", Some(json!({ "disposition": disposition }))),
+            )
+        }
+        RpcCommand::Abort { id } => {
+            cancellation.cancel();
+            close_pending_interactions(pending, output, false)?;
+            abort_ids.push(id);
+            Ok(())
+        }
+        RpcCommand::AbortRetry { id } => {
+            retry_control.abort_retry();
+            write_response(output, RpcResponse::success(id, "abort_retry", None))
+        }
+        RpcCommand::AbortBash { id } => {
+            bash_control.abort_bash();
+            write_response(output, RpcResponse::success(id, "abort_bash", None))
+        }
+        RpcCommand::Bash {
+            id,
+            command,
+            exclude_from_context,
+        } => {
+            spawn_rpc_bash(
+                bash_executor.clone(),
+                input_sender.clone(),
+                Arc::clone(output),
+                id,
+                command,
+                exclude_from_context,
+            );
+            Ok(())
+        }
+        RpcCommand::SetSessionName { id, name } => match session_name.set(&name) {
+            Ok(()) => {
+                write_session_info_changed(output, session_name.get())?;
+                write_response(output, RpcResponse::success(id, "set_session_name", None))
+            }
+            Err(error) => write_failure(output, id, "set_session_name", format!("{error:#}")),
+        },
+        RpcCommand::ReloadWorkspaceResources { id } => write_failure(
+            output,
+            id,
+            vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
+            "workspace resource reload requires an idle session",
+        ),
+        command @ RpcCommand::SendTeamMessage { .. } => write_failure(
+            output,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "finish the current turn before requesting session runtime data",
+        ),
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Undo { .. }
+        | RpcCommand::Redo { .. }) => write_failure(
+            output,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "session tree changes require an idle session",
+        ),
+        RpcCommand::SetGoal { id, input } => {
+            let output = Arc::clone(output);
+            goal_control.submit(input, move |result| match result {
+                Ok(result) => write_response(
+                    &output,
+                    RpcResponse::success(id, "set_goal", Some(result.into_rpc_data())),
+                ),
+                Err(error) => write_failure(&output, id, "set_goal", format!("{error:#}")),
+            });
+            Ok(())
+        }
+        RpcCommand::SetPlan { id, .. } => write_failure(
+            output,
+            id,
+            "set_plan",
+            "plan changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
+        RpcCommand::SetPermissionPreset { id, .. } => write_failure(
+            output,
+            id,
+            "set_permission_preset",
+            "permission changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
+        RpcCommand::SetPermissions { id, .. } => write_failure(
+            output,
+            id,
+            "set_permissions",
+            "permission changes are unavailable while a turn is running; wait for it to finish"
+                .to_owned(),
+        ),
+        RpcCommand::ExportHtml { id, output_path } => {
+            write_export_html_response(output, id, output_path.as_deref(), session_reader)
+        }
+        RpcCommand::ClearQueue { id } => {
+            let cleared = queue.clear_queue();
+            queue_updates.emit_if_changed(output, true)?;
+            write_response(
+                output,
+                RpcResponse::success(
+                    id,
+                    "clear_queue",
+                    Some(json!({ "steering": cleared.steering, "followUp": cleared.follow_up })),
+                ),
+            )
+        }
+        RpcCommand::SetSteeringMode { id, mode } => {
+            queue.set_steering_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_steering_mode", None))
+        }
+        RpcCommand::SetFollowUpMode { id, mode } => {
+            queue.set_follow_up_mode(core_queue_mode(mode));
+            write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
+        }
+        RpcCommand::SetThinkingLevel { id, level } => {
+            pending_switch.request_thinking(core_thinking_selection(level));
+            write_record(
+                output,
+                &RpcOutputRecord::Event(thinking_level_changed_event(level)),
+            )?;
+            write_response(output, RpcResponse::success(id, "set_thinking_level", None))
+        }
+        RpcCommand::CycleThinkingLevel { id } => {
+            pending_switch.request_thinking_cycle();
+            write_response(
+                output,
+                RpcResponse::success(id, "cycle_thinking_level", None),
+            )
+        }
+        RpcCommand::SetModel {
+            id,
+            provider,
+            model_id,
+            fast,
+        } => match pending_switch.request_model_with_speed(
+            &provider,
+            &model_id,
+            vanora_core::ModelSpeed::from_fast(fast.unwrap_or_default()),
+        ) {
+            Ok(mut model) => {
+                model["pending"] = json!(true);
+                write_response(output, RpcResponse::success(id, "set_model", Some(model)))
+            }
+            Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
+        },
+        RpcCommand::CycleModel { id, direction } => {
+            pending_switch.request_model_cycle(core_cycle_direction(direction));
+            write_response(
+                output,
+                RpcResponse::success(id, "cycle_model", Some(json!({ "pending": true }))),
+            )
+        }
+        command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
+            output,
+            model_read_response(&command, model_snapshot).expect("matched model read command"),
+        ),
+        RpcCommand::SetAutoCompaction { id, enabled } => {
+            pending_switch.request_auto_compaction(enabled);
+            write_response(
+                output,
+                RpcResponse::success(id, "set_auto_compaction", None),
+            )
+        }
+        RpcCommand::SetImageAutoResize {
+            id,
+            enabled,
+            save_default,
+        } => write_image_auto_resize_response(
+            output,
+            session_reader.map(SessionReadHandle::image_auto_resize),
+            id,
+            enabled,
+            save_default,
+        ),
+        RpcCommand::SetAutoRetry { id, enabled } => {
+            pending_switch.request_auto_retry(enabled);
+            write_response(output, RpcResponse::success(id, "set_auto_retry", None))
+        }
+        RpcCommand::Compact {
+            id,
+            custom_instructions,
+        } => {
+            if pending_new_session.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "compact",
+                    "cannot compact while a new session is pending",
+                );
+            }
+            if pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "compact",
+                    "a manual compaction is already pending",
+                );
+            }
+            *pending_manual_compaction = Some(PendingManualCompaction {
+                id,
+                custom_instructions,
+            });
+            cancellation.cancel();
+            close_pending_interactions(pending, output, false)
+        }
+        RpcCommand::NewSession { id, parent_session } => {
+            if pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "cannot start a new session while a manual compaction is pending",
+                );
+            }
+            if pending_session_switch.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "cannot start a new session while a session switch is pending",
+                );
+            }
+            match reserve_pending_new_session(pending_new_session, id.clone(), parent_session) {
+                Ok(()) => Ok(()),
+                Err(()) => write_failure(
+                    output,
+                    id,
+                    "new_session",
+                    "a new session is already pending; retry after it starts",
+                ),
+            }
+        }
+        RpcCommand::SwitchSession { id, session_path } => {
+            if pending_new_session.is_some() || pending_manual_compaction.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "switch_session",
+                    "cannot switch sessions while another session change is pending",
+                );
+            }
+            if pending_session_switch.is_some() {
+                return write_failure(
+                    output,
+                    id,
+                    "switch_session",
+                    "a session switch is already pending; retry after it settles",
+                );
+            }
+            match resolve_switch_target(&session_path) {
+                Ok(target) => {
+                    *pending_session_switch = Some(PendingSwitchSession { id, target });
+                    cancellation.cancel();
+                    close_pending_interactions(pending, output, false)
+                }
+                Err(error) => write_failure(output, id, "switch_session", format!("{error:#}")),
+            }
+        }
+        RpcCommand::Fork { id, .. } => {
+            write_failure(output, id, "fork", "fork requires an idle agent session")
+        }
+        RpcCommand::Clone { id } => {
+            write_failure(output, id, "clone", "clone requires an idle agent session")
+        }
+        command @ (RpcCommand::GetState { .. }
+        | RpcCommand::GetMessages { .. }
+        | RpcCommand::GetForkMessages { .. }
+        | RpcCommand::GetEntries { .. }
+        | RpcCommand::GetTree { .. }
+        | RpcCommand::GetHtmlPreview { .. }
+        | RpcCommand::GetLastAssistantText { .. }
+        | RpcCommand::GetSessionStats { .. }
+        | RpcCommand::GetCommands { .. }) => write_response(
+            output,
+            session_read_response(
+                &command,
+                session_reader,
+                queue,
+                SessionReadOptions {
+                    active_model: model_snapshot.active_model(),
+                    permission_preset,
+                    permission,
+                    ..SessionReadOptions::default()
+                },
+            )
+            .expect("matched session read command"),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct SessionReadOptions {
+    is_compacting: bool,
+    active_model: Option<serde_json::Value>,
+    context_usage: Option<serde_json::Value>,
+    permission_preset: Option<RpcPermissionPreset>,
+    permission: Option<PermissionSettings>,
+}
+
+fn session_read_response(
+    command: &RpcCommand,
+    reader: Option<&SessionReadHandle>,
+    queue: &AgentQueueHandle,
+    options: SessionReadOptions,
+) -> Option<RpcResponse> {
+    let SessionReadOptions {
+        is_compacting,
+        active_model,
+        context_usage,
+        permission_preset,
+        permission,
+    } = options;
+    let is_compacting = is_compacting || reader.is_some_and(SessionReadHandle::is_compacting);
+    let (id, command_name, result) = match command {
+        RpcCommand::GetCommands { id } => (
+            id.clone(),
+            "get_commands",
+            Ok(queue.prompt_command_metadata(true)),
+        ),
+        RpcCommand::GetState { id } => {
+            let session_file = reader
+                .and_then(SessionReadHandle::session_file)
+                .map(|path| path.to_string_lossy().into_owned());
+            (
+                id.clone(),
+                "get_state",
+                session_read_with_handle(reader, |reader| {
+                    let snapshot = reader.load_state()?;
+                    let queue = queue.snapshot();
+                    let is_busy =
+                        queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
+                    let pending_message_count =
+                        queue.steering.len().saturating_add(queue.follow_up.len());
+                    let model = active_model.or(snapshot.model);
+                    let thinking_level =
+                        rpc_effective_thinking_level(snapshot.thinking_selection, model.as_ref());
+                    Ok(serde_json::to_value(JsonlRpcSessionState {
+                        model,
+                        thinking_level,
+                        is_streaming: queue.streaming,
+                        is_compacting,
+                        steering_mode: rpc_queue_mode(queue.steering_mode),
+                        follow_up_mode: rpc_queue_mode(queue.follow_up_mode),
+                        session_id: snapshot.session_id.map(|session_id| session_id.to_string()),
+                        session_file,
+                        session_name: snapshot.session_name.clone(),
+                        auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                        message_count: snapshot.message_count,
+                        pending_message_count,
+                        is_busy,
+                        auto_retry_enabled: snapshot.auto_retry_enabled,
+                        auto_resize_images: reader.image_auto_resize().enabled(),
+                        goal: snapshot.goal,
+                        todos: snapshot.todos,
+                        permission_preset,
+                        permission,
+                    })?)
+                }),
+            )
+        }
+        _ => {
+            return session_history_response(
+                command,
+                reader,
+                context_usage,
+                SessionHistoryFormat::PiJsonl,
+            );
+        }
+    };
+    Some(match result {
+        Ok(data) => RpcResponse::success(id, command_name, Some(data)),
+        Err(error) => RpcResponse::failure(id, command_name, format!("{error:#}")),
+    })
+}
+
+fn session_read_with_handle(
+    reader: Option<&SessionReadHandle>,
+    build: impl FnOnce(&SessionReadHandle) -> Result<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let reader = reader.ok_or_else(|| anyhow::anyhow!("session history is unavailable"))?;
+    build(reader)
+}
+
+/// Format Unix milliseconds as JavaScript Date.toISOString() does, which is
+/// Pi's SessionEntry timestamp representation. Values outside the JavaScript
+/// Date range stay in the original Vanora shape.
+pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
+    vanora_core::pi_iso_timestamp(timestamp_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vanora_core::session_rpc::permissions::updated_permission_axes;
+
+    #[test]
+    fn preset_commands_reject_the_custom_label() {
+        let error = permission_preset_from_command(vanora_protocol::PermissionPreset::Custom)
+            .expect_err("custom carries no permission bundle");
+        assert!(error.to_string().contains("set_permissions"), "{error}");
+        assert_eq!(
+            permission_preset_from_command(vanora_protocol::PermissionPreset::ReadOnly)
+                .expect("a bundle preset maps"),
+            vanora_core::permissions::PermissionPreset::ReadOnly
+        );
+    }
+
+    #[test]
+    fn compact_result_usage_uses_pi_token_names() {
+        let value = compact_result_value(ManualCompactionResult {
+            summary: Some("summary".to_owned()),
+            tokens_before: 100,
+            estimated_tokens_after: 20,
+            first_kept_entry_id: None,
+            retained_messages: 1,
+            usage: Some(vanora_core::ProviderUsage {
+                input_tokens: 100,
+                output_tokens: 5,
+                cache_read_tokens: 3,
+                cache_write_tokens: 2,
+                total_tokens: 110,
+                ..vanora_core::ProviderUsage::default()
+            }),
+        })
+        .unwrap();
+        assert_eq!(value["usage"]["input"], 100);
+        assert_eq!(value["usage"]["output"], 5);
+        assert_eq!(value["usage"]["cacheRead"], 3);
+        assert_eq!(value["usage"]["cacheWrite"], 2);
+        assert_eq!(value["usage"]["totalTokens"], 110);
+        assert!(value["usage"].get("inputTokens").is_none());
+    }
+
+    #[test]
+    fn unspecified_thinking_uses_the_model_effective_level() {
+        assert_eq!(
+            rpc_effective_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": false}))
+            ),
+            RpcThinkingLevel::Off
+        );
+        assert_eq!(
+            rpc_effective_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": true}))
+            ),
+            RpcThinkingLevel::Medium
+        );
+    }
+
+    #[test]
+    fn a_second_pending_new_session_is_rejected_without_losing_the_first() {
+        let mut pending = None;
+        reserve_pending_new_session(&mut pending, Some("first".to_owned()), None).unwrap();
+        assert!(
+            reserve_pending_new_session(&mut pending, Some("second".to_owned()), None).is_err()
+        );
+        assert_eq!(
+            pending.as_ref().and_then(|pending| pending.id.as_deref()),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn deferred_thinking_switch_emits_a_state_change_event() {
+        assert_eq!(
+            thinking_level_changed_event(RpcThinkingLevel::High),
+            json!({"type": "thinking_level_changed", "level": "high"})
+        );
+    }
+
+    #[test]
+    fn apply_permission_settings_preserves_axes_for_custom_preset() {
+        let initial = vanora_core::permissions::PermissionAxes {
+            sandbox_mode: vanora_core::permissions::SandboxMode::ReadOnly,
+            approval: vanora_core::permissions::ApprovalPolicy::Never,
+            auto_review: false,
+        };
+        let updated = updated_permission_axes(
+            initial,
+            Some(vanora_protocol::PermissionPreset::Custom),
+            None,
+            None,
+            Some(true),
+        );
+        assert_eq!(updated.sandbox_mode, initial.sandbox_mode);
+        assert_eq!(updated.approval, initial.approval);
+        assert!(updated.auto_review);
+    }
+}

@@ -15,7 +15,7 @@ case "$arch" in
   arm64|x86_64) ;;
   *) printf 'Expected an arm64 or x86_64 CLI, got %s\n' "$arch" >&2; exit 1 ;;
 esac
-package_id=$(cargo pkgid --locked --manifest-path "$source_dir/../../../vanora-cli/Cargo.toml" --package vanora-cli)
+package_id=$(cargo pkgid --locked --manifest-path "$source_dir/../../../vanora/Cargo.toml" --package vanora)
 version=${package_id##*#}
 version=${version##*@}
 bundle_version=${version%%[-+]*}

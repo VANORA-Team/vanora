@@ -17,7 +17,7 @@ done
 install -m 644 "$repo_root/LICENSE" "$destination/third-party-licenses/tenon.txt"
 install -m 644 "$repo_root/crates/vanora-core/src/storage/transcript/LICENSE" \
   "$destination/third-party-licenses/vanora-session.txt"
-install -m 644 "$repo_root/crates/vanora-tui/assets/lovely-mermaid.LICENSE" \
+install -m 644 "$repo_root/crates/vanora/assets/lovely-mermaid.LICENSE" \
   "$destination/third-party-licenses/lovely-mermaid.txt"
 
 revision=$(git -C "$repo_root" rev-parse --verify HEAD)

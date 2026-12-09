@@ -63,4 +63,4 @@ for flag in "${native_remaps[@]}"; do
 done
 export "$native_flags_var=$native_flags"
 
-exec cargo build --release --locked --package vanora-cli "$@"
+exec cargo build --release --locked --package vanora "$@"

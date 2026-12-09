@@ -16,7 +16,7 @@ Release packages include the text as `third-party-licenses/vanora-session.txt`.
 ## Lovely Mermaid
 
 The TUI embeds Lovely Mermaid 0.3.3 under Apache-2.0. Its license is included
-with the [bundled renderer](crates/vanora-tui/assets/lovely-mermaid.LICENSE).
+with the [bundled renderer](crates/vanora/assets/lovely-mermaid.LICENSE).
 
 ## Pi
 

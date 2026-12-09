@@ -1,0 +1,387 @@
+//! Goal, todos and access panel rows.
+
+use super::*;
+
+pub(crate) struct AccessPanel {
+    pub(crate) identity: RemoteAccess,
+    pub(crate) session_id: String,
+    pub(crate) grants: Vec<RemoteSessionGrant>,
+    pub(crate) participants: Vec<vanora_protocol::SessionParticipant>,
+    pub(crate) selected: usize,
+    pub(crate) created_token: Option<RemoteCreatedGrant>,
+    pub(crate) naming: Option<(RemoteGrantPermission, String)>,
+    pub(crate) confirmation: Option<AccessConfirmation>,
+    pub(crate) status: String,
+}
+
+pub(crate) enum AccessConfirmation {
+    Revoke(String),
+    SharePersonalDesktopHistory(RemoteGrantPermission, Option<String>),
+}
+
+pub(crate) struct DurablePanel {
+    pub(crate) tasks: Vec<RemoteDurableTask>,
+    pub(crate) selected: usize,
+    pub(crate) loading: bool,
+    pub(crate) detail: Option<DurableTaskDetail>,
+}
+
+pub(crate) struct DurableTaskDetail {
+    pub(crate) task: RemoteDurableTask,
+    pub(crate) entries: Vec<RemoteDurableEntry>,
+    pub(crate) next_after: Option<i64>,
+    pub(crate) loading: bool,
+}
+
+/// The ANSI predecessor of [`widgets::progress::plan_step_line`]; only the frozen oracle copies
+/// still build plan rows as strings.
+#[cfg(test)]
+pub(crate) fn plan_step_line(first: bool, item: &TodoItem) -> String {
+    let prefix = if first {
+        theme::foreground("dim", "  └ ")
+    } else {
+        "    ".to_owned()
+    };
+    let (marker, marker_token, text_token) = widgets::plan::step_marker(item.status);
+    let mut line = format!(
+        "{prefix}{} {}",
+        theme::foreground(marker_token, marker),
+        theme::foreground(text_token, &widgets::plan::step_label(item))
+    );
+    if let Some(details) = item
+        .details
+        .as_deref()
+        .filter(|details| !details.trim().is_empty())
+    {
+        line.push_str(&theme::foreground(
+            "dim",
+            &format!(" · {}", sanitize_single_line(details)),
+        ));
+    }
+    line
+}
+
+pub(crate) fn render_todos_panel(app: &App) -> Vec<Line<'static>> {
+    let items = app.todo_state.items();
+    let completed = items
+        .iter()
+        .filter(|item| item.status == TodoStatus::Completed)
+        .count();
+    let mut lines = vec![text::line(vec![
+        text::span(theme::fg("dim"), "•"),
+        text::plain(" "),
+        text::span(theme::fg("text"), "Plan"),
+        text::plain(format!("  {completed}/{} completed", items.len())),
+    ])];
+    if items.is_empty() {
+        lines.push(text::line(vec![
+            text::plain("  "),
+            text::span(theme::fg("dim"), "└"),
+            text::plain(" (no steps provided)"),
+        ]));
+    } else {
+        for (index, item) in items.iter().enumerate() {
+            lines.push(widgets::progress::plan_step_line(index == 0, item));
+        }
+    }
+    lines
+}
+
+/// How long until a quota window resets: `45m`, `2h 14m`, `3d 4h`; `now` once it is due.
+pub(crate) fn format_reset_in(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "now".to_owned();
+    }
+    let minutes = (seconds + 59) / 60;
+    let (days, hours, minutes) = (minutes / 1_440, minutes % 1_440 / 60, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Formats a Unix millisecond timestamp as a human-readable UTC date and time.
+pub(crate) fn format_unix_ms(timestamp_ms: u64) -> String {
+    let total_seconds = timestamp_ms / 1_000;
+    let days = (total_seconds / 86_400) as i64;
+    let seconds_of_day = total_seconds % 86_400;
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Converts days since 1970-01-01 into `(year, month, day)` in the proleptic Gregorian calendar
+/// (Howard Hinnant's civil-from-days algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Explicit surface and foreground style for access panel rows so `--use-theme light` stays
+/// legible even on a dark terminal instead of painting `Color::Reset`.
+fn access_style(foreground_token: &str) -> Style {
+    let bg = theme::color("toolPendingBg")
+        .or_else(|| theme::color("userMessageBg"))
+        .filter(|color| *color != Color::Reset);
+    let fg = theme::color(foreground_token)
+        .or_else(|| theme::color("text"))
+        .filter(|color| *color != Color::Reset)
+        .or(match bg {
+            // In indexed system themes where `text` is left to the terminal default, ensure high
+            // contrast against the explicit gray surface band.
+            Some(Color::Indexed(index)) if index >= 244 => Some(Color::Black),
+            Some(Color::Indexed(_)) => Some(Color::White),
+            _ => None,
+        });
+    let mut style = Style::new();
+    if let Some(fg) = fg {
+        style = style.fg(fg);
+    }
+    if let Some(bg) = bg {
+        style = style.bg(bg);
+    }
+    style
+}
+
+fn access_row(foreground_token: &str, content: impl Into<String>) -> Line<'static> {
+    text::line(vec![text::span(
+        access_style(foreground_token),
+        content.into(),
+    )])
+}
+
+/// The access panel rows: explicitly themed surface/text rows with human-readable timestamps.
+pub(crate) fn render_access_panel(panel: &AccessPanel) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        access_row("accent", "── Server access and sharing ──"),
+        access_row(
+            "text",
+            format!("Session: {}", sanitize_terminal_text(&panel.session_id)),
+        ),
+        text::line(Vec::new()),
+    ];
+    match &panel.identity {
+        RemoteAccess::Paired { device_id } => {
+            lines.push(access_row("text", "Identity: paired LAN device"));
+            lines.push(access_row(
+                "text",
+                format!("Device ID: {}", sanitize_terminal_text(device_id)),
+            ));
+        }
+        RemoteAccess::Owner => {
+            lines.push(access_row("text", "Identity: server owner"));
+            lines.push(text::line(Vec::new()));
+            lines.push(access_row("accent", "Active sharing grants:"));
+            if panel.grants.is_empty() {
+                lines.push(access_row("muted", "  (none)"));
+            } else {
+                for (index, grant) in panel.grants.iter().enumerate() {
+                    let marker = if index == panel.selected { "›" } else { " " };
+                    let token = if index == panel.selected {
+                        "text"
+                    } else {
+                        "muted"
+                    };
+                    let expires_at = grant
+                        .expires_at_ms
+                        .map_or_else(|| "never".to_owned(), format_unix_ms);
+                    let participant_suffix = grant
+                        .participant_name
+                        .as_deref()
+                        .map(|name| format!(" ({})", sanitize_terminal_text(name)))
+                        .unwrap_or_default();
+                    lines.push(access_row(
+                        token,
+                        format!(
+                            "{marker} {}{participant_suffix} · grant {} · created {} · expires {expires_at}",
+                            grant.permission,
+                            sanitize_terminal_text(&grant.grant_id),
+                            format_unix_ms(grant.created_at_ms)
+                        ),
+                    ));
+                }
+            }
+            lines.push(text::line(Vec::new()));
+            lines.push(access_row(
+                "muted",
+                "View: read-only. Message: send messages & answer targeted ask. Full: full control.",
+            ));
+        }
+        RemoteAccess::Grant {
+            grant_id,
+            session_id,
+            permission,
+            expires_at_ms,
+            participant_name,
+        } => {
+            lines.push(access_row("text", "Identity: guest bearer grant"));
+            lines.push(access_row("text", format!("Permission: {permission}")));
+            if let Some(name) = participant_name {
+                lines.push(access_row(
+                    "text",
+                    format!("Participant: {}", sanitize_terminal_text(name)),
+                ));
+            }
+            lines.push(access_row(
+                "text",
+                format!("Grant ID: {}", sanitize_terminal_text(grant_id)),
+            ));
+            lines.push(access_row(
+                "text",
+                format!("Session: {}", sanitize_terminal_text(session_id)),
+            ));
+            lines.push(match expires_at_ms {
+                Some(expires_at_ms) => access_row(
+                    "text",
+                    format!("Expires at: {}", format_unix_ms(*expires_at_ms)),
+                ),
+                None => access_row("text", "Expires: never"),
+            });
+            lines.push(access_row(
+                "muted",
+                "This token applies to this session only.",
+            ));
+        }
+    }
+    if !panel.participants.is_empty() {
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row("accent", "Online participants:"));
+        for participant in &panel.participants {
+            lines.push(access_row(
+                "text",
+                format!(
+                    "  • {} ({})",
+                    sanitize_terminal_text(&participant.name),
+                    participant.role
+                ),
+            ));
+        }
+    }
+    if let Some((permission, draft)) = &panel.naming {
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row(
+            "accent",
+            format!(
+                "Participant name for new {permission} grant (optional): {}_",
+                sanitize_terminal_text(draft)
+            ),
+        ));
+    }
+    if let Some(created) = &panel.created_token {
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row(
+            "accent",
+            format!(
+                "── New {} bearer token · shown once ──",
+                created.grant.permission
+            ),
+        ));
+        lines.push(access_row(
+            "text",
+            sanitize_terminal_text(&created.bearer_token),
+        ));
+        lines.push(text::line(Vec::new()));
+        lines.push(access_row(
+            "muted",
+            "Copy or record it now; the server cannot retrieve it later.",
+        ));
+    }
+    if let Some(confirmation) = &panel.confirmation {
+        lines.push(text::line(Vec::new()));
+        match confirmation {
+            AccessConfirmation::Revoke(grant_id) => lines.push(access_row(
+                "warning",
+                format!(
+                    "Confirm revocation of grant {}? Press y to revoke or n to cancel.",
+                    sanitize_terminal_text(grant_id)
+                ),
+            )),
+            AccessConfirmation::SharePersonalDesktopHistory(permission, _) => {
+                lines.push(access_row(
+                    "warning",
+                    format!(
+                        "This {permission} grant can reveal information from a personal desktop in the session history."
+                    ),
+                ));
+                lines.push(access_row("warning", "Press y to share or n to cancel."));
+            }
+        }
+    }
+    // The builder terminated every row with a newline, which opens a last empty row.
+    lines.push(text::line(Vec::new()));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_ms_timestamps_format_as_utc_calendar_strings() {
+        assert_eq!(format_unix_ms(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_ms(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
+        assert_eq!(format_unix_ms(1_700_003_600_000), "2023-11-14 23:13:20 UTC");
+        assert_eq!(format_unix_ms(1_709_164_800_000), "2024-02-29 00:00:00 UTC");
+    }
+
+    #[test]
+    fn access_panel_uses_explicit_theme_colors_and_readable_timestamps() {
+        crate::tui::widgets::init_test_theme();
+        let panel = AccessPanel {
+            identity: RemoteAccess::Owner,
+            session_id: "session-1".to_owned(),
+            grants: vec![RemoteSessionGrant {
+                grant_id: "grant-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                permission: RemoteGrantPermission::View,
+                created_at_ms: 1_700_000_000_000,
+                revoked_at_ms: None,
+                expires_at_ms: Some(1_700_003_600_000),
+                participant_name: None,
+            }],
+            participants: Vec::new(),
+            selected: 0,
+            created_token: None,
+            naming: None,
+            confirmation: None,
+            status: String::new(),
+        };
+        let rows = render_access_panel(&panel);
+        let text = rows
+            .iter()
+            .map(crate::tui::line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("2023-11-14 22:13:20 UTC"), "{text}");
+        assert!(text.contains("2023-11-14 23:13:20 UTC"), "{text}");
+        assert!(!text.contains("ms since Unix epoch"), "{text}");
+
+        for line in &rows {
+            for span in &line.spans {
+                assert!(
+                    !matches!(span.style.fg, None | Some(Color::Reset)),
+                    "span {:?} should use an explicit theme fg instead of Color::Reset",
+                    span.content
+                );
+                assert!(
+                    !matches!(span.style.bg, None | Some(Color::Reset)),
+                    "span {:?} should use an explicit theme surface bg instead of Color::Reset",
+                    span.content
+                );
+            }
+        }
+    }
+}

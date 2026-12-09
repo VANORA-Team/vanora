@@ -13,7 +13,7 @@ cancellation, or truncation (keeping partial text and noting truncation on
 stderr). An empty one-shot invocation exits `0`.
 
 ```sh
-cargo run -p vanora-cli -- \
+cargo run -p vanora -- \
   --mode json \
   --provider anthropic \
   --model '<model-id>' \
