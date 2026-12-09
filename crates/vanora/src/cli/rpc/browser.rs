@@ -2,17 +2,17 @@
 
 use std::sync::Arc;
 
+use crate::protocol::{BrowserControlRequest, RpcResponse};
 use crate::runtime::{BrowserControl, BrowserStatus};
 use anyhow::Result;
 use serde_json::json;
-use vanora_protocol::{BrowserControlRequest, RpcResponse};
 
 use super::stdio::{Output, write_response};
 
 fn browser_status_json(status: BrowserStatus) -> serde_json::Value {
     json!({
         "running": status.running,
-        "engine": status.engine.map(vanora_protocol::browser::Engine::as_str),
+        "engine": status.engine.map(crate::protocol::browser::Engine::as_str),
         "headless": status.headless,
         "version": status.version,
     })
@@ -36,8 +36,8 @@ pub(super) fn handle_browser_request(
                 driver_path,
                 ..
             } => {
-                let options = vanora_protocol::browser::LaunchOptions {
-                    engine: engine.unwrap_or(vanora_protocol::browser::Engine::Chromium),
+                let options = crate::protocol::browser::LaunchOptions {
+                    engine: engine.unwrap_or(crate::protocol::browser::Engine::Chromium),
                     headless,
                     browser_path: browser_path
                         .filter(|path| !path.trim().is_empty())

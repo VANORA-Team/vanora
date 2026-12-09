@@ -1193,10 +1193,10 @@ mod tests {
 #[cfg(test)]
 mod desktop_tests {
     use super::*;
+    use crate::protocol::computer_use::{ErrorCode, Failure};
     use crate::runtime::tool_command::{ToolCommandFuture, ToolCommandOutput};
     #[cfg(target_os = "linux")]
     use std::sync::Mutex;
-    use vanora_protocol::computer_use::{ErrorCode, Failure};
 
     #[tokio::test]
     async fn registered_windows_launch_reports_unavailable_without_starting_a_process() -> Result<()>

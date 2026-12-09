@@ -275,7 +275,7 @@ fn esc_dismisses_a_non_blocking_question_and_cancels_a_blocking_one() {
 
 fn deferred_answer_text() -> String {
     let questions = form().questions().unwrap().into_owned();
-    vanora_protocol::ask::deferred_answer_message(
+    crate::protocol::ask::deferred_answer_message(
         7,
         &questions,
         &[

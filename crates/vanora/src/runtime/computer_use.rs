@@ -19,17 +19,17 @@ use std::{
     time::Duration,
 };
 
+use crate::protocol::computer_use::{
+    Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
+    InvokableElement, Observation, Reply, Request, Scope, SessionInfo, SessionState, Source,
+    TargetKind, valid_windows_desktop_sid, windows_desktop_pipe_path,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     sync::{Mutex, Notify},
     time::{sleep, timeout},
-};
-use vanora_protocol::computer_use::{
-    Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
-    InvokableElement, Observation, Reply, Request, Scope, SessionInfo, SessionState, Source,
-    TargetKind, valid_windows_desktop_sid, windows_desktop_pipe_path,
 };
 
 use crate::runtime::{
@@ -1503,7 +1503,7 @@ mod tests {
         .unwrap();
         assert_eq!(approval.unwrap_err().code, ErrorCode::PermissionDenied);
     }
-    use vanora_protocol::computer_use::Frame;
+    use crate::protocol::computer_use::Frame;
 
     #[test]
     fn native_selection_falls_back_only_when_a_local_picker_is_allowed() {
@@ -1520,7 +1520,7 @@ mod tests {
 
     #[test]
     fn native_grants_match_only_the_selected_source_and_access() {
-        use vanora_protocol::computer_use::{Capabilities, Target};
+        use crate::protocol::computer_use::{Capabilities, Target};
 
         let command = |access| HelperCommand::OpenNative {
             desktop_session_id: "native".into(),
@@ -1569,7 +1569,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn closed_desktop_transport(lease: &ComputerUseLease) -> Result<Transport> {
-        use vanora_protocol::computer_use::{
+        use crate::protocol::computer_use::{
             Capabilities, HelperResponse, PROTOCOL_VERSION, SessionInfo,
         };
 
@@ -1617,7 +1617,7 @@ while IFS= read -r ignored; do :; done
     #[cfg(unix)]
     #[tokio::test]
     async fn backend_revocation_clears_an_idle_desktop_preview() -> Result<()> {
-        use vanora_protocol::computer_use::{Capabilities, SessionInfo};
+        use crate::protocol::computer_use::{Capabilities, SessionInfo};
 
         let control = ComputerUseControl::default();
         let lease = control.begin().context("create desktop lease")?;
@@ -1654,10 +1654,10 @@ while IFS= read -r ignored; do :; done
     #[tokio::test]
     async fn registered_windows_launch_refusal_requires_a_live_matching_control_grant() -> Result<()>
     {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream, duplex};
-        use vanora_protocol::computer_use::{
+        use crate::protocol::computer_use::{
             Capabilities, HelperRequest, HelperResponse, PROTOCOL_VERSION, SessionInfo,
         };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream, duplex};
 
         let control = ComputerUseControl::default();
         let lease = control.begin().context("create desktop lease")?;
@@ -1847,7 +1847,7 @@ while IFS= read -r ignored; do :; done
 
     #[test]
     fn accessibility_labels_are_sent_only_as_a_live_observation() -> Result<()> {
-        use vanora_protocol::computer_use::AccessibilityNode;
+        use crate::protocol::computer_use::AccessibilityNode;
 
         let tree = AccessibilityTree {
             nodes: vec![AccessibilityNode {

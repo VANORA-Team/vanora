@@ -139,7 +139,7 @@ flowchart LR
 
 ## 权限、集成与记录
 
-- **权限与会话**：默认关闭，在用户设置或 Host 配置中开启，项目设置可进一步收紧。观察与输入分开授权；桌面会话由 `SessionToolRuntime` 串行调度，子 agent、后台脚本和持久运行默认不获得个人桌面授权。计划模式按权限收紧规则撤销授权。[会话运行时](../crates/vanora/src/runtime/session.rs) · [工具权限](../crates/vanora/src/runtime/permissions.rs) · [交互协议](../crates/vanora-protocol/src/lib.rs)
+- **权限与会话**：默认关闭，在用户设置或 Host 配置中开启，项目设置可进一步收紧。观察与输入分开授权；桌面会话由 `SessionToolRuntime` 串行调度，子 agent、后台脚本和持久运行默认不获得个人桌面授权。计划模式按权限收紧规则撤销授权。[会话运行时](../crates/vanora/src/runtime/session.rs) · [工具权限](../crates/vanora/src/runtime/permissions.rs) · [交互协议](../crates/vanora/src/protocol/computer_use.rs)
 - **隐私与剪贴板**：包含个人桌面记录的会话在分享前须单独确认。屏幕文字视为普通应用内容，不能授予工具权限。`type` 的 `paste` 需协议 v7 及独立 `clipboardWrite` 授权（个人桌面单独弹窗确认）；剪贴板已改写但粘贴快捷键未确认时返回 `clipboard_changed`。
 - **诊断**：`vanora computer-use status` 输出助手连接、图形会话与捕获/输入能力。
 - **数据分流**（[工具结果路径](../crates/vanora/src/runtime/agent.rs) · [TUI 展示](../crates/vanora/src/tui/transcript/recording.rs)）：

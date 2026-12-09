@@ -12,6 +12,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::protocol::{
+    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionListItem, SessionRunOutcome,
+    host_capacity::{HostTaskLoad, HostTaskTiming},
+    host_task::{
+        HostTaskCodeProbe, HostTaskCompletion, HostTaskExecution, HostTaskFileChange,
+        HostTaskObservation, HostTaskRecord, HostTaskRequest, HostTaskStatus,
+    },
+    workspace::{HostWorkspaceDirectory, WorkspacePathRequest},
+};
 use crate::runtime::{
     CancellationToken, SessionId, host_task_files, workspace_trust::resolve_workspace,
 };
@@ -26,15 +35,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast::error::RecvError};
-use vanora_protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, SessionListItem, SessionRunOutcome,
-    host_capacity::{HostTaskLoad, HostTaskTiming},
-    host_task::{
-        HostTaskCodeProbe, HostTaskCompletion, HostTaskExecution, HostTaskFileChange,
-        HostTaskObservation, HostTaskRecord, HostTaskRequest, HostTaskStatus,
-    },
-    workspace::{HostWorkspaceDirectory, WorkspacePathRequest},
-};
 
 use crate::server::{
     ServerState, SessionHandle, SessionManager,

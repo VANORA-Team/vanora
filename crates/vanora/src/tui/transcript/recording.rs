@@ -935,7 +935,7 @@ fn trailing_newlines(text: &str) -> usize {
 /// The TUI paints the prompts it sends itself, but these answers reach the session from the
 /// question panel, maybe in another client, so this is where the reader sees what they answered.
 pub(crate) fn append_deferred_answers(transcript: &mut Transcript, text: &str) -> bool {
-    let Some((_, lines)) = vanora_protocol::ask::parse_deferred_answer_message(text) else {
+    let Some((_, lines)) = crate::protocol::ask::parse_deferred_answer_message(text) else {
         return false;
     };
     append_user_transcript_message(

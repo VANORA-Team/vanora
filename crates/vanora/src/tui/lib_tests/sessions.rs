@@ -3154,7 +3154,7 @@ fn fork_targets_install_from_core_choices() {
     install_fork_targets(
         &mut app,
         id,
-        Ok(vec![vanora_protocol::ForkMessage {
+        Ok(vec![crate::protocol::ForkMessage {
             entry_id: entry_id.to_string(),
             text: "first".to_owned(),
             images: Vec::new(),

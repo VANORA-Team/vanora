@@ -211,13 +211,13 @@ pub(crate) fn permission_settings(
     RpcPermissionSettings {
         sandbox_mode: match axes.sandbox_mode {
             crate::runtime::permissions::SandboxMode::ReadOnly => {
-                vanora_protocol::SandboxMode::ReadOnly
+                crate::protocol::SandboxMode::ReadOnly
             }
             crate::runtime::permissions::SandboxMode::WorkspaceWrite => {
-                vanora_protocol::SandboxMode::WorkspaceWrite
+                crate::protocol::SandboxMode::WorkspaceWrite
             }
             crate::runtime::permissions::SandboxMode::DangerFullAccess => {
-                vanora_protocol::SandboxMode::DangerFullAccess
+                crate::protocol::SandboxMode::DangerFullAccess
             }
         },
         approval_policy: axes.approval.into(),
@@ -228,9 +228,9 @@ pub(crate) fn permission_settings(
 /// Human-readable axes shown under the `/permissions` picker.
 pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) -> String {
     let sandbox = match settings.sandbox_mode {
-        vanora_protocol::SandboxMode::ReadOnly => "read-only",
-        vanora_protocol::SandboxMode::WorkspaceWrite => "workspace-write",
-        vanora_protocol::SandboxMode::DangerFullAccess => "danger-full-access",
+        crate::protocol::SandboxMode::ReadOnly => "read-only",
+        crate::protocol::SandboxMode::WorkspaceWrite => "workspace-write",
+        crate::protocol::SandboxMode::DangerFullAccess => "danger-full-access",
     };
     let approval = crate::runtime::permissions::ApprovalPolicy::from(settings.approval_policy);
     let review = if settings.auto_review { "on" } else { "off" };
@@ -350,7 +350,7 @@ pub(crate) enum TrustSavedDecision {
 pub(crate) struct TrustPicker {
     pub(crate) workspace: PathBuf,
     pub(crate) plugins: Vec<TrustPlugin>,
-    pub(crate) signatures: BTreeMap<String, vanora_protocol::PluginSignatureStatus>,
+    pub(crate) signatures: BTreeMap<String, crate::protocol::PluginSignatureStatus>,
     /// Whether every project hash was trusted when the picker opened.
     pub(crate) session_trusted: bool,
     /// The selected option: `0` trusts every hash, `1` removes them from the
@@ -424,8 +424,8 @@ impl TrustPicker {
         ))
     }
 
-    pub(crate) fn update(&self) -> vanora_protocol::ProjectPluginTrustUpdate {
-        vanora_protocol::ProjectPluginTrustUpdate {
+    pub(crate) fn update(&self) -> crate::protocol::ProjectPluginTrustUpdate {
+        crate::protocol::ProjectPluginTrustUpdate {
             workspace: self.workspace.to_string_lossy().into_owned(),
             reviewed: self
                 .plugins

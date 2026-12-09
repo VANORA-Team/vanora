@@ -2,9 +2,9 @@
 //! and the startup model selection.
 
 use super::*;
+use crate::protocol::MAX_SESSION_IMPORT_BYTES;
 use crate::runtime::ImageContent;
 use tokio::io::AsyncReadExt;
-use vanora_protocol::MAX_SESSION_IMPORT_BYTES;
 
 pub(crate) fn load_local_mcp_config(
     workspace: &Path,
@@ -302,7 +302,7 @@ impl RemoteSessionMode {
     pub(crate) async fn workspace_for_session(
         &self,
         id: &str,
-    ) -> Result<Option<vanora_protocol::workspace::WorkspaceTrustStatus>> {
+    ) -> Result<Option<crate::protocol::workspace::WorkspaceTrustStatus>> {
         if self.access.session_id().is_some() {
             return Ok(None);
         }
@@ -311,7 +311,7 @@ impl RemoteSessionMode {
             // An older Core can still open sessions through its original routes.
             Err(error)
                 if error
-                    .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                    .downcast_ref::<crate::client::RemoteServerHttpError>()
                     .is_some_and(|error| error.status() == 404) =>
             {
                 Ok(None)
@@ -428,7 +428,7 @@ pub(crate) struct PendingRemoteTab {
     id: usize,
     remote: RemoteSessionMode,
     session_id: String,
-    workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
+    workspace: Option<crate::protocol::workspace::WorkspaceTrustStatus>,
     prefill: Option<BranchPrefill>,
     history_anchor: Option<EntryId>,
     importing: bool,
@@ -449,7 +449,7 @@ impl PendingRemoteTab {
                 keymap: keymap::KeymapCell::default(),
             },
             session_id: SessionId::new().to_string(),
-            workspace: Some(vanora_protocol::workspace::WorkspaceTrustStatus {
+            workspace: Some(crate::protocol::workspace::WorkspaceTrustStatus {
                 path: path.to_owned(),
                 trusted: None,
             }),
@@ -525,7 +525,7 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) id: usize,
     pub(crate) remote: RemoteSessionMode,
     pub(crate) connection: RemoteSessionConnection,
-    pub(crate) workspace: Option<vanora_protocol::workspace::WorkspaceTrustStatus>,
+    pub(crate) workspace: Option<crate::protocol::workspace::WorkspaceTrustStatus>,
     pub(crate) prefill: Option<BranchPrefill>,
     pub(crate) history_anchor: Option<EntryId>,
     pub(crate) managed_task_id: Option<String>,

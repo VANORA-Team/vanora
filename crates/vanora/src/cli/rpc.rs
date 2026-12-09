@@ -6,6 +6,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use crate::protocol::{
+    CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
+    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcResponse, RpcThinkingLevel, StreamingBehavior,
+};
 use crate::runtime::session_rpc::permissions::{
     apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
     rpc_permission_settings,
@@ -26,11 +31,6 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc;
-use vanora_protocol::{
-    CompactResult, InteractionReplyStatus, PermissionPreset as RpcPermissionPreset,
-    PermissionSettings, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcResponse, RpcThinkingLevel, StreamingBehavior,
-};
 
 use crate::cli::TaskNotificationTracker;
 use crate::cli::json_events::{PiJsonEventMapper, pi_usage};
@@ -298,7 +298,7 @@ fn respond_new_session(
                 RpcResponse::success(
                     id,
                     "new_session",
-                    Some(serde_json::to_value(vanora_protocol::NewSessionResult {
+                    Some(serde_json::to_value(crate::protocol::NewSessionResult {
                         cancelled: false,
                         session_id: agent.session_id().map(|session_id| session_id.to_string()),
                     })?),
@@ -1805,7 +1805,7 @@ fn write_image_auto_resize_response(
     enabled: bool,
     save_default: bool,
 ) -> Result<()> {
-    let command = vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
+    let command = crate::protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
     let result = control
         .context("image resizing requires a live session")
         .and_then(|control| control.set(enabled, save_default));
@@ -1988,7 +1988,7 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         RpcCommand::ReloadWorkspaceResources { id } => write_failure(
             output,
             id,
-            vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
+            crate::protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
             "workspace resource reload requires an idle session",
         ),
         command @ RpcCommand::SendTeamMessage { .. } => write_failure(
@@ -2345,11 +2345,11 @@ mod tests {
 
     #[test]
     fn preset_commands_reject_the_custom_label() {
-        let error = permission_preset_from_command(vanora_protocol::PermissionPreset::Custom)
+        let error = permission_preset_from_command(crate::protocol::PermissionPreset::Custom)
             .expect_err("custom carries no permission bundle");
         assert!(error.to_string().contains("set_permissions"), "{error}");
         assert_eq!(
-            permission_preset_from_command(vanora_protocol::PermissionPreset::ReadOnly)
+            permission_preset_from_command(crate::protocol::PermissionPreset::ReadOnly)
                 .expect("a bundle preset maps"),
             crate::runtime::permissions::PermissionPreset::ReadOnly
         );
@@ -2429,7 +2429,7 @@ mod tests {
         };
         let updated = updated_permission_axes(
             initial,
-            Some(vanora_protocol::PermissionPreset::Custom),
+            Some(crate::protocol::PermissionPreset::Custom),
             None,
             None,
             Some(true),

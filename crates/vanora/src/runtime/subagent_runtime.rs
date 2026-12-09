@@ -2967,7 +2967,7 @@ impl SubagentControl {
     }
 
     /// The session's background shell processes, running and recently exited.
-    pub fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    pub fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         let Some(processes) = &self.processes else {
             return Vec::new();
         };

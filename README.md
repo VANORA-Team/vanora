@@ -148,7 +148,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The TUI, CLI, and server are modules in the `vanora` application and use its shared runtime. The IM bridge connects through the same session API. The workspace pins direct dependency versions and uses `ring` for TLS. Product builds use the root `Cargo.lock` and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has two members: the `vanora` application (the default) and `vanora-plugin-sdk`. The TUI, CLI, server, and IM bridge are modules of the application and use the same session API. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -156,13 +156,13 @@ The TUI, CLI, and server are modules in the `vanora` application and use its sha
   <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora architecture connecting all frontends through the application runtime." />
 </picture>
 
-| Layer | Crates |
+| Layer | Code |
 | :--- | :--- |
-| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [shared runtime](crates/vanora/src/runtime), including [transcript and durable storage](crates/vanora/src/runtime/storage) · [`vanora-protocol`](crates/vanora-protocol) |
+| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [shared runtime](crates/vanora/src/runtime), including [transcript and durable storage](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
 | **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · `vanora-tui-sdk` *(submodule)* |
-| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
-| **Server, Client & IM** | [`src/server`](crates/vanora/src/server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
-| **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *(submodule)* |
+| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser`](crates/vanora/src/browser) · [`desktop`](crates/vanora/src/desktop) |
+| **Server, Client & IM** | [`src/server`](crates/vanora/src/server) · [`client`](crates/vanora/src/client) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *(submodule)* |
 
 ## Docs & License
 

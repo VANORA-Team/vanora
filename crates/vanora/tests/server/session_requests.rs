@@ -13,18 +13,18 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use vanora::client::{
+    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
+    RemoteServerHttpError, RemoteServerHttpErrorCode,
+};
+use vanora::protocol::{
+    GetForkMessagesResult, MAX_SESSION_IMPORT_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord,
+    RpcThinkingLevel,
+};
 use vanora::runtime::{
     RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection,
 };
 use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
-    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
-    RemoteServerHttpError, RemoteServerHttpErrorCode,
-};
-use vanora_protocol::{
-    GetForkMessagesResult, MAX_SESSION_IMPORT_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord,
-    RpcThinkingLevel,
-};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-requests-token";
 const CREATE_REQUEST: &str = "create-once";
@@ -46,11 +46,11 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     )
     .unwrap();
     let code = plugin.join("plugin.wasm");
-    let spec_v1 = vanora_wasm_host::ScriptedPluginSpec {
-        activate: vanora_wasm_host::ScriptedAction::ok(r#"{"tools":[]}"#),
+    let spec_v1 = vanora::wasm_host::ScriptedPluginSpec {
+        activate: vanora::wasm_host::ScriptedAction::ok(r#"{"tools":[]}"#),
         ..Default::default()
     };
-    let wasm_v1 = vanora_wasm_host::build_json_scripted_component(&spec_v1).unwrap();
+    let wasm_v1 = vanora::wasm_host::build_json_scripted_component(&spec_v1).unwrap();
     fs::write(&code, &wasm_v1).unwrap();
     let mut key = vec![
         0x30, 0x2e, 0x02, 0x01, 0, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -102,7 +102,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     assert_eq!(initial.plugins[0].0, "demo");
     assert!(initial.trusted.is_empty());
 
-    let mut update = vanora_protocol::ProjectPluginTrustUpdate {
+    let mut update = vanora::protocol::ProjectPluginTrustUpdate {
         workspace: initial.workspace.clone(),
         reviewed: initial.plugins.clone(),
         trusted: true,
@@ -115,11 +115,11 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     );
     update.reviewed = initial.plugins;
     let modified = fs::metadata(&code).unwrap().modified().unwrap();
-    let spec_v2 = vanora_wasm_host::ScriptedPluginSpec {
-        activate: vanora_wasm_host::ScriptedAction::ok(r#"{"seams":[]}"#),
+    let spec_v2 = vanora::wasm_host::ScriptedPluginSpec {
+        activate: vanora::wasm_host::ScriptedAction::ok(r#"{"seams":[]}"#),
         ..Default::default()
     };
-    let wasm_v2 = vanora_wasm_host::build_json_scripted_component(&spec_v2).unwrap();
+    let wasm_v2 = vanora::wasm_host::build_json_scripted_component(&spec_v2).unwrap();
     assert_eq!(wasm_v1.len(), wasm_v2.len());
     assert_ne!(wasm_v1, wasm_v2);
     fs::write(&code, &wasm_v2).unwrap();
@@ -140,7 +140,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     update.reviewed = fresh.plugins;
     assert_eq!(
         fresh.signatures["demo"],
-        vanora_protocol::PluginSignatureStatus::Invalid
+        vanora::protocol::PluginSignatureStatus::Invalid
     );
     expect_http(
         owner.update_project_plugin_trust(&id, &update).await,
@@ -382,7 +382,7 @@ async fn path_completion_uses_the_attached_workspace_for_writers_only() {
     )
     .await;
     let owner = server.client(OWNER_TOKEN);
-    let expected = [vanora_protocol::WorkspacePathCompletion {
+    let expected = [vanora::protocol::WorkspacePathCompletion {
         path: "./topic notes.txt".to_owned(),
         is_directory: false,
     }];

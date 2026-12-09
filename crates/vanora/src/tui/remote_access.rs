@@ -1,7 +1,7 @@
 //! Remote server sessions and the access panel actions.
 
 use super::*;
-use vanora_client::{RemoteServerHttpError, RemoteServerHttpErrorCode};
+use crate::client::{RemoteServerHttpError, RemoteServerHttpErrorCode};
 use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 pub(crate) async fn choose_remote_session(
@@ -106,7 +106,7 @@ async fn create_remote_session(
 pub(crate) async fn review_startup_workspace(
     client: &RemoteServerClient,
     host: Option<&str>,
-    workspace: vanora_protocol::workspace::WorkspaceTrustStatus,
+    workspace: crate::protocol::workspace::WorkspaceTrustStatus,
     keyboard_support: KeyboardSupport,
 ) -> Result<()> {
     if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -122,7 +122,7 @@ pub(crate) async fn open_access_panel(
     client: &RemoteServerClient,
     identity: RemoteAccess,
     session_id: String,
-    participants: Vec<vanora_protocol::SessionParticipant>,
+    participants: Vec<crate::protocol::SessionParticipant>,
 ) -> AccessPanel {
     let mut panel = AccessPanel {
         identity,
@@ -193,7 +193,7 @@ pub(crate) async fn handle_access_action(
         }
         AccessAction::NameChar(ch) => {
             if let Some((_, draft)) = panel.naming.as_mut()
-                && draft.chars().count() < vanora_protocol::MAX_PARTICIPANT_NAME_CHARS
+                && draft.chars().count() < crate::protocol::MAX_PARTICIPANT_NAME_CHARS
             {
                 draft.push(ch);
             }
@@ -283,7 +283,7 @@ async fn create_grant(
         return;
     }
     if let Some(name) = participant_name.as_deref()
-        && let Err(reason) = vanora_protocol::validate_participant_name(name)
+        && let Err(reason) = crate::protocol::validate_participant_name(name)
     {
         panel.status = format!("Invalid participant name: {reason}");
         return;

@@ -168,7 +168,7 @@ pub(crate) enum RunPromptOutcome {
 fn is_private_tool(name: &str) -> bool {
     matches!(
         name,
-        crate::runtime::computer_use::TOOL_NAME | vanora_protocol::browser::TOOL_NAME
+        crate::runtime::computer_use::TOOL_NAME | crate::protocol::browser::TOOL_NAME
     )
 }
 
@@ -287,7 +287,7 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) multi_user_mode: crate::runtime::multi_user::SuperAgentTurnMode,
     pub(crate) multi_user: Option<&'a crate::runtime::multi_user::MultiUserContext>,
     pub(crate) redactor: Option<&'a crate::runtime::privacy::SecretRedactor>,
-    pub(crate) initial_room_class: Option<vanora_protocol::RoomMessageClass>,
+    pub(crate) initial_room_class: Option<crate::protocol::RoomMessageClass>,
 }
 
 pub(crate) struct SessionRunPermissions<'a> {
@@ -725,7 +725,7 @@ async fn run_prompt_body(
             && !permissions.plan.is_active()
             && permissions.effective_sandbox_mode()
                 != crate::runtime::permissions::SandboxMode::ReadOnly
-            && allowed_tools.is_none_or(|tools| tools.contains(vanora_protocol::browser::TOOL_NAME))
+            && allowed_tools.is_none_or(|tools| tools.contains(crate::protocol::browser::TOOL_NAME))
     });
     if browser.is_some() {
         catalog.add_optional(crate::runtime::browser::definition());
@@ -885,8 +885,8 @@ async fn run_prompt_body(
                 working_on_goal_alone = false;
             }
             for message in queued_for_turn.drain(..) {
-                let room_class = (message.intent == vanora_protocol::MessageIntent::ChatOnly)
-                    .then_some(vanora_protocol::RoomMessageClass::Chitchat);
+                let room_class = (message.intent == crate::protocol::MessageIntent::ChatOnly)
+                    .then_some(crate::protocol::RoomMessageClass::Chitchat);
                 let message = message.into_message_with_class(room_class);
                 append_message(messages, message.clone(), persist)?;
                 pending_wire_messages.push(message);
@@ -1433,7 +1433,7 @@ async fn run_prompt_body(
                         arguments,
                         ..
                     } if is_private_tool(&name) => {
-                        let arguments = if name == vanora_protocol::browser::TOOL_NAME {
+                        let arguments = if name == crate::protocol::browser::TOOL_NAME {
                             crate::runtime::browser::redact_input(&arguments)
                         } else {
                             crate::runtime::computer_use::redact_input(&arguments)
@@ -2131,11 +2131,11 @@ async fn run_prompt_body(
                     }
                     if queued_for_turn
                         .iter()
-                        .all(|input| input.intent == vanora_protocol::MessageIntent::ChatOnly)
+                        .all(|input| input.intent == crate::protocol::MessageIntent::ChatOnly)
                     {
                         for input in queued_for_turn.drain(..) {
                             let message = input.into_message_with_class(Some(
-                                vanora_protocol::RoomMessageClass::Chitchat,
+                                crate::protocol::RoomMessageClass::Chitchat,
                             ));
                             append_message(messages, message.clone(), persist)?;
                             emit_message_start_end(&message, sink)?;
@@ -2441,10 +2441,10 @@ async fn run_prompt_body(
                     continue;
                 }
 
-                if call.name == vanora_protocol::browser::TOOL_NAME
+                if call.name == crate::protocol::browser::TOOL_NAME
                     && let (Some(browser), Some(lifetime)) = (browser, browser_lifetime.as_ref())
                 {
-                    use vanora_protocol::browser::{ErrorCode, Failure, Request};
+                    use crate::protocol::browser::{ErrorCode, Failure, Request};
 
                     let started_at = Instant::now();
                     let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
@@ -2554,7 +2554,7 @@ async fn run_prompt_body(
                 if call.name == crate::runtime::computer_use::TOOL_NAME
                     && let Some(desktop) = desktop.as_mut()
                 {
-                    use vanora_protocol::computer_use::{ErrorCode, Failure, Reply};
+                    use crate::protocol::computer_use::{ErrorCode, Failure, Reply};
 
                     let started_at = Instant::now();
                     let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);

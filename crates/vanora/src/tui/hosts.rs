@@ -2,17 +2,17 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
-use serde::{Deserialize, Serialize};
-use url::{Host, Url};
-use vanora_client::{
+use crate::client::{
     LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
     relay::{
         RelayHostCredentials, RelayInvitation, RelayPairingCode, RelayPairingDecision,
         RelayPendingDevice, RelaySettings,
     },
 };
-use vanora_protocol::lan::INVITE_TTL_SECONDS;
-use vanora_protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
+use crate::protocol::lan::INVITE_TTL_SECONDS;
+use crate::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
 
 use super::{trust_prompt::WorkspaceTrustMode, *};
 
@@ -2046,7 +2046,7 @@ mod tests {
                     certificate: "fixture".into(),
                     code: "0".repeat(64),
                 },
-                pairing_code: vanora_client::LanPairingCode::parse(code).unwrap(),
+                pairing_code: crate::client::LanPairingCode::parse(code).unwrap(),
             })),
             None,
         );

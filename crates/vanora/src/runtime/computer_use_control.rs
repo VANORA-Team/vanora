@@ -9,8 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::protocol::computer_use::{Preview, Reply, SessionInfo, SessionState};
 use tokio::sync::watch;
-use vanora_protocol::computer_use::{Preview, Reply, SessionInfo, SessionState};
 
 use crate::runtime::CancellationToken;
 
@@ -254,8 +254,8 @@ impl Drop for ComputerUseLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::computer_use::{Access, Capabilities, ErrorCode, Frame, Scope};
     use tokio::sync::{Notify, mpsc};
-    use vanora_protocol::computer_use::{Access, Capabilities, ErrorCode, Frame, Scope};
 
     fn observation(frame_id: &str) -> Reply {
         Reply::Observation {

@@ -1,17 +1,17 @@
 //! The per-session command loop that owns one `AgentSession`.
 
+use crate::protocol::{
+    CompactResult, InteractionReplyStatus, MessageAuthor, MessageIntent, RpcCommand,
+    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
+    RpcThinkingLevel, SessionRunOutcome, SessionRunSummary, SessionSettingChange,
+    StreamingBehavior,
+};
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::{sync::Semaphore, sync::mpsc, sync::oneshot, sync::watch};
 use uuid::Uuid;
-use vanora_protocol::{
-    CompactResult, InteractionReplyStatus, MessageAuthor, MessageIntent, RpcCommand,
-    RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse,
-    RpcThinkingLevel, SessionRunOutcome, SessionRunSummary, SessionSettingChange,
-    StreamingBehavior,
-};
 
 use crate::runtime::session_rpc::permissions::{
     apply_permission_settings, permission_preset_from_command, rpc_permission_preset,
@@ -59,7 +59,7 @@ const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 struct RpcModelSnapshot {
     models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
-    scoped_models: Vec<vanora_protocol::RpcScopedModel>,
+    scoped_models: Vec<crate::protocol::RpcScopedModel>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
 }
 
@@ -1171,10 +1171,10 @@ async fn handle_idle_command(
             let result =
                 replace_model_scope(agent, model_snapshot, events, models, save_default).await;
             Ok(Some(match result {
-                Ok(()) => success(id, vanora_protocol::COMMAND_SET_SCOPED_MODELS, None),
+                Ok(()) => success(id, crate::protocol::COMMAND_SET_SCOPED_MODELS, None),
                 Err(error) => failure(
                     id,
-                    vanora_protocol::COMMAND_SET_SCOPED_MODELS,
+                    crate::protocol::COMMAND_SET_SCOPED_MODELS,
                     format!("{error:#}"),
                 ),
             }))
@@ -1219,7 +1219,7 @@ async fn handle_idle_command(
             let response = reload_workspace_response(agent, id, false).await;
             if response.success {
                 let _ = events.publish(RpcOutputRecord::Event(json!({
-                    "type": vanora_protocol::EVENT_WORKSPACE_RESOURCES_RELOADED,
+                    "type": crate::protocol::EVENT_WORKSPACE_RESOURCES_RELOADED,
                 })));
             }
             Ok(Some(RpcOutputRecord::Response(response)))
@@ -1318,7 +1318,7 @@ async fn handle_idle_command(
             events.publish_queue_state(queue_status);
             let bash_running = events.is_bash_running();
             let compacting = events.is_compacting();
-            let state = vanora_protocol::RpcSessionState {
+            let state = crate::protocol::RpcSessionState {
                 session_id: agent.session_id().map(|session_id| session_id.to_string()),
                 session_name: agent.session_name(),
                 model: Some(public_model_info(
@@ -2061,7 +2061,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         RpcCommand::ReloadWorkspaceResources { id } => send_failure(
             response,
             id,
-            vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
+            crate::protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
             "workspace resource reload requires an idle session",
         ),
         RpcCommand::Bash { id, .. } => send_failure(
@@ -2123,7 +2123,7 @@ async fn replace_model_scope(
     agent: &mut AgentSession,
     snapshot: &mut RpcModelSnapshot,
     events: &SessionEventHub,
-    models: Vec<vanora_protocol::RpcScopedModel>,
+    models: Vec<crate::protocol::RpcScopedModel>,
     save_default: bool,
 ) -> Result<()> {
     if replace_session_model_scope(
@@ -2163,7 +2163,7 @@ async fn apply_image_auto_resize(
 }
 
 fn image_auto_resize_response(id: Option<String>, result: Result<()>) -> RpcResponse {
-    let command = vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
+    let command = crate::protocol::COMMAND_SET_IMAGE_AUTO_RESIZE;
     match result {
         Ok(()) => RpcResponse::success(id, command, None),
         Err(error) => RpcResponse::failure(id, command, format!("{error:#}")),
@@ -2179,7 +2179,7 @@ mod permission_preset_tests {
         let commands = [
             RpcCommand::SetPermissionPreset {
                 id: Some("preset".to_owned()),
-                preset: vanora_protocol::PermissionPreset::ReadOnly,
+                preset: crate::protocol::PermissionPreset::ReadOnly,
             },
             RpcCommand::SetPermissions {
                 id: Some("axes".to_owned()),
@@ -2205,26 +2205,26 @@ mod permission_preset_tests {
 
     #[test]
     fn preset_commands_reject_the_custom_label() {
-        let error = permission_preset_from_command(vanora_protocol::PermissionPreset::Custom)
+        let error = permission_preset_from_command(crate::protocol::PermissionPreset::Custom)
             .expect_err("custom carries no permission bundle");
         let message = format!("{error:#}");
         assert!(message.contains("set_permissions"), "{message}");
 
         for (rpc, core) in [
             (
-                vanora_protocol::PermissionPreset::AskForApproval,
+                crate::protocol::PermissionPreset::AskForApproval,
                 crate::runtime::permissions::PermissionPreset::AskForApproval,
             ),
             (
-                vanora_protocol::PermissionPreset::ApproveForMe,
+                crate::protocol::PermissionPreset::ApproveForMe,
                 crate::runtime::permissions::PermissionPreset::ApproveForMe,
             ),
             (
-                vanora_protocol::PermissionPreset::FullAccess,
+                crate::protocol::PermissionPreset::FullAccess,
                 crate::runtime::permissions::PermissionPreset::FullAccess,
             ),
             (
-                vanora_protocol::PermissionPreset::ReadOnly,
+                crate::protocol::PermissionPreset::ReadOnly,
                 crate::runtime::permissions::PermissionPreset::ReadOnly,
             ),
         ] {
@@ -2274,7 +2274,7 @@ mod permission_preset_tests {
         };
         let updated = updated_permission_axes(
             current,
-            Some(vanora_protocol::PermissionPreset::Custom),
+            Some(crate::protocol::PermissionPreset::Custom),
             None,
             None,
             Some(true),

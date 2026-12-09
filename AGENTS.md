@@ -5,7 +5,8 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 ## Project facts
 
 - The workspace uses Rust edition 2024 and inherits package versions from the
-  root `Cargo.toml`. The default member is `crates/vanora`, which builds `vanora`.
+  root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member)
+  and `crates/vanora-plugin-sdk`.
   When updating the Rust version, update `rust-toolchain.toml` and the CI toolchain
   alongside the workspace's `rust-version`.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
@@ -31,14 +32,15 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/vanora-tui-sdk` | Reusable terminal runtime and widgets |
 | `crates/vanora/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
-| `crates/vanora-client` | Client of the server API used by other front ends |
-| `crates/vanora-protocol` | Command and durable-run types shared across crates |
-| `crates/vanora-browser` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
-| `crates/vanora-computer-use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
-| `crates/vanora-im` | IM bridge, channel protocol, and adapter SDK |
+| `crates/vanora/src/client` | Client of the server API used by other front ends |
+| `crates/vanora/src/protocol` | Shared command and durable-run types |
+| `crates/vanora/src/browser` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
+| `crates/vanora/src/desktop` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
+| `crates/vanora/src/im` | Native IM bridge and adapter supervision |
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
 | `crates/tenon` | Plugin lifecycle and composition library |
-| `crates/vanora-plugin-sdk`, `crates/vanora-wasm-host` | Plugin guest API and Wasm host |
+| `crates/vanora/src/wasm_host` | WebAssembly component host for plugins |
+| `crates/vanora-plugin-sdk` | Plugin guest API, WIT contract, and optional native adapter helpers |
 | `docs/` | Feature guides |
 | `examples/` | Separate plugin and adapter workspace, plus example configurations and prompts |
 

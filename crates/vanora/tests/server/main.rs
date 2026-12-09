@@ -1,7 +1,7 @@
 //! All server integration tests, built as one test binary.
 //!
 //! Each `tests/*.rs` file used to be its own binary that linked the runtime, the server and
-//! vanora-client separately; one binary links them once, which cuts test build and link time.
+//! client separately; one binary links them once, which cuts test build and link time.
 //! Keep test files under `tests/server/` and add a `mod` line below for each new one.
 
 use vanora::runtime;

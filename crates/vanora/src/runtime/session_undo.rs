@@ -1,5 +1,6 @@
 //! Reversible session boundaries and recovery of worktree updates.
 
+use crate::protocol::{UndoDirection, UndoFilePreview, UndoOptions, UndoPrompt, UndoReply};
 use crate::runtime::storage::transcript::WORKSPACE_UNDO_METADATA;
 use crate::runtime::{
     AgentSession, CancellationToken, EntryId, SessionId, SessionSnapshot, SessionStore, model,
@@ -19,7 +20,6 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
 };
 use tempfile::NamedTempFile;
-use vanora_protocol::{UndoDirection, UndoFilePreview, UndoOptions, UndoPrompt, UndoReply};
 
 const STEP_KIND: &str = "workspace_checkpoint";
 const MAX_PREVIEW_PATCHES: usize = 32;

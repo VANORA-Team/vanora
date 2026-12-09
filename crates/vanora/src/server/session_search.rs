@@ -2,6 +2,13 @@
 
 use std::path::PathBuf;
 
+use crate::protocol::{
+    PROTOCOL_VERSION,
+    session_search::{
+        SessionSearchReadResponse, SessionSearchRequest, SessionSearchResponse,
+        SessionSearchResponseHit,
+    },
+};
 use crate::runtime::{
     DEFAULT_SESSION_SEARCH_LIMIT, EntryId, SessionId, read_history_search_snapshot,
     search_session_history_filtered, validate_session_search_query,
@@ -11,13 +18,6 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-};
-use vanora_protocol::{
-    PROTOCOL_VERSION,
-    session_search::{
-        SessionSearchReadResponse, SessionSearchRequest, SessionSearchResponse,
-        SessionSearchResponseHit,
-    },
 };
 
 use crate::server::access::AuthenticatedPrincipal;

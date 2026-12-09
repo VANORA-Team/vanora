@@ -858,7 +858,7 @@ async fn run_with_args(
                     remote_access::review_startup_workspace(
                         &remote.client,
                         args.host.as_deref(),
-                        vanora_protocol::workspace::WorkspaceTrustStatus {
+                        crate::protocol::workspace::WorkspaceTrustStatus {
                             path: workspace.path.clone(),
                             trusted: workspace.trusted,
                         },
@@ -870,7 +870,7 @@ async fn run_with_args(
                 Err(error)
                     if args.remote_workspace.is_none()
                         && error
-                            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                            .downcast_ref::<crate::client::RemoteServerHttpError>()
                             .is_some_and(|error| error.status() == 404) =>
                 {
                     None

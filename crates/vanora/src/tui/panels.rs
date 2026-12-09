@@ -6,7 +6,7 @@ pub(crate) struct AccessPanel {
     pub(crate) identity: RemoteAccess,
     pub(crate) session_id: String,
     pub(crate) grants: Vec<RemoteSessionGrant>,
-    pub(crate) participants: Vec<vanora_protocol::SessionParticipant>,
+    pub(crate) participants: Vec<crate::protocol::SessionParticipant>,
     pub(crate) selected: usize,
     pub(crate) created_token: Option<RemoteCreatedGrant>,
     pub(crate) naming: Option<(RemoteGrantPermission, String)>,

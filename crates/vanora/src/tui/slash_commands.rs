@@ -957,7 +957,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Immediate(|| {
             Action::Undo(crate::tui::undo::UndoRequest::new(
-                vanora_protocol::UndoDirection::Undo,
+                crate::protocol::UndoDirection::Undo,
             ))
         }),
     )
@@ -968,7 +968,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Immediate(|| {
             Action::Undo(crate::tui::undo::UndoRequest::new(
-                vanora_protocol::UndoDirection::Redo,
+                crate::protocol::UndoDirection::Redo,
             ))
         }),
     ),

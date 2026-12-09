@@ -1,8 +1,8 @@
 //! Undo and redo prompts and the worktree restore confirmation.
 
+use crate::protocol::{RpcCommand, UndoDirection, UndoOptions, UndoPrompt, UndoReply};
 use crate::tui::{App, text_util::sanitize_terminal_text};
 use unicode_segmentation::UnicodeSegmentation as _;
-use vanora_protocol::{RpcCommand, UndoDirection, UndoOptions, UndoPrompt, UndoReply};
 
 pub(crate) const PREVIEW_ROWS: usize = 8;
 

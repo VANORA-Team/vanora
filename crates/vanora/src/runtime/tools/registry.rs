@@ -532,7 +532,7 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "team_task_update",
     "team_task_claim",
     "team_task_list",
-    vanora_protocol::browser::TOOL_NAME,
+    crate::protocol::browser::TOOL_NAME,
 ];
 
 /// Resolve the legacy `process` entry in tool lists to the current shell tools.
@@ -574,7 +574,7 @@ pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
     normalized.eq_ignore_ascii_case(SESSION_SEARCH_TOOL_NAME)
         || normalized.eq_ignore_ascii_case(host_coordination::TOOL_NAME)
         || normalized.eq_ignore_ascii_case(crate::runtime::computer_use::TOOL_NAME)
-        || normalized.eq_ignore_ascii_case(vanora_protocol::browser::TOOL_NAME)
+        || normalized.eq_ignore_ascii_case(crate::protocol::browser::TOOL_NAME)
         || matches!(
             lower.as_str(),
             "glob" | "process" | "subagent" | "history" | "workflow_directory"

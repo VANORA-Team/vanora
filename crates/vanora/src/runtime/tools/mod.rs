@@ -3803,7 +3803,7 @@ async fn run_child_agent(
             .unwrap_or_default();
         if child_permissions.multi_user_privacy {
             forked.retain(|message| {
-                message.room_class() != Some(vanora_protocol::RoomMessageClass::Chitchat)
+                message.room_class() != Some(crate::protocol::RoomMessageClass::Chitchat)
             });
         }
         if let Some(step) = step {

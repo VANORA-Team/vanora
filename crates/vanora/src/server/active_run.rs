@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::protocol::SessionActiveRun;
 use crate::runtime::AgentEvent;
-use vanora_protocol::SessionActiveRun;
 
 use super::EVENT_JOURNAL_MAX_RECORD_BYTES;
 use crate::server::sessions::SharedEvent;

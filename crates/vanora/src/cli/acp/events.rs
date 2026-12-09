@@ -5,13 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::protocol::ask::AskAnswer;
 use crate::runtime::{
     AgentEvent, AssistantStreamEvent, InteractionKind, InteractionRequest, InteractionResponse,
     PermissionDecision, PlanDecision, SessionSnapshot, TodoStatus,
 };
 use anyhow::Result;
 use serde_json::{Map, Value, json};
-use vanora_protocol::ask::AskAnswer;
 
 mod prompt;
 pub(super) use prompt::{Prompt, parse_prompt};

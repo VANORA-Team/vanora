@@ -11,10 +11,10 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
+use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
+use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
-use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-bash-snapshot-test-token";
 const WAIT: Duration = Duration::from_secs(10);

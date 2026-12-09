@@ -9,6 +9,11 @@ use std::{
     process::ExitCode,
 };
 
+use crate::client::{
+    LanPairingInvitation, RemoteServerClient,
+    relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
+};
+use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use crate::tui::{HostTransport, RemoteOptions};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -18,11 +23,6 @@ use crossterm::{
     terminal,
 };
 use url::{Host, Url};
-use vanora_client::{
-    LanPairingInvitation, RemoteServerClient,
-    relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
-};
-use vanora_protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 
 #[derive(Debug, Parser)]
 #[command(

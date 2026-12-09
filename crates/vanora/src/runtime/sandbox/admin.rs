@@ -175,8 +175,8 @@ impl SandboxStatus {
     }
 
     /// Build the shared terminal UI report on the machine that performed the checks.
-    pub fn report(&self) -> vanora_protocol::SandboxHostStatus {
-        vanora_protocol::SandboxHostStatus {
+    pub fn report(&self) -> crate::protocol::SandboxHostStatus {
+        crate::protocol::SandboxHostStatus {
             markdown: self.to_markdown(),
             headline: self.headline(),
         }

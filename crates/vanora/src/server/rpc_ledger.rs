@@ -1,11 +1,11 @@
 //! Idempotent RPC request ledger and socket request lifecycle.
 
+use crate::protocol::{RpcInputRecord, RpcOutputRecord, RpcResponse, serialized_json_size};
 use crate::runtime::SessionId;
 use anyhow::Result;
 use sha2::Sha256;
 use std::{collections::HashMap, sync::Arc, sync::Mutex, time::Instant};
 use tokio::{sync::oneshot, sync::watch};
-use vanora_protocol::{RpcInputRecord, RpcOutputRecord, RpcResponse, serialized_json_size};
 
 use crate::server::rpc_request_store::{
     ExistingRequestState, PersistentClaim, RPC_REQUEST_LEDGER_CAPACITY, RPC_REQUEST_LEDGER_TTL,

@@ -8,14 +8,14 @@ use std::{
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
+use crate::wasm_host::{
+    ContextItemMeta, ContextProjectionPatch, HostBridge, PluginKvConfig, PluginKvStore, SessionCtx,
+    WasmPluginHost, WasmPluginHostConfig,
+};
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock as AsyncRwLock, watch};
-use vanora_wasm_host::{
-    ContextItemMeta, ContextProjectionPatch, HostBridge, PluginKvConfig, PluginKvStore, SessionCtx,
-    WasmPluginHost, WasmPluginHostConfig,
-};
 
 use super::{
     CommandOutcome, PluginActions, PluginCommandSpec, PluginError, PluginErrorCode,
@@ -418,7 +418,7 @@ impl WasmRuntimeHost {
             .with_kv_store(Arc::clone(&kv_store));
         #[cfg(test)]
         {
-            let timeouts = vanora_wasm_host::WasmCallTimeouts {
+            let timeouts = crate::wasm_host::WasmCallTimeouts {
                 hook: std::time::Duration::from_millis(500),
                 execution: std::time::Duration::from_millis(1500),
                 ..Default::default()

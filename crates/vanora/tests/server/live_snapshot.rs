@@ -14,12 +14,12 @@ use common::test_config;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
-use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
-use vanora_protocol::{
+use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
+use vanora::protocol::{
     InteractionKind, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
+use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-live-snapshot-test-token";
 const MODEL: &str = "deepseek-chat";

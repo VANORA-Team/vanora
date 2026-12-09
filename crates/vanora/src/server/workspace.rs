@@ -2,6 +2,13 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use crate::protocol::{
+    PROTOCOL_VERSION,
+    workspace::{
+        HostTaskDirectoryPage, HostWorkspace, HostWorkspaceDirectory, WorkspacePathRequest,
+        WorkspaceTrustStatus, WorkspaceTrustUpdate,
+    },
+};
 use crate::runtime::{
     SessionError, SessionId,
     workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace},
@@ -13,13 +20,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vanora_protocol::{
-    PROTOCOL_VERSION,
-    workspace::{
-        HostTaskDirectoryPage, HostWorkspace, HostWorkspaceDirectory, WorkspacePathRequest,
-        WorkspaceTrustStatus, WorkspaceTrustUpdate,
-    },
-};
 
 use crate::server::{
     ServerState, SessionAccessError,

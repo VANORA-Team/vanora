@@ -63,7 +63,7 @@ fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome 
 
 #[test]
 fn workspace_undo_uses_a_dedicated_confirmation_and_preserves_the_draft() {
-    use vanora_protocol::{UndoDirection, UndoFilePreview, UndoPrompt, UndoReply};
+    use crate::protocol::{UndoDirection, UndoFilePreview, UndoPrompt, UndoReply};
 
     let mut app = test_app();
     app.set_prompt("draft".to_owned());
@@ -1287,8 +1287,8 @@ fn write_test_project_plugin(workspace: &Path, name: &str) {
         .to_string(),
     )
     .unwrap();
-    let wasm = vanora_wasm_host::build_json_scripted_component(
-        &vanora_wasm_host::ScriptedPluginSpec::new(),
+    let wasm = crate::wasm_host::build_json_scripted_component(
+        &crate::wasm_host::ScriptedPluginSpec::new(),
     )
     .unwrap();
     std::fs::write(plugin.join("plugin.wasm"), wasm).unwrap();
@@ -1338,13 +1338,13 @@ fn trust_command_opens_the_picker_without_saving() {
 fn remote_project_plugin_trust_reuses_the_picker_and_submits_the_review() {
     let mut app = test_app();
     app.remote_access = Some(RemoteAccess::Owner);
-    let snapshot = vanora_protocol::ProjectPluginTrust {
+    let snapshot = crate::protocol::ProjectPluginTrust {
         workspace: "/core/workspace".to_owned(),
         plugins: vec![("demo".to_owned(), "sha256:host".to_owned())],
         trusted: BTreeMap::new(),
         signatures: BTreeMap::from([(
             "demo".to_owned(),
-            vanora_protocol::PluginSignatureStatus::Verified {
+            crate::protocol::PluginSignatureStatus::Verified {
                 signer: "publisher".to_owned(),
             },
         )]),
@@ -2137,7 +2137,7 @@ fn remote_reload_installs_the_host_catalog_and_reports_context() {
     let mut app = test_app();
     app.reload_status_pending = Some("keybindings reloaded".to_owned());
     app.handle_worker_event(UiEvent::RemoteWorkspaceReloadFinished(Ok(
-        vanora_protocol::ReloadWorkspaceResourcesResult {
+        crate::protocol::ReloadWorkspaceResourcesResult {
             context_changed: true,
             command_catalog: json!({
                 "commands": [{"name": "fresh", "description": "Fresh prompt", "source": "prompt"}],
@@ -2329,7 +2329,7 @@ async fn search_opens_the_history_page_with_its_query() {
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
         grant_id: "grant".to_owned(),
         session_id: SessionId::new().to_string(),
-        permission: vanora_client::RemoteGrantPermission::Full,
+        permission: crate::client::RemoteGrantPermission::Full,
         expires_at_ms: None,
         participant_name: None,
     });

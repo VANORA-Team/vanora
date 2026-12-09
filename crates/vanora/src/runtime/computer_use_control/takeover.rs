@@ -2,11 +2,11 @@
 
 use std::{sync::Weak, time::Duration};
 
+use crate::protocol::computer_use::{ErrorCode, Failure, HelperCommand, HelperReply};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot},
     time::timeout,
 };
-use vanora_protocol::computer_use::{ErrorCode, Failure, HelperCommand, HelperReply};
 
 use super::*;
 use crate::runtime::computer_use_transport::Transport;

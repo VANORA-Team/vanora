@@ -42,7 +42,7 @@ Vanora's temp directory.
 With Chromium/Chrome or Firefox + `geckodriver` installed:
 
 ```sh
-cargo test --locked -p vanora-browser --test native -- --ignored
+cargo test --locked -p vanora --test browser_native -- --ignored
 ```
 
 This verifies rendered pixels, input, reference invalidation, and clean

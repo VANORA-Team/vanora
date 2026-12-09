@@ -1,9 +1,9 @@
 use super::*;
+use crate::protocol::host_task::HostTaskFile;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::TcpListener,
 };
-use vanora_protocol::host_task::HostTaskFile;
 
 #[test]
 fn task_changes_are_downloaded_as_review_files_without_overwriting() -> Result<()> {
@@ -241,7 +241,7 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
     row.record = Some(record.clone());
     row.error = None;
     let pending = vec![InteractionRequestMessage {
-        message_type: vanora_protocol::InteractionRequestType::Request,
+        message_type: crate::protocol::InteractionRequestType::Request,
         id: 1,
         kind: InteractionKind::Question {
             question: "Which target?".to_owned(),
@@ -296,7 +296,7 @@ async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it()
     let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: Some(row.host.clone().into()),
         client,
-        access: vanora_client::RemoteAccess::Owner,
+        access: crate::client::RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
     }));
@@ -434,7 +434,7 @@ async fn configured_host_picker_browses_remote_paths_and_requires_a_fresh_approv
 
     ui.press(KeyCode::Enter);
     let digest = host_task_files::digest(b"example");
-    let probe = serde_json::json!({"presence": "present", "fingerprint": {"profile": vanora_protocol::host_task::HOST_TASK_CODE_PROBE_PROFILE, "version": {"sha256": digest, "files": 1, "bytes": 7}}});
+    let probe = serde_json::json!({"presence": "present", "fingerprint": {"profile": crate::protocol::host_task::HOST_TASK_CODE_PROBE_PROFILE, "version": {"sha256": digest, "files": 1, "bytes": 7}}});
     ui.respond(
         &[
             &ui.source_code_request(),
@@ -771,7 +771,7 @@ impl DispatchFixture {
         let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
             host: Some("worker".into()),
             client: RemoteServerClient::new(&url, "fixture-token")?,
-            access: vanora_client::RemoteAccess::Owner,
+            access: crate::client::RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: source.app.keymap.clone(),
         }));
@@ -853,7 +853,7 @@ impl DispatchFixture {
         );
     }
 
-    fn reply(&mut self, id: u64) -> Result<vanora_protocol::host_task::HostCoordinationResponse> {
+    fn reply(&mut self, id: u64) -> Result<crate::protocol::host_task::HostCoordinationResponse> {
         let reply = self.replies.try_recv()?;
         assert_eq!(reply.id, id);
         let RpcInteractionResponse::HostCoordination(response) = reply.response else {

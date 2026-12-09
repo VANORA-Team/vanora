@@ -2,16 +2,16 @@
 
 use std::num::NonZeroUsize;
 
+use crate::protocol::{
+    GetEntriesResult, PROTOCOL_VERSION, RpcCommand, RpcResponse, RpcSessionState,
+    SessionRecentHistory, SessionSnapshotResponse,
+};
 use crate::runtime::{
     AgentQueueHandle, AgentQueueSnapshot, AgentQueueStatus, SessionReadHandle, SessionReadSnapshot,
     session_rpc::{SessionHistoryFormat, public_model_info, session_history_response},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
-use vanora_protocol::{
-    GetEntriesResult, PROTOCOL_VERSION, RpcCommand, RpcResponse, RpcSessionState,
-    SessionRecentHistory, SessionSnapshotResponse,
-};
 
 use crate::server::{session_history, sessions::SessionEventHub};
 
@@ -98,10 +98,10 @@ fn session_state_from_snapshot(
     model_speed: crate::runtime::ModelSpeed,
     auto_resize_images: bool,
     permissions: (
-        Option<vanora_protocol::PermissionPreset>,
-        Option<vanora_protocol::PermissionSettings>,
+        Option<crate::protocol::PermissionPreset>,
+        Option<crate::protocol::PermissionSettings>,
     ),
-    participants: Vec<vanora_protocol::SessionParticipant>,
+    participants: Vec<crate::protocol::SessionParticipant>,
 ) -> RpcSessionState {
     let (permission_preset, permission) = permissions;
     let queue_status = queue.map(queue_status_from_snapshot);

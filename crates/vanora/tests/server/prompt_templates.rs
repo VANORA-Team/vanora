@@ -19,12 +19,12 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
-use vanora_protocol::{
+use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, StreamingBehavior,
 };
+use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-prompt-template-test-token";
 const MODEL: &str = "deepseek-chat";

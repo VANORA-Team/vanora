@@ -2331,10 +2331,10 @@ mod tests {
             input: json!({ "command": "cargo test" }),
             reason: None,
             prefix_rule: None,
-            requested_by: Some(vanora_protocol::MessageAuthor::new(
+            requested_by: Some(crate::protocol::MessageAuthor::new(
                 "grant:alice",
                 "Alice",
-                vanora_protocol::ParticipantRole::Message,
+                crate::protocol::ParticipantRole::Message,
             )),
             owner_only: true,
         });
@@ -2360,7 +2360,7 @@ mod tests {
                 "Which region?",
                 &["us-east".to_owned(), "eu-west".to_owned()],
             )],
-            Some(vanora_protocol::InteractionTarget {
+            Some(crate::protocol::InteractionTarget {
                 participant_id: "grant:bob".to_owned(),
                 participant_name: "Bob".to_owned(),
             }),

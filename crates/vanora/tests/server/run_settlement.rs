@@ -21,15 +21,15 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vanora::runtime::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, SessionEventEnvelope,
     SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
 };
+use vanora::runtime::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-run-settlement-test-token";
 const MODEL: &str = "deepseek-chat";
@@ -356,7 +356,7 @@ async fn published_html_preview_updates_and_survives_restart() {
         .unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+            .downcast_ref::<vanora::client::RemoteServerHttpError>()
             .unwrap()
             .status(),
         403
@@ -367,7 +367,7 @@ async fn published_html_preview_updates_and_survives_restart() {
         .unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<vanora_client::RemoteServerHttpError>()
+            .downcast_ref::<vanora::client::RemoteServerHttpError>()
             .unwrap()
             .status(),
         404
@@ -1291,7 +1291,7 @@ fn fixture_image() -> Value {
 fn successful_command_response(
     record: Option<RpcOutputRecord>,
     id: &str,
-) -> vanora_protocol::RpcResponse {
+) -> vanora::protocol::RpcResponse {
     let Some(RpcOutputRecord::Response(response)) = record else {
         panic!("expected command response for {id}");
     };

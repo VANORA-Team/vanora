@@ -17,15 +17,15 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vanora::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     PermissionPreset, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SandboxMode,
 };
+use vanora::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-export-test-token";
 const WAIT: Duration = Duration::from_secs(10);

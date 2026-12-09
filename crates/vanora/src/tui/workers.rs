@@ -1,9 +1,9 @@
 use super::*;
+use crate::protocol::{COMMAND_REPLY_INTERACTION, InteractionReplyStatus, ReplyInteractionResult};
 use crate::tui::remote_events::RemoteEventDecoder;
-use vanora_protocol::{COMMAND_REPLY_INTERACTION, InteractionReplyStatus, ReplyInteractionResult};
 
 fn interaction_ack(
-    response: vanora_protocol::RpcResponse,
+    response: crate::protocol::RpcResponse,
     interaction_id: u64,
 ) -> std::result::Result<(), String> {
     if response.command != COMMAND_REPLY_INTERACTION {
@@ -67,20 +67,20 @@ impl GoalReplyKind {
 }
 
 fn decode_remote_model_scope(
-    response: vanora_protocol::RpcResponse,
+    response: crate::protocol::RpcResponse,
 ) -> std::result::Result<(Vec<ScopedModel>, RemoteModelCatalog), String> {
     if !response.success {
         return Err(response
             .error
             .unwrap_or_else(|| "host did not return its model scope".to_owned()));
     }
-    let result: vanora_protocol::RpcModelScope =
+    let result: crate::protocol::RpcModelScope =
         serde_json::from_value(response.data.unwrap_or(Value::Null))
             .map_err(|error| error.to_string())?;
     let available = result
         .available
         .into_iter()
-        .map(serde_json::from_value::<vanora_client::RemoteModel>)
+        .map(serde_json::from_value::<crate::client::RemoteModel>)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     Ok((
@@ -665,7 +665,7 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
             id,
             task_id: task_id.clone(),
             message: message.clone(),
-            mode: follow_up.then_some(vanora_protocol::SubagentMessageMode::FollowUp),
+            mode: follow_up.then_some(crate::protocol::SubagentMessageMode::FollowUp),
         },
         SessionSettingRequest::StopSubagent { task_id } => RpcCommand::StopSubagent {
             id,
@@ -692,7 +692,7 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
 
 fn remote_runtime_event(
     request: SessionSettingRequest,
-    response: vanora_protocol::RpcResponse,
+    response: crate::protocol::RpcResponse,
 ) -> UiEvent {
     let result = match request {
         SessionSettingRequest::Team
@@ -713,7 +713,7 @@ fn remote_runtime_event(
         | SessionSettingRequest::StopSubagent { .. }
         | SessionSettingRequest::StopWorkflow { .. }
         | SessionSettingRequest::StopProcess { .. } => {
-            remote_response_data::<vanora_protocol::SessionMessageReply>(response)
+            remote_response_data::<crate::protocol::SessionMessageReply>(response)
                 .map(|reply| UiEvent::SessionMessageResult(reply.message))
         }
         // A failed read still reaches the page, which stops waiting for it.
@@ -736,7 +736,7 @@ fn remote_runtime_event(
 }
 
 fn remote_response_data<T: serde::de::DeserializeOwned>(
-    response: vanora_protocol::RpcResponse,
+    response: crate::protocol::RpcResponse,
 ) -> std::result::Result<T, String> {
     if !response.success {
         return Err(response
@@ -1352,7 +1352,7 @@ pub(crate) async fn run_remote_session_connection(
                         SessionSettingRequest::Goal(input) => {
                             let correlation = json!({ "action": input["action"], "expected_goal_id": input["expected_goal_id"] });
                             let record = RpcInputRecord::Command(RpcCommand::SetGoal { id: Some(id.clone()), input });
-                            if vanora_client::serialized_record_size(&record)? > vanora_protocol::MAX_WEBSOCKET_MESSAGE_BYTES {
+                            if crate::client::serialized_record_size(&record)? > crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES {
                                 let event = GoalReplyKind::from_input(&correlation).event(Err("Goal and attachments exceed the WebSocket message limit".to_owned()));
                                 event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                                 continue;
@@ -1653,10 +1653,10 @@ pub(crate) async fn run_remote_session_connection(
                     // This event carries both full states. A snapshot requested earlier can now be stale.
                     goal_snapshot_request = None;
                 }
-                if control_type == Some(vanora_protocol::EVENT_SCOPED_MODELS_CHANGED) {
+                if control_type == Some(crate::protocol::EVENT_SCOPED_MODELS_CHANGED) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(models) = event.remove("models")
-                        && let Ok(models) = serde_json::from_value::<Vec<vanora_protocol::RpcScopedModel>>(models)
+                        && let Ok(models) = serde_json::from_value::<Vec<crate::protocol::RpcScopedModel>>(models)
                     {
                         event_tx
                             .send((tab_id, UiEvent::ScopedModelsObserved(models.into_iter().map(Into::into).collect())))
@@ -1664,7 +1664,7 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     continue;
                 }
-                if control_type == Some(vanora_protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED) {
+                if control_type == Some(crate::protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED) {
                     if let RpcOutputRecord::Event(event) = record
                         && let Some(enabled) = event.get("enabled").and_then(Value::as_bool)
                     {
@@ -1707,7 +1707,7 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     continue;
                 }
-                if control_type == Some(vanora_protocol::EVENT_SUBAGENT_RUNS) {
+                if control_type == Some(crate::protocol::EVENT_SUBAGENT_RUNS) {
                     if let RpcOutputRecord::Event(Value::Object(mut event)) = record
                         && let Some(runs) = event.remove("runs")
                         && let Ok(runs) = serde_json::from_value(runs)
@@ -1718,11 +1718,11 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     continue;
                 }
-                if control_type == Some(vanora_protocol::EVENT_WORKSPACE_RESOURCES_RELOADED) {
+                if control_type == Some(crate::protocol::EVENT_WORKSPACE_RESOURCES_RELOADED) {
                     latest_commands_id = request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
                     continue;
                 }
-                if control_type == Some(vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED) {
+                if control_type == Some(crate::protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED) {
                     if let RpcOutputRecord::Event(event) = record
                         && let Some(label) = event.get("entryLabel")
                         && let Ok(label) = serde_json::from_value(label.clone())
@@ -1744,7 +1744,7 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     continue;
                 }
-                let history_changed = control_type == Some(vanora_protocol::EVENT_SESSION_HISTORY_CHANGED);
+                let history_changed = control_type == Some(crate::protocol::EVENT_SESSION_HISTORY_CHANGED);
                 if history_changed || control_type == Some("server_resync_required") {
                     if history_changed || !resync_in_progress {
                         host_scope = uuid::Uuid::new_v4();
@@ -1897,7 +1897,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES =>
+                        if response.command == crate::protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && matches!(pending_settings.remove(id), Some(SessionSettingRequest::ReloadWorkspaceResources))
@@ -2008,7 +2008,7 @@ pub(crate) async fn run_remote_session_connection(
                             let participants = data
                                 .get("participants")
                                 .and_then(|value| {
-                                    serde_json::from_value::<Vec<vanora_protocol::SessionParticipant>>(
+                                    serde_json::from_value::<Vec<crate::protocol::SessionParticipant>>(
                                         value.clone(),
                                     )
                                     .ok()
@@ -2500,7 +2500,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_GET_SCOPED_MODELS =>
+                        if response.command == crate::protocol::COMMAND_GET_SCOPED_MODELS =>
                     {
                         let open_editor = response.id.as_deref().is_some_and(|id| {
                             matches!(pending_settings.remove(id), Some(SessionSettingRequest::LoadScopedModels))
@@ -2512,7 +2512,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_SET_SCOPED_MODELS =>
+                        if response.command == crate::protocol::COMMAND_SET_SCOPED_MODELS =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::ScopedModels { models, save_default }) =
@@ -2530,7 +2530,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_SET_IMAGE_AUTO_RESIZE =>
+                        if response.command == crate::protocol::COMMAND_SET_IMAGE_AUTO_RESIZE =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::ImageAutoResize { enabled, .. }) =
@@ -2717,7 +2717,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_BASH =>
+                        if response.command == crate::protocol::COMMAND_BASH =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::Bash { command, .. }) =
@@ -2738,16 +2738,16 @@ pub(crate) async fn run_remote_session_connection(
                     }
                     RpcOutputRecord::Response(response)
                         if matches!(response.command.as_str(),
-                            vanora_protocol::COMMAND_GET_TEAM
-                            | vanora_protocol::COMMAND_GET_WORKFLOWS
-                            | vanora_protocol::COMMAND_STOP_WORKFLOW
-                            | vanora_protocol::COMMAND_GET_PROCESSES
-                            | vanora_protocol::COMMAND_STOP_PROCESS
-                            | vanora_protocol::COMMAND_SEND_TEAM_MESSAGE
-                            | vanora_protocol::COMMAND_SEND_SUBAGENT_MESSAGE
-                            | vanora_protocol::COMMAND_STOP_SUBAGENT
-                            | vanora_protocol::COMMAND_GET_SUBAGENT_HISTORY
-                            | vanora_protocol::COMMAND_GET_TEAM_SESSION) =>
+                            crate::protocol::COMMAND_GET_TEAM
+                            | crate::protocol::COMMAND_GET_WORKFLOWS
+                            | crate::protocol::COMMAND_STOP_WORKFLOW
+                            | crate::protocol::COMMAND_GET_PROCESSES
+                            | crate::protocol::COMMAND_STOP_PROCESS
+                            | crate::protocol::COMMAND_SEND_TEAM_MESSAGE
+                            | crate::protocol::COMMAND_SEND_SUBAGENT_MESSAGE
+                            | crate::protocol::COMMAND_STOP_SUBAGENT
+                            | crate::protocol::COMMAND_GET_SUBAGENT_HISTORY
+                            | crate::protocol::COMMAND_GET_TEAM_SESSION) =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(request) = pending_settings.remove(id)
@@ -2758,13 +2758,13 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_SET_ENTRY_LABEL =>
+                        if response.command == crate::protocol::COMMAND_SET_ENTRY_LABEL =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::EntryLabel { target, .. }) =
                                 pending_settings.remove(id)
                         {
-                            let result = remote_response_data::<vanora_protocol::EntryLabelResult>(response);
+                            let result = remote_response_data::<crate::protocol::EntryLabelResult>(response);
                             let (label, label_timestamp, error) = match result {
                                 Ok(result) => (result.label, result.label_timestamp, None),
                                 Err(error) => (None, None, Some(error)),
@@ -2778,24 +2778,24 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if matches!(response.command.as_str(), vanora_protocol::COMMAND_UNDO | vanora_protocol::COMMAND_REDO) =>
+                        if matches!(response.command.as_str(), crate::protocol::COMMAND_UNDO | crate::protocol::COMMAND_REDO) =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && let Some(SessionSettingRequest::Undo(request)) = pending_settings.remove(id)
                         {
                             event_tx.send((tab_id, UiEvent::UndoFinished {
                                 direction: request.direction,
-                                result: remote_response_data::<vanora_protocol::UndoReply>(response),
+                                result: remote_response_data::<crate::protocol::UndoReply>(response),
                             })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_NAVIGATE_TREE =>
+                        if response.command == crate::protocol::COMMAND_NAVIGATE_TREE =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && matches!(pending_settings.remove(id), Some(SessionSettingRequest::NavigateTree { .. }))
                         {
-                            let result = remote_response_data::<vanora_protocol::NavigateTreeReply>(response);
+                            let result = remote_response_data::<crate::protocol::NavigateTreeReply>(response);
                             let (editor_text, error) = match result {
                                 Ok(result) => (result.editor_text, None),
                                 Err(error) => (None, Some(error)),
@@ -2807,12 +2807,12 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == vanora_protocol::COMMAND_GET_LAST_ASSISTANT_TEXT =>
+                        if response.command == crate::protocol::COMMAND_GET_LAST_ASSISTANT_TEXT =>
                     {
                         if let Some(id) = response.id.as_deref()
                             && matches!(pending_settings.remove(id), Some(SessionSettingRequest::CopyLastAssistant))
                         {
-                            let result = remote_response_data::<vanora_protocol::GetLastAssistantTextResult>(response);
+                            let result = remote_response_data::<crate::protocol::GetLastAssistantTextResult>(response);
                             finish_last_assistant_copy(event_tx, tab_id, result.map(|reply| reply.text));
                         }
                     }
@@ -2882,7 +2882,7 @@ pub(crate) async fn run_remote_session_connection(
                         {
                             let messages = if response.success {
                                 response.data.ok_or_else(|| "Core returned no fork points".to_owned())
-                                    .and_then(|data| serde_json::from_value::<vanora_protocol::GetForkMessagesResult>(data)
+                                    .and_then(|data| serde_json::from_value::<crate::protocol::GetForkMessagesResult>(data)
                                         .map(|result| result.messages)
                                         .map_err(|error| format!("Could not read fork points: {error}")))
                             } else {
@@ -3457,9 +3457,9 @@ pub(crate) fn handle_remote_record(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
-            if event_type == vanora_protocol::EVENT_SESSION_PARTICIPANTS_CHANGED {
+            if event_type == crate::protocol::EVENT_SESSION_PARTICIPANTS_CHANGED {
                 if let Some(participants) = event.get("participants").and_then(|value| {
-                    serde_json::from_value::<Vec<vanora_protocol::SessionParticipant>>(
+                    serde_json::from_value::<Vec<crate::protocol::SessionParticipant>>(
                         value.clone(),
                     )
                     .ok()
@@ -4274,7 +4274,7 @@ async fn run_session_worker_loop(
                         SessionSettingRequest::Undo(request) => {
                             let result = session.undo_or_redo(request.direction, request.options).await
                                 .map_err(|error| format!("{error:#}"));
-                            let changed = matches!(result, Ok(vanora_protocol::UndoReply::Applied { .. } | vanora_protocol::UndoReply::QueuedPrompt { .. }));
+                            let changed = matches!(result, Ok(crate::protocol::UndoReply::Applied { .. } | crate::protocol::UndoReply::QueuedPrompt { .. }));
                             event_tx.send((tab_id, UiEvent::UndoFinished {
                                 direction: request.direction, result,
                             })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
@@ -4749,7 +4749,7 @@ async fn run_session_worker_loop(
                                 }
                                 event_tx.send((tab_id, UiEvent::UndoFinished {
                                     direction: request.direction,
-                                    result: Ok(vanora_protocol::UndoReply::QueuedPrompt { prompt }),
+                                    result: Ok(crate::protocol::UndoReply::QueuedPrompt { prompt }),
                                 })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                             } else {
                                 cancellation.cancel();

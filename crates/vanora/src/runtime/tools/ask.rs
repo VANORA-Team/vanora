@@ -4,10 +4,10 @@
 //! are posted and the call returns at once, and the answers reach the session
 //! later as a user message; `blocking` waits for them inside the call instead.
 
+use crate::protocol::ask::{MAX_OPTIONS, MAX_QUESTIONS, answer_lines, validate_questions};
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vanora_protocol::ask::{MAX_OPTIONS, MAX_QUESTIONS, answer_lines, validate_questions};
 
 use super::ToolResult;
 use crate::runtime::interaction::{
@@ -189,7 +189,7 @@ pub(super) async fn run(
 fn answered(
     questions: &[AskQuestion],
     answers: &[AskAnswer],
-    responder: Option<&vanora_protocol::MessageAuthor>,
+    responder: Option<&crate::protocol::MessageAuthor>,
 ) -> ToolResult {
     let header = match responder {
         Some(author) => format!("{} ({}) answered:", author.name, author.role),

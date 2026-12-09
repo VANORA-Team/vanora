@@ -2,6 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
+use crate::protocol::provider_auth::{
+    MAX_PROVIDER_AUTH_MESSAGE_BYTES, PROVIDER_AUTH_SUBPROTOCOL, ProviderAuthEvent,
+    ProviderAuthRequest,
+};
 use crate::runtime::{
     CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
     LoginPrompt, login_device_id, login_provider_name, login_providers, perform_login,
@@ -19,10 +23,6 @@ use axum::{
 use tokio::{
     sync::{mpsc, oneshot},
     time::{interval, timeout},
-};
-use vanora_protocol::provider_auth::{
-    MAX_PROVIDER_AUTH_MESSAGE_BYTES, PROVIDER_AUTH_SUBPROTOCOL, ProviderAuthEvent,
-    ProviderAuthRequest,
 };
 
 use crate::server::{

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use vanora_protocol::host_capacity::{HostCapacity, HostGpu};
+use crate::protocol::host_capacity::{HostCapacity, HostGpu};
 
 /// Sample the host and the filesystem that contains the selected workspace.
 pub async fn sample(workspace: &Path) -> HostCapacity {

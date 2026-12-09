@@ -16,13 +16,8 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use vanora::runtime::{
-    ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files,
-    permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
-};
-use vanora::server::{SessionManager, read_local_host_tasks, serve_without_durable};
-use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
-use vanora_protocol::{
+use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
+use vanora::protocol::{
     AskQuestion, GranularApprovalPolicy, InteractionKind, InteractionRequestMessage,
     InteractionResponse, PermissionDecision, PermissionSettings, RpcCommand, RpcInputRecord,
     RpcOutputRecord,
@@ -30,6 +25,11 @@ use vanora_protocol::{
         HostTaskCodePresence, HostTaskExecution, HostTaskRecord, HostTaskRequest, HostTaskStatus,
     },
 };
+use vanora::runtime::{
+    ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files,
+    permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
+};
+use vanora::server::{SessionManager, read_local_host_tasks, serve_without_durable};
 
 use crate::{
     common::test_config,
@@ -1155,9 +1155,9 @@ fn policy_task_request(target: &Path, task: &str) -> HostTaskRequest {
 fn permission_settings(axes: PermissionAxes) -> PermissionSettings {
     PermissionSettings {
         sandbox_mode: match axes.sandbox_mode {
-            SandboxMode::ReadOnly => vanora_protocol::SandboxMode::ReadOnly,
-            SandboxMode::WorkspaceWrite => vanora_protocol::SandboxMode::WorkspaceWrite,
-            SandboxMode::DangerFullAccess => vanora_protocol::SandboxMode::DangerFullAccess,
+            SandboxMode::ReadOnly => vanora::protocol::SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite => vanora::protocol::SandboxMode::WorkspaceWrite,
+            SandboxMode::DangerFullAccess => vanora::protocol::SandboxMode::DangerFullAccess,
         },
         approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,

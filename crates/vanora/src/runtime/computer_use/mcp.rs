@@ -5,15 +5,15 @@ use std::{
     time::Duration,
 };
 
+use crate::protocol::computer_use::{
+    Access, ErrorCode, HelperReply, Reply, Request, SessionState, Source, framing::FramedWriter,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot},
     time::timeout,
-};
-use vanora_protocol::computer_use::{
-    Access, ErrorCode, HelperReply, Reply, Request, SessionState, Source, framing::FramedWriter,
 };
 
 use super::{DesktopTool, TOOL_NAME, failure, split_reply};
@@ -645,12 +645,12 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{ComputerUseControl, computer_use_transport::Transport};
-    use tokio::io::{AsyncReadExt, BufReader, BufStream, duplex, split};
-    use vanora_protocol::computer_use::{
+    use crate::protocol::computer_use::{
         ActResult, ActionOutcome, Capabilities, Delivery, Failure, Frame, HelperCommand,
         HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION, Observation, Scope, SessionInfo,
     };
+    use crate::runtime::{ComputerUseControl, computer_use_transport::Transport};
+    use tokio::io::{AsyncReadExt, BufReader, BufStream, duplex, split};
 
     fn desktop() -> DesktopTool {
         DesktopTool {

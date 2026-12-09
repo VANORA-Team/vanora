@@ -483,8 +483,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let wasm = vanora_wasm_host::build_json_scripted_component(
-            &vanora_wasm_host::ScriptedPluginSpec::new(),
+        let wasm = crate::wasm_host::build_json_scripted_component(
+            &crate::wasm_host::ScriptedPluginSpec::new(),
         )
         .unwrap();
         fs::write(directory.join("plugin.wasm"), wasm).unwrap();

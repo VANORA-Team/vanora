@@ -10,10 +10,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use vanora::client::{RemoteDurableEntry, RemoteServerClient};
 use vanora::runtime::storage::durable::{ROOT_CONVERSATION_ID, SignalDelivery};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, WAIT_FOR_SIGNAL_TASK_KIND, serve};
-use vanora_client::{RemoteDurableEntry, RemoteServerClient};
 
 const OWNER_TOKEN: &str = "loopback-only-durable-entries-test-token";
 

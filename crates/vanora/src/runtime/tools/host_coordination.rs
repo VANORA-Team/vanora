@@ -1,7 +1,7 @@
 //! Model access to Host discovery and user-approved delegation.
 
+use crate::protocol::host_task::{HostCoordinationRequest, HostCoordinationResponse};
 use serde_json::{Value, json};
-use vanora_protocol::host_task::{HostCoordinationRequest, HostCoordinationResponse};
 
 use crate::runtime::{
     InteractionClient, InteractionKind, InteractionResponse,

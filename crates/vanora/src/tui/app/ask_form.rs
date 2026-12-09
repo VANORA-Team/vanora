@@ -125,7 +125,7 @@ impl App {
             _ => return false,
         };
         let sanitized = sanitize_terminal_text(&text);
-        if vanora_protocol::ask::parse_deferred_answer_message(&sanitized).is_none() {
+        if crate::protocol::ask::parse_deferred_answer_message(&sanitized).is_none() {
             return false;
         }
         self.finish_streaming_thinking();

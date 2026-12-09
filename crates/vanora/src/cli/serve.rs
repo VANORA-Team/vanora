@@ -100,7 +100,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     let im_config = args
         .im
         .as_deref()
-        .map(vanora_im::ImConfig::load)
+        .map(crate::im::ImConfig::load)
         .transpose()?;
 
     let tls = match (args.tls_cert.as_ref(), args.tls_key.as_ref()) {
@@ -303,7 +303,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         Some(im_config) => {
             let server = embedded_im_server(&im_config, address, tls.is_some(), &owner_token)?;
             Some(
-                Box::pin(vanora_im::start(im_config, Some(server)))
+                Box::pin(crate::im::start(im_config, Some(server)))
                     .await
                     .context("start the IM bridge")?,
             )
@@ -365,11 +365,11 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
 /// A plain loopback listener is reached directly. Behind TLS the certificate
 /// names a host, so the IM configuration must give `server.url` with it.
 fn embedded_im_server(
-    im_config: &vanora_im::ImConfig,
+    im_config: &crate::im::ImConfig,
     address: SocketAddr,
     tls: bool,
     owner_token: &str,
-) -> Result<vanora_im::ServerConfig> {
+) -> Result<crate::im::ServerConfig> {
     let url = match &im_config.server {
         Some(server) => server.url.clone(),
         None if !tls => format!("http://{address}"),
@@ -378,7 +378,7 @@ fn embedded_im_server(
              an https URL whose host matches the certificate"
         ),
     };
-    let server = vanora_im::ServerConfig {
+    let server = crate::im::ServerConfig {
         url,
         token: Some(owner_token.to_owned()),
         token_env: None,
@@ -402,7 +402,7 @@ mod tests {
         assert_eq!(args.im, None);
     }
 
-    fn im_config(value: serde_json::Value) -> vanora_im::ImConfig {
+    fn im_config(value: serde_json::Value) -> crate::im::ImConfig {
         serde_json::from_value(value).expect("IM configuration")
     }
 

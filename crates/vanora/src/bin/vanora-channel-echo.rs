@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::Result;
 use tokio::io::{BufReader, stdin, stdout};
-use vanora_im::channel::{
+use vanora::im::channel::{
     ActionEvent, ActionReply, AdapterRecord, AdapterSession, BridgeRecord, ButtonsCapability,
     Capabilities, ChatKind, ChatRef, DeleteCapability, EditCapability, Hello, MessageEvent,
     PROTOCOL_VERSION, Sender, TypingAction,

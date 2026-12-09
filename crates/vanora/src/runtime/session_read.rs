@@ -743,7 +743,7 @@ impl SessionReadHandle {
     }
 
     /// Inspect the Core host's sandbox readiness for this session's workspace.
-    pub async fn sandbox_host_status(&self) -> Result<vanora_protocol::SandboxHostStatus> {
+    pub async fn sandbox_host_status(&self) -> Result<crate::protocol::SandboxHostStatus> {
         let admin = crate::runtime::sandbox_admin::SandboxAdmin::from_environment()?;
         Ok(admin.status(self.working_directory()).await.report())
     }
@@ -757,7 +757,7 @@ impl SessionReadHandle {
     pub async fn complete_workspace_paths(
         &self,
         prefix: &str,
-    ) -> Result<Vec<vanora_protocol::WorkspacePathCompletion>> {
+    ) -> Result<Vec<crate::protocol::WorkspacePathCompletion>> {
         crate::runtime::complete_workspace_paths(&self.working_directory, prefix).await
     }
 
@@ -958,7 +958,7 @@ impl SessionReadHandle {
         &self,
         active_branch_only: bool,
         include_images: bool,
-    ) -> Result<Vec<vanora_protocol::ForkMessage>> {
+    ) -> Result<Vec<crate::protocol::ForkMessage>> {
         self.read_session(|snapshot| {
             Ok(if active_branch_only {
                 typed_fork_messages(snapshot.active_branch()?, include_images)
@@ -1317,9 +1317,9 @@ pub(crate) fn session_fork_messages<'a>(
 fn typed_fork_messages<'a>(
     entries: impl IntoIterator<Item = &'a crate::runtime::storage::transcript::SessionEntry>,
     include_images: bool,
-) -> Vec<vanora_protocol::ForkMessage> {
+) -> Vec<crate::protocol::ForkMessage> {
     fork_message_inputs(entries)
-        .map(|(id, text, images)| vanora_protocol::ForkMessage {
+        .map(|(id, text, images)| crate::protocol::ForkMessage {
             entry_id: id.to_string(),
             text: text.to_owned(),
             images: if include_images {

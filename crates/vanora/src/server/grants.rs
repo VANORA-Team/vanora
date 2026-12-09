@@ -217,7 +217,7 @@ impl SessionGrantStore {
     ) -> Result<CreatedSessionGrant> {
         let participant_name = match participant_name {
             Some(raw) => Some(
-                vanora_protocol::validate_participant_name(raw)
+                crate::protocol::validate_participant_name(raw)
                     .map_err(|_| anyhow::Error::new(InvalidParticipantName))?,
             ),
             None => None,

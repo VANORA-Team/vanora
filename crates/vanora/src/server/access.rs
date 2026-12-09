@@ -1,5 +1,6 @@
 //! Bearer-token principals, grant checks, and grant HTTP routes.
 
+use crate::protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
 use crate::runtime::{SessionError, SessionId};
 use anyhow::Result;
 use axum::{
@@ -11,7 +12,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use vanora_protocol::{PROTOCOL_VERSION, RpcCommand, RpcInputRecord};
 
 use crate::server::ServerState;
 use crate::server::grants::{
@@ -363,8 +363,8 @@ pub(crate) fn authorize_rpc_input(
                 RpcInputRecord::InteractionResponse(message)
                     if matches!(
                         message.response,
-                        vanora_protocol::InteractionResponse::Answer(_)
-                            | vanora_protocol::InteractionResponse::Answers(_)
+                        crate::protocol::InteractionResponse::Answer(_)
+                            | crate::protocol::InteractionResponse::Answers(_)
                     ) =>
                 {
                     RpcAccess::Allowed
@@ -417,8 +417,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::FollowUp { .. } => RpcAccess::Allowed,
             RpcCommand::ReplyInteraction {
                 response:
-                    vanora_protocol::InteractionResponse::Answer(_)
-                    | vanora_protocol::InteractionResponse::Answers(_),
+                    crate::protocol::InteractionResponse::Answer(_)
+                    | crate::protocol::InteractionResponse::Answers(_),
                 ..
             } => RpcAccess::Allowed,
             _ => RpcAccess::Forbidden,
@@ -780,12 +780,12 @@ mod tests {
                 id: None,
                 message: "follow".to_owned(),
                 images: Vec::new(),
-                intent: Some(vanora_protocol::MessageIntent::ChatOnly),
+                intent: Some(crate::protocol::MessageIntent::ChatOnly),
             }),
             RpcInputRecord::Command(RpcCommand::ReplyInteraction {
                 id: None,
                 interaction_id: 1,
-                response: vanora_protocol::InteractionResponse::Answer("yes".to_owned()),
+                response: crate::protocol::InteractionResponse::Answer("yes".to_owned()),
             }),
         ];
         for record in allowed {
@@ -810,15 +810,15 @@ mod tests {
             RpcInputRecord::Command(RpcCommand::ReplyInteraction {
                 id: None,
                 interaction_id: 2,
-                response: vanora_protocol::InteractionResponse::Permission(
-                    vanora_protocol::PermissionDecision::AllowOnce,
+                response: crate::protocol::InteractionResponse::Permission(
+                    crate::protocol::PermissionDecision::AllowOnce,
                 ),
             }),
             RpcInputRecord::Command(RpcCommand::ReplyInteraction {
                 id: None,
                 interaction_id: 3,
-                response: vanora_protocol::InteractionResponse::Plan(
-                    vanora_protocol::PlanDecision::Execute,
+                response: crate::protocol::InteractionResponse::Plan(
+                    crate::protocol::PlanDecision::Execute,
                 ),
             }),
         ];

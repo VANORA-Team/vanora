@@ -2,9 +2,9 @@
 
 use std::{collections::HashSet, path::Component};
 
+use crate::protocol::computer_use::Preview;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
-use vanora_protocol::computer_use::Preview;
 
 use super::*;
 use crate::runtime::{model::ToolCall, permissions::SessionPermissions, tool_fs::ToolWorkspace};
@@ -255,7 +255,7 @@ fn export_file_error(error: anyhow::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_protocol::computer_use::Frame;
+    use crate::protocol::computer_use::Frame;
 
     #[test]
     fn export_requires_a_relative_png_and_the_current_lease_and_frame() -> Result<()> {

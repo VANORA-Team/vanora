@@ -2,13 +2,13 @@
 
 use std::path::PathBuf;
 
+use crate::protocol::host_capacity::HostCapacity;
 use axum::{
     Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
-use vanora_protocol::host_capacity::HostCapacity;
 
 use crate::server::{ServerState, access::authenticate_host};
 

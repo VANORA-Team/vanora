@@ -452,8 +452,8 @@ mod session_initialization_tests {
     #[tokio::test]
     async fn plugin_commands_are_listed_and_executed() {
         let directory = tempfile::tempdir().unwrap();
-        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
-        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+        let mut spec = crate::wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = crate::wasm_host::component_builder::ScriptedAction::ok(
             json!({
                 "commands": [{
                     "name": "hello",
@@ -465,12 +465,12 @@ mod session_initialization_tests {
         );
         spec.commands.insert(
             "hello".to_owned(),
-            vanora_wasm_host::component_builder::ScriptedAction::ok(
+            crate::wasm_host::component_builder::ScriptedAction::ok(
                 json!({ "prompt": "Handled Ada" }).to_string(),
             ),
         );
         let wasm =
-            vanora_wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
+            crate::wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
         std::fs::write(directory.path().join("plugin.wasm"), wasm).unwrap();
         let manifest: plugins::PluginManifest = serde_json::from_value(json!({
             "apiVersion": 2,
@@ -673,8 +673,8 @@ mod session_initialization_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn workspace_undo_and_redo_restore_bash_through_agent_session() -> Result<()> {
+        use crate::protocol::{UndoDirection, UndoOptions, UndoReply};
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-        use vanora_protocol::{UndoDirection, UndoOptions, UndoReply};
 
         let directory = tempfile::tempdir()?;
         assert!(

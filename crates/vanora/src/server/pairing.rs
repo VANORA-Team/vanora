@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+use crate::protocol::lan::{
+    INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
+    PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
+};
 use anyhow::{Result, anyhow};
 use axum::{
     Json, Router,
@@ -17,10 +21,6 @@ use axum::{
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
-use vanora_protocol::lan::{
-    INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
-    PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
-};
 
 use crate::server::{
     ServerState,

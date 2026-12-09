@@ -13,17 +13,17 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::timeout};
-use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteSessionReader,
     RemoteSessionWriter,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     EVENT_SESSION_PARTICIPANTS_CHANGED, InteractionKind, InteractionReplyStatus,
     InteractionResponse, MessageIntent, PermissionDecision, ReplyInteractionResult, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
+use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-multi-user-owner-secret-token";
 const MODEL: &str = "deepseek-chat";

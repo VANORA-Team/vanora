@@ -9,9 +9,9 @@ use std::{
     time::Duration,
 };
 
+use crate::protocol::computer_use::{ErrorCode, Failure};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use vanora_protocol::computer_use::{ErrorCode, Failure};
 
 #[derive(Parser)]
 #[command(
@@ -81,7 +81,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
     match command {
         DesktopCommand::Status => {
             desktop_key(display.as_deref())?;
-            let backend = vanora_computer_use::connect(display.as_deref())?;
+            let backend = crate::desktop::connect(display.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&backend.status()?)?);
         }
         DesktopCommand::Helper {
@@ -99,16 +99,16 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
                 if desktop_lock.is_none() {
                     desktop_lock = Some(lock_desktop(config, &key)?);
                 }
-                vanora_computer_use::connect(display.as_deref())
+                crate::desktop::connect(display.as_deref())
             };
             if registered {
-                vanora_computer_use::run_registered_helper(
+                crate::desktop::run_registered_helper(
                     connect,
                     allow_control,
                     allow_clipboard_write,
                 )?;
             } else {
-                vanora_computer_use::run_helper(connect)?;
+                crate::desktop::run_helper(connect)?;
             }
         }
         #[cfg(windows)]
@@ -125,7 +125,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(vanora_computer_use::listen_registered_windows_helper(
+                .block_on(crate::desktop::listen_registered_windows_helper(
                     &executable,
                     &name,
                     &runtime_sid,

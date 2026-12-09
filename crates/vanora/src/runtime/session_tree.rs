@@ -103,7 +103,7 @@ pub struct SessionForkResult {
     pub selected_images: Vec<ImageContent>,
 }
 
-pub use vanora_protocol::NavigateTreeOptions;
+pub use crate::protocol::NavigateTreeOptions;
 
 /// Outcome of navigating within a session tree.
 #[derive(Clone, Debug, Default, PartialEq)]

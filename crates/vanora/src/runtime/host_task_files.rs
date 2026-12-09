@@ -10,13 +10,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use sha2::{Digest, Sha256};
-use vanora_protocol::host_task::{
+use crate::protocol::host_task::{
     HOST_TASK_CODE_PROBE_PROFILE, HostTaskCodeFingerprint, HostTaskCodePresence, HostTaskCodeProbe,
     HostTaskFile, HostTaskFileChange, HostTaskVersion,
 };
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 
 pub const MAX_REVIEW_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REVIEW_FILES: usize = 10_000;

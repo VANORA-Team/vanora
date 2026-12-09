@@ -16,8 +16,8 @@ const MODEL: &str = "fixture-model";
 
 #[tokio::test]
 async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_credentials() {
-    use vanora_client::RemoteServerClient;
-    use vanora_protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+    use vanora::client::RemoteServerClient;
+    use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
 
     struct Daemon<'a>(&'a TestProject);
     impl Daemon<'_> {
@@ -166,7 +166,7 @@ fn official_relay_requests_vanora_login_without_relay_environment() -> anyhow::R
 #[ignore = "requires VANORA_TEST_RELAY_BIN and a private network interface"]
 async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    use vanora_client::{
+    use vanora::client::{
         LanHostCredentials, LanInvitation, RemoteServerClient, RemoteServerHttpError,
         relay::{RelayHostCredentials, RelayPairingCode, RelaySettings},
     };
@@ -325,7 +325,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     let interfaces = if_addrs::get_if_addrs()?;
     let interface = interfaces
         .iter()
-        .find(|item| item.is_oper_up() && vanora_protocol::lan::is_direct_ip(item.ip()))
+        .find(|item| item.is_oper_up() && vanora::protocol::lan::is_direct_ip(item.ip()))
         .context("test needs an active interface with a private IP")?;
     #[cfg(windows)]
     let interface_id = &interface.adapter_name;
@@ -514,8 +514,8 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn newly_created_remote_model(owner: &vanora_client::RemoteServerClient) -> Value {
-    use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+async fn newly_created_remote_model(owner: &vanora::client::RemoteServerClient) -> Value {
+    use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 
     let id = owner
         .create_session()

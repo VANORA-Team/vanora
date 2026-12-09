@@ -3,9 +3,9 @@ use crate::common;
 use std::time::Duration;
 
 use common::test_config;
+use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel};
 use vanora::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection};
 use vanora::server::{SessionHandle, SessionManager};
-use vanora_protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord, RpcThinkingLevel};
 
 async fn get_state(session: &SessionHandle) -> serde_json::Value {
     let response = session

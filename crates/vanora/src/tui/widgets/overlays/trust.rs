@@ -106,7 +106,7 @@ pub(super) fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
             Some(if plugin.trusted { "text" } else { "muted" }),
             sanitize_single_line(&plugin.name),
         ));
-        use vanora_protocol::PluginSignatureStatus;
+        use crate::protocol::PluginSignatureStatus;
         let signature = match picker.signatures.get(&plugin.name) {
             Some(PluginSignatureStatus::Verified { signer }) => {
                 format!("Verified · {}", sanitize_single_line(signer))

@@ -1,9 +1,9 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use tokio::net::TcpListener;
+use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{SessionManager, serve_without_durable};
-use vanora_client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 
 use crate::common::{saved_session, test_config};
 

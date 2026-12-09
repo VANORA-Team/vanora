@@ -5,12 +5,12 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
-use vanora_browser::Browser;
-use vanora_protocol::browser::{
+use crate::browser::Browser;
+use crate::protocol::browser::{
     Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, TOOL_NAME,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
 
 use crate::runtime::{
     CancellationToken, ToolExecutionMode,
@@ -477,7 +477,7 @@ pub(crate) fn failure_details(failure: Failure) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_protocol::browser::{Element, Screenshot, Snapshot, Tab};
+    use crate::protocol::browser::{Element, Screenshot, Snapshot, Tab};
 
     #[test]
     fn persistent_browser_receipts_omit_urls_page_data_and_pixels() {

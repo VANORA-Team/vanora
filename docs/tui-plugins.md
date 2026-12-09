@@ -41,7 +41,7 @@ and the host, so compiling a plugin does not require the Vanora source tree:
 ```
 
 `tui.entry` (or `ui.tui` as a relative `.wasm` path inside the plugin root) is
-also accepted. Each plugin runs on a dedicated `vanora-wasm-host` worker with:
+also accepted. Each plugin runs on a dedicated Wasm host worker with:
 
 - `16 MiB` linear memory and `10,000` table elements
 - `40 ms` CPU epoch budget per `tui-init` / `tui-update` callback (with trap recovery)

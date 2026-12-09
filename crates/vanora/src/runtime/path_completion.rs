@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::protocol::WorkspacePathCompletion;
 use anyhow::{Result, bail};
 use tokio::sync::Mutex;
-use vanora_protocol::WorkspacePathCompletion;
 
 use crate::runtime::{LocalToolFileSystem, ToolFileSystem, ToolPath};
 

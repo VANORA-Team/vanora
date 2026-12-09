@@ -926,12 +926,12 @@ impl ContextView {
         Cow::Owned(self.to_messages(messages))
     }
 
-    /// Extracts lightweight [`vanora_wasm_host::ContextItemMeta`] descriptors for projected
+    /// Extracts lightweight [`crate::wasm_host::ContextItemMeta`] descriptors for projected
     /// transcript records without cloning image attachments or large tool output buffers.
     pub(super) fn context_item_metas(
         &self,
         messages: &[Message],
-    ) -> Vec<vanora_wasm_host::ContextItemMeta> {
+    ) -> Vec<crate::wasm_host::ContextItemMeta> {
         const MAX_PREVIEW_CHARS: usize = 256;
         let mut metas = Vec::with_capacity(self.sources.len());
         for &src_idx in &self.sources {
@@ -985,7 +985,7 @@ impl ContextView {
                 let head: String = raw_preview.chars().take(MAX_PREVIEW_CHARS).collect();
                 format!("{head}...")
             };
-            metas.push(vanora_wasm_host::ContextItemMeta {
+            metas.push(crate::wasm_host::ContextItemMeta {
                 transcript_index: u32::try_from(src_idx).unwrap_or(u32::MAX),
                 role,
                 approx_tokens,
@@ -997,14 +997,14 @@ impl ContextView {
         metas
     }
 
-    /// Applies a non-destructive [`vanora_wasm_host::ContextProjectionPatch`] onto the per-turn
+    /// Applies a non-destructive [`crate::wasm_host::ContextProjectionPatch`] onto the per-turn
     /// projected `context_messages` and `system_prompt` without mutating the durable `messages` transcript.
     pub(super) fn apply_projection_patch<'m>(
         &self,
         messages: &'m [Message],
         context_messages: &mut Cow<'m, [Message]>,
         system_prompt: &mut Cow<'_, str>,
-        patch: &vanora_wasm_host::ContextProjectionPatch,
+        patch: &crate::wasm_host::ContextProjectionPatch,
     ) {
         if let Some(prepend) = patch
             .prepend_system
@@ -1027,7 +1027,7 @@ impl ContextView {
         &self,
         messages: &'m [Message],
         context_messages: &mut Cow<'m, [Message]>,
-        patch: &vanora_wasm_host::ContextProjectionPatch,
+        patch: &crate::wasm_host::ContextProjectionPatch,
     ) {
         if patch.omit_indices.is_empty()
             && patch.replace_summaries.is_empty()

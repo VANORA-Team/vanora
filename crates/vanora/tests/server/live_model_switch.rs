@@ -18,14 +18,14 @@ use axum::{
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::protocol::{
+    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcResponse,
+};
 use vanora::runtime::{
     ProviderApi, RunConfig, ScopedModel, SessionStore, ThinkingLevel, ThinkingSelection,
 };
 use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
-use vanora_protocol::{
-    RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcResponse,
-};
 
 const OWNER_TOKEN: &str = "vanora-live-model-switch-test-owner-token";
 const PROVIDER: &str = "openrouter";
@@ -397,7 +397,7 @@ async fn send_command_with_setting(
     reader: &mut RemoteSessionReader,
     id: &str,
     command: RpcCommand,
-) -> (RpcResponse, vanora_protocol::SessionEventEnvelope) {
+) -> (RpcResponse, vanora::protocol::SessionEventEnvelope) {
     writer
         .send_record(RpcInputRecord::Command(command))
         .await

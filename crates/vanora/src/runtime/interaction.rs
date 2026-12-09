@@ -12,7 +12,7 @@ use crate::runtime::queue::{AgentQueueHandle, BackgroundInputSender};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
-pub use vanora_protocol::{
+pub use crate::protocol::{
     AskAnswer, AskOption, AskQuestion, InteractionKind, InteractionResponse, InteractionTarget,
     PermissionDecision, PlanDecision,
 };
@@ -131,7 +131,7 @@ struct PendingInteraction {
 }
 
 enum InteractionResponder {
-    Waiting(oneshot::Sender<(InteractionResponse, Option<vanora_protocol::MessageAuthor>)>),
+    Waiting(oneshot::Sender<(InteractionResponse, Option<crate::protocol::MessageAuthor>)>),
     Deferred {
         target: BackgroundInputSender,
         _permit: OwnedSemaphorePermit,
@@ -277,7 +277,7 @@ impl InteractionClient {
     pub(crate) async fn request_authored(
         &self,
         mut kind: InteractionKind,
-    ) -> Result<(InteractionResponse, Option<vanora_protocol::MessageAuthor>)> {
+    ) -> Result<(InteractionResponse, Option<crate::protocol::MessageAuthor>)> {
         if let InteractionKind::Permission {
             ref mut input,
             ref mut requested_by,
@@ -439,7 +439,7 @@ impl InteractionRequest {
     pub fn respond_authored(
         self,
         response: InteractionResponse,
-        author: Option<vanora_protocol::MessageAuthor>,
+        author: Option<crate::protocol::MessageAuthor>,
     ) -> Result<()> {
         self.validate_response(&response)?;
         match self.responder {
@@ -459,7 +459,7 @@ impl InteractionRequest {
                     .answers_to(&questions)
                     .map_err(|error| anyhow!(error))?;
                 let text =
-                    vanora_protocol::ask::deferred_answer_message(self.id, &questions, &answers);
+                    crate::protocol::ask::deferred_answer_message(self.id, &questions, &answers);
                 if author.is_some() {
                     target.send(crate::runtime::BackgroundInput::AuthoredAnswer { text, author })
                 } else {

@@ -2,8 +2,8 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
+use crate::wasm_host::{ContextItemMeta, ContextProjectionPatch};
 use serde_json::{Value, json};
-use vanora_wasm_host::{ContextItemMeta, ContextProjectionPatch};
 
 use super::{PluginActions, PluginEventName, PluginManager, PluginResult};
 

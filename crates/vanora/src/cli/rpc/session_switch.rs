@@ -2,12 +2,12 @@
 
 use std::{path::Path, sync::Arc};
 
+use crate::protocol::{RpcOutputRecord, RpcResponse, SwitchSessionResult};
 use crate::runtime::{
     AgentSession, PromptTemplates, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, VanoraSettings,
 };
 use anyhow::{Context, Result};
-use vanora_protocol::{RpcOutputRecord, RpcResponse, SwitchSessionResult};
 
 use super::{
     QueueUpdateEmitter, effective_thinking_level,
@@ -200,10 +200,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::protocol::{RpcCommand, RpcInputRecord, parse_input_record};
     use crate::runtime::{CancellationToken, ThinkingSelection};
     use anyhow::bail;
     use serde_json::json;
-    use vanora_protocol::{RpcCommand, RpcInputRecord, parse_input_record};
 
     use super::super::lock;
 

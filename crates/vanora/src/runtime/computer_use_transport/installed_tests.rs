@@ -1,16 +1,16 @@
 use std::{env, ffi::OsString, io::Cursor, path::PathBuf, time::Duration};
 
+use crate::protocol::computer_use::{
+    Access, Action, ActionOutcome, Button, CLIPBOARD_PROTOCOL_VERSION, Capabilities, Delivery,
+    ErrorCode, Failure, Frame, Grant, HelperCommand, HelperReply, Observation, PROTOCOL_VERSION,
+    Reply, Request, Scope, SessionState, Target, TargetKind, TypeMethod,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use tokio::{
     process::Command,
     time::{sleep, timeout},
-};
-use vanora_protocol::computer_use::{
-    Access, Action, ActionOutcome, Button, CLIPBOARD_PROTOCOL_VERSION, Capabilities, Delivery,
-    ErrorCode, Failure, Frame, Grant, HelperCommand, HelperReply, Observation, PROTOCOL_VERSION,
-    Reply, Request, Scope, SessionState, Target, TargetKind, TypeMethod,
 };
 
 use super::Transport;
@@ -836,9 +836,9 @@ async fn close_windows_picker(
 #[tokio::test]
 #[ignore = "requires installed Vanora, GTK4/PyGObject, and interactive portal consent on a dedicated Wayland desktop"]
 async fn installed_wayland_helper_drags_as_its_first_input() -> Result<()> {
+    use crate::protocol::computer_use::Point;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
-    use vanora_protocol::computer_use::Point;
 
     let binary = installed_binary()?;
     ensure!(

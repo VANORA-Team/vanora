@@ -22,9 +22,9 @@ pub struct ScopedModel {
     pub thinking_level: Option<ThinkingSelection>,
 }
 
-impl From<&ScopedModel> for vanora_protocol::RpcScopedModel {
+impl From<&ScopedModel> for crate::protocol::RpcScopedModel {
     fn from(model: &ScopedModel) -> Self {
-        use vanora_protocol::RpcThinkingLevel;
+        use crate::protocol::RpcThinkingLevel;
         let thinking_level = match model.thinking_level {
             None | Some(ThinkingSelection::Unspecified) => None,
             Some(ThinkingSelection::Off) => Some(RpcThinkingLevel::Off),
@@ -45,9 +45,9 @@ impl From<&ScopedModel> for vanora_protocol::RpcScopedModel {
     }
 }
 
-impl From<vanora_protocol::RpcScopedModel> for ScopedModel {
-    fn from(model: vanora_protocol::RpcScopedModel) -> Self {
-        use vanora_protocol::RpcThinkingLevel;
+impl From<crate::protocol::RpcScopedModel> for ScopedModel {
+    fn from(model: crate::protocol::RpcScopedModel) -> Self {
+        use crate::protocol::RpcThinkingLevel;
         Self {
             provider: model.provider,
             model_id: model.model_id,

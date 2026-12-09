@@ -1,5 +1,9 @@
 use std::num::NonZeroUsize;
 
+use crate::protocol::{
+    DEFAULT_SESSION_HISTORY_PAGE_ENTRIES, MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION,
+    SessionHistoryPageResponse,
+};
 use crate::runtime::{EntryId, SessionError, session_history_page};
 use axum::{
     Json,
@@ -8,17 +12,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use vanora_protocol::{
-    DEFAULT_SESSION_HISTORY_PAGE_ENTRIES, MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION,
-    SessionHistoryPageResponse,
-};
 
 use super::{
     ServerState, SessionAccessError, SessionHttpError, authenticate, authorize_http_session_id,
     read_http_session_snapshot, read_saved_http_session, saved_session_access_error,
 };
 
-pub(super) use vanora_protocol::TARGET_SESSION_HISTORY_PAGE_BYTES as TARGET_PAGE_BYTES;
+pub(super) use crate::protocol::TARGET_SESSION_HISTORY_PAGE_BYTES as TARGET_PAGE_BYTES;
 
 #[derive(Deserialize)]
 pub(super) struct RecentHistoryQuery {

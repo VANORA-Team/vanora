@@ -7,11 +7,11 @@ use tokio::{
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
-use vanora_im::channel::{
+use vanora::im::channel::{
     ActionOptions, AdapterRecord, BridgeRecord, Button, ButtonStyle, ChatKind, ChatRef, Document,
     PostAction,
 };
-use vanora_im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
+use vanora::im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
 
 fn config(program: &str) -> ImConfig {
     ImConfig {

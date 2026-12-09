@@ -2,20 +2,20 @@
 //!
 //! The panel walks one platform through six steps: pick the platform, create
 //! the bot, enter its credentials, check them with the platform, pair the owner
-//! by messaging the bot a one-time code, and save. `vanora_im::setup` owns the
+//! by messaging the bot a one-time code, and save. `crate::im::setup` owns the
 //! platform knowledge, the checks, the adapter probe, and the configuration
 //! file; this module owns the keys and the rows.
 
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
+use crate::im::setup::{
+    self, Existing, Field, FieldKind, PLATFORMS, Platform, Probe, ProbeEvent, Saved, SecretStorage,
+    SetupPlan, Verified,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
-use vanora_im::setup::{
-    self, Existing, Field, FieldKind, PLATFORMS, Platform, Probe, ProbeEvent, Saved, SecretStorage,
-    SetupPlan, Verified,
-};
 
 use super::{
     App, LineEditor, PromptAutocompleteItem, clear_submitted_command, display_width,
@@ -181,7 +181,7 @@ pub(super) fn handle_command(app: &mut App, prompt: &str) -> bool {
             }
         }
     };
-    open(app, vanora_im::ImConfig::default_path(), platform);
+    open(app, crate::im::ImConfig::default_path(), platform);
     true
 }
 
@@ -297,7 +297,7 @@ impl ImSetupUi {
 
     fn start_check(&mut self) {
         let platform = self.platform();
-        if let Err(error) = vanora_im::config::adapter_program(platform.adapter) {
+        if let Err(error) = crate::im::config::adapter_program(platform.adapter) {
             self.step = Step::CheckFailed {
                 message: sanitize_terminal_text(&format!("{error:#}")),
             };
@@ -552,9 +552,9 @@ fn apply_probe_event(ui: &mut ImSetupUi, event: ProbeEvent) {
         }
         ProbeEvent::Notice(notice) => {
             let level = match notice.level {
-                vanora_im::channel::NoticeLevel::Info => "info",
-                vanora_im::channel::NoticeLevel::Warn => "warning",
-                vanora_im::channel::NoticeLevel::Error => "error",
+                crate::im::channel::NoticeLevel::Info => "info",
+                crate::im::channel::NoticeLevel::Warn => "warning",
+                crate::im::channel::NoticeLevel::Error => "error",
             };
             push_log(ui, format!("{level}: {}", notice.message));
         }
@@ -1886,15 +1886,15 @@ mod tests {
         );
 
         let message = |id: &str, text: &str| {
-            ProbeEvent::Message(Box::new(vanora_im::channel::MessageEvent {
+            ProbeEvent::Message(Box::new(crate::im::channel::MessageEvent {
                 event_id: format!("event-{id}"),
-                chat: vanora_im::channel::ChatRef {
+                chat: crate::im::channel::ChatRef {
                     id: "chat".into(),
                     thread_id: None,
-                    kind: vanora_im::channel::ChatKind::Dm,
+                    kind: crate::im::channel::ChatKind::Dm,
                     title: None,
                 },
-                sender: vanora_im::channel::Sender {
+                sender: crate::im::channel::Sender {
                     id: id.into(),
                     name: Some("Alice".into()),
                     is_bot: false,

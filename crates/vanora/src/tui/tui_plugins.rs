@@ -11,9 +11,9 @@ use std::{
 };
 
 use crate::runtime::{SessionImport, SessionSnapshot, plugins::discover_tui_wasm_plugins};
+use crate::wasm_host::SessionCtx;
 use tokio::io::AsyncWrite;
 use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
-use vanora_wasm_host::SessionCtx;
 
 use self::script::{
     Command, Control, Effect, MAX_RECENT_MESSAGES_LIMIT, Operation, PanelView, PluginBlockedKind,

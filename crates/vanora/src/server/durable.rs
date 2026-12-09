@@ -16,6 +16,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::protocol::PROTOCOL_VERSION;
+use crate::protocol::durable::{
+    DurableEntriesResponse, DurableSignalRequest, DurableSignalResponse, DurableSubmissionResponse,
+    DurableTaskAbortResponse, DurableTaskAdmissionResponse, DurableTaskKindsResponse,
+    DurableTaskListResponse, DurableTaskResponse, RemoteDurableSignalDelivery,
+    RemoteDurableTaskKind, RemoteDurableTaskSubmission,
+};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json,
@@ -26,13 +33,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vanora_protocol::PROTOCOL_VERSION;
-use vanora_protocol::durable::{
-    DurableEntriesResponse, DurableSignalRequest, DurableSignalResponse, DurableSubmissionResponse,
-    DurableTaskAbortResponse, DurableTaskAdmissionResponse, DurableTaskKindsResponse,
-    DurableTaskListResponse, DurableTaskResponse, RemoteDurableSignalDelivery,
-    RemoteDurableTaskKind, RemoteDurableTaskSubmission,
-};
 
 use crate::runtime::storage::durable::{
     ConversationId, DurableTaskId, DurableToolExecutor, EntryDraft, EntryHead, EntryId,
@@ -1117,7 +1117,7 @@ mod tests {
         );
 
         // A client mirror decodes the server's task record and re-encodes it unchanged.
-        let mirrored: vanora_protocol::durable::RemoteDurableTask =
+        let mirrored: crate::protocol::durable::RemoteDurableTask =
             serde_json::from_value(serde_json::to_value(&task).expect("task"))
                 .expect("mirror task");
         assert_eq!(

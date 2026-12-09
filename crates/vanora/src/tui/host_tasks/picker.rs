@@ -1,6 +1,6 @@
 //! Browse on the destination Host and return advisory evidence without submitting a task.
 
-use vanora_protocol::{
+use crate::protocol::{
     host_task::{HOST_TASK_CODE_PROBE_SCOPE, HostTaskCodePresence},
     workspace::{HostWorkspace, HostWorkspaceDirectory},
 };

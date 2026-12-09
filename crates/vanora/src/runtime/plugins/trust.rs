@@ -8,13 +8,13 @@ use std::{
     time::SystemTime,
 };
 
+use crate::protocol::{PluginSignatureStatus, ProjectPluginTrust};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use vanora_protocol::{PluginSignatureStatus, ProjectPluginTrust};
 
 use super::discovery::project_plugin_hashes_with;
 use super::{PluginError, PluginErrorCode, PluginResult};

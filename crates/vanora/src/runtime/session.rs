@@ -1508,7 +1508,7 @@ impl AgentSession {
         &mut self,
         target: EntryId,
         label: Option<String>,
-    ) -> Result<vanora_protocol::EntryLabelResult> {
+    ) -> Result<crate::protocol::EntryLabelResult> {
         let snapshot = match &self.persistence {
             Some(persistence) => persistence.snapshot(&self.read_snapshot)?,
             None => self
@@ -1545,7 +1545,7 @@ impl AgentSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 persistence.store.load(persistence.id)?;
         }
-        Ok(vanora_protocol::EntryLabelResult {
+        Ok(crate::protocol::EntryLabelResult {
             entry_id: target.to_string(),
             label_timestamp: label
                 .as_ref()
@@ -2250,7 +2250,7 @@ impl AgentSession {
     }
 
     /// Return read-only snapshots of background shell processes started in this session.
-    pub fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    pub fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         self.command_executor.background_processes()
     }
 

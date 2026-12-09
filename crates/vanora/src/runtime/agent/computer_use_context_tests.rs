@@ -8,15 +8,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result, bail};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use serde_json::{Value, json};
-use vanora_protocol::computer_use::{
+use crate::protocol::computer_use::{
     Access, AccessibilityNode, AccessibilityTree, Capabilities, ErrorCode, Failure, Frame,
     HelperReply, HelperResponse, PROTOCOL_VERSION, Reply, Scope, SessionInfo, SessionState, Target,
     TargetKind,
 };
+use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use serde_json::{Value, json};
 
 use crate::runtime::{
     AgentEvent, AgentSession, ComputerUseControl, ProviderHttpRequest, ProviderHttpResponse,

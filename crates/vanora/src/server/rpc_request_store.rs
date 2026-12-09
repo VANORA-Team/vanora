@@ -12,12 +12,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::protocol::{SessionRunOutcome, SessionRunSummary};
 use crate::runtime::SessionId;
 use crate::server::sync::DatabaseLock;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use vanora_protocol::{SessionRunOutcome, SessionRunSummary};
 
 const SCHEMA_VERSION: i64 = 4;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);

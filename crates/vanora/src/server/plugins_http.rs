@@ -2,6 +2,7 @@
 
 use std::env;
 
+use crate::protocol::PROTOCOL_VERSION;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -10,7 +11,6 @@ use axum::{
     routing::{any, get, post},
 };
 use serde_json::json;
-use vanora_protocol::PROTOCOL_VERSION;
 
 use crate::runtime::plugins::{PluginError, PluginErrorCode, WebhookRequest};
 

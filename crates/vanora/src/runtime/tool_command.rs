@@ -414,7 +414,7 @@ pub trait ToolCommandExecutor: Send + Sync {
     fn discard_foreground_session(&self, _id: &str) {}
 
     /// Read-only snapshots of background shell sessions owned by this executor.
-    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         Vec::new()
     }
 
@@ -606,7 +606,7 @@ impl BackgroundProcessTracker {
         Ok(entry.exit_code.is_none())
     }
 
-    pub(crate) fn snapshots(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    pub(crate) fn snapshots(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut items = inner
             .entries
@@ -614,12 +614,12 @@ impl BackgroundProcessTracker {
             .filter(|(_, entry)| entry.backgrounded)
             .map(|(session_id, entry)| {
                 let (status, exit_code) = match entry.exit_code {
-                    None => (vanora_protocol::BackgroundProcessStatus::Running, None),
-                    Some(code) => (vanora_protocol::BackgroundProcessStatus::Exited, code),
+                    None => (crate::protocol::BackgroundProcessStatus::Running, None),
+                    Some(code) => (crate::protocol::BackgroundProcessStatus::Exited, code),
                 };
                 (
                     entry.sequence,
-                    vanora_protocol::BackgroundProcessSnapshot {
+                    crate::protocol::BackgroundProcessSnapshot {
                         session_id: session_id.clone(),
                         command: entry.command.clone(),
                         working_directory: entry.working_directory.clone(),
@@ -732,7 +732,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         }
     }
 
-    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         self.tracker.snapshots()
     }
 

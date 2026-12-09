@@ -7,12 +7,12 @@ use std::{
     ptr,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use tokio::net::windows::named_pipe::NamedPipeClient;
-use vanora_protocol::computer_use::{
+use crate::protocol::computer_use::{
     ErrorCode, Failure, WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS, valid_windows_desktop_sid,
     windows_desktop_pipe_path,
 };
+use anyhow::{Context, Result, bail, ensure};
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree,

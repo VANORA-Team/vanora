@@ -119,6 +119,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::protocol::{
+    MessageAuthor, MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,
+};
 pub use action_review::{
     ActionReviewDecision, ActionReviewMode, ActionReviewRecord, ActionReviewSettings,
     RequiredAction,
@@ -155,11 +158,9 @@ pub use plan_quota::{
     PlanQuota, PlanQuotaWindow, plan_quota_from_codex_usage, plan_quota_from_headers,
 };
 pub use privacy::SecretRedactor;
-pub use vanora_protocol::{
-    MessageAuthor, MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,
-};
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
+pub use crate::protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
 pub use browser::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
@@ -331,7 +332,6 @@ pub use tool_fs::{
     ToolPath, ToolReadFile, ToolWalkEntry, ToolWalkResult, ToolWorkspace,
 };
 pub(crate) use tool_sampling::{ConstrainedSampling, StrictSampling, make_strict_json_schema};
-pub use vanora_protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
 pub use workflow::{WorkflowRunSnapshot, WorkflowRuns};
 
 /// Environment variable holding the per-terminal secret for OSC 7577 resume

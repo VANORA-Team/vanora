@@ -2,19 +2,19 @@
 
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 
+use crate::protocol::computer_use::{
+    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, Access, DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode,
+    Failure, HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
+    MAX_RECORD_BYTES, NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION,
+    OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request, SUPPORTED_PROTOCOL_VERSIONS,
+    framing::FramedWriter,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
     time::timeout,
-};
-use vanora_protocol::computer_use::{
-    ACCESSIBILITY_ACTION_PROTOCOL_VERSION, Access, DESKTOP_TAKEOVER_PROTOCOL_VERSION, ErrorCode,
-    Failure, HelperCommand, HelperReply, HelperRequest, HelperResponse, LEGACY_PROTOCOL_VERSION,
-    MAX_RECORD_BYTES, NATIVE_SELECTION_AVAILABILITY_PROTOCOL_VERSION,
-    OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION, Reply, Request, SUPPORTED_PROTOCOL_VERSIONS,
-    framing::FramedWriter,
 };
 
 use crate::runtime::{CancellationToken, DesktopLaunch};
@@ -763,7 +763,7 @@ mod tests {
         Ok(())
     }
     #[cfg(unix)]
-    use vanora_protocol::computer_use::{
+    use crate::protocol::computer_use::{
         ACCESSIBILITY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION,
     };
 
@@ -786,8 +786,8 @@ mod tests {
     #[cfg(unix)]
     mod process {
         use super::*;
+        use crate::protocol::computer_use::Action;
         use std::{fs, path::PathBuf};
-        use vanora_protocol::computer_use::Action;
 
         fn helper_script(script: &str) -> (tempfile::TempDir, PathBuf) {
             let directory = tempfile::tempdir().unwrap();
@@ -967,17 +967,17 @@ mod tests {
 
         fn desktop_state(
             id: u64,
-            state: vanora_protocol::computer_use::SessionState,
+            state: crate::protocol::computer_use::SessionState,
         ) -> HelperResponse {
             HelperResponse {
                 id,
                 reply: HelperReply::Result {
                     result: Reply::Session {
-                        session: vanora_protocol::computer_use::SessionInfo {
+                        session: crate::protocol::computer_use::SessionInfo {
                             desktop_session_id: "desktop".into(),
                             state,
-                            access: vanora_protocol::computer_use::Access::Control,
-                            scope: vanora_protocol::computer_use::Scope::TestDesktop,
+                            access: crate::protocol::computer_use::Access::Control,
+                            scope: crate::protocol::computer_use::Scope::TestDesktop,
                             target: None,
                             capabilities: Default::default(),
                         },
@@ -989,7 +989,7 @@ mod tests {
 
         #[tokio::test]
         async fn pause_interleaves_with_an_action_without_losing_partial_response_bytes() {
-            use vanora_protocol::computer_use::SessionState;
+            use crate::protocol::computer_use::SessionState;
 
             let paused = desktop_state(3, SessionState::Paused);
             let serialized = serde_json::to_string(&paused).unwrap();
@@ -1034,7 +1034,7 @@ printf '%s\n' '{serialized}'"#
 
         #[tokio::test]
         async fn idle_flush_delivers_the_helper_pause_and_accepts_resume() {
-            use vanora_protocol::computer_use::SessionState;
+            use crate::protocol::computer_use::SessionState;
 
             let paused = desktop_state(2, SessionState::Paused);
             let active = desktop_state(3, SessionState::Active);
@@ -1210,7 +1210,7 @@ printf '{"id":%s,"reply":{"type":"result","result":{"type":"accessibility_intera
             let mut transport = start_fixture(&path, &token).await;
             let open = HelperCommand::OpenNative {
                 desktop_session_id: "desktop".into(),
-                access: vanora_protocol::computer_use::Access::Observe,
+                access: crate::protocol::computer_use::Access::Observe,
                 clipboard_write: false,
                 max_image_width: 120,
                 max_image_height: 120,
@@ -1281,7 +1281,7 @@ printf '{"id":%s,"reply":{"type":"native_selection_availability","available":fal
 
         #[tokio::test]
         async fn version_seven_skips_native_selection_probe_without_spending_an_id() {
-            use vanora_protocol::computer_use::CLIPBOARD_PROTOCOL_VERSION;
+            use crate::protocol::computer_use::CLIPBOARD_PROTOCOL_VERSION;
 
             let (directory, path) = fixture_at_version(
                 CLIPBOARD_PROTOCOL_VERSION,
@@ -1350,7 +1350,7 @@ printf '{"id":%s,"reply":{"type":"targets","targets":[]}}\n' "$next_id""#,
 
         #[tokio::test]
         async fn version_six_keeps_control_and_rejects_clipboard_requests() {
-            use vanora_protocol::computer_use::{Access, Grant, Scope, TypeMethod};
+            use crate::protocol::computer_use::{Access, Grant, Scope, TypeMethod};
 
             let (directory, path) = fixture_at_version(
                 DESKTOP_TAKEOVER_PROTOCOL_VERSION,

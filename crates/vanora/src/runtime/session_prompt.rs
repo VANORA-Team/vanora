@@ -18,7 +18,7 @@ struct ActiveTriggerAuthorGuard {
 impl ActiveTriggerAuthorGuard {
     fn set(
         multi_user: &Arc<crate::runtime::multi_user::MultiUserContext>,
-        author: Option<vanora_protocol::MessageAuthor>,
+        author: Option<crate::protocol::MessageAuthor>,
     ) -> Self {
         multi_user.set_active_trigger_author(author);
         Self {
@@ -266,7 +266,7 @@ impl AgentSession {
             input.images,
             input.kind,
             input.author,
-            Some(vanora_protocol::MessageIntent::Command),
+            Some(crate::protocol::MessageIntent::Command),
             cancellation,
             sink,
         )
@@ -441,8 +441,8 @@ impl AgentSession {
         prompt: String,
         images: Vec<ImageContent>,
         kind: model::UserInputKind,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: Option<vanora_protocol::MessageIntent>,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: Option<crate::protocol::MessageIntent>,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<PromptRunResult>
@@ -498,7 +498,7 @@ impl AgentSession {
                 (input.text.as_str(), input.author.as_ref())
             };
             let class = if cancellation.is_cancelled() {
-                vanora_protocol::RoomMessageClass::Command
+                crate::protocol::RoomMessageClass::Command
             } else {
                 Box::pin(crate::runtime::multi_user::classify_room_message(
                     &self.provider,
@@ -514,11 +514,11 @@ impl AgentSession {
                 .await
             };
             match class {
-                vanora_protocol::RoomMessageClass::Chitchat => {
+                crate::protocol::RoomMessageClass::Chitchat => {
                     let message = initial_input
                         .take()
                         .expect("initial input present")
-                        .into_message_with_class(Some(vanora_protocol::RoomMessageClass::Chitchat));
+                        .into_message_with_class(Some(crate::protocol::RoomMessageClass::Chitchat));
                     let entry_ids =
                         active_message_entry_ids(self.persistence.as_ref(), &self.read_snapshot)?;
                     append_conversation_message(
@@ -550,16 +550,16 @@ impl AgentSession {
                     // Another input arrived while classifying; run the queued pass.
                     (
                         crate::runtime::multi_user::SuperAgentTurnMode::Command,
-                        Some(vanora_protocol::RoomMessageClass::Chitchat),
+                        Some(crate::protocol::RoomMessageClass::Chitchat),
                     )
                 }
-                vanora_protocol::RoomMessageClass::Advise => (
+                crate::protocol::RoomMessageClass::Advise => (
                     crate::runtime::multi_user::SuperAgentTurnMode::Advise,
-                    Some(vanora_protocol::RoomMessageClass::Advise),
+                    Some(crate::protocol::RoomMessageClass::Advise),
                 ),
-                vanora_protocol::RoomMessageClass::Command => (
+                crate::protocol::RoomMessageClass::Command => (
                     crate::runtime::multi_user::SuperAgentTurnMode::Command,
-                    Some(vanora_protocol::RoomMessageClass::Command),
+                    Some(crate::protocol::RoomMessageClass::Command),
                 ),
             }
         } else if multi_user_active {
@@ -1352,8 +1352,8 @@ impl AgentSession {
         &mut self,
         prompt: String,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: Option<vanora_protocol::MessageIntent>,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: Option<crate::protocol::MessageIntent>,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<PromptRunResult>
@@ -1365,11 +1365,11 @@ impl AgentSession {
         }
         let (prompt, resolved_intent) = crate::runtime::multi_user::parse_message_shortcut(
             &prompt,
-            intent.unwrap_or(vanora_protocol::MessageIntent::Auto),
+            intent.unwrap_or(crate::protocol::MessageIntent::Auto),
         );
         let intent =
-            (resolved_intent != vanora_protocol::MessageIntent::Auto).then_some(resolved_intent);
-        if intent == Some(vanora_protocol::MessageIntent::ChatOnly)
+            (resolved_intent != crate::protocol::MessageIntent::Auto).then_some(resolved_intent);
+        if intent == Some(crate::protocol::MessageIntent::ChatOnly)
             && prompt.trim().is_empty()
             && images.is_empty()
         {
@@ -1377,7 +1377,7 @@ impl AgentSession {
         }
         let can_control = author.as_ref().is_none_or(|a| a.role.can_control_session());
         let allow_expansion =
-            can_control && intent != Some(vanora_protocol::MessageIntent::ChatOnly);
+            can_control && intent != Some(crate::protocol::MessageIntent::ChatOnly);
         let prompt = if allow_expansion {
             let Some(prompt) = self.try_plugin_command(prompt).await? else {
                 return Ok(PromptRunResult { silent: false });
@@ -1584,8 +1584,8 @@ mod queue_tests {
     #[tokio::test]
     async fn queued_plugin_command_executes_at_turn_boundary() {
         let directory = tempfile::tempdir().unwrap();
-        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
-        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+        let mut spec = crate::wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = crate::wasm_host::component_builder::ScriptedAction::ok(
             serde_json::json!({
                 "commands": [{ "name": "greet", "description": "Greet" }]
             })
@@ -1593,12 +1593,12 @@ mod queue_tests {
         );
         spec.commands.insert(
             "greet".to_owned(),
-            vanora_wasm_host::component_builder::ScriptedAction::ok(
+            crate::wasm_host::component_builder::ScriptedAction::ok(
                 serde_json::json!({ "prompt": "Handled Ada" }).to_string(),
             ),
         );
         let wasm =
-            vanora_wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
+            crate::wasm_host::component_builder::build_json_scripted_component(&spec).unwrap();
         std::fs::write(directory.path().join("plugin.wasm"), wasm).unwrap();
         let manifest: plugins::PluginManifest = serde_json::from_value(serde_json::json!({
             "apiVersion": 2,

@@ -12,13 +12,13 @@ use std::{
     },
 };
 
-use crate::runtime::MultiUserContext;
-use axum::http::StatusCode;
-use serde_json::json;
-use vanora_protocol::{
+use crate::protocol::{
     EVENT_SESSION_PARTICIPANTS_CHANGED, MessageAuthor, ParticipantRole, SessionParticipant,
     validate_participant_name,
 };
+use crate::runtime::MultiUserContext;
+use axum::http::StatusCode;
+use serde_json::json;
 
 use crate::server::{
     access::AuthenticatedPrincipal, grants::SessionGrantPermission, sessions::SessionEventHub,

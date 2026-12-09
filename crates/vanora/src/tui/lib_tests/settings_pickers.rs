@@ -174,7 +174,7 @@ fn image_auto_resize_request_and_completion_update_status() {
 #[test]
 fn remote_image_auto_resize_renders_the_connected_core_value() {
     let mut app = test_app();
-    app.remote_access = Some(vanora_client::RemoteAccess::Owner);
+    app.remote_access = Some(crate::client::RemoteAccess::Owner);
     app.auto_resize_images = false;
     assert_eq!(
         settings_row_value(&app, SettingsRow::AutoResizeImages),

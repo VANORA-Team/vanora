@@ -8,18 +8,18 @@ use std::{
     sync::Arc,
 };
 
-use serde_json::{Value, json};
-use tempfile::tempdir;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
-use vanora_wasm_host::{
+use crate::wasm_host::{
     ContextProjectionPatch, HostHttpRequest, QueueMode,
     component_builder::{
         ScriptedAction, ScriptedContextAction, ScriptedPluginSpec, ScriptedUnitAction,
         build_json_scripted_component,
     },
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
 };
 
 use super::*;

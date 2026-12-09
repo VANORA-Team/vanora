@@ -1,7 +1,7 @@
 //! Paired hosts saved by this controller and devices authorized by the local Core.
 
+use crate::protocol::lan::PairedDevice;
 use uuid::Uuid;
-use vanora_protocol::lan::PairedDevice;
 
 use super::*;
 

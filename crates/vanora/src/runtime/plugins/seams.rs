@@ -9,11 +9,11 @@ use std::{
     time::Duration,
 };
 
+use crate::wasm_host::HostHttpRequest;
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vanora_wasm_host::HostHttpRequest;
 
 use super::{
     PluginActions, PluginError, PluginErrorCode, PluginId, PluginManager, PluginResult,

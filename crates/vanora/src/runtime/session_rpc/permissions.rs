@@ -1,27 +1,27 @@
 //! Permission settings shared by stdio and WebSocket session RPC.
 
+use crate::protocol::{PermissionPreset as RpcPermissionPreset, PermissionSettings};
 use anyhow::{Result, bail};
-use vanora_protocol::{PermissionPreset as RpcPermissionPreset, PermissionSettings};
 
 use crate::runtime::AgentSession;
 
 fn core_permission_preset(
-    preset: vanora_protocol::PermissionPreset,
+    preset: crate::protocol::PermissionPreset,
 ) -> crate::runtime::permissions::PermissionPreset {
     match preset {
-        vanora_protocol::PermissionPreset::AskForApproval => {
+        crate::protocol::PermissionPreset::AskForApproval => {
             crate::runtime::permissions::PermissionPreset::AskForApproval
         }
-        vanora_protocol::PermissionPreset::ApproveForMe => {
+        crate::protocol::PermissionPreset::ApproveForMe => {
             crate::runtime::permissions::PermissionPreset::ApproveForMe
         }
-        vanora_protocol::PermissionPreset::FullAccess => {
+        crate::protocol::PermissionPreset::FullAccess => {
             crate::runtime::permissions::PermissionPreset::FullAccess
         }
-        vanora_protocol::PermissionPreset::ReadOnly => {
+        crate::protocol::PermissionPreset::ReadOnly => {
             crate::runtime::permissions::PermissionPreset::ReadOnly
         }
-        vanora_protocol::PermissionPreset::Custom => {
+        crate::protocol::PermissionPreset::Custom => {
             crate::runtime::permissions::PermissionPreset::Custom
         }
     }
@@ -33,9 +33,9 @@ fn core_permission_preset(
 /// silently overwrite the caller's axes with defaults; a client that wants
 /// individual axes must send `set_permissions` instead.
 pub fn permission_preset_from_command(
-    preset: vanora_protocol::PermissionPreset,
+    preset: crate::protocol::PermissionPreset,
 ) -> Result<crate::runtime::permissions::PermissionPreset> {
-    if preset == vanora_protocol::PermissionPreset::Custom {
+    if preset == crate::protocol::PermissionPreset::Custom {
         bail!(
             "set_permission_preset cannot apply \"custom\" because it carries no permission bundle; send set_permissions with explicit axes instead"
         );
@@ -63,16 +63,16 @@ pub fn rpc_permission_preset(
 }
 
 fn core_sandbox_mode(
-    mode: vanora_protocol::SandboxMode,
+    mode: crate::protocol::SandboxMode,
 ) -> crate::runtime::permissions::SandboxMode {
     match mode {
-        vanora_protocol::SandboxMode::ReadOnly => {
+        crate::protocol::SandboxMode::ReadOnly => {
             crate::runtime::permissions::SandboxMode::ReadOnly
         }
-        vanora_protocol::SandboxMode::WorkspaceWrite => {
+        crate::protocol::SandboxMode::WorkspaceWrite => {
             crate::runtime::permissions::SandboxMode::WorkspaceWrite
         }
-        vanora_protocol::SandboxMode::DangerFullAccess => {
+        crate::protocol::SandboxMode::DangerFullAccess => {
             crate::runtime::permissions::SandboxMode::DangerFullAccess
         }
     }
@@ -80,16 +80,16 @@ fn core_sandbox_mode(
 
 fn rpc_sandbox_mode(
     mode: crate::runtime::permissions::SandboxMode,
-) -> vanora_protocol::SandboxMode {
+) -> crate::protocol::SandboxMode {
     match mode {
         crate::runtime::permissions::SandboxMode::ReadOnly => {
-            vanora_protocol::SandboxMode::ReadOnly
+            crate::protocol::SandboxMode::ReadOnly
         }
         crate::runtime::permissions::SandboxMode::WorkspaceWrite => {
-            vanora_protocol::SandboxMode::WorkspaceWrite
+            crate::protocol::SandboxMode::WorkspaceWrite
         }
         crate::runtime::permissions::SandboxMode::DangerFullAccess => {
-            vanora_protocol::SandboxMode::DangerFullAccess
+            crate::protocol::SandboxMode::DangerFullAccess
         }
     }
 }
@@ -108,13 +108,13 @@ pub fn rpc_permission_settings(
 /// Apply RPC preset and axis overrides to the current settings.
 pub fn updated_permission_axes(
     current: crate::runtime::permissions::PermissionAxes,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    preset: Option<crate::protocol::PermissionPreset>,
+    sandbox_mode: Option<crate::protocol::SandboxMode>,
+    approval_policy: Option<crate::protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
 ) -> crate::runtime::permissions::PermissionAxes {
     let mut axes = match preset {
-        Some(vanora_protocol::PermissionPreset::Custom) | None => current,
+        Some(crate::protocol::PermissionPreset::Custom) | None => current,
         Some(preset) => core_permission_preset(preset).axes(),
     };
     if let Some(mode) = sandbox_mode {
@@ -133,9 +133,9 @@ pub fn updated_permission_axes(
 /// axes on top.
 pub fn apply_permission_settings(
     agent: &mut AgentSession,
-    preset: Option<vanora_protocol::PermissionPreset>,
-    sandbox_mode: Option<vanora_protocol::SandboxMode>,
-    approval_policy: Option<vanora_protocol::ApprovalPolicy>,
+    preset: Option<crate::protocol::PermissionPreset>,
+    sandbox_mode: Option<crate::protocol::SandboxMode>,
+    approval_policy: Option<crate::protocol::ApprovalPolicy>,
     auto_review: Option<bool>,
 ) -> Result<()> {
     let axes = updated_permission_axes(
@@ -156,19 +156,19 @@ mod tests {
     fn permission_preset_rpc_values_map_to_core_presets() {
         for (rpc, core) in [
             (
-                vanora_protocol::PermissionPreset::AskForApproval,
+                crate::protocol::PermissionPreset::AskForApproval,
                 crate::runtime::permissions::PermissionPreset::AskForApproval,
             ),
             (
-                vanora_protocol::PermissionPreset::ApproveForMe,
+                crate::protocol::PermissionPreset::ApproveForMe,
                 crate::runtime::permissions::PermissionPreset::ApproveForMe,
             ),
             (
-                vanora_protocol::PermissionPreset::FullAccess,
+                crate::protocol::PermissionPreset::FullAccess,
                 crate::runtime::permissions::PermissionPreset::FullAccess,
             ),
             (
-                vanora_protocol::PermissionPreset::ReadOnly,
+                crate::protocol::PermissionPreset::ReadOnly,
                 crate::runtime::permissions::PermissionPreset::ReadOnly,
             ),
         ] {

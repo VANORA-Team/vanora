@@ -1,7 +1,4 @@
 //! The setup wizard's backend against fake platform APIs and the echo adapter.
-//!
-//! The `vanora` app always builds the IM bridge, so these tests carry no
-//! `vanora-im` feature gate.
 
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 
@@ -14,7 +11,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::timeout};
-use vanora_im::setup::{self, Probe, ProbeEvent};
+use vanora::im::setup::{self, Probe, ProbeEvent};
 
 const WAIT: Duration = Duration::from_secs(20);
 const TELEGRAM_TOKEN: &str = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
@@ -329,7 +326,7 @@ async fn a_probe_pairs_through_the_echo_adapter_and_confirms_in_the_chat() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_probe_rejects_group_messages_and_substring_stuffing_and_stops_on_match() {
-    use vanora_im::channel::{
+    use vanora::im::channel::{
         AdapterRecord, Capabilities, ChatKind, ChatRef, Hello, MessageEvent, PROTOCOL_VERSION,
         Sender,
     };

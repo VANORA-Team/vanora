@@ -1090,7 +1090,7 @@ pub(crate) fn handle_tui_fork_command(
 pub(crate) fn install_fork_targets(
     app: &mut App,
     session_id: SessionId,
-    messages: std::result::Result<Vec<vanora_protocol::ForkMessage>, String>,
+    messages: std::result::Result<Vec<crate::protocol::ForkMessage>, String>,
 ) {
     let messages = match messages {
         Ok(messages) => messages,
@@ -2564,7 +2564,7 @@ pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prom
 pub(crate) fn open_project_plugin_trust_picker(
     app: &mut App,
     workspace: PathBuf,
-    snapshot: vanora_protocol::ProjectPluginTrust,
+    snapshot: crate::protocol::ProjectPluginTrust,
 ) {
     if snapshot.plugins.is_empty() {
         app.status = "No project plugins to trust".to_owned();
@@ -2579,7 +2579,7 @@ pub(crate) fn open_project_plugin_trust_picker(
 pub(crate) fn request_remote_project_plugin_trust(
     tab: &mut Tab,
     client: &RemoteServerClient,
-    update: Option<vanora_protocol::ProjectPluginTrustUpdate>,
+    update: Option<crate::protocol::ProjectPluginTrustUpdate>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let Some(session_id) = tab.remote_session_id.clone() else {
@@ -2601,9 +2601,9 @@ pub(crate) fn request_remote_project_plugin_trust(
                 .await
                 .map_err(|error| {
                     if error
-                        .downcast_ref::<vanora_client::RemoteServerHttpError>()
+                        .downcast_ref::<crate::client::RemoteServerHttpError>()
                         .and_then(|error| error.code())
-                        == Some(vanora_client::RemoteServerHttpErrorCode::ProjectPluginTrustChanged)
+                        == Some(crate::client::RemoteServerHttpErrorCode::ProjectPluginTrustChanged)
                     {
                         "Core project plugins changed. Open /trust to review them again".to_owned()
                     } else {

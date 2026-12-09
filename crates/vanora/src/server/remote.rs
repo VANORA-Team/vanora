@@ -1,5 +1,11 @@
 //! Authenticated WebSocket transport for one attached session.
 
+use crate::protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
+use crate::protocol::{
+    EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
+};
 use crate::runtime::{
     BackgroundSubagentSnapshot, BackgroundSubagentStatus, EntryId, MAX_BACKGROUND_SUBAGENT_TASKS,
     MAX_SUBAGENT_TASKS, SessionForkPosition, SessionId, SubagentStepSnapshot,
@@ -14,12 +20,6 @@ use futures_util::stream::FuturesUnordered;
 use serde::Deserialize;
 use std::{sync::Arc, sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration};
 use tokio::{sync::broadcast, sync::mpsc, sync::oneshot, sync::watch, time::Instant};
-use vanora_protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
-use vanora_protocol::{
-    EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
-    RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
-};
 
 use crate::server::access::{
     AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
@@ -522,7 +522,7 @@ async fn websocket_connection(
     (sessions, host_tasks): (SessionManager, crate::server::host_tasks::HostTasks),
     grants: Arc<SessionGrantStore>,
     principal: AuthenticatedPrincipal,
-    author: vanora_protocol::MessageAuthor,
+    author: crate::protocol::MessageAuthor,
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
 ) {
@@ -1180,7 +1180,7 @@ async fn dispatch_requests(
                 id.clone(),
                 "new_session",
                 Some(
-                    serde_json::to_value(vanora_protocol::NewSessionResult {
+                    serde_json::to_value(crate::protocol::NewSessionResult {
                         cancelled: false,
                         session_id: Some(session.session_id().to_string()),
                     })
@@ -1660,7 +1660,7 @@ mod tests {
                 get(|| async {
                     axum::Json(json!({
                         "status": "ok",
-                        "protocolVersion": vanora_protocol::PROTOCOL_VERSION,
+                        "protocolVersion": crate::protocol::PROTOCOL_VERSION,
                     }))
                 }),
             )
@@ -1676,7 +1676,7 @@ mod tests {
 
         let session_text = session_id.to_string();
         let paired_client =
-            vanora_client::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
+            crate::client::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
         let (mut paired_writer, mut paired_reader) = paired_client
             .connect_session(&session_text)
             .await
@@ -1709,7 +1709,7 @@ mod tests {
         assert!(!paired_out.exists());
         paired_writer.close().await.unwrap();
 
-        let owner_client = vanora_client::RemoteServerClient::new(&url, &owner_token).unwrap();
+        let owner_client = crate::client::RemoteServerClient::new(&url, &owner_token).unwrap();
         let (mut owner_writer, mut owner_reader) = owner_client
             .connect_session(&session_text)
             .await
@@ -1766,7 +1766,7 @@ mod tests {
             RpcCommand::ReloadWorkspaceResources { id: None },
             RpcCommand::SetPermissionPreset {
                 id: None,
-                preset: vanora_protocol::PermissionPreset::FullAccess,
+                preset: crate::protocol::PermissionPreset::FullAccess,
             },
             RpcCommand::SetPermissions {
                 id: None,

@@ -1046,7 +1046,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         }
     }
 
-    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         let mut processes = self.tracker.snapshots();
         processes.extend(self.local.background_processes());
         processes.sort_by_key(|process| std::cmp::Reverse(process.started_at_ms));

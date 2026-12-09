@@ -554,7 +554,7 @@ pub(crate) struct App {
     pub(crate) queue_modes_initialized: bool,
     pub(crate) workspace_root: Option<PathBuf>,
     /// Live connected participants in a shared remote session.
-    pub(crate) participants: Vec<vanora_protocol::SessionParticipant>,
+    pub(crate) participants: Vec<crate::protocol::SessionParticipant>,
     pub(crate) bash_running: bool,
     /// The `!` command still running, streamed above the transcript tail until it finishes.
     pub(crate) live_bash: Option<LiveBash>,

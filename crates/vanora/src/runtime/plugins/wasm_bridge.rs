@@ -7,15 +7,15 @@ use std::{
     time::Duration,
 };
 
+use crate::wasm_host::{
+    BoxFuture, HostBridge, HostHttpRequest, HostHttpResponse, KvScope, PluginKvConfig,
+    PluginKvStore, QueueMode, SecretBroker, WasmError, WasmErrorCode, WasmResult,
+};
 use futures_util::StreamExt as _;
 use indexmap::IndexMap;
 use reqwest::{Method, Url, header::HeaderName, header::HeaderValue, redirect::Policy};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vanora_wasm_host::{
-    BoxFuture, HostBridge, HostHttpRequest, HostHttpResponse, KvScope, PluginKvConfig,
-    PluginKvStore, QueueMode, SecretBroker, WasmError, WasmErrorCode, WasmResult,
-};
 
 use super::{
     PluginActions, PluginError, PluginErrorCode, PluginId, PluginPermissions,
@@ -420,7 +420,7 @@ impl HostBridge for WasmHostBridge {
                 WasmError::unsupported("ask-user requires a connected interaction frontend")
             })?;
             let questions = parse_plugin_ask_questions(questions_json)?;
-            vanora_protocol::ask::validate_questions(&questions).map_err(|err| {
+            crate::protocol::ask::validate_questions(&questions).map_err(|err| {
                 WasmError::invalid_params(format!("invalid ask-user questions: {err}"))
             })?;
 

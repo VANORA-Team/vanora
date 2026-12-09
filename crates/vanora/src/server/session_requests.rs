@@ -1,5 +1,6 @@
 //! Retryable owner requests to create or fork a session.
 
+use crate::protocol::MAX_RPC_REQUEST_ID_BYTES;
 use crate::runtime::{EntryId, SessionError, SessionForkPosition, SessionId};
 use axum::{
     Json,
@@ -9,7 +10,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vanora_protocol::MAX_RPC_REQUEST_ID_BYTES;
 
 use crate::server::{
     ServerState, SessionHttpError, created_session_response, fork_session_http_error,

@@ -3,7 +3,7 @@
 `vanora serve` runs a single long-lived headless server hosting in-process async
 `AgentSession` workers (one per session). Work is serialized within each
 session while distinct sessions progress concurrently. Clients interact over
-HTTP(S) and WebSocket (`vanora-protocol`, protocol version `4`, subprotocol
+HTTP(S) and WebSocket (`vanora::protocol`, protocol version `4`, subprotocol
 `vanora.v4`).
 
 For a single local agent subprocess, use `vanora --mode rpc`
@@ -241,13 +241,13 @@ unfinished marker report `interrupted`.
 | `~/.vanora/rpc-requests.sqlite` | RPC idempotency fingerprints, session request reservations, prompt run state, archive timestamps. |
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
 
-### Rust client (`vanora-client`)
+### Rust client (`vanora::client`)
 
 Add custom private CA roots (in addition to WebPKI/OS roots, preserving full
 hostname and chain verification) with `RemoteServerClient::with_additional_ca_pem`:
 
 ```rust,no_run
-use vanora_client::RemoteServerClient;
+use vanora::client::RemoteServerClient;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_bundle = std::fs::read("/path/to/private-ca.pem")?;
@@ -267,7 +267,7 @@ entries populate `snapshot.flat_entries` with an empty `snapshot.tree.tree`), or
 load older pages with `RemoteServerClient::session_history_before`.
 
 ```rust,no_run
-use vanora_client::{
+use vanora::client::{
     RemoteServerClient, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };

@@ -4,15 +4,15 @@ pub mod permissions;
 
 use std::num::NonZeroUsize;
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use vanora_protocol::{
+use crate::protocol::{
     GetEntriesResult, GetForkMessagesResult, GetHtmlPreviewResult, GetLastAssistantTextResult,
     GetMessagesResult, GetSessionStatsResult, GetTreeResult, MAX_RPC_TREE_JSON_DEPTH,
     MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcResponse, SessionStatsTokens,
     TARGET_SESSION_HISTORY_PAGE_BYTES,
 };
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::runtime::pi_events::pi_usage;
 use crate::runtime::{
@@ -80,10 +80,10 @@ pub fn public_model_info(mut model: Value) -> Value {
 /// Serve the current scope from the snapshot a frontend can read during a turn.
 pub fn model_scope_read_response(
     id: Option<String>,
-    models: &[vanora_protocol::RpcScopedModel],
+    models: &[crate::protocol::RpcScopedModel],
     catalog: Option<&std::result::Result<Vec<Value>, String>>,
 ) -> RpcResponse {
-    let command = vanora_protocol::COMMAND_GET_SCOPED_MODELS;
+    let command = crate::protocol::COMMAND_GET_SCOPED_MODELS;
     match catalog {
         Some(Ok(available)) => {
             let available = available
@@ -107,7 +107,7 @@ pub fn model_scope_read_response(
 pub async fn replace_session_model_scope(
     session: &mut crate::runtime::AgentSession,
     catalog: Option<&std::result::Result<Vec<Value>, String>>,
-    models: &[vanora_protocol::RpcScopedModel],
+    models: &[crate::protocol::RpcScopedModel],
     save_default: bool,
     defaults: Option<&std::sync::Arc<crate::runtime::ScopedModelDefaults>>,
 ) -> Result<bool> {
@@ -149,9 +149,9 @@ pub async fn replace_session_model_scope(
 }
 
 /// Build the event shared by JSONL and WebSocket scope observers.
-pub fn model_scope_changed_event(models: &[vanora_protocol::RpcScopedModel]) -> Value {
+pub fn model_scope_changed_event(models: &[crate::protocol::RpcScopedModel]) -> Value {
     json!({
-        "type": vanora_protocol::EVENT_SCOPED_MODELS_CHANGED,
+        "type": crate::protocol::EVENT_SCOPED_MODELS_CHANGED,
         "models": models,
     })
 }
@@ -176,7 +176,7 @@ pub async fn session_tree_mutation_response(
                 .navigate_tree(id, options.clone())
                 .await
                 .and_then(|result| {
-                    Ok(serde_json::to_value(vanora_protocol::NavigateTreeReply {
+                    Ok(serde_json::to_value(crate::protocol::NavigateTreeReply {
                         changed: result.changed,
                         editor_text: result.editor_text,
                     })?)
@@ -185,9 +185,9 @@ pub async fn session_tree_mutation_response(
         },
         RpcCommand::Undo { options, .. } | RpcCommand::Redo { options, .. } => {
             let direction = if matches!(command, RpcCommand::Undo { .. }) {
-                vanora_protocol::UndoDirection::Undo
+                crate::protocol::UndoDirection::Undo
             } else {
-                vanora_protocol::UndoDirection::Redo
+                crate::protocol::UndoDirection::Redo
             };
             session
                 .undo_or_redo(direction, options.clone())
@@ -219,10 +219,10 @@ pub fn undo_queued_prompt_response(
         return None;
     }
     let prompt = queue.take_undo_prompt()?;
-    let reply = vanora_protocol::UndoReply::QueuedPrompt { prompt };
+    let reply = crate::protocol::UndoReply::QueuedPrompt { prompt };
     Some(RpcResponse::success(
         command.id().map(str::to_owned),
-        vanora_protocol::COMMAND_UNDO,
+        crate::protocol::COMMAND_UNDO,
         Some(json!(reply)),
     ))
 }
@@ -325,10 +325,10 @@ pub fn subagent_control_response(
             ..
         } => {
             let behavior = match mode.unwrap_or_default() {
-                vanora_protocol::SubagentMessageMode::Steer => {
+                crate::protocol::SubagentMessageMode::Steer => {
                     crate::runtime::PromptBehavior::Steer
                 }
-                vanora_protocol::SubagentMessageMode::FollowUp => {
+                crate::protocol::SubagentMessageMode::FollowUp => {
                     crate::runtime::PromptBehavior::FollowUp
                 }
             };
@@ -374,7 +374,7 @@ pub fn subagent_control_response(
         Ok(message) => RpcResponse::success(
             id,
             name,
-            Some(json!(vanora_protocol::SessionMessageReply { message })),
+            Some(json!(crate::protocol::SessionMessageReply { message })),
         ),
         Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
     })
@@ -387,7 +387,7 @@ pub async fn reload_workspace_response(
     id: Option<String>,
     include_host_paths: bool,
 ) -> RpcResponse {
-    use vanora_protocol::{COMMAND_RELOAD_WORKSPACE_RESOURCES, ReloadWorkspaceResourcesResult};
+    use crate::protocol::{COMMAND_RELOAD_WORKSPACE_RESOURCES, ReloadWorkspaceResourcesResult};
 
     match session.reload_workspace_resources().await {
         Ok(context_changed) => {
@@ -429,7 +429,7 @@ pub fn session_runtime_response(
             .team_message_receipt(target, message, mode)
             .and_then(|message| {
                 Ok(serde_json::to_value(
-                    vanora_protocol::SessionMessageReply { message },
+                    crate::protocol::SessionMessageReply { message },
                 )?)
             }),
         RpcCommand::SendSubagentMessage { .. }
@@ -456,19 +456,19 @@ pub fn session_runtime_response(
 pub fn session_tree_change_event(response: &RpcResponse) -> Option<Value> {
     let data = response.data.as_ref().filter(|_| response.success)?;
     match response.command.as_str() {
-        vanora_protocol::COMMAND_SET_ENTRY_LABEL => Some(json!({
-            "type": vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED,
+        crate::protocol::COMMAND_SET_ENTRY_LABEL => Some(json!({
+            "type": crate::protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED,
             "entryLabel": data,
         })),
-        vanora_protocol::COMMAND_UNDO | vanora_protocol::COMMAND_REDO
+        crate::protocol::COMMAND_UNDO | crate::protocol::COMMAND_REDO
             if data["status"] == "applied" =>
         {
             Some(json!({
-                "type": vanora_protocol::EVENT_SESSION_HISTORY_CHANGED,
+                "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
             }))
         }
-        vanora_protocol::COMMAND_NAVIGATE_TREE if data["changed"] == true => Some(json!({
-            "type": vanora_protocol::EVENT_SESSION_HISTORY_CHANGED,
+        crate::protocol::COMMAND_NAVIGATE_TREE if data["changed"] == true => Some(json!({
+            "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
         })),
         _ => None,
     }

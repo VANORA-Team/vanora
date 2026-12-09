@@ -5,16 +5,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::runtime::{BashExecutionResult, SideAnswer};
-use anyhow::{Context, Result};
-use serde::Serialize;
-use tokio::sync::mpsc;
-use vanora_protocol::{
+use crate::protocol::{
     BrowserControlRequest, RpcInputRecord, RpcOutputRecord, RpcResponse, RpcStdioInput,
     SideQuestionControlRequest,
     commands::{is_known_stdio_record_type, unknown_record_correlation},
     parse_stdio_input, serialize_jsonl_record,
 };
+use crate::runtime::{BashExecutionResult, SideAnswer};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use tokio::sync::mpsc;
 
 use super::lock;
 
@@ -190,7 +190,7 @@ fn read_limited_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_protocol::parse_input_record;
+    use crate::protocol::parse_input_record;
 
     #[test]
     fn unknown_commands_keep_their_request_id_and_name() {

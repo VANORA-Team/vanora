@@ -222,18 +222,18 @@ async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
     let root = directory.path();
     std::fs::write(root.join("original.txt"), "original file").unwrap();
     std::fs::write(root.join("rewritten.txt"), "rewritten file").unwrap();
-    let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
-    spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+    let mut spec = crate::wasm_host::component_builder::ScriptedPluginSpec::new();
+    spec.activate = crate::wasm_host::component_builder::ScriptedAction::ok(
         json!({ "events": ["tool_call", "tool_result"] }).to_string(),
     );
     spec.hooks.insert(
         "tool_call".to_owned(),
-        vanora_wasm_host::component_builder::ScriptedAction::Sequence {
+        crate::wasm_host::component_builder::ScriptedAction::Sequence {
             steps: vec![
-                vanora_wasm_host::component_builder::ScriptedAction::ok(
+                crate::wasm_host::component_builder::ScriptedAction::ok(
                     r#"{"block":true,"reason":"denied by hook"}"#,
                 ),
-                vanora_wasm_host::component_builder::ScriptedAction::ok(
+                crate::wasm_host::component_builder::ScriptedAction::ok(
                     r#"{"input":{"path":"rewritten.txt"}}"#,
                 ),
             ],
@@ -241,10 +241,10 @@ async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
     );
     spec.hooks.insert(
         "tool_result".to_owned(),
-        vanora_wasm_host::component_builder::ScriptedAction::Sequence {
+        crate::wasm_host::component_builder::ScriptedAction::Sequence {
             steps: vec![
-                vanora_wasm_host::component_builder::ScriptedAction::ok("{}"),
-                vanora_wasm_host::component_builder::ScriptedAction::ok(
+                crate::wasm_host::component_builder::ScriptedAction::ok("{}"),
+                crate::wasm_host::component_builder::ScriptedAction::ok(
                     r#"{"content":"hooked:rewritten file"}"#,
                 ),
             ],
@@ -264,13 +264,13 @@ async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
     (br $scan)))
 (i32.const 0))
   (func $streq"#;
-    let wat = vanora_wasm_host::component_builder::render_scripted_wat(&spec)
+    let wat = crate::wasm_host::component_builder::render_scripted_wat(&spec)
         .replace("  (func $streq", has_blocked_wat)
         .replace(
             "(i32.load8_u (i32.const 64))",
             "(call $has_blocked (local.get $p_ptr) (local.get $p_len))",
         );
-    let wasm = vanora_wasm_host::component_builder::compile_wat_component(&wat).unwrap();
+    let wasm = crate::wasm_host::component_builder::compile_wat_component(&wat).unwrap();
     std::fs::write(root.join("plugin.wasm"), wasm).unwrap();
     let manifest: crate::runtime::plugins::PluginManifest = serde_json::from_value(json!({
         "apiVersion": 2,

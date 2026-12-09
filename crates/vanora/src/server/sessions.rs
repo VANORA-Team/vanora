@@ -1,5 +1,10 @@
 //! Session workers, supervisors, event hubs, and client attachments.
 
+use crate::protocol::{
+    InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
+    SessionListItem, SessionSnapshotResponse,
+    host_task::{HostTaskExecution, HostTaskRecord},
+};
 use crate::runtime::{
     AgentQueueHandle, AgentSession, BashControlHandle, ComputerUseControl, EntryId, ImageContent,
     InteractionRequest, ModelConfig, ModelRecord, PermissionMode, PromptTemplates, RunConfig,
@@ -23,11 +28,6 @@ use tokio::{
     sync::watch, time::Instant,
 };
 use uuid::Uuid;
-use vanora_protocol::{
-    InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
-    SessionListItem, SessionSnapshotResponse,
-    host_task::{HostTaskExecution, HostTaskRecord},
-};
 
 use crate::runtime::permissions::SandboxMode;
 use crate::runtime::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
@@ -225,7 +225,7 @@ pub(crate) enum WorkerRequest {
 /// Verified caller identity attached to one RPC request entering a worker.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerRequestAuth {
-    pub(crate) author: Option<vanora_protocol::MessageAuthor>,
+    pub(crate) author: Option<crate::protocol::MessageAuthor>,
     pub(crate) is_owner: bool,
 }
 
@@ -2376,7 +2376,7 @@ impl SessionHandle {
 
     pub(crate) fn post_host_task_completion(
         &self,
-        completion: vanora_protocol::host_task::HostTaskCompletion,
+        completion: crate::protocol::host_task::HostTaskCompletion,
     ) -> Result<()> {
         self.queue
             .send_background_input(completion.background_message())

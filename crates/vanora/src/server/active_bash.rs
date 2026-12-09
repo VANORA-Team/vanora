@@ -1,4 +1,4 @@
-use vanora_protocol::SessionActiveBash;
+use crate::protocol::SessionActiveBash;
 
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;

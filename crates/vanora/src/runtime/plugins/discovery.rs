@@ -661,9 +661,9 @@ pub(crate) fn validate_plugin_name(name: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::runtime::plugins::{LockedPluginEntry, PluginsLockFile, write_plugins_lock};
+    use crate::wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
     use std::fs;
     use tempfile::tempdir;
-    use vanora_wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
 
     fn dummy_wasm_bytes(tag: &str) -> Vec<u8> {
         let mut spec = ScriptedPluginSpec::new();

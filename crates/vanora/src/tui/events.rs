@@ -54,16 +54,16 @@ pub(crate) enum UiEvent {
     HostWorkspaceBrowsed {
         name: Arc<str>,
         path: Option<String>,
-        result: std::result::Result<vanora_protocol::workspace::HostWorkspace, String>,
+        result: std::result::Result<crate::protocol::workspace::HostWorkspace, String>,
     },
     HostWorkspaceTrustReview {
         host: Option<Arc<str>>,
         path: String,
-        result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
+        result: std::result::Result<crate::protocol::workspace::WorkspaceTrustStatus, String>,
     },
     HostWorkspaceTrustChanged {
         decision: Option<bool>,
-        result: std::result::Result<vanora_protocol::workspace::WorkspaceTrustStatus, String>,
+        result: std::result::Result<crate::protocol::workspace::WorkspaceTrustStatus, String>,
     },
     HostPairingFinished {
         transport: hosts::HostTransport,
@@ -77,7 +77,7 @@ pub(crate) enum UiEvent {
     ),
     RelayPairingPending {
         invitation_id: String,
-        device: Option<vanora_client::relay::RelayPendingDevice>,
+        device: Option<crate::client::relay::RelayPendingDevice>,
     },
     RelayPairingDecided {
         invitation_id: String,
@@ -114,7 +114,7 @@ pub(crate) enum UiEvent {
         result: ModelCatalogRefreshResult,
     },
     Agent(AgentEvent),
-    ParticipantsChanged(Vec<vanora_protocol::SessionParticipant>),
+    ParticipantsChanged(Vec<crate::protocol::SessionParticipant>),
     WorkflowRuns(Vec<WorkflowRunSnapshot>),
     BackgroundProcesses(Vec<BackgroundProcessSnapshot>),
     SessionMessageResult(String),
@@ -239,10 +239,10 @@ pub(crate) enum UiEvent {
         label_timestamp: Option<String>,
         error: Option<String>,
     },
-    EntryLabelObserved(vanora_protocol::EntryLabelResult),
+    EntryLabelObserved(crate::protocol::EntryLabelResult),
     UndoFinished {
-        direction: vanora_protocol::UndoDirection,
-        result: std::result::Result<vanora_protocol::UndoReply, String>,
+        direction: crate::protocol::UndoDirection,
+        result: std::result::Result<crate::protocol::UndoReply, String>,
     },
     TreeNavigationFinished {
         editor_text: Option<String>,
@@ -256,7 +256,7 @@ pub(crate) enum UiEvent {
     /// The active branch's fork choices, loaded off the event loop.
     ForkTargetsLoaded {
         session_id: SessionId,
-        messages: std::result::Result<Vec<vanora_protocol::ForkMessage>, String>,
+        messages: std::result::Result<Vec<crate::protocol::ForkMessage>, String>,
     },
     /// The history a tree navigation re-read off the event loop. Replies from a
     /// superseded read are dropped.
@@ -274,10 +274,10 @@ pub(crate) enum UiEvent {
         error: Option<String>,
     },
     RemoteWorkspaceReloadFinished(
-        std::result::Result<vanora_protocol::ReloadWorkspaceResourcesResult, String>,
+        std::result::Result<crate::protocol::ReloadWorkspaceResourcesResult, String>,
     ),
     RemoteProjectPluginTrustLoaded(
-        std::result::Result<vanora_protocol::ProjectPluginTrust, String>,
+        std::result::Result<crate::protocol::ProjectPluginTrust, String>,
     ),
     RemoteProjectPluginTrustSaved {
         trusted: bool,
@@ -882,7 +882,7 @@ pub(crate) enum Action {
         name: String,
     },
     DeleteSession(SessionId),
-    SaveRemoteProjectPluginTrust(vanora_protocol::ProjectPluginTrustUpdate),
+    SaveRemoteProjectPluginTrust(crate::protocol::ProjectPluginTrustUpdate),
     CopyLastMessage,
     CopyTranscriptSelection,
     /// Copies the text selected inside a card's viewport.

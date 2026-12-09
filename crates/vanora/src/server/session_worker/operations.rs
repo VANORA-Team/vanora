@@ -2,6 +2,9 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
+use crate::protocol::{
+    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionBashSummary,
+};
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, SessionNameHandle,
     SessionReadHandle, pi_events::PiJsonEventMapper,
@@ -10,9 +13,6 @@ use anyhow::Result;
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use uuid::Uuid;
-use vanora_protocol::{
-    RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionBashSummary,
-};
 
 use crate::server::{
     active_bash,

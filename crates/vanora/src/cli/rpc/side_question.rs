@@ -2,6 +2,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::protocol::{
+    EVENT_SIDE_QUESTION_DELTA, EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START, RpcOutputRecord,
+    RpcResponse, SideQuestionControlRequest,
+};
 use crate::runtime::{
     AgentSession, CancellationToken, SessionReadHandle, SideAnswer, SideQuestionRecord,
     SideQuestionSource,
@@ -9,10 +13,6 @@ use crate::runtime::{
 use anyhow::Result;
 use serde_json::json;
 use tokio::sync::mpsc;
-use vanora_protocol::{
-    EVENT_SIDE_QUESTION_DELTA, EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START, RpcOutputRecord,
-    RpcResponse, SideQuestionControlRequest,
-};
 
 use crate::cli::json_events::pi_usage;
 
@@ -46,7 +46,7 @@ impl SideQuestionManager {
                     return write_failure(
                         output,
                         id,
-                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                        crate::protocol::COMMAND_ASK_SIDE_QUESTION,
                         "a side question needs a question",
                     );
                 }
@@ -56,7 +56,7 @@ impl SideQuestionManager {
                         return write_failure(
                             output,
                             id,
-                            vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                            crate::protocol::COMMAND_ASK_SIDE_QUESTION,
                             format!("{error:#}"),
                         );
                     }
@@ -77,7 +77,7 @@ impl SideQuestionManager {
                     output,
                     RpcResponse::success(
                         id,
-                        vanora_protocol::COMMAND_ASK_SIDE_QUESTION,
+                        crate::protocol::COMMAND_ASK_SIDE_QUESTION,
                         Some(json!({ "questionId": qid })),
                     ),
                 )?;
@@ -135,7 +135,7 @@ impl SideQuestionManager {
                     output,
                     RpcResponse::success(
                         id,
-                        vanora_protocol::COMMAND_CANCEL_SIDE_QUESTION,
+                        crate::protocol::COMMAND_CANCEL_SIDE_QUESTION,
                         Some(json!({ "cancelled": cancelled })),
                     ),
                 )
@@ -148,7 +148,7 @@ impl SideQuestionManager {
                         return write_failure(
                             output,
                             id,
-                            vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
+                            crate::protocol::COMMAND_GET_SIDE_QUESTIONS,
                             format!("{error:#}"),
                         );
                     }
@@ -173,7 +173,7 @@ impl SideQuestionManager {
                     output,
                     RpcResponse::success(
                         id,
-                        vanora_protocol::COMMAND_GET_SIDE_QUESTIONS,
+                        crate::protocol::COMMAND_GET_SIDE_QUESTIONS,
                         Some(json!({ "items": items })),
                     ),
                 )

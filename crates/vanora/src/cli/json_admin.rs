@@ -869,19 +869,19 @@ async fn read_stdin_payload() -> Result<ImSetupStdinPayload> {
     Ok(ImSetupStdinPayload::default())
 }
 
-fn field_kind_str(kind: vanora_im::setup::FieldKind) -> &'static str {
+fn field_kind_str(kind: crate::im::setup::FieldKind) -> &'static str {
     match kind {
-        vanora_im::setup::FieldKind::Secret => "secret",
-        vanora_im::setup::FieldKind::Text => "text",
-        vanora_im::setup::FieldKind::Integer => "integer",
-        vanora_im::setup::FieldKind::ListenAddress => "listen_address",
+        crate::im::setup::FieldKind::Secret => "secret",
+        crate::im::setup::FieldKind::Text => "text",
+        crate::im::setup::FieldKind::Integer => "integer",
+        crate::im::setup::FieldKind::ListenAddress => "listen_address",
     }
 }
 
 pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
     match args.command {
         ImSetupCommand::Platforms => {
-            let platforms = vanora_im::setup::PLATFORMS
+            let platforms = crate::im::setup::PLATFORMS
                 .iter()
                 .map(|platform| {
                     let fields = platform
@@ -894,7 +894,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                                 "label": field.label,
                                 "help": field.help,
                                 "kind": field_kind_str(field.kind),
-                                "secret": field.kind == vanora_im::setup::FieldKind::Secret,
+                                "secret": field.kind == crate::im::setup::FieldKind::Secret,
                                 "required": field.required,
                                 "defaultValue": field.default,
                             })
@@ -929,7 +929,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         ImSetupCommand::Inspect { config } => {
-            let existing = vanora_im::setup::inspect(&config);
+            let existing = crate::im::setup::inspect(&config);
             let channels = existing
                 .channels
                 .iter()
@@ -959,7 +959,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 .or(platform_pos)
                 .or_else(|| payload.platform.clone())
                 .unwrap_or_default();
-            let Some(spec) = vanora_im::setup::platform(&key) else {
+            let Some(spec) = crate::im::setup::platform(&key) else {
                 write_stdout_event(&json!({
                     "ok": false,
                     "error": format!("Unsupported IM platform {key:?}."),
@@ -967,7 +967,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             };
             let (values, _) = payload.into_values();
-            if let Err((focus, message)) = vanora_im::setup::check_values(spec, &values) {
+            if let Err((focus, message)) = crate::im::setup::check_values(spec, &values) {
                 write_stdout_event(&json!({
                     "ok": false,
                     "focus": focus,
@@ -975,7 +975,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 }))?;
                 return Ok(ExitCode::SUCCESS);
             }
-            match vanora_im::setup::verify(spec, &values).await {
+            match crate::im::setup::verify(spec, &values).await {
                 Ok(verified) => {
                     write_stdout_event(&json!({
                         "ok": true,
@@ -1006,7 +1006,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 .or(platform_pos)
                 .or_else(|| payload.platform.clone())
                 .unwrap_or_default();
-            let Some(spec) = vanora_im::setup::platform(&key) else {
+            let Some(spec) = crate::im::setup::platform(&key) else {
                 write_stdout_event(&json!({
                     "type": "error",
                     "error": format!("Unsupported IM platform {key:?}."),
@@ -1019,7 +1019,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                     .entry((*preset_key).to_owned())
                     .or_insert_with(|| (*preset_val).to_owned());
             }
-            if let Err((_, message)) = vanora_im::setup::check_values(spec, &values) {
+            if let Err((_, message)) = crate::im::setup::check_values(spec, &values) {
                 write_stdout_event(&json!({
                     "type": "error",
                     "error": message,
@@ -1028,7 +1028,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
             }
             if spec.adapter == "telegram"
                 && telegram_username.is_none()
-                && let Ok(verified) = vanora_im::setup::verify(spec, &values).await
+                && let Ok(verified) = crate::im::setup::verify(spec, &values).await
             {
                 telegram_username = verified.telegram_username;
                 for (k, v) in verified.learned {
@@ -1036,11 +1036,11 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 }
             }
 
-            let code = vanora_im::setup::pairing_code();
+            let code = crate::im::setup::pairing_code();
             let link = telegram_username
                 .as_deref()
                 .filter(|u| !u.trim().is_empty())
-                .map(|u| vanora_im::setup::telegram_start_url(u, &code));
+                .map(|u| crate::im::setup::telegram_start_url(u, &code));
             write_stdout_event(&json!({
                 "type": "code",
                 "code": code,
@@ -1048,7 +1048,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
             }))?;
 
             let mut probe =
-                match vanora_im::setup::Probe::adapter_for_pairing(spec.adapter, values, &code) {
+                match crate::im::setup::Probe::adapter_for_pairing(spec.adapter, values, &code) {
                     Ok(probe) => probe,
                     Err(error) => {
                         write_stdout_event(&json!({
@@ -1074,7 +1074,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                             break;
                         };
                         match event {
-                            vanora_im::setup::ProbeEvent::Ready { instance, account } => {
+                            crate::im::setup::ProbeEvent::Ready { instance, account } => {
                                 active_instance = instance.clone();
                                 let line = match account {
                                     Some(acc) => format!("Adapter {instance} ({acc}) ready; waiting for direct message..."),
@@ -1085,20 +1085,20 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                                     "line": line,
                                 }))?;
                             }
-                            vanora_im::setup::ProbeEvent::Log(line) => {
+                            crate::im::setup::ProbeEvent::Log(line) => {
                                 write_stdout_event(&json!({
                                     "type": "log",
                                     "line": line,
                                 }))?;
                             }
-                            vanora_im::setup::ProbeEvent::Notice(notice) => {
+                            crate::im::setup::ProbeEvent::Notice(notice) => {
                                 write_stdout_event(&json!({
                                     "type": "log",
                                     "line": notice.message,
                                 }))?;
                             }
-                            vanora_im::setup::ProbeEvent::Message(message) => {
-                                let owner = vanora_im::setup::owner_entry(&active_instance, &message.sender.id);
+                            crate::im::setup::ProbeEvent::Message(message) => {
+                                let owner = crate::im::setup::owner_entry(&active_instance, &message.sender.id);
                                 probe.post(message.chat.clone(), "Paired with Vanora.");
                                 write_stdout_event(&json!({
                                     "type": "paired",
@@ -1109,7 +1109,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                                 }))?;
                                 paired = true;
                             }
-                            vanora_im::setup::ProbeEvent::Stopped(reason) => {
+                            crate::im::setup::ProbeEvent::Stopped(reason) => {
                                 if !paired
                                     && let Some(error) = reason
                                 {
@@ -1135,24 +1135,24 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
         ImSetupCommand::Save { platform, config } => {
             let payload = read_stdin_payload().await?;
             let key = platform.or(payload.platform.clone()).unwrap_or_default();
-            let Some(spec) = vanora_im::setup::platform(&key) else {
+            let Some(spec) = crate::im::setup::platform(&key) else {
                 bail!("Unsupported IM platform {key:?}");
             };
             let storage = match payload.storage.as_deref() {
-                Some("environment" | "env") => vanora_im::setup::SecretStorage::Environment,
-                _ => vanora_im::setup::SecretStorage::ConfigFile,
+                Some("environment" | "env") => crate::im::setup::SecretStorage::Environment,
+                _ => crate::im::setup::SecretStorage::ConfigFile,
             };
             let learned = payload.learned.clone();
             let owners = payload.owners.clone();
             let (values, _) = payload.into_values();
-            let plan = vanora_im::setup::SetupPlan {
+            let plan = crate::im::setup::SetupPlan {
                 platform: spec,
                 values,
                 learned,
                 owners,
                 storage,
             };
-            let saved = vanora_im::setup::save(&config, &plan)?;
+            let saved = crate::im::setup::save(&config, &plan)?;
             write_stdout_event(&json!({
                 "ok": true,
                 "path": saved.path,
@@ -1160,7 +1160,7 @@ pub(crate) async fn run_im_setup(args: ImSetupArgs) -> Result<ExitCode> {
                 "backup": saved.backup,
                 "replacedChannel": saved.replaced_channel,
                 "addedOwners": saved.added_owners,
-                "serveCommand": vanora_im::setup::serve_command(&saved.path),
+                "serveCommand": crate::im::setup::serve_command(&saved.path),
             }))?;
             Ok(ExitCode::SUCCESS)
         }

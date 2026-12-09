@@ -1,5 +1,9 @@
 //! Axum server setup, session HTTP routes, and HTTP error mapping.
 
+use crate::protocol::{
+    MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate,
+    SessionArchiveResponse, SessionListItem, host_task::HostTaskRecord,
+};
 use crate::runtime::{
     EntryId, ImageContent, SessionForkPosition, SessionId, SessionSnapshot, SessionStore,
 };
@@ -22,10 +26,6 @@ use std::{
     time::SystemTime,
 };
 use tokio::{net::TcpListener, sync::broadcast, sync::oneshot};
-use vanora_protocol::{
-    MAX_SESSION_IMPORT_BYTES, PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate,
-    SessionArchiveResponse, SessionListItem, host_task::HostTaskRecord,
-};
 
 use crate::server::access::{
     AuthenticatedPrincipal, active_grant_for_connection, authenticate_host, authorize_host_session,
@@ -292,7 +292,7 @@ async fn serve_inner(
     anyhow::ensure!(
         !lan_pairing
             || address.ip().is_loopback()
-            || vanora_protocol::lan::is_direct_ip(address.ip()),
+            || crate::protocol::lan::is_direct_ip(address.ip()),
         "device pairing requires a private or loopback address"
     );
     if !address.ip().is_loopback() && tls.is_none() {

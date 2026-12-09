@@ -6,13 +6,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::protocol::{RpcCommand, RpcOutputRecord, RpcResponse, RpcScopedModel};
 use crate::runtime::session_rpc::{
     model_scope_changed_event, model_scope_read_response, replace_session_model_scope,
 };
 use crate::runtime::{AgentSession, ScopedModel, ScopedModelDefaults};
 use anyhow::Result;
 use serde_json::json;
-use vanora_protocol::{RpcCommand, RpcOutputRecord, RpcResponse, RpcScopedModel};
 
 use super::{Output, lock, write_failure, write_record, write_response};
 
@@ -88,7 +88,7 @@ pub(super) fn defer_model_scope_update(
         return write_failure(
             output,
             update.id,
-            vanora_protocol::COMMAND_SET_SCOPED_MODELS,
+            crate::protocol::COMMAND_SET_SCOPED_MODELS,
             "too many queued session requests",
         );
     }
@@ -102,7 +102,7 @@ pub(super) async fn apply_model_scope_update(
     output: &Output,
     update: PendingModelScope,
 ) -> Result<()> {
-    let command = vanora_protocol::COMMAND_SET_SCOPED_MODELS;
+    let command = crate::protocol::COMMAND_SET_SCOPED_MODELS;
     let PendingModelScope {
         id,
         models,

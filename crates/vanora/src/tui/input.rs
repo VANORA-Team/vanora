@@ -1792,7 +1792,7 @@ async fn prompt_path_suggestions(
         .unwrap_or_default()
         .into_iter()
         .map(
-            |vanora_protocol::WorkspacePathCompletion {
+            |crate::protocol::WorkspacePathCompletion {
                  path: display_path,
                  is_directory,
              }| {
@@ -2786,7 +2786,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             KeyCode::Enter if dialog.confirmation.is_some() => {
                 let request = crate::tui::undo::UndoRequest {
                     direction: dialog.direction,
-                    options: vanora_protocol::UndoOptions {
+                    options: crate::protocol::UndoOptions {
                         confirmation: dialog.confirmation.clone(),
                         conversation_only: dialog.conversation_only,
                     },
@@ -3298,7 +3298,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     && !picker.signatures.values().any(|status| {
                         matches!(
                             status,
-                            vanora_protocol::PluginSignatureStatus::Verified { .. }
+                            crate::protocol::PluginSignatureStatus::Verified { .. }
                         )
                     })
                 {

@@ -16,7 +16,7 @@ use crate::runtime::host_task_files::Directory as AnchoredDirectory;
 
 const OBJECTIVE: &str = "goal-objective.md";
 // The edit reply must fit the same transport as the submitted text.
-const MAX_OBJECTIVE_BYTES: usize = vanora_protocol::MAX_WEBSOCKET_MESSAGE_BYTES;
+const MAX_OBJECTIVE_BYTES: usize = crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES;
 
 #[derive(Clone)]
 pub(crate) struct GoalFiles {
@@ -174,10 +174,10 @@ impl PreparedGoalFiles {
 
 pub(crate) fn ensure_edit_reply_fits(text: &str) -> Result<()> {
     // Include the JSON-escaped body, response envelope and escaped request ID.
-    let overhead = 256 + 6 * vanora_protocol::MAX_RPC_REQUEST_ID_BYTES;
-    let bytes = vanora_protocol::serialized_json_size(&text)?.saturating_add(overhead);
+    let overhead = 256 + 6 * crate::protocol::MAX_RPC_REQUEST_ID_BYTES;
+    let bytes = crate::protocol::serialized_json_size(&text)?.saturating_add(overhead);
     anyhow::ensure!(
-        bytes <= vanora_protocol::MAX_WEBSOCKET_MESSAGE_BYTES,
+        bytes <= crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES,
         "goal text exceeds the editable RPC response limit"
     );
     Ok(())

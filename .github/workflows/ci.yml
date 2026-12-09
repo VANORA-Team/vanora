@@ -161,7 +161,7 @@ jobs:
           VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
           VANORA_MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_INSTALLER_SIGNING_IDENTITY }}
         run: |
-          bash crates/vanora-computer-use/src/macos/build-installer.sh \
+          bash crates/vanora/src/desktop/macos/build-installer.sh \
             "target/$TARGET/release/vanora" "target/vanora-${TARGET}.pkg"
 
       - name: Release · Install and verify macOS package

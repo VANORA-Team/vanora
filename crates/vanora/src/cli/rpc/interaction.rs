@@ -5,12 +5,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
-use anyhow::Result;
-use vanora_protocol::{
+use crate::protocol::{
     InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcOutputRecord,
 };
+use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
+use anyhow::Result;
 
 use super::{
     lock,
@@ -150,7 +150,7 @@ mod tests {
         let (client, mut receiver) = crate::runtime::InteractionClient::channel();
         let waiting = tokio::spawn(async move {
             client
-                .request(vanora_protocol::InteractionKind::Question {
+                .request(crate::protocol::InteractionKind::Question {
                     question: "Continue?".to_owned(),
                     choices: vec!["yes".to_owned()],
                     questions: Vec::new(),
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(
             handle_interaction_response(
                 id,
-                InteractionResponse::Permission(vanora_protocol::PermissionDecision::Deny),
+                InteractionResponse::Permission(crate::protocol::PermissionDecision::Deny),
                 &pending,
                 &output,
             )

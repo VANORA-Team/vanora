@@ -8,12 +8,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use vanora_protocol::{
+use crate::protocol::{
     host_capacity::{HostTaskLoad, HostTaskTiming},
     host_task::{HostTaskExecution, HostTaskRecord, HostTaskStatus},
 };
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::server::sync::{DatabaseLock, mutex_lock};
 

@@ -22,33 +22,41 @@ agent-client-protocol.workspace = true
 agent-sandbox.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
+aws-config = { workspace = true, optional = true }
+aws-sdk-bedrockruntime = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
 axum.workspace = true
 axum-server.workspace = true
 base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+data-encoding.workspace = true
 dunce.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true
 globset.workspace = true
+google-cloud-auth = { workspace = true, optional = true }
 if-addrs.workspace = true
 ignore.workspace = true
 image.workspace = true
 indexmap.workspace = true
 log.workspace = true
-mdns-sd.workspace = true
+mdns-sd = { workspace = true, features = ["async"] }
 palette.workspace = true
 portable-pty.workspace = true
 qrcode.workspace = true
 ratatui.workspace = true
 rcgen.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["multipart", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
+reqwest = { workspace = true, features = ["multipart", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 ring.workspace = true
 rquickjs.workspace = true
 rusqlite.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
@@ -64,30 +72,31 @@ unicode-segmentation.workspace = true
 unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
-vanora-browser = { path = "../vanora-browser" }
-vanora-client = { path = "../vanora-client" }
-vanora-computer-use = { path = "../vanora-computer-use" }
-vanora-im = { path = "../vanora-im" }
-vanora-protocol = { path = "../vanora-protocol" }
+vanora-plugin-sdk = { path = "../vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
 vanora-tui-sdk = { path = "../vanora-tui-sdk" }
-vanora-wasm-host = { path = "../vanora-wasm-host" }
+wasm-encoder.workspace = true
+wasmtime.workspace = true
+wat.workspace = true
+webpki-roots.workspace = true
+wit-component.workspace = true
+wit-parser.workspace = true
 yaml-rust2.workspace = true
 zstd.workspace = true
-aws-config = { workspace = true, optional = true }
-aws-sdk-bedrockruntime = { workspace = true, optional = true }
-aws-smithy-http-client = { workspace = true, optional = true }
-aws-smithy-runtime-api = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
-google-cloud-auth = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 agent-sandbox = { workspace = true, features = ["linux-programs"] }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+x11rb = { workspace = true, features = ["composite", "res", "xtest"] }
+zbus.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

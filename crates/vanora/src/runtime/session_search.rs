@@ -27,11 +27,11 @@ const MAX_QUERY_CHARS: usize = 200;
 const SNIPPET_CHARS: usize = 240;
 const SNIPPET_CONTEXT_CHARS: usize = 16;
 
-pub use vanora_protocol::session_search::SessionSearchRole;
-pub type SessionSearchHit = vanora_protocol::session_search::SessionSearchHit<SessionId, EntryId>;
+pub use crate::protocol::session_search::SessionSearchRole;
+pub type SessionSearchHit = crate::protocol::session_search::SessionSearchHit<SessionId, EntryId>;
 pub type SessionSearchContext =
-    vanora_protocol::session_search::SessionSearchContext<SessionId, EntryId>;
-pub type SessionSearchEntry = vanora_protocol::session_search::SessionSearchEntry<EntryId>;
+    crate::protocol::session_search::SessionSearchContext<SessionId, EntryId>;
+pub type SessionSearchEntry = crate::protocol::session_search::SessionSearchEntry<EntryId>;
 
 /// Find a case-insensitive literal phrase in saved sessions whose recorded
 /// working directory matches the requested directory. Results are newest

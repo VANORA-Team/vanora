@@ -13,19 +13,19 @@ use axum::{Router, routing::post};
 use common::test_config;
 use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
-use vanora::runtime::{
-    EntryId, ProviderApi, RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingSelection,
-};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionReader, RemoteSessionUpdate,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     EVENT_SUBAGENT_RUNS, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     SessionEventEnvelope,
 };
+use vanora::runtime::{
+    EntryId, ProviderApi, RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingSelection,
+};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-websocket-test-token";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -171,7 +171,7 @@ async fn sandbox_host_status_uses_the_attached_workspace_and_requires_host_crede
 
 #[tokio::test]
 async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
-    use vanora_protocol::{RpcModelScope, RpcScopedModel, RpcThinkingLevel};
+    use vanora::protocol::{RpcModelScope, RpcScopedModel, RpcThinkingLevel};
 
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);
@@ -183,7 +183,7 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
         .available
         .into_iter()
         .map(|model| {
-            serde_json::from_value::<vanora_client::RemoteModel>(model).expect("public model info")
+            serde_json::from_value::<vanora::client::RemoteModel>(model).expect("public model info")
         })
         .filter(|model| model.provider == "openai");
     let first = choices.next().expect("first configured model");
@@ -247,7 +247,7 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
     next_success(&mut editor_reader).await;
     loop {
         if let RpcOutputRecord::SessionEvent(event) = next_record(&mut reader).await
-            && event.event["type"] == vanora_protocol::EVENT_SCOPED_MODELS_CHANGED
+            && event.event["type"] == vanora::protocol::EVENT_SCOPED_MODELS_CHANGED
         {
             assert_eq!(event.event["models"], json!(scope));
             break;
@@ -298,9 +298,9 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
 }
 
 async fn read_remote_scoped_models(
-    writer: &mut vanora_client::RemoteSessionWriter,
+    writer: &mut vanora::client::RemoteSessionWriter,
     reader: &mut RemoteSessionReader,
-) -> vanora_protocol::RpcModelScope {
+) -> vanora::protocol::RpcModelScope {
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels {
             id: None,
@@ -373,9 +373,9 @@ async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries()
     assert!(next_response(&mut full_reader).await.success);
     loop {
         if let RpcOutputRecord::SessionEvent(event) = next_record(&mut owner_reader).await
-            && event.event["type"] == vanora_protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED
+            && event.event["type"] == vanora::protocol::EVENT_IMAGE_AUTO_RESIZE_CHANGED
         {
-            let mut state = vanora_protocol::RpcSessionState::default();
+            let mut state = vanora::protocol::RpcSessionState::default();
             event.state_change().unwrap().unwrap().apply_to(&mut state);
             assert_eq!(state.auto_resize_images, Some(true));
             break;
@@ -503,7 +503,7 @@ async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
 
 #[tokio::test]
 async fn workspace_reload_reads_the_session_workspace_and_notifies_viewers() {
-    use vanora_protocol::{EVENT_WORKSPACE_RESOURCES_RELOADED, ReloadWorkspaceResourcesResult};
+    use vanora::protocol::{EVENT_WORKSPACE_RESOURCES_RELOADED, ReloadWorkspaceResourcesResult};
 
     let server = TestServer::start_with_config(|dir| {
         let mut config = test_config(dir, "chat-latest", ThinkingSelection::Unspecified);
@@ -625,7 +625,7 @@ async fn workspace_reload_reads_the_session_workspace_and_notifies_viewers() {
 
 #[tokio::test]
 async fn writable_tree_updates_the_session_and_notifies_viewers() {
-    use vanora_protocol::{EntryLabelResult, NavigateTreeOptions, NavigateTreeReply};
+    use vanora::protocol::{EntryLabelResult, NavigateTreeOptions, NavigateTreeReply};
 
     let server = TestServer::start().await;
     let store = SessionStore::project(server.directory.path());
@@ -690,7 +690,7 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
 
     loop {
         if let RpcOutputRecord::SessionEvent(event) = next_record(&mut view_reader).await
-            && event.event["type"] == vanora_protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED
+            && event.event["type"] == vanora::protocol::EVENT_SESSION_ENTRY_LABEL_CHANGED
         {
             assert_eq!(event.event["entryLabel"]["label"], "checkpoint");
             break;
@@ -726,7 +726,7 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
 
     loop {
         if let RpcOutputRecord::SessionEvent(event) = next_record(&mut view_reader).await
-            && event.event["type"] == vanora_protocol::EVENT_SESSION_HISTORY_CHANGED
+            && event.event["type"] == vanora::protocol::EVENT_SESSION_HISTORY_CHANGED
         {
             assert_eq!(event.session_id, session_id);
             break;
@@ -1167,7 +1167,7 @@ async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
 
 #[tokio::test]
 async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
-    use vanora_protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+    use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
 
     let server = TestServer::start().await;
     let owner = server.client(OWNER_TOKEN);
@@ -1381,12 +1381,12 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
     for command in [
         RpcCommand::SetPermissionPreset {
             id: Some("host-preset".to_owned()),
-            preset: vanora_protocol::PermissionPreset::FullAccess,
+            preset: vanora::protocol::PermissionPreset::FullAccess,
         },
         RpcCommand::SetPermissions {
             id: Some("host-permissions".to_owned()),
             preset: None,
-            sandbox_mode: Some(vanora_protocol::SandboxMode::DangerFullAccess),
+            sandbox_mode: Some(vanora::protocol::SandboxMode::DangerFullAccess),
             approval_policy: None,
             auto_review: None,
         },
@@ -2028,14 +2028,14 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .expect("read initial HTTP snapshot");
     let (expected_preset, expected_mode, expected_review) = if cfg!(target_os = "macos") {
         (
-            vanora_protocol::PermissionPreset::FullAccess,
-            vanora_protocol::SandboxMode::DangerFullAccess,
+            vanora::protocol::PermissionPreset::FullAccess,
+            vanora::protocol::SandboxMode::DangerFullAccess,
             false,
         )
     } else {
         (
-            vanora_protocol::PermissionPreset::ApproveForMe,
-            vanora_protocol::SandboxMode::WorkspaceWrite,
+            vanora::protocol::PermissionPreset::ApproveForMe,
+            vanora::protocol::SandboxMode::WorkspaceWrite,
             true,
         )
     };
@@ -2067,7 +2067,7 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::SetPermissionPreset {
             id: Some("set-ro".to_owned()),
-            preset: vanora_protocol::PermissionPreset::ReadOnly,
+            preset: vanora::protocol::PermissionPreset::ReadOnly,
         }))
         .await
         .expect("switch to ReadOnly");
@@ -2079,7 +2079,7 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .expect("read updated HTTP snapshot");
     assert_eq!(
         updated.state.permission_preset,
-        Some(vanora_protocol::PermissionPreset::ReadOnly)
+        Some(vanora::protocol::PermissionPreset::ReadOnly)
     );
     assert_eq!(
         updated
@@ -2087,7 +2087,7 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
             .permission
             .expect("updated permission")
             .sandbox_mode,
-        vanora_protocol::SandboxMode::ReadOnly
+        vanora::protocol::SandboxMode::ReadOnly
     );
 
     writer.close().await.expect("close owner");

@@ -109,7 +109,7 @@ pub enum BackgroundInput {
     /// Asynchronous `ask` reply carrying the server-verified participant who answered.
     AuthoredAnswer {
         text: String,
-        author: Option<vanora_protocol::MessageAuthor>,
+        author: Option<crate::protocol::MessageAuthor>,
     },
     Notification(String),
 }
@@ -123,14 +123,14 @@ impl BackgroundInput {
                 images: Vec::new(),
                 kind: model::UserInputKind::User,
                 author,
-                intent: vanora_protocol::MessageIntent::Command,
+                intent: crate::protocol::MessageIntent::Command,
             },
             Self::Notification(text) => model::UserInput {
                 text,
                 images: Vec::new(),
                 kind: model::UserInputKind::Notification,
                 author: None,
-                intent: vanora_protocol::MessageIntent::Command,
+                intent: crate::protocol::MessageIntent::Command,
             },
         }
     }
@@ -244,8 +244,8 @@ enum QueuedInput {
     Raw {
         text: String,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: vanora_protocol::MessageIntent,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: crate::protocol::MessageIntent,
     },
     PluginCommand(String),
 }
@@ -254,8 +254,8 @@ impl QueuedInput {
     fn raw_authored(
         text: String,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: vanora_protocol::MessageIntent,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: crate::protocol::MessageIntent,
     ) -> Self {
         if images.is_empty() {
             Self::Prepared(model::UserInput {
@@ -543,20 +543,20 @@ impl AgentQueueHandle {
             images,
             kind: model::UserInputKind::User,
             author: None,
-            intent: vanora_protocol::MessageIntent::Auto,
+            intent: crate::protocol::MessageIntent::Auto,
         }))
     }
 
     fn queued_raw(&self, text: String, images: Vec<RawImageContent>) -> Result<QueuedInput> {
-        self.queued_raw_authored(text, images, None, vanora_protocol::MessageIntent::Auto)
+        self.queued_raw_authored(text, images, None, crate::protocol::MessageIntent::Auto)
     }
 
     fn queued_raw_authored(
         &self,
         text: String,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        explicit_intent: vanora_protocol::MessageIntent,
+        author: Option<crate::protocol::MessageAuthor>,
+        explicit_intent: crate::protocol::MessageIntent,
     ) -> Result<QueuedInput> {
         let (text, intent) =
             crate::runtime::multi_user::parse_message_shortcut(&text, explicit_intent);
@@ -564,12 +564,12 @@ impl AgentQueueHandle {
             .as_ref()
             .is_none_or(|author| author.role.can_control_session());
         if allow_plugin_commands
-            && intent == vanora_protocol::MessageIntent::Auto
+            && intent == crate::protocol::MessageIntent::Auto
             && self.is_plugin_command(&text)
         {
             return Ok(QueuedInput::PluginCommand(text));
         }
-        let text = if allow_plugin_commands && intent != vanora_protocol::MessageIntent::ChatOnly {
+        let text = if allow_plugin_commands && intent != crate::protocol::MessageIntent::ChatOnly {
             self.expand_prompt(text)?
         } else {
             text
@@ -715,8 +715,8 @@ impl AgentQueueHandle {
         prompt: impl Into<String>,
         images: Vec<RawImageContent>,
         streaming_behavior: Option<PromptBehavior>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: vanora_protocol::MessageIntent,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: crate::protocol::MessageIntent,
     ) -> Result<PromptDisposition> {
         self.enqueue_prompt(
             self.queued_raw_authored(prompt.into(), images, author, intent)?,
@@ -762,7 +762,7 @@ impl AgentQueueHandle {
         &self,
         message: impl Into<String>,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
+        author: Option<crate::protocol::MessageAuthor>,
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::Steer,
@@ -770,7 +770,7 @@ impl AgentQueueHandle {
                 message.into(),
                 images,
                 author,
-                vanora_protocol::MessageIntent::Command,
+                crate::protocol::MessageIntent::Command,
             )?,
         ))
     }
@@ -813,8 +813,8 @@ impl AgentQueueHandle {
         &self,
         message: impl Into<String>,
         images: Vec<RawImageContent>,
-        author: Option<vanora_protocol::MessageAuthor>,
-        intent: vanora_protocol::MessageIntent,
+        author: Option<crate::protocol::MessageAuthor>,
+        intent: crate::protocol::MessageIntent,
     ) -> Result<QueuedInputDisposition> {
         Ok(self.enqueue(
             PromptBehavior::FollowUp,
@@ -823,7 +823,7 @@ impl AgentQueueHandle {
     }
 
     /// Withdraw the most recently submitted prompt across both pending lanes.
-    pub fn take_undo_prompt(&self) -> Option<vanora_protocol::UndoPrompt> {
+    pub fn take_undo_prompt(&self) -> Option<crate::protocol::UndoPrompt> {
         let input = {
             let mut state = queue_lock(&self.0.state);
             let last = |queue: &VecDeque<Arc<EnqueuedInput>>| queue.back().map(|input| input.order);
@@ -836,7 +836,7 @@ impl AgentQueueHandle {
             input
         };
         let input = input.prepare(None);
-        Some(vanora_protocol::UndoPrompt {
+        Some(crate::protocol::UndoPrompt {
             text: input.text,
             images: input
                 .images
@@ -1179,8 +1179,8 @@ mod tests {
     async fn queued_commands_keep_their_text_and_delivery_order() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        let mut spec = vanora_wasm_host::component_builder::ScriptedPluginSpec::new();
-        spec.activate = vanora_wasm_host::component_builder::ScriptedAction::ok(
+        let mut spec = crate::wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = crate::wasm_host::component_builder::ScriptedAction::ok(
             serde_json::json!({
                 "commands": [{ "name": "greet", "description": "Greet" }]
             })
@@ -1188,11 +1188,11 @@ mod tests {
         );
         spec.commands.insert(
             "greet".to_owned(),
-            vanora_wasm_host::component_builder::ScriptedAction::ok(
+            crate::wasm_host::component_builder::ScriptedAction::ok(
                 serde_json::json!({ "prompt": "Hello Ada" }).to_string(),
             ),
         );
-        let wasm = vanora_wasm_host::component_builder::build_json_scripted_component(&spec)?;
+        let wasm = crate::wasm_host::component_builder::build_json_scripted_component(&spec)?;
         std::fs::write(root.join("plugin.wasm"), wasm)?;
         let manifest = serde_json::from_value(serde_json::json!({
             "apiVersion": 2, "id": "greetings", "version": "0.1.0",

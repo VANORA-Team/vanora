@@ -737,7 +737,7 @@ impl ToolCommandExecutor for GuardedToolCommandExecutor {
         self.inner.discard_foreground_session(id);
     }
 
-    fn background_processes(&self) -> Vec<vanora_protocol::BackgroundProcessSnapshot> {
+    fn background_processes(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
         self.inner.background_processes()
     }
 

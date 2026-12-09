@@ -145,7 +145,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-TUI、CLI 和服务端都是 `vanora` 应用模块，共用同一运行时。IM 桥接通过相同的会话 API 接入。工作区锁定直接依赖版本，TLS 使用 `ring`。产品构建使用根目录的 `Cargo.lock` 和三个固定版本的 Git 子模块。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
+根 Cargo 工作区只有两个成员：`vanora` 应用（默认成员）和 `vanora-plugin-sdk`。TUI、CLI、服务端和 IM 桥接都是应用模块，共用一套会话 API。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -153,13 +153,13 @@ TUI、CLI 和服务端都是 `vanora` 应用模块，共用同一运行时。IM 
   <img src="assets/diagrams/architecture-overview-light.svg" alt="Vanora 共享运行时架构图：各前端入口通过应用运行时调度底层能力。" />
 </picture>
 
-| 分层 | Crate |
+| 分层 | 代码 |
 | :--- | :--- |
-| **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [共享运行时](crates/vanora/src/runtime)，包含[会话记录与持久任务存储](crates/vanora/src/runtime/storage) · [`vanora-protocol`](crates/vanora-protocol) |
+| **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [共享运行时](crates/vanora/src/runtime)，包含[会话记录与持久任务存储](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
 | **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · `vanora-tui-sdk` *（子模块）* |
-| **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`vanora-browser`](crates/vanora-browser) · [`vanora-computer-use`](crates/vanora-computer-use) |
-| **服务端、客户端与 IM** | [`src/server`](crates/vanora/src/server) · [`vanora-client`](crates/vanora-client) · [`vanora-im`](crates/vanora-im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
-| **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`vanora-wasm-host`](crates/vanora-wasm-host) · `tenon` *（子模块）* |
+| **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser`](crates/vanora/src/browser) · [`desktop`](crates/vanora/src/desktop) |
+| **服务端、客户端与 IM** | [`src/server`](crates/vanora/src/server) · [`client`](crates/vanora/src/client) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议
 

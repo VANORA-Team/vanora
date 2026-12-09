@@ -1,4 +1,4 @@
-//! Spatiotemporal plugin kernel (`tenon`), WebAssembly Component Model host (`vanora-wasm-host`),
+//! Spatiotemporal plugin kernel (`tenon`), WebAssembly Component Model host ([`crate::wasm_host`]),
 //! capability gates, lockfile state, and 6-layer openness contracts.
 
 use std::{
@@ -2188,11 +2188,11 @@ mod tests {
 #[cfg(test)]
 mod manager_tests {
     use super::*;
-    use std::fs;
-    use tempfile::tempdir;
-    use vanora_wasm_host::component_builder::{
+    use crate::wasm_host::component_builder::{
         ScriptedAction, ScriptedPluginSpec, build_json_scripted_component,
     };
+    use std::fs;
+    use tempfile::tempdir;
 
     fn write_wasm_plugin(root: &Path, spec: &ScriptedPluginSpec) {
         let wasm = build_json_scripted_component(spec).expect("valid scripted wasm component");

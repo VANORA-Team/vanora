@@ -9,12 +9,12 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
-use serde::Deserialize;
-use vanora_protocol::{
+use crate::protocol::{
     ANY_PARTICIPANT_ID, InteractionTarget, MessageAuthor, MessageIntent, RoomMessageClass,
     SessionParticipant,
 };
+use anyhow::{Result, bail};
+use serde::Deserialize;
 
 use crate::runtime::{
     BackgroundSubagentSnapshot, BackgroundSubagentStatus, CancellationToken,
@@ -170,9 +170,9 @@ impl MultiUserContext {
             || state
                 .participants
                 .iter()
-                .any(|p| matches!(p.role, vanora_protocol::ParticipantRole::Message))
+                .any(|p| matches!(p.role, crate::protocol::ParticipantRole::Message))
             || state.active_trigger_author.as_ref().is_some_and(|author| {
-                matches!(author.role, vanora_protocol::ParticipantRole::Message)
+                matches!(author.role, crate::protocol::ParticipantRole::Message)
             })
     }
 
@@ -183,7 +183,7 @@ impl MultiUserContext {
         }
         messages.iter().any(|message| {
             message.author().is_some_and(|author| {
-                matches!(author.role, vanora_protocol::ParticipantRole::Message)
+                matches!(author.role, crate::protocol::ParticipantRole::Message)
             })
         })
     }
@@ -823,7 +823,7 @@ pub(crate) fn parse_room_classification(raw: &str) -> Option<RoomMessageClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vanora_protocol::ParticipantRole;
+    use crate::protocol::ParticipantRole;
 
     fn participant(id: &str, name: &str, role: ParticipantRole) -> SessionParticipant {
         SessionParticipant {

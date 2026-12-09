@@ -11,6 +11,7 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
+use vanora::client::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
 use vanora::runtime::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
@@ -18,7 +19,6 @@ use vanora::runtime::storage::durable::{
 };
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
 
 const OWNER_TOKEN: &str = "loopback-only-durable-admission-test-token";
 const AGENT_TASK_KIND: &str = "vanora.agent";

@@ -2,12 +2,12 @@
 
 use std::collections::hash_map::Entry;
 
-use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
-use vanora_protocol::{
+use crate::protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
+use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
 
 use crate::server::{
     sessions::{

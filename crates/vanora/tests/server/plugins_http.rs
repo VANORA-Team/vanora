@@ -10,7 +10,7 @@ use vanora::runtime::{
     workspace_resources::WorkspaceResourceOptions,
 };
 use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
+use vanora::wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-plugins-http-owner-token";
 const WEBHOOK_SECRET: &str = "webhook-hmac-shared-secret-value-1234";

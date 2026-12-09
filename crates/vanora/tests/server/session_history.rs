@@ -5,16 +5,16 @@ use std::{net::Ipv4Addr, path::Path, time::Duration};
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::runtime::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
+use vanora::runtime::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-history-test-token";
 const WAIT: Duration = Duration::from_secs(10);
@@ -374,7 +374,7 @@ async fn assert_recovery_and_live_event(
     viewer: RemoteServerClient,
     owner: &RemoteServerClient,
     session_id: &str,
-    page: &vanora_protocol::SessionSnapshotResponse,
+    page: &vanora::protocol::SessionSnapshotResponse,
 ) {
     let mut coordinator =
         RemoteSessionCoordinator::spawn_recent(viewer, session_id, Some(u64::MAX), 1)
@@ -475,7 +475,7 @@ async fn websocket_undo_request_is_idempotent_and_redo_restores_the_original_lea
         .into_parts();
     let undo = |id: &str| RpcCommand::Undo {
         id: Some(id.to_owned()),
-        options: vanora_protocol::UndoOptions {
+        options: vanora::protocol::UndoOptions {
             conversation_only: true,
             ..Default::default()
         },

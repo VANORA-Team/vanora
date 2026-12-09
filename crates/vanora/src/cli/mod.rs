@@ -590,7 +590,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     // Older IM configurations may still call this launcher as a command.
     if argv.get(1).is_some_and(|argument| argument == "channel") {
         let args = ChannelArgs::parse_from(argv.into_iter().skip(1));
-        let program = vanora_im::config::adapter_program(&args.adapter)?;
+        let program = crate::im::config::adapter_program(&args.adapter)?;
         let status = tokio::process::Command::new(&program)
             .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
             .kill_on_drop(true)
@@ -660,7 +660,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     if argv.get(1).is_some_and(|argument| argument == "im") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ImArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
-        vanora_im::run(&args.config).await?;
+        crate::im::run(&args.config).await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1932,7 +1932,7 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
                     .iter()
                     .enumerate()
                     .map(|(index, question)| {
-                        vanora_protocol::ask::parse_text_answer(
+                        crate::protocol::ask::parse_text_answer(
                             question,
                             lines.get(index).map(String::as_str).unwrap_or_default(),
                         )
@@ -1960,7 +1960,7 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
             InteractionResponse::Plan(decision)
         }
         InteractionKind::HostCoordination { .. } => InteractionResponse::HostCoordination(
-            vanora_protocol::host_task::HostCoordinationResponse {
+            crate::protocol::host_task::HostCoordinationResponse {
                 value: None,
                 error: Some("Host coordination requires the terminal interface.".to_owned()),
             },

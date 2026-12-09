@@ -1,10 +1,10 @@
 use super::*;
-use crate::runtime::{SessionStore, ThinkingSelection};
-use axum::http::HeaderValue;
-use vanora_protocol::{
+use crate::protocol::{
     host_task::{HostTaskCodePresence, HostTaskVersion},
     workspace::WorkspaceTrustUpdate,
 };
+use crate::runtime::{SessionStore, ThinkingSelection};
+use axum::http::HeaderValue;
 
 fn bearer(token: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();

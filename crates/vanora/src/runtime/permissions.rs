@@ -88,7 +88,7 @@ fn normalize_name(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-pub use vanora_protocol::GranularApprovalPolicy;
+pub use crate::protocol::GranularApprovalPolicy;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalKind {
@@ -216,18 +216,18 @@ impl FromStr for ApprovalPolicy {
     }
 }
 
-impl From<vanora_protocol::ApprovalPolicy> for ApprovalPolicy {
-    fn from(value: vanora_protocol::ApprovalPolicy) -> Self {
+impl From<crate::protocol::ApprovalPolicy> for ApprovalPolicy {
+    fn from(value: crate::protocol::ApprovalPolicy) -> Self {
         match value {
-            vanora_protocol::ApprovalPolicy::OnRequest => Self::OnRequest,
-            vanora_protocol::ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
-            vanora_protocol::ApprovalPolicy::Granular(policy) => Self::Granular(policy),
-            vanora_protocol::ApprovalPolicy::Never => Self::Never,
+            crate::protocol::ApprovalPolicy::OnRequest => Self::OnRequest,
+            crate::protocol::ApprovalPolicy::UnlessTrusted => Self::UnlessTrusted,
+            crate::protocol::ApprovalPolicy::Granular(policy) => Self::Granular(policy),
+            crate::protocol::ApprovalPolicy::Never => Self::Never,
         }
     }
 }
 
-impl From<ApprovalPolicy> for vanora_protocol::ApprovalPolicy {
+impl From<ApprovalPolicy> for crate::protocol::ApprovalPolicy {
     fn from(value: ApprovalPolicy) -> Self {
         match value {
             ApprovalPolicy::OnRequest => Self::OnRequest,
@@ -1812,7 +1812,7 @@ pub(crate) fn decide_with_approval_kind(
         return Decision::deny("the read-only sandbox denies file writes");
     }
     if context.axes.sandbox_mode == SandboxMode::ReadOnly
-        && call.name == vanora_protocol::browser::TOOL_NAME
+        && call.name == crate::protocol::browser::TOOL_NAME
     {
         return Decision::deny("the read-only session denies browser control");
     }
@@ -2053,7 +2053,7 @@ mod tests {
             DecisionAction::Allow
         );
         assert_eq!(
-            serde_json::to_value(vanora_protocol::ApprovalPolicy::from(axes.approval)).unwrap(),
+            serde_json::to_value(crate::protocol::ApprovalPolicy::from(axes.approval)).unwrap(),
             "untrusted"
         );
         assert_eq!(

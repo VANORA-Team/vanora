@@ -569,7 +569,7 @@ fn render_message(html: &mut String, data: &Value) {
         if let Some(author) = user.author {
             html.push_str("<div class=\"message-author\">");
             push_escaped(html, &author.name);
-            if user.room_class == Some(vanora_protocol::RoomMessageClass::Chitchat) {
+            if user.room_class == Some(crate::protocol::RoomMessageClass::Chitchat) {
                 html.push_str(" <span class=\"badge\">chat</span>");
             }
             html.push_str("</div>");

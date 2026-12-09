@@ -4,12 +4,8 @@ mod picker;
 
 use std::{future::Future, io::Write as _, time::SystemTime};
 
-use crate::runtime::{host_capacity, host_task_files};
-use anyhow::ensure;
-use serde::{Deserialize, Serialize};
-use tokio::task::JoinHandle;
-use vanora_client::RemoteServerHttpError;
-use vanora_protocol::{
+use crate::client::RemoteServerHttpError;
+use crate::protocol::{
     InteractionRequestMessage,
     host_capacity::HostCapacity,
     host_task::{
@@ -18,6 +14,10 @@ use vanora_protocol::{
         HostTaskVersionSource,
     },
 };
+use crate::runtime::{host_capacity, host_task_files};
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 
 use super::*;
 
@@ -845,7 +845,7 @@ fn proposal_id(requester: &UiInteractionRequest) -> ProposalId {
 }
 
 fn reply(tab: &Tab, requester: UiInteractionRequest, result: Result<serde_json::Value>) -> bool {
-    use vanora_protocol::host_task::HostCoordinationResponse;
+    use crate::protocol::host_task::HostCoordinationResponse;
     let (value, error) = match result {
         Ok(value) => (Some(value), None),
         Err(error) => (None, Some(format!("{error:#}"))),
@@ -1122,7 +1122,7 @@ fn confirm(
         let scope = requester.host_scope().context("the source connection changed")?;
         let packet = RemoteInteractionReply {
             id,
-            response: RpcInteractionResponse::HostCoordination(vanora_protocol::host_task::HostCoordinationResponse {
+            response: RpcInteractionResponse::HostCoordination(crate::protocol::host_task::HostCoordinationResponse {
                 value: Some(serde_json::json!({
                     "id": approval.id,
                     "host": approval.destination.host,
@@ -1921,8 +1921,8 @@ fn announce_completion(tab: &mut Tab, row: &TaskRow) {
         .or(record.error.as_deref())
         .unwrap_or("");
     let header_token = match record.status {
-        vanora_protocol::host_task::HostTaskStatus::Failed => "error",
-        vanora_protocol::host_task::HostTaskStatus::Cancelled => "warning",
+        crate::protocol::host_task::HostTaskStatus::Failed => "error",
+        crate::protocol::host_task::HostTaskStatus::Cancelled => "warning",
         _ => "accent",
     };
     tab.app.finish_streaming_thinking();
@@ -1980,7 +1980,7 @@ fn deliver_completion(
     automatic: bool,
     event_tx: &EventTx,
 ) {
-    use vanora_protocol::host_task::HostTaskCompletion;
+    use crate::protocol::host_task::HostTaskCompletion;
     let Some(record) = &row.record else { return };
     if !record.status.is_terminal() {
         report(&mut tab.app, "The Host task is still in progress");

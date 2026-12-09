@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+use crate::client::relay::{
+    RelayHost, RelayHostIdentity, RelayInvitation, RelayInviteOptions, RelayPairingDecision,
+    RelayPairingGrant, RelayPairingRequest, RelayPendingDevice,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
@@ -16,10 +20,6 @@ use axum::{
 use serde::Deserialize;
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
-use vanora_client::relay::{
-    RelayHost, RelayHostIdentity, RelayInvitation, RelayInviteOptions, RelayPairingDecision,
-    RelayPairingGrant, RelayPairingRequest, RelayPendingDevice,
-};
 
 use super::{
     INVITE_TTL_SECONDS, PrivateJson, ServerState, authorize, bearer, blocking, fixed_digest_equal,

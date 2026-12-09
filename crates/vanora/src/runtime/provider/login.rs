@@ -51,7 +51,7 @@ const OAUTH_PROVIDERS: &[(&str, bool, Option<&str>)] = &[
     ("xai", true, Some("Sign in with SuperGrok or X Premium")),
 ];
 
-pub use vanora_protocol::provider_auth::{
+pub use crate::protocol::provider_auth::{
     LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginNotice, LoginOutcome, LoginPrompt,
     LoginPromptOption, LoginProviderInfo,
 };

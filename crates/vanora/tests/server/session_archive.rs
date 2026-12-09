@@ -16,16 +16,16 @@ use common::test_config;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::runtime::{RunConfig, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{
+use vanora::client::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader, RemoteSessionWriter,
 };
-use vanora_protocol::{
+use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
 };
+use vanora::runtime::{RunConfig, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-session-archive-test-token";
 const MODEL: &str = "local-archive-test-model";

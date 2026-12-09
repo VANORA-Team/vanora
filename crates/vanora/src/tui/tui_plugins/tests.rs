@@ -3,6 +3,7 @@
 use std::fs;
 
 use crate::runtime::SessionMetadata;
+use crate::wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, State as AxumState},
@@ -12,7 +13,6 @@ use axum::{
 };
 use crossterm::event::{KeyEvent, KeyModifiers};
 use tempfile::tempdir;
-use vanora_wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
 
 use super::{
     script::test_wasm::{RoutedTuiComponent, TuiReply, build_scripted},

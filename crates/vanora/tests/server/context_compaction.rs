@@ -18,14 +18,14 @@ use axum::{
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::runtime::{ProviderApi, RunConfig, SessionMetadata, SessionStore, ThinkingSelection};
-use vanora::server::{DurableManager, SessionManager, serve};
-use vanora_client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
-use vanora_protocol::{
+use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionCompactionOutcome,
     SessionCompactionSummary, SessionEventEnvelope, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
 };
+use vanora::runtime::{ProviderApi, RunConfig, SessionMetadata, SessionStore, ThinkingSelection};
+use vanora::server::{DurableManager, SessionManager, serve};
 
 const OWNER_TOKEN: &str = "vanora-compaction-test-owner-token";
 const PROVIDER: &str = "openrouter";

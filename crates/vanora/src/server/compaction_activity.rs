@@ -1,10 +1,10 @@
-use crate::runtime::{AgentEvent, CompactionReason};
-use serde_json::{Value, json};
-use uuid::Uuid;
-use vanora_protocol::{
+use crate::protocol::{
     SessionActiveCompaction, SessionCompactionOutcome, SessionCompactionReason,
     SessionCompactionSummary,
 };
+use crate::runtime::{AgentEvent, CompactionReason};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::active_bash::bounded_prefix;
 

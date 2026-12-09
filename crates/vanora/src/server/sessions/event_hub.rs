@@ -5,16 +5,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::protocol::{
+    RpcOutputRecord, SessionActiveBash, SessionActiveCompaction, SessionActiveRun,
+    SessionBashSummary, SessionCompactionSummary, SessionRunSummary, SessionSettingChange,
+    SessionStateChange,
+};
 use crate::runtime::{AgentEvent, AgentQueueStatus, ModelSpeed};
 use anyhow::{Context, Result};
 use serde_json::json;
 use tokio::sync::broadcast;
 use uuid::Uuid;
-use vanora_protocol::{
-    RpcOutputRecord, SessionActiveBash, SessionActiveCompaction, SessionActiveRun,
-    SessionBashSummary, SessionCompactionSummary, SessionRunSummary, SessionSettingChange,
-    SessionStateChange,
-};
 
 use crate::server::{
     active_bash, active_run::ActiveRun, compaction_activity::CompactionUpdate,
@@ -31,7 +31,7 @@ pub(crate) struct SessionEventHub {
     pub(crate) events: broadcast::Sender<PublishedSessionEvent>,
     journal: Arc<Mutex<EventJournal>>,
     persistence: Option<SessionRuntimeStore>,
-    participants: Arc<Mutex<Vec<vanora_protocol::SessionParticipant>>>,
+    participants: Arc<Mutex<Vec<crate::protocol::SessionParticipant>>>,
 }
 
 /// One session event with an optional replay cursor.
@@ -116,8 +116,8 @@ struct EventJournal {
     last_compaction: Option<SessionCompactionSummary>,
     pending_counts: (usize, usize),
     model_speed: ModelSpeed,
-    permission_preset: Option<vanora_protocol::PermissionPreset>,
-    permission: Option<vanora_protocol::PermissionSettings>,
+    permission_preset: Option<crate::protocol::PermissionPreset>,
+    permission: Option<crate::protocol::PermissionSettings>,
 }
 
 pub(in crate::server) enum ActivityUpdate<'a> {
@@ -134,8 +134,8 @@ pub(in crate::server) enum ActivityUpdate<'a> {
 pub(crate) struct SessionActivitySnapshot {
     pub(crate) cursor: u64,
     pub(crate) model_speed: ModelSpeed,
-    pub(crate) permission_preset: Option<vanora_protocol::PermissionPreset>,
-    pub(crate) permission: Option<vanora_protocol::PermissionSettings>,
+    pub(crate) permission_preset: Option<crate::protocol::PermissionPreset>,
+    pub(crate) permission: Option<crate::protocol::PermissionSettings>,
     pub(crate) active_run: Option<SessionActiveRun>,
     pub(crate) last_run: Option<SessionRunSummary>,
     pub(crate) active_bash: Option<SessionActiveBash>,
@@ -161,8 +161,8 @@ impl SessionEventHub {
     pub(crate) fn new(
         persistence: Option<SessionRuntimeStore>,
         initial_model_speed: ModelSpeed,
-        initial_permission_preset: Option<vanora_protocol::PermissionPreset>,
-        initial_permission: Option<vanora_protocol::PermissionSettings>,
+        initial_permission_preset: Option<crate::protocol::PermissionPreset>,
+        initial_permission: Option<crate::protocol::PermissionSettings>,
     ) -> Result<Self> {
         let last_run = match &persistence {
             Some(persistence) => persistence
@@ -186,11 +186,11 @@ impl SessionEventHub {
         })
     }
 
-    pub(crate) fn participants(&self) -> Vec<vanora_protocol::SessionParticipant> {
+    pub(crate) fn participants(&self) -> Vec<crate::protocol::SessionParticipant> {
         mutex_lock(&self.participants).clone()
     }
 
-    pub(crate) fn set_participants(&self, participants: Vec<vanora_protocol::SessionParticipant>) {
+    pub(crate) fn set_participants(&self, participants: Vec<crate::protocol::SessionParticipant>) {
         *mutex_lock(&self.participants) = participants;
     }
 
@@ -465,8 +465,8 @@ impl SessionEventHub {
 
     pub(crate) fn set_permissions(
         &self,
-        preset: vanora_protocol::PermissionPreset,
-        permission: vanora_protocol::PermissionSettings,
+        preset: crate::protocol::PermissionPreset,
+        permission: crate::protocol::PermissionSettings,
     ) {
         let mut journal = mutex_lock(&self.journal);
         journal.permission_preset = Some(preset);
@@ -476,8 +476,8 @@ impl SessionEventHub {
     pub(crate) fn permissions(
         &self,
     ) -> (
-        Option<vanora_protocol::PermissionPreset>,
-        Option<vanora_protocol::PermissionSettings>,
+        Option<crate::protocol::PermissionPreset>,
+        Option<crate::protocol::PermissionSettings>,
     ) {
         let journal = mutex_lock(&self.journal);
         (journal.permission_preset, journal.permission)
@@ -485,10 +485,10 @@ impl SessionEventHub {
 
     pub(crate) fn is_read_only(&self) -> bool {
         let journal = mutex_lock(&self.journal);
-        journal.permission_preset == Some(vanora_protocol::PermissionPreset::ReadOnly)
+        journal.permission_preset == Some(crate::protocol::PermissionPreset::ReadOnly)
             || journal
                 .permission
-                .is_some_and(|p| p.sandbox_mode == vanora_protocol::SandboxMode::ReadOnly)
+                .is_some_and(|p| p.sandbox_mode == crate::protocol::SandboxMode::ReadOnly)
     }
 
     pub(crate) fn snapshot_activity(&self) -> SessionActivitySnapshot {
@@ -570,7 +570,7 @@ mod tests {
         hub.settle_run(
             SessionRunSummary {
                 run_id: "run-user".to_owned(),
-                outcome: vanora_protocol::SessionRunOutcome::Completed,
+                outcome: crate::protocol::SessionRunOutcome::Completed,
                 silent: false,
             },
             Some("p-1".to_owned()),
@@ -598,7 +598,7 @@ mod tests {
         hub.settle_run(
             SessionRunSummary {
                 run_id: "run-bg".to_owned(),
-                outcome: vanora_protocol::SessionRunOutcome::Completed,
+                outcome: crate::protocol::SessionRunOutcome::Completed,
                 silent: false,
             },
             None,

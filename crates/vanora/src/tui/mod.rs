@@ -75,6 +75,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::client::{
+    RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,
+    RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemoteServerClient,
+    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
+    serialized_record_size,
+};
+use crate::protocol::{
+    CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
+    InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
+    PermissionPreset as RpcPermissionPreset, PermissionSettings as RpcPermissionSettings,
+    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
+    RpcQueueMode, RpcThinkingLevel,
+};
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
     BackgroundProcessSnapshot, BackgroundProcessStatus, BackgroundSubagentSnapshot,
@@ -140,19 +153,6 @@ use transcript_view::*;
 use unicode_segmentation::UnicodeSegmentation;
 #[cfg(test)]
 use unicode_width::UnicodeWidthStr;
-use vanora_client::{
-    RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,
-    RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemoteServerClient,
-    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
-    serialized_record_size,
-};
-use vanora_protocol::{
-    CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
-    InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionPreset as RpcPermissionPreset, PermissionSettings as RpcPermissionSettings,
-    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcThinkingLevel,
-};
 use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 

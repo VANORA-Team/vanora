@@ -3,12 +3,12 @@
 use std::{collections::HashSet, time::Duration};
 
 use crate::runtime::plugins::{PluginId, PluginTuiWasmEntry, SessionAccess};
+use crate::wasm_host::{
+    SessionCtx, WasmCallTimeouts, WasmError, WasmErrorCode, WasmPluginHost, WasmPluginHostConfig,
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
-use vanora_wasm_host::{
-    SessionCtx, WasmCallTimeouts, WasmError, WasmErrorCode, WasmPluginHost, WasmPluginHostConfig,
-};
 
 const CALLBACK_BUDGET: Duration = Duration::from_millis(40);
 const SETUP_BUDGET: Duration = Duration::from_millis(500);
@@ -603,10 +603,10 @@ fn validate_controls<'a>(
 pub(super) mod test_wasm {
     use std::fmt::Write as _;
 
-    use serde_json::Value;
-    use vanora_wasm_host::component_builder::{
+    use crate::wasm_host::component_builder::{
         ScriptedPluginSpec, build_json_scripted_component, compile_wat_component,
     };
+    use serde_json::Value;
 
     /// Reply action for a routed Wasm TUI fixture export.
     #[derive(Clone)]
@@ -880,8 +880,8 @@ pub(super) mod test_wasm {
 
 #[cfg(test)]
 mod tests {
+    use crate::wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
     use tempfile::tempdir;
-    use vanora_wasm_host::component_builder::{ScriptedAction, ScriptedPluginSpec};
 
     use super::{
         test_wasm::{RoutedTuiComponent, TuiReply, build_scripted},

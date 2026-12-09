@@ -7,11 +7,11 @@ use std::{
     path::Path,
 };
 
+use crate::client::{relay::service_url, validate_pairing_name};
+use crate::protocol::lan::is_direct_ip;
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 use serde::{Deserialize, Serialize};
-use vanora_client::{relay::service_url, validate_pairing_name};
-use vanora_protocol::lan::is_direct_ip;
 
 use crate::tui::{LineEditor, session::user_config_dir};
 

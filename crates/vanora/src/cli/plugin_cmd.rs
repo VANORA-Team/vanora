@@ -925,14 +925,14 @@ fn starter_wasm_bytes(name: &str) -> Result<Vec<u8>> {
         "seams": [],
         "tuiPanels": []
     });
-    let spec = vanora_wasm_host::ScriptedPluginSpec {
-        activate: vanora_wasm_host::ScriptedAction::ok(registrations.to_string()),
-        default_command: Some(vanora_wasm_host::ScriptedAction::ok(
+    let spec = crate::wasm_host::ScriptedPluginSpec {
+        activate: crate::wasm_host::ScriptedAction::ok(registrations.to_string()),
+        default_command: Some(crate::wasm_host::ScriptedAction::ok(
             json!({ "prompt": format!("Hello from {name}!") }).to_string(),
         )),
         ..Default::default()
     };
-    vanora_wasm_host::build_json_scripted_component(&spec)
+    crate::wasm_host::build_json_scripted_component(&spec)
         .context("build starter plugin.wasm component")
 }
 
@@ -2169,7 +2169,7 @@ fn ensure_wasm_component_bytes(raw: &[u8]) -> Result<Vec<u8>> {
     // WebAssembly Component binaries carry layer version `0x0d 0x00 0x01 0x00` at bytes 4..8,
     // whereas core WebAssembly modules carry `0x01 0x00 0x00 0x00`.
     if raw.len() >= 8 && &raw[0..4] == b"\0asm" && &raw[4..8] == b"\x01\x00\x00\x00" {
-        return vanora_wasm_host::encode_core_wasm_to_component(raw)
+        return crate::wasm_host::encode_core_wasm_to_component(raw)
             .context("adapt core Wasm module into vanora-plugin Component");
     }
     Ok(raw.to_vec())

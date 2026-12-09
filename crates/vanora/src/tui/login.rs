@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+use crate::client::{RemoteModel, RemoteServerClient};
+use crate::protocol::provider_auth::ProviderAuthEvent;
 use crate::runtime::{
     CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
     LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
@@ -24,8 +26,6 @@ use ratatui::{
 };
 use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
-use vanora_client::{RemoteModel, RemoteServerClient};
-use vanora_protocol::provider_auth::ProviderAuthEvent;
 
 use super::{
     App, PickerMouseHits, PickerMouseTarget, PromptAutocompleteItem, RemoteModelCatalog,
@@ -3218,7 +3218,7 @@ mod tests {
     fn remote_credentials_commands_leave_the_client_store_alone() {
         init_theme();
         let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
-        app.remote_access = Some(vanora_client::RemoteAccess::Owner);
+        app.remote_access = Some(crate::client::RemoteAccess::Owner);
         for prompt in ["/login", "/logout"] {
             assert!(handle_login_command(&mut app, prompt));
             assert_eq!(app.status, "Provider credentials require host access");
@@ -3237,7 +3237,7 @@ mod tests {
         let placeholder =
             serde_json::json!({"provider": "anthropic", "id": crate::runtime::SIGNED_OUT_MODEL_ID});
         let mut owner = App::new("Remote", None, "host model", String::new(), None);
-        owner.remote_access = Some(vanora_client::RemoteAccess::Owner);
+        owner.remote_access = Some(crate::client::RemoteAccess::Owner);
         owner.remote_provider_auth = Some(RemoteProviderAuth::new(
             RemoteServerClient::new("http://127.0.0.1:1", "test-owner").unwrap(),
             Default::default(),
@@ -3251,10 +3251,10 @@ mod tests {
         assert_eq!(owner.current_model_value.as_deref(), Some("openai/gpt-5"));
 
         let mut guest = App::new("Remote", None, "host model", String::new(), None);
-        guest.remote_access = Some(vanora_client::RemoteAccess::Grant {
+        guest.remote_access = Some(crate::client::RemoteAccess::Grant {
             grant_id: "guest".to_owned(),
             session_id: "session".to_owned(),
-            permission: vanora_client::RemoteGrantPermission::Full,
+            permission: crate::client::RemoteGrantPermission::Full,
             expires_at_ms: None,
             participant_name: None,
         });
@@ -3745,7 +3745,7 @@ mod tests {
 
     #[test]
     fn a_short_credential_prompt_keeps_the_full_help_link_readable() {
-        use vanora_protocol::provider_auth::LoginInfoLink;
+        use crate::protocol::provider_auth::LoginInfoLink;
 
         init_theme();
         let url = "https://example.com/guides/credential-providers/setting-up/help-last";

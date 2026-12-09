@@ -40,7 +40,7 @@
     <rect width="516" height="34" rx="10" fill="#0e2238"/>
     <rect y="24" width="516" height="10" fill="#0e2238"/>
     <circle cx="18" cy="17" r="4" fill="#38bdf8" class="pulse"/>
-    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#bae6fd">MANAGED BROWSER (vanora-browser)</text>
+    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#bae6fd">MANAGED BROWSER (src/browser)</text>
     <text x="386" y="21" class="mono" font-size="10" fill="#7dd3fc">browser tool</text>
 
     <!-- Two Engine Cards -->
@@ -86,7 +86,7 @@
     <rect width="528" height="34" rx="10" fill="#261909"/>
     <rect y="24" width="528" height="10" fill="#261909"/>
     <circle cx="18" cy="17" r="4" fill="#fbbf24" class="pulse"/>
-    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#fef3c7">NATIVE COMPUTER USE (vanora-computer-use)</text>
+    <text x="30" y="21" class="mono" font-size="11.5" font-weight="700" fill="#fef3c7">NATIVE COMPUTER USE (src/desktop)</text>
     <text x="416" y="21" class="mono" font-size="10" fill="#fcd34d">computer_use</text>
 
     <!-- 3 Platform Cards -->

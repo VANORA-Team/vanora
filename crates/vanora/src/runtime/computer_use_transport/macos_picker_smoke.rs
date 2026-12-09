@@ -1,14 +1,14 @@
 use std::{env, ffi::OsString, process::Stdio, time::Duration};
 
+use crate::protocol::computer_use::{
+    Access, Action, Capabilities, ErrorCode, Failure, Frame, PROTOCOL_VERSION, Reply, Request,
+    Scope, SessionState, TargetKind,
+};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{ChildStdout, Command},
     time::{sleep, timeout},
-};
-use vanora_protocol::computer_use::{
-    Access, Action, Capabilities, ErrorCode, Failure, Frame, PROTOCOL_VERSION, Reply, Request,
-    Scope, SessionState, TargetKind,
 };
 
 use super::{Transport, installed_fixture, picker_open, pixels, result, stop};
