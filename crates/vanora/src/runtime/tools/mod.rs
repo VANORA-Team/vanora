@@ -1684,40 +1684,7 @@ pub(crate) fn permission_mode_for(permissions: &SessionPermissions) -> Permissio
     }
 }
 
-#[cfg(test)]
-fn is_side_effecting(call: &ToolCall) -> bool {
-    match call.name.as_str() {
-        // Enumerate the known read-only tools explicitly. Unknown tools,
-        // future tools, MCP calls, and unrecognized action variants fail closed
-        // through the permission gate instead of being treated as read-only.
-        // The control tools only change session-owned goal, TODO, and CodeMode
-        // state. CodeMode gates nested tools, store writes, and model calls
-        // internally, so the outer call does not need a second prompt.
-        "read"
-        | "grep"
-        | "find"
-        | "ls"
-        | SESSION_SEARCH_TOOL_NAME
-        | "ask"
-        | "goal"
-        | "todo"
-        | "codemode"
-        | "lsp"
-        | "lsp_diagnostics"
-        | "list_mcp_resources"
-        | "list_mcp_resource_templates"
-        | "read_mcp_resource" => false,
-        // Treat only output inspection as read-only. Fail closed for missing
-        // or future action variants so adding a process operation cannot
-        // accidentally bypass the permission guard.
-        "write_stdin" => classify_tool(&call.name, &call.input) != ToolCapability::ReadOnly,
-        "subagent" => !matches!(
-            call.input.get("action").and_then(Value::as_str),
-            Some("list" | "workspaces" | "status" | "wait" | "result")
-        ),
-        _ => true,
-    }
-}
+
 
 fn session_permission_key(
     call: &ToolCall,
