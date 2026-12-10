@@ -24,7 +24,7 @@
 
 ## 构建与运行
 
-构建使用当前 stable Rust。Rustup 会选用 `rust-toolchain.toml` 固定的工具链。
+构建使用当前 stable Rust。Rustup 跟随 `rust-toolchain.toml` 选择的 stable channel。
 三个子模块均公开。已有检出可运行 `git submodule update --init --recursive` 初始化子模块。
 
 ```sh
